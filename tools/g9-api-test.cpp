@@ -84,6 +84,27 @@ int main() {
     CHECK(throws([] { g9api::anthropic_to_oai(json::parse(R"({"max_tokens":5,"messages":[{"role":"user","content":[{"type":"image","source":{"type":"url","url":"http://x"}}]}]})")); }), "anth.image url refused");
     CHECK(throws([] { g9api::anthropic_to_oai(json::parse(R"({"max_tokens":5,"messages":[],"tools":[{"type":"web_search_20250305","name":"web_search"}]})")); }), "anth.server tool refused");
     CHECK(throws([] { g9api::anthropic_to_oai(json::parse(R"({"max_tokens":5,"messages":[],"tool_choice":{"type":"tool","name":"nope"}})")); }), "anth.tool_choice unknown tool refused");
+    {   // ToolSearch results: tool_reference blocks (and images / other text-bearing blocks) inside a tool_result become text
+        json o = g9api::anthropic_to_oai(json::parse(R"({"max_tokens":5,"messages":[
+            {"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"ToolSearch","input":{"query":"x"}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"found"},
+                {"type":"tool_reference","tool_name":"Read"},{"type":"tool_reference","tool_name":"Grep"},
+                {"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}},{"type":"search_result","text":"sr"}]}]}]})"));
+        CHECK(o["messages"][1]["role"] == "tool" &&
+              o["messages"][1]["content"] == "found\nLoaded tool: Read\nLoaded tool: Grep\n[image omitted: images are not supported in tool results]\nsr",
+              "anth.tool_result tool_reference / image / text-bearing blocks -> text");
+    }
+    CHECK(throws([] { g9api::anthropic_to_oai(json::parse(R"({"max_tokens":5,"messages":[{"role":"user","content":[{"type":"tool_reference","tool_name":"Read"}]}]})")); }),
+          "anth.tool_reference outside a tool_result still refused");
+    {   // effort: output_config.effort, else reasoning_effort; it decides thinking, a thinking block is then ignored
+        json o = g9api::anthropic_to_oai(json::parse(R"({"max_tokens":5,"messages":[{"role":"user","content":"x"}],"output_config":{"effort":"off"},"reasoning_effort":"high","thinking":{"type":"enabled","budget_tokens":1024}})"));
+        CHECK(o["reasoning_effort"] == "off" && !o.contains("enable_thinking"), "anth.output_config.effort wins over reasoning_effort and thinking");
+        o = g9api::anthropic_to_oai(json::parse(R"({"max_tokens":5,"messages":[{"role":"user","content":"x"}],"reasoning_effort":"xhigh"})"));
+        CHECK(o["reasoning_effort"] == "xhigh", "anth.top-level reasoning_effort");
+        o = g9api::anthropic_to_oai(json::parse(R"({"max_tokens":5,"messages":[{"role":"user","content":"x"}],"thinking":{"type":"adaptive"}})"));
+        CHECK(!o.contains("reasoning_effort") && o["enable_thinking"] == true, "anth.thinking adaptive without effort");
+    }
+    CHECK(throws([] { g9api::anthropic_to_oai(json::parse(R"({"max_tokens":5,"messages":[],"output_config":"high"})")); }), "anth.output_config not an object refused");
     {
         json c = g9api::anth_content(json::parse(R"({"reasoning_content":"r","content":"c","tool_calls":[{"id":"i","function":{"name":"n","arguments":"{\"a\":1}"}}]})"));
         CHECK(c.size() == 3 && c[0]["type"] == "thinking" && c[1]["text"] == "c" && c[2]["input"]["a"] == 1 && c[2]["id"] == "i", "anth.content blocks from a reply");

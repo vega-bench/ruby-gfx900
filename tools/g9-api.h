@@ -177,13 +177,24 @@ inline std::string ollama_done_reason(const std::string & finish) { return finis
 
 // ---------------------------------------------------------------- Anthropic Messages
 
-inline std::string anth_text_of(const json & content, const char * where) {   // a string, or text blocks joined
+// a string, or text blocks joined. In a tool_result (tool_result = true) the blocks Claude Code / T3 Code send there
+// become text instead of a 400: a tool_reference (ToolSearch naming a deferred tool) as "Loaded tool: NAME", the same
+// text llama.cpp's chat.cpp gives it; an image (no vision in tool messages) as a placeholder; any other block with a
+// string "text" as that text.
+inline std::string anth_text_of(const json & content, const char * where, bool tool_result = false) {
     if (content.is_string()) return content.get<std::string>();
     if (!content.is_array()) throw bad_request(std::string(where) + " must be a string or a list of content blocks");
     std::string s;
+    auto add = [&](const std::string & x) { if (!s.empty()) s += "\n"; s += x; };
     for (auto & bl : content) {
         const std::string t = bl.is_object() ? bl.value("type", "") : "";
-        if (t == "text") { if (!s.empty()) s += "\n"; s += str_of(need(bl, "text", "text block"), "text"); }
+        if (t == "text") add(str_of(need(bl, "text", "text block"), "text"));
+        else if (tool_result && t == "tool_reference") {
+            const json & n = bl.contains("tool_name") ? bl.at("tool_name") : bl.contains("name") ? bl.at("name") : json();
+            add("Loaded tool: " + (n.is_string() ? n.get<std::string>() : std::string()));
+        }
+        else if (tool_result && t == "image") add("[image omitted: images are not supported in tool results]");
+        else if (tool_result && bl.is_object() && bl.contains("text") && bl.at("text").is_string()) add(bl.at("text").get<std::string>());
         else if (t == "image") throw bad_request(std::string("image blocks are not supported in ") + where);
         else throw bad_request(std::string("content block type '") + t + "' is not supported in " + where);
     }
@@ -224,7 +235,7 @@ inline json anthropic_to_oai(json b, bool need_max_tokens = true) {
             for (auto & bl : c) {
                 const std::string t = bl.is_object() ? bl.value("type", "") : "";
                 if (t == "tool_result") {   // each its own tool message, before the user's text (they answer the last turn)
-                    std::string r = bl.contains("content") ? anth_text_of(bl.at("content"), "tool_result") : "";
+                    std::string r = bl.contains("content") ? anth_text_of(bl.at("content"), "tool_result", true) : "";
                     if (bl.value("is_error", false)) r = "Error: " + r;
                     msgs.push_back(json{{"role", "tool"}, {"tool_call_id", str_of(need(bl, "tool_use_id", "tool_result"), "tool_use_id")}, {"content", r}});
                 } else if (t == "text") parts.push_back(json{{"type", "text"}, {"text", str_of(need(bl, "text", "text block"), "text")}});
@@ -298,12 +309,25 @@ inline json anthropic_to_oai(json b, bool need_max_tokens = true) {
     for (const char * k : {"temperature", "top_p", "top_k"})
         if (b.contains(k)) { if (!b.at(k).is_number()) throw bad_request(std::string(k) + " must be a number"); o[k] = b.at(k); }
     if (b.contains("stream")) o["stream"] = b.at("stream").get<bool>();
+    // output_config.effort (Claude Code, llama-swap's -xhigh / -low / -off presets), else a top-level reasoning_effort:
+    // passed on as reasoning_effort, which /v1/chat/completions maps to the template (off / none: thinking off). It
+    // decides thinking on its own, so a thinking block in the same request is ignored (a preset beats the client).
+    json effort;
+    if (b.contains("output_config")) {
+        const json & oc = b.at("output_config");
+        if (!oc.is_object()) throw bad_request("output_config must be an object");
+        if (oc.contains("effort")) effort = oc.at("effort");
+    }
+    if (effort.is_null() && b.contains("reasoning_effort")) effort = b.at("reasoning_effort");
+    if (!effort.is_null()) {
+        if (!effort.is_string() && !effort.is_number()) throw bad_request("output_config.effort must be a string");
+        o["reasoning_effort"] = effort;
+    }
     if (b.contains("thinking")) {
         const json & t = b.at("thinking");
         const std::string ty = t.is_object() ? t.value("type", "") : "";
-        if (ty == "enabled" || ty == "adaptive") o["enable_thinking"] = true;
-        else if (ty == "disabled") o["enable_thinking"] = false;
-        else throw bad_request("thinking.type must be enabled, adaptive or disabled");
+        if (ty != "enabled" && ty != "adaptive" && ty != "disabled") throw bad_request("thinking.type must be enabled, adaptive or disabled");
+        if (effort.is_null()) o["enable_thinking"] = ty != "disabled";
     }
     return o;
 }
