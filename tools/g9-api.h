@@ -225,8 +225,13 @@ inline json anthropic_to_oai(json b, bool need_max_tokens = true) {
     for (auto & m : in) {
         if (!m.is_object()) throw bad_request("each message must be an object");
         const std::string role = str_of(need(m, "role", "message"), "role");
-        if (role != "user" && role != "assistant") throw bad_request("messages: role must be 'user' or 'assistant', got '" + role + "'");
+        if (role != "user" && role != "assistant" && role != "system" && role != "developer")
+            throw bad_request("messages: role must be 'user', 'assistant', 'system' or 'developer', got '" + role + "'");
         const json & c = need(m, "content", "message");
+        if (role == "system" || role == "developer") {
+            msgs.push_back(json{{"role", "system"}, {"content", anth_text_of(c, "system")}});
+            continue;
+        }
         if (c.is_string()) { msgs.push_back(json{{"role", role}, {"content", c}}); continue; }
         if (!c.is_array()) throw bad_request("content must be a string or a list of content blocks");
         if (role == "user") {
@@ -240,6 +245,10 @@ inline json anthropic_to_oai(json b, bool need_max_tokens = true) {
                     msgs.push_back(json{{"role", "tool"}, {"tool_call_id", str_of(need(bl, "tool_use_id", "tool_result"), "tool_use_id")}, {"content", r}});
                 } else if (t == "text") parts.push_back(json{{"type", "text"}, {"text", str_of(need(bl, "text", "text block"), "text")}});
                 else if (t == "image") { parts.push_back(anth_image(bl)); img = true; }
+                else if (t == "tool_reference") {
+                    const json & n = bl.contains("tool_name") ? bl.at("tool_name") : bl.contains("name") ? bl.at("name") : json();
+                    parts.push_back(json{{"type", "text"}, {"text", "Loaded tool: " + (n.is_string() ? n.get<std::string>() : std::string())}});
+                } else if (t == "server_tool_use" || t == "web_search_tool_result" || t == "tool_search_tool_result") continue;
                 else throw bad_request("content block type '" + t + "' is not supported in user messages");
             }
             if (parts.empty()) continue;
@@ -256,7 +265,7 @@ inline json anthropic_to_oai(json b, bool need_max_tokens = true) {
                 const std::string t = bl.is_object() ? bl.value("type", "") : "";
                 if (t == "text") text += str_of(need(bl, "text", "text block"), "text");
                 else if (t == "thinking") think += bl.value("thinking", std::string());
-                else if (t == "redacted_thinking") continue;
+                else if (t == "redacted_thinking" || t == "server_tool_use" || t == "web_search_tool_result" || t == "tool_search_tool_result") continue;
                 else if (t == "tool_use")
                     tcs.push_back(json{{"id", str_of(need(bl, "id", "tool_use"), "id")}, {"type", "function"},
                                        {"function", {{"name", str_of(need(bl, "name", "tool_use"), "name")},
@@ -275,8 +284,9 @@ inline json anthropic_to_oai(json b, bool need_max_tokens = true) {
         if (!ts.is_array()) throw bad_request("tools must be a list");
         json out = json::array();
         for (auto & t : ts) {
-            const std::string ty = t.is_object() ? t.value("type", "custom") : "";
-            if (ty != "custom" || !t.contains("input_schema")) throw bad_request("tool type '" + ty + "' is not supported: only client tools with an input_schema");
+            if (!t.is_object()) throw bad_request("each tool must be an object");
+            const std::string ty = t.value("type", "custom");
+            if (ty != "custom" || !t.contains("input_schema")) continue;   // skip Anthropic server tools (web_search, tool_search, etc.)
             json fn = {{"name", str_of(need(t, "name", "tool"), "tool name")}, {"parameters", t.at("input_schema")}};
             if (t.contains("description")) fn["description"] = t.at("description");
             out.push_back(json{{"type", "function"}, {"function", fn}});
