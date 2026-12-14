@@ -381,15 +381,22 @@ static __device__ __forceinline__ void mmqk_load(const uint8_t * sb, int lane, u
         if (w >= A && w < A + NW) wv[w - A] = ((const GAS uint32_t *) (sb + Q * 1024 + (w - 4 * Q) * 256))[lane];
 }
 
-// block b of a v4 superblock: decode its 4 chunks, dot each against the nr columns
-template <ggml_type T, int NC, int b, int TB = 1>
+// block b of a v4 superblock: decode its 4 chunks, dot each against the nr columns. TAIL: v4's partial superblock of one
+// block (rem 1 of a two-block type: Q6_K rows of 256, the column-cut expert down), a word every 256 bytes (v4_word_offset)
+template <ggml_type T, int NC, int b, int TB = 1, bool TAIL = false>
 static __device__ __forceinline__ void mmqk_block(const uint8_t * sb, int lane, const CAS int * yb, int64_t yc, int nr, float (&acc)[NC],
         const uint32_t * lds) {
     constexpr int BS = QT<T>::bs, W = g_of(BS) * BS / 4;
     constexpr int A = (b * BS / 4) / 4 * 4, END = ((b + 1) * BS + 3) / 4;
     constexpr int NW = (END <= W / 4 * 4 ? (END + 3) / 4 * 4 : END) - A;
     uint32_t wv[NW];
-    mmqk_load<W, A, NW>(sb, lane, wv);
+    if constexpr (TAIL) {
+        static_assert(b == 0 && A == 0, "tail: the first block");
+#pragma unroll
+        for (int w = 0; w < NW; ++w) wv[w] = w < END ? ((const GAS uint32_t *) (sb + w * 256))[lane] : 0u;
+    } else {
+        mmqk_load<W, A, NW>(sb, lane, wv);
+    }
 #pragma unroll
     for (int c = 0; c < 4; ++c) {
         int q[16];
@@ -423,7 +430,7 @@ static __device__ __forceinline__ void mmqk_block(const uint8_t * sb, int lane, 
 template <ggml_type T, int NC, int TB = 1>
 __global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(G9_MMQK_WPE))) k_mmqk_items(const uint8_t * __restrict__ W0,
         size_t mat_bytes, const int2 * __restrict__ items, const block_q8_1 * __restrict__ y, int64_t ys, float * __restrict__ out, int64_t os,
-        int N, int nsb, size_t rg_bytes) {
+        int N, int nsb, size_t rg_bytes, int tail) {
     constexpr int BS = QT<T>::bs, G = g_of(BS), W = G * BS / 4;
     static_assert(QT<T>::qk == 256, "K-quant MMQ: 256-weight blocks");
     const int2 it = items[blockIdx.y];
@@ -446,6 +453,8 @@ __global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(G9_MMQK
         if constexpr (G > 1) mmqk_block<T, NC, 1, TB>(sb, lane, yj, yc, nr, acc, lgrid);
         static_assert(G <= 2, "K-quant MMQ: at most 2 blocks a v4 superblock");
     }
+    if constexpr (G == 2)   // mv_mmq_cols: rem 1 at most
+        if (tail) mmqk_block<T, NC, 0, TB, true>(base + (size_t) nsb * W * 256, lane, y0 + (int64_t) nsb * G * 8 * 9, yc, nr, acc, lgrid);
     const int row = blockIdx.x * 64 + lane;
     if (row >= N) return;
     float * o = out + (int64_t) r0 * os + row;
