@@ -6,6 +6,7 @@
 #include "gemm.h"
 #include "device.h"
 #include <cstdio>
+#include <cstdlib>
 #include <cmath>
 #include <cstring>
 #include <random>
@@ -22,7 +23,9 @@ int main(int argc, char ** argv) {
     GGUFFile f; f.open(argv[1]);
     Weights w;
     w.load(f, [](const TensorInfo & t) { return t.n_dims >= 2 && t.name.find("ssm_conv1d") == std::string::npos; },
-           [](const TensorInfo & t) { return t.n_dims < 2 || t.name == "token_embd.weight" || t.name == "output.weight"; });
+           [](const TensorInfo & t) { return t.n_dims < 2 || t.name == "token_embd.weight" || t.name == "output.weight" ||
+                                             // G9_DQ_SKIP_BIG (16 GB cards): experts (not tested below) and the engram table stay off the GPU
+                                             (getenv("G9_DQ_SKIP_BIG") && (t.ne[2] * t.ne[3] != 1 || t.name == "per_layer_token_embd.weight")); });
     hipStream_t st; G9_CK(hipStreamCreate(&st));
     Gemm gm(st);
     std::mt19937 rng(1);

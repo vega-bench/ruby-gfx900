@@ -70,6 +70,11 @@ target_compile_definitions(g9core PRIVATE $<$<COMPILE_LANGUAGE:HIP>:GGML_USE_HIP
 target_compile_options(g9core PRIVATE $<$<COMPILE_LANGUAGE:HIP>:-O3 -Wno-unused-result -Wno-unused-function -Wno-pass-failed>)
 # no fma contraction in the matvecs: fast and generic kernels must give bit-identical results
 set_source_files_properties(src/kernels/mv.hip PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+# gfx900: the backend fuses a*b+c differently per kernel there, so decode and forward_n stopped matching bit for bit
+# (g9-gen --check-n: 49 of 51 columns differed); no contraction in the model kernels either
+if (CMAKE_HIP_ARCHITECTURES MATCHES "gfx900")
+    set_source_files_properties(src/models/qwen3.8-27b/qwen35.hip PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+endif()
 find_package(hip REQUIRED)
 find_package(rocblas REQUIRED)   # prefill GEMM (gemm.hip)
 target_link_libraries(g9core PUBLIC ggml-base ggml llama hip::host roc::rocblas OpenMP::OpenMP_CXX)

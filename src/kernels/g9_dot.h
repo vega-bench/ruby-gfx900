@@ -37,6 +37,20 @@ static __device__ __forceinline__ int g9_sdot4(int a, int b, int c, bool clamp) 
         // b_i ^ 0x80 read unsigned is b_i + 128: v_sad_u8 sums those onto c, then take off 4 x 128 (all mod 2^32)
         return (int) (__builtin_amdgcn_sad_u8((uint32_t) b ^ 0x80808080u, 0u, (uint32_t) c) - 512u);
     }
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(G9_SDOT4_C)
+    // one asm block: both operands byte-selected by SDWA, so the compiler cannot extract and keep the bytes of a word
+    // shared by several dots (the plain-C form below made it hold 4 registers a word: heavy spills in k_ffn / k_q4_gu).
+    // Wrapping adds as the hardware does; each product is exact in the 24-bit multiply.
+    int t0, t1, t2;
+    asm("v_mul_i32_i24_sdwa %0, sext(%3), sext(%4) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_0 src1_sel:BYTE_0\n\t"
+        "v_mul_i32_i24_sdwa %1, sext(%3), sext(%4) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_1 src1_sel:BYTE_1\n\t"
+        "v_mul_i32_i24_sdwa %2, sext(%3), sext(%4) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_2 src1_sel:BYTE_2\n\t"
+        "v_add3_u32 %0, %0, %1, %2\n\t"
+        "v_mul_i32_i24_sdwa %1, sext(%3), sext(%4) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_3 src1_sel:BYTE_3\n\t"
+        "v_add3_u32 %0, %0, %1, %5"
+        : "=&v"(t0), "=&v"(t1), "=&v"(t2) : "v"(a), "v"(b), "v"(c));
+    return t0;
+#else
     // wrapping adds (unsigned), as the hardware does; the products fit 24 bits
     uint32_t r = (uint32_t) c;
     r += (uint32_t) __mul24((int) (int8_t) a, (int) (int8_t) b);
@@ -44,6 +58,7 @@ static __device__ __forceinline__ int g9_sdot4(int a, int b, int c, bool clamp) 
     r += (uint32_t) __mul24(__builtin_amdgcn_sbfe(a, 16, 8), __builtin_amdgcn_sbfe(b, 16, 8));
     r += (uint32_t) __mul24(a >> 24, b >> 24);
     return (int) r;
+#endif
 #endif
 }
 
