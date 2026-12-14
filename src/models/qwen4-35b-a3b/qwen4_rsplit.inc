@@ -16,7 +16,9 @@ struct FfnArgs {
     const float * x; const block_q8_1 * y; float * lg; int * ids; float * wts, * sg; block_q8_1 * hq, * shq; float * out;
     unsigned * bar; int card, two;          // two: rows split over 2 cards
     int * mine; const int * other; int * fm; const int * fo; int * err; unsigned long long lim; float scale;
+    unsigned long long * ts;                // G9_FFN_TS: per-block phase ticks (debug), null: off
 };
+#define RS_TS(ph) if (A.ts && threadIdx.x == 0) { const unsigned long long n_ = wall_clock64(); A.ts[blockIdx.x * 16 + (ph)] += n_ - tp_; tp_ = n_; }
 __device__ __forceinline__ void gbar(const FfnArgs & A, unsigned gen) {
     unsigned * c = A.bar;
     __threadfence(); __syncthreads();
@@ -32,7 +34,7 @@ __device__ __forceinline__ void gbar(const FfnArgs & A, unsigned gen) {
     __builtin_amdgcn_buffer_wbinvl1();
 }
 // this block's n ints at src (LDS) to the other card's block with the same index, and its ints back into src
-__device__ __forceinline__ void xswap(const FfnArgs & A, int * src, int n, int cap, int seq) {
+__device__ __forceinline__ void xswap(const FfnArgs & A, int * src, int n, int cap, int seq, int sp = -1) {
     const int b = blockIdx.x, o = (seq & 1) * (1 << 17) + b * cap;
     for (int i = threadIdx.x; i < n; i += BT) A.mine[o + i] = src[i];
     __threadfence_system(); __syncthreads();
@@ -43,6 +45,7 @@ __device__ __forceinline__ void xswap(const FfnArgs & A, int * src, int n, int c
             __builtin_amdgcn_s_sleep(1);
             if (wall_clock64() - t0 > A.lim) { atomicAdd(A.err, 1); break; }
         }
+        if (A.ts && sp >= 0) A.ts[b * 16 + sp] += wall_clock64() - t0;
     }
     __syncthreads(); __threadfence_system();
     for (int i = threadIdx.x; i < n; i += BT) src[i] = A.other[o + i];
@@ -52,6 +55,7 @@ constexpr int MR = 12;   // most rounds (items a block) of a phase
 template <ggml_type TG, ggml_type TD>
 __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, unsigned gen, int seq) {
     const int tid = threadIdx.x, wave = tid / 64, lane = tid % 64, G = gridDim.x, b = blockIdx.x;
+    unsigned long long tp_ = A.ts && tid == 0 ? wall_clock64() : 0;
     // ---- router logits: a wave a row, all columns (the weights read once)
     for (int n = b * 8 + wave; n < NE + 1; n += 8 * G) {
         const float4 * w4 = (const float4 *) (n < NE ? A.Wr + (size_t) n * Q4_E : A.ws);
@@ -71,7 +75,9 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, unsigned gen, int 
             if (lane == 0) { if (n < NE) A.lg[t * NE + n] = a; else A.sg[t] = 1.0f / (1.0f + expf(-a)); }
         }
     }
+    RS_TS(0)
     gbar(A, gen++);
+    RS_TS(1)
     // ---- route: block t picks column t's experts (k_q4_router's selection)
     if (b < C) {
         __shared__ float sh[9], pv[256];
@@ -104,7 +110,9 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, unsigned gen, int 
             if (e < KX) { A.ids[t * KX + e] = myid; A.wts[t * KX + e] = myw / fmaxf(s, 6.103515625e-5f) * A.scale; }
         }
     }
+    RS_TS(2)
     gbar(A, gen++);
+    RS_TS(3)
     // ---- gate + up: items (expert row z of 9 C, row group), 8 waves each (k_q4_gu's body)
     const int nrg = A.two ? FF / 128 : FF / 64, r0 = A.two ? A.card * nrg : 0;
     const int nz = C * KX, nit = (nz + C) * nrg;
@@ -123,7 +131,7 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, unsigned gen, int 
                 if (TG == GGML_TYPE_Q8_0 || shx) {
                     const uint8_t * wg = shx ? A.Sg + (size_t) r * A.sgr : A.Wg + (size_t) A.ids[z] * A.gm + (size_t) r * A.gr;
                     const uint8_t * wu = shx ? A.Su + (size_t) r * A.sgr : A.Wu + (size_t) A.ids[z] * A.gm + (size_t) r * A.gr;
-#pragma unroll
+#pragma unroll 1   // rolled: straight-line code that runs once a launch is bound by instruction fetch on gfx900
                     for (int q = 0; q < Q4_E / 512; ++q) {
                         const int sb = wave + 8 * q;
                         uint32_t wv[17], wx[17];
@@ -134,8 +142,12 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, unsigned gen, int 
                     constexpr int W = Q4K<TG>::W, GG = Q4K<TG>::G;
                     const size_t off = (size_t) A.ids[z] * A.gm + (size_t) r * A.gr;
                     for (int sb = wave; sb < Q4_E / (256 * GG); sb += 8) {
-                        kq_sb<TG>(A.Wg + off + (size_t) sb * W * 256, lane, yi + sb * 8 * GG * 9, ysum + sb * 8 * GG, ys16 + sb * 16 * GG, ag);
-                        kq_sb<TG>(A.Wu + off + (size_t) sb * W * 256, lane, yi + sb * 8 * GG * 9, ysum + sb * 8 * GG, ys16 + sb * 16 * GG, au);
+#pragma unroll 1   // gate then up through the same code (instruction fetch, see above); each sum as before
+                        for (int m2 = 0; m2 < 2; ++m2) {
+                            float a = m2 ? au : ag;
+                            kq_sb<TG>((m2 ? A.Wu : A.Wg) + off + (size_t) sb * W * 256, lane, yi + sb * 8 * GG * 9, ysum + sb * 8 * GG, ys16 + sb * 16 * GG, a);
+                            if (m2) au = a; else ag = a;
+                        }
                     }
                 }
                 rg[wave][lane] = ag; ru[wave][lane] = au;
@@ -156,10 +168,13 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, unsigned gen, int 
                 d[k % 18] = lh[k];
             }
         };
+        RS_TS(4)
         put(r0);
-        if (A.two) { if (nr) { xswap(A, lh, nr * 18, 256, seq); put(nrg - r0); } ++seq; }
+        if (A.two) { if (nr) { xswap(A, lh, nr * 18, 256, seq, 12); put(nrg - r0); } ++seq; }
+        RS_TS(5)
     }
     gbar(A, gen++);
+    RS_TS(6)
     // ---- down: items (column, row group), a wave an expert + the shared one (k_q4_down's body)
     {
         constexpr int NB = FF / 32;
@@ -188,7 +203,7 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, unsigned gen, int 
             const int * yb = yi + k * NB * 9;
             if (TD == GGML_TYPE_Q8_0) {
                 const uint8_t * base = A.Wd + (size_t) A.ids[t * KX + k] * A.dm + (size_t) r * A.dr;
-#pragma unroll
+#pragma unroll 1
                 for (int sb = 0; sb < FF / 64; sb += 2) {
                     uint32_t wv[17], wx[17];
                     q8v4_load(base + (size_t) sb * 17 * 256, lane, wv); q8v4_load(base + (size_t) (sb + 1) * 17 * 256, lane, wx);
@@ -197,7 +212,7 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, unsigned gen, int 
             } else if constexpr (TD != GGML_TYPE_Q8_0) {
                 constexpr int W = Q4K<TD>::W, GG = Q4K<TD>::G;
                 const uint8_t * base = A.Wd + (size_t) A.ids[t * KX + k] * A.dm + (size_t) r * A.dr;
-#pragma unroll
+#pragma unroll 1
                 for (int sb = 0; sb < FF / (256 * GG); ++sb)
                     kq_sb<TD>(base + (size_t) sb * W * 256, lane, yb + sb * 8 * GG * 9, ysum + k * NB + sb * 8 * GG, ys16 + 2 * k * NB + sb * 16 * GG, a);
             }
@@ -210,13 +225,14 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, unsigned gen, int 
             }
             __syncthreads();
         }
+        RS_TS(7)
         // the shared expert: item j of this block in wave j % 8, all at once
         for (int j = wave; j < nr; j += 8) {
             const int i = b + j * G, t = i / ng, r = g0 + i % ng;
             const uint8_t * base = A.Sd + (size_t) r * A.sdr;
             const int * yb = (const int *) (A.shq + (size_t) t * NB);
             float a = 0.0f;
-#pragma unroll
+#pragma unroll 1
             for (int sb = 0; sb < FF / 64; sb += 2) {
                 uint32_t wv[17], wx[17];
                 q8v4_load(base + (size_t) sb * 17 * 256, lane, wv); q8v4_load(base + (size_t) (sb + 1) * 17 * 256, lane, wx);
@@ -225,9 +241,12 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, unsigned gen, int 
             lo[j * 64 + lane] += a * A.sg[t];
         }
         __syncthreads();
+        RS_TS(8)
         auto put = [&](int gg) { for (int q = tid; q < nr * 64; q += BT) { const int i = b + (q / 64) * G; A.out[(size_t) (i / ng) * Q4_E + (gg + i % ng) * 64 + q % 64] = lo[q]; } };
         put(g0);
-        if (A.two) { if (nr) { xswap(A, (int *) lo, nr * 64, 1024, seq); put(ng - g0); } ++seq; }
+        if (A.two) { if (nr) { xswap(A, (int *) lo, nr * 64, 1024, seq, 13); put(ng - g0); } ++seq; }
+        RS_TS(9)
+        if (A.ts && tid == 0) A.ts[b * 16 + 15] += 1;
     }
 }
 } // namespace rs
@@ -336,7 +355,33 @@ bool Qwen35::q4_moe_rs(int il, int nt) {
     A.bar = rs_bar_.as<unsigned>(); A.card = r; A.two = 1;
     A.mine = C.rb[r][r]; A.other = C.rb[r][r ^ 1]; A.fm = C.rf[r][r]; A.fo = C.rf[r][r ^ 1]; A.err = C.derr[r]; A.lim = C.limit[r];
     A.scale = c.expert_weights_scale;
+    static const bool ts_on = getenv("G9_FFN_TS") != nullptr;
+    static unsigned long long * tsb[2] = {};
+    static long tsn[2] = {};
+    if (ts_on && nt == 1) {
+        if (!tsb[r]) { G9_CK(hipMalloc((void **) &tsb[r], 64 * 16 * 8)); G9_CK(hipMemsetAsync(tsb[r], 0, 64 * 16 * 8, st_)); }
+        A.ts = tsb[r];
+    }
     kern<<<60, rs::BT, 0, st_>>>(A, nt, rs_gen_ + 1, (int) (C.seq2[r] + 1));
     rs_gen_ += 3; C.seq2[r] += 2;
+    if (A.ts && ++tsn[r] % 4000 == 0) {
+        unsigned long long h[64 * 16];
+        G9_CK(hipStreamSynchronize(st_));
+        G9_CK(hipMemcpy(h, tsb[r], sizeof h, hipMemcpyDeviceToHost));
+        G9_CK(hipMemsetAsync(tsb[r], 0, sizeof h, st_));
+        int khz = 0; G9_CK(hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, ts_dev_));
+        const double us = 1e3 / khz;
+        static const char * nm[16] = {"router", "gbar1", "route", "gbar2", "gu", "xswap1", "gbar3", "down", "shared", "xswap2", "", "", "spin1", "spin2", "", "n"};
+        std::string l;
+        double tot0 = 0;
+        for (int k = 0; k < 14; ++k) {
+            if (!*nm[k]) continue;
+            double mx = 0, sm = 0; int nb = 0;
+            for (int bb = 0; bb < 60; ++bb) { if (!h[bb * 16 + 15]) continue; const double v = h[bb * 16 + k] * us / h[bb * 16 + 15]; mx = std::max(mx, v); sm += v; ++nb; }
+            if (k < 10) tot0 += h[k] * us / std::max<unsigned long long>(1, h[15]);
+            char c[96]; snprintf(c, 96, " %s %.1f/%.1f/%.1f", nm[k], h[k] * us / std::max<unsigned long long>(1, h[15]), nb ? sm / nb : 0, mx); l += c;
+        }
+        fprintf(stderr, "ffn-ts card %d, %llu calls (us: block0/mean/max):%s | block0 total %.1f\n", r, h[15], l.c_str(), tot0);
+    }
     return true;
 }
