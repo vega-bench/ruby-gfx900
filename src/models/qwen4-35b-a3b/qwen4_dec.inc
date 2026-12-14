@@ -273,6 +273,14 @@ __device__ unsigned long long g9_hcf_arrive[64];   // indexed by gridDim.x (at m
 #define G9_HCF_ROLL 0
 #endif
 #endif
+// G9_HCF_XF (gfx900 default): the hc mixers load the column's activations (R, w, bo, inject) before their weights, and
+// k_q4_hcf's up blocks load the up weights after they arrive at the grid barrier, not at the start. gfx900 has no
+// back-off barrier: LLVM waits for every outstanding load before each s_barrier, so the norm's block sum waited for all
+// 38-108 KB a block had in flight (the up weights too); now the up weights stream in while the block waits at the grid
+// barrier. Same values, same operations, same order.
+#ifndef G9_HCF_XF
+#define G9_HCF_XF G9_HCF_ROLL
+#endif
 
 template <int m>
 __global__ void __launch_bounds__(256) k_q4_hcf(const uint8_t * __restrict__ Wd, size_t rg_bytes, const uint8_t * __restrict__ Wu,
@@ -300,6 +308,15 @@ __global__ void __launch_bounds__(256) k_q4_hcf(const uint8_t * __restrict__ Wd,
         __shared__ float sh[4];
         uint32_t wv[NI][17];
         const int s = by / m, p = by % m;
+        const float * xr = R + (int64_t) s * Q4_E, * wr = w + (int64_t) s * Q4_E;
+        const float4 * x4 = (const float4 *) xr + 2 * tid, * w4 = (const float4 *) wr + 2 * tid;
+#if G9_HCF_XF
+        const float4 xa = x4[0], xb = x4[1], wa = w4[0], wb = w4[1];
+        float4 ba = make_float4(0.0f, 0.0f, 0.0f, 0.0f), bb = ba;
+        float injs = 0.0f;
+        if (bo) { const float4 * b4 = (const float4 *) bo + 2 * tid; ba = b4[0]; bb = b4[1]; injs = inj[s]; }
+        __builtin_amdgcn_sched_barrier(0);
+#endif
         {
             const uint8_t * base = Wd + (size_t) bx * rg_bytes;
 #pragma unroll
@@ -308,7 +325,7 @@ __global__ void __launch_bounds__(256) k_q4_hcf(const uint8_t * __restrict__ Wd,
                 if (js < NSB) q8v4_load(base + (size_t) (s * NSB + js) * 17 * 256, lane, wv[i]);
             }
         }
-#if G9_HCF_ROLL
+#if G9_HCF_ROLL && !G9_HCF_XF
         // gfx900: the down weights first (the first half needs them), the up weights stream in behind them
         if (up) {
             const uint8_t * base = Wu + (size_t) (wave * (Q4_E / 64) + blockIdx.x) * rgu_bytes;
@@ -318,15 +335,19 @@ __global__ void __launch_bounds__(256) k_q4_hcf(const uint8_t * __restrict__ Wd,
 #endif
         __shared__ block_q8_1 yq[Q4_E / 32];
         __shared__ float red[4][64];
-        const float * xr = R + (int64_t) s * Q4_E, * wr = w + (int64_t) s * Q4_E;
+#if G9_HCF_XF
+        const float wi = bo ? 2.0f * (1.0f / (1.0f + expf(-injs))) : 0.0f;
+#else
         const float wi = bo ? 2.0f * (1.0f / (1.0f + expf(-inj[s]))) : 0.0f;
-        const float4 * x4 = (const float4 *) xr + 2 * tid, * w4 = (const float4 *) wr + 2 * tid;
         const float4 xa = x4[0], xb = x4[1], wa = w4[0], wb = w4[1];
+#endif
         float v[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
         const float wv8[8] = {wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w};
         if (bo) {
+#if !G9_HCF_XF
             const float4 * b4 = (const float4 *) bo + 2 * tid;
             const float4 ba = b4[0], bb = b4[1];
+#endif
             const float bv[8] = {ba.x, ba.y, ba.z, ba.w, bb.x, bb.y, bb.z, bb.w};
 #pragma unroll
             for (int k = 0; k < 8; ++k) v[k] += bv[k] * wi;
@@ -376,10 +397,24 @@ __global__ void __launch_bounds__(256) k_q4_hcf(const uint8_t * __restrict__ Wd,
     // ---- grid barrier
     __threadfence();
     __syncthreads();
+#if G9_HCF_XF
+    {
+        unsigned long long target = 0;
+        if (tid == 0) { const unsigned long long a = atomicAdd(&g9_hcf_arrive[gridDim.x], 1ull), G = gridDim.x; target = (a / G + 1) * G; }
+        if (up) {   // arrived: the up weights load while the others finish their down part
+            const uint8_t * base = Wu + (size_t) (wave * (Q4_E / 64) + blockIdx.x) * rgu_bytes;
+#pragma unroll
+            for (int j = 0; j < Q4_RK / 64; ++j) q8v4_load(base + (size_t) j * 17 * 256, lane, wu[j]);
+        }
+        if (tid == 0)
+            while (__hip_atomic_load(&g9_hcf_arrive[gridDim.x], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < target) __builtin_amdgcn_s_sleep(1);
+    }
+#else
     if (tid == 0) {
         const unsigned long long a = atomicAdd(&g9_hcf_arrive[gridDim.x], 1ull), G = gridDim.x, target = (a / G + 1) * G;
         while (__hip_atomic_load(&g9_hcf_arrive[gridDim.x], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < target) __builtin_amdgcn_s_sleep(1);
     }
+#endif
     __syncthreads();
     HCF_TS(2)
     if (hts && tid == 0) hts[blockIdx.x * 8 + 7] += 1;

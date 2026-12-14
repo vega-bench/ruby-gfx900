@@ -11,6 +11,20 @@ static __device__ __forceinline__ void hcfn_bar() {   // every block of this lau
     __syncthreads();
     __builtin_amdgcn_buffer_wbinvl1();
 }
+// hcfn_bar in two halves: arrive (returns tid 0's target), then wait; loads issued between the two overlap the wait
+// (gfx900 has no back-off barrier: every s_barrier waits for all outstanding loads, so loads before the arrival delay it)
+static __device__ __forceinline__ unsigned long long hcfn_arrive() {
+    __threadfence(); __syncthreads();
+    unsigned long long target = 0;
+    if (threadIdx.x == 0) { const unsigned long long a = atomicAdd(&g9_hcfn_arrive, 1ull), G = gridDim.x; target = (a / G + 1) * G; }
+    return target;
+}
+static __device__ __forceinline__ void hcfn_wait(unsigned long long target) {
+    if (threadIdx.x == 0)
+        while (__hip_atomic_load(&g9_hcfn_arrive, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < target) __builtin_amdgcn_s_sleep(1);
+    __syncthreads();
+    __builtin_amdgcn_buffer_wbinvl1();
+}
 // 60 blocks (5 row groups of down x 12), all resident: norm + q8_1 of each stream | barrier | down, split-K 12 | barrier | partial sums,
 // silu, inject | barrier | up, gate, mix. Weights are loaded while a block waits. yq: [NT][hc][E / 32], yl8: [NT][RK / 32] scratch
 template <int NT> __global__ void __launch_bounds__(256) k_hcfn(const uint8_t * __restrict__ Wd, size_t rg_bytes, const uint8_t * __restrict__ Wu, size_t rgu_bytes,
@@ -21,18 +35,35 @@ template <int NT> __global__ void __launch_bounds__(256) k_hcfn(const uint8_t * 
     const int bx = b % 5, by = b / 5, s = by / m, p = by % m;
     uint32_t wv[NI][17];
     const uint8_t * base = Wd + (size_t) bx * rg_bytes;
+    const bool nb = b < NT * Q4_HC;   // a norm block (column ht, stream hs)
+    const int hs = b % Q4_HC, ht = b / Q4_HC;
+    float4 * x4 = (float4 *) (R + ((int64_t) ht * Q4_HC + hs) * Q4_E) + 2 * tid; const float4 * w4 = (const float4 *) (w + (int64_t) hs * Q4_E) + 2 * tid;
+#if G9_HCF_XF   // the norm's inputs before the down weights (k_q4_hcf's G9_HCF_XF): the norm waits for these only
+    float4 xa = make_float4(0.0f, 0.0f, 0.0f, 0.0f), xb = xa, wa = xa, wb = xa, ba = xa, bb = xa;
+    float injs = 0.0f;
+    if (nb) {
+        xa = x4[0]; xb = x4[1]; wa = w4[0]; wb = w4[1];
+        if (bo) { const float4 * b4 = (const float4 *) (bo + (int64_t) ht * Q4_E) + 2 * tid; ba = b4[0]; bb = b4[1]; injs = inj[ht * Q4_HC + hs]; }
+    }
+    __builtin_amdgcn_sched_barrier(0);
+#endif
 #pragma unroll
     for (int i = 0; i < NI; ++i) { const int js = p * 4 + wave + i * 4 * m; if (js < NSB) q8v4_load(base + (size_t) (s * NSB + js) * 17 * 256, lane, wv[i]); }
-    if (b < NT * Q4_HC) {
+    if (nb) {
         __shared__ float sh[4];
-        const int c = b % Q4_HC, t = b / Q4_HC;
-        float4 * x4 = (float4 *) (R + ((int64_t) t * Q4_HC + c) * Q4_E) + 2 * tid; const float4 * w4 = (const float4 *) (w + (int64_t) c * Q4_E) + 2 * tid;
+        const int c = hs, t = ht;
+#if G9_HCF_XF
+        const float wi = bo ? 2.0f * (1.0f / (1.0f + expf(-injs))) : 0.0f;
+#else
         const float wi = bo ? 2.0f * (1.0f / (1.0f + expf(-inj[t * Q4_HC + c]))) : 0.0f;
         const float4 xa = x4[0], xb = x4[1], wa = w4[0], wb = w4[1];
+#endif
         float v[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
         const float wv8[8] = {wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w};
         if (bo) {
+#if !G9_HCF_XF
             const float4 * b4 = (const float4 *) (bo + (int64_t) t * Q4_E) + 2 * tid; const float4 ba = b4[0], bb = b4[1];
+#endif
             const float bv[8] = {ba.x, ba.y, ba.z, ba.w, bb.x, bb.y, bb.z, bb.w};
 #pragma unroll
             for (int k = 0; k < 8; ++k) v[k] += bv[k] * wi;
@@ -76,6 +107,9 @@ template <int NT> __global__ void __launch_bounds__(256) k_hcfn(const uint8_t * 
     const bool up = b < Q4_E / 64;
     const int c = b * 64 + lane;   // stream = wave
     uint32_t wu[Q4_RK / 64][17]; float x[NT], wc = 0;
+#if G9_HCF_XF
+    const unsigned long long tg2 = hcfn_arrive();
+#endif
     if (up) {
         const uint8_t * bu = Wu + (size_t) (wave * (Q4_E / 64) + b) * rgu_bytes;
 #pragma unroll
@@ -84,7 +118,11 @@ template <int NT> __global__ void __launch_bounds__(256) k_hcfn(const uint8_t * 
 #pragma unroll
         for (int t = 0; t < NT; ++t) x[t] = __hip_atomic_load(R + ((int64_t) t * Q4_HC + wave) * Q4_E + c, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
     }
+#if G9_HCF_XF
+    hcfn_wait(tg2);
+#else
     hcfn_bar();
+#endif
     __shared__ int yg[NT * NY];
     auto lo = [&](int t) {
         const float * q0 = part + (int64_t) t * NL;
