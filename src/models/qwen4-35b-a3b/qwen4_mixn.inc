@@ -58,7 +58,11 @@ template <int NT> __global__ void __launch_bounds__(256) k_hcfn(const uint8_t * 
             if (js < NSB) yl[t][wave][i][k % 18] = ((const int *) (yq + ((int64_t) t * Q4_HC + s) * (Q4_E / 32) + 2 * js))[k % 18];
         }
         __syncthreads();
+#if G9_HCF_ROLL
+#pragma unroll 1   // gfx900: one copy of a column's dots (instruction fetch); each column's sum in the same order
+#else
 #pragma unroll
+#endif
         for (int t = 0; t < NT; ++t) {
             float acc = 0.0f;
 #pragma unroll
@@ -113,6 +117,19 @@ template <int NT> __global__ void __launch_bounds__(256) k_hcfn(const uint8_t * 
     for (int t = 0; t < NT; ++t) sc[t] = scb[t * Q4_HC + wave];
     __shared__ float gs[NT][Q4_HC][64];
     __syncthreads();
+#if G9_HCF_ROLL
+    // gfx900: one copy of a column's dots, column t's x / sc moved into slot 0 a trip (register arrays stay static)
+#pragma unroll 1
+    for (int t = 0; t < NT; ++t) {
+        float g = 0.0f;
+#pragma unroll
+        for (int j = 0; j < Q4_RK / 64; ++j) q8v4_dot(wu[j], yg + t * NY + j * 18, g);
+        const float xn = sc[0] * x[0] * wc;
+        gs[t][wave][lane] = xn * (1.0f / (1.0f + expf(-g)));
+#pragma unroll
+        for (int k = 0; k + 1 < NT; ++k) { x[k] = x[k + 1]; sc[k] = sc[k + 1]; }
+    }
+#else
 #pragma unroll
     for (int t = 0; t < NT; ++t) {
         float g = 0.0f;
@@ -121,6 +138,7 @@ template <int NT> __global__ void __launch_bounds__(256) k_hcfn(const uint8_t * 
         const float xn = sc[t] * x[t] * wc;
         gs[t][wave][lane] = xn * (1.0f / (1.0f + expf(-g)));
     }
+#endif
     __syncthreads();
     for (int t = wave; t < NT; t += 4) {
         float a = 0.0f;

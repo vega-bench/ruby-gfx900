@@ -84,7 +84,12 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
         } else if (q4_cols() && nt > 1 && nt <= 8 && m == 3 && q4_hc_b()) {
             // q4-slotsmax: the down half for all B columns at once (k_hc_norm_b + k_hc_down_b, qwen4_slots.inc), then k_q4_hcup
             block_q8_1 * yqd = (block_q8_1 *) hgate_.p;   // [nt][hc][E / 32] q8_1 (hgate_ is the unfused path's; not used here)
-            static const int fn = getenv("G9_HC_FN") ? atoi(getenv("G9_HC_FN")) : 3;   // most columns it takes: from 4 (two cards) or 5 the launches below are faster
+            // most columns it takes: from 4 (two cards) or 5 the launches below are faster (MI50); gfx900, with k_hcfn's column
+            // loop rolled: k_hcfn up to 8 (UD-Q4_K_XL, two MI25s, MTP auto code 146.3 -> 147.5 tok/s, 3 runs each)
+            static const int fn = getenv("G9_HC_FN") ? atoi(getenv("G9_HC_FN")) : [] {
+                int d = 0; hipDeviceProp_t pr; G9_CK(hipGetDevice(&d)); G9_CK(hipGetDeviceProperties(&pr, d));
+                return strncmp(pr.gcnArchName, "gfx900", 6) == 0 ? 8 : 3;
+            }();
             if (nt <= fn && inject && !card_shared && split_ == 0 && (!comm_ || rs_) && Wd.L.n_rg == 5) {
 #define Q4_FN(N_) case N_: k_hcfn<N_><<<60, 256, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, R, bo, io, inn, nw, yqd, hl, ps, NL, sc, \
                     c.eps, (block_q8_1 *) q8b_.p, xo, qo); break;
