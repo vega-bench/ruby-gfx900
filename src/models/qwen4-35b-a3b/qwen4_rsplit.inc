@@ -119,6 +119,44 @@ static __device__ __forceinline__ void kq_sb_r(const uint8_t * __restrict__ sb, 
     }
     acc += d * sd - dmin * sm;
 }
+// q6k_blk<53, 0> rolled the same way: one Q6_K block in w (ql @0, qh @128, int8 scales @192, d @208), the same arithmetic in
+// the same order. Trip j runs sub-blocks 2j, 2j + 1: ql words 0..15 (low nibbles on even trips, high on odd), qh words
+// 32..39 (bits 4 (j & 1) + 2 s), scale word 48; the scale words move down one a trip, ql / qh by 16 / 8 after the odd ones.
+// Unrolled, the down of a Q6_K layer made k_ffn 47 KB (over the 32 KB instruction cache) and spilled.
+static __device__ __forceinline__ float q6k_blk_r(uint32_t (&w)[53], const int * __restrict__ yb, const int * __restrict__ ys16) {
+    const float d = q8_h2f(w[52] & 0xFFFFu);
+    float sf = 0.0f;
+#pragma unroll 1
+    for (int j = 0; j < 4; ++j) {
+        const int ns = 4 * (j & 1);
+        const uint32_t scw = w[48];
+#pragma unroll
+        for (int s = 0; s < 2; ++s) {
+            const int ib = 2 * j + s;
+            const int * y = yb + ib * 9;
+            const float d8 = q8_h2f((uint32_t) y[0] & 0xFFFFu);
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                int dot = 0;
+#pragma unroll
+                for (int k = 4 * h; k < 4 * h + 4; ++k) {
+                    const uint32_t q = ((w[8 * s + k] >> ns) & 0x0F0F0F0Fu) | (((w[32 + k] >> (ns + 2 * s)) & 0x03030303u) << 4);
+                    dot = g9_sdot4((int) q, y[1 + k], dot, false);
+                }
+                const int sc = (int) (int8_t) ((scw >> (8 * (2 * s + h))) & 0xFFu);
+                sf += d8 * (float) ((dot - 32 * ys16[2 * ib + h]) * sc);
+            }
+        }
+        w[48] = w[49]; w[49] = w[50]; w[50] = w[51];
+        if (j & 1) {
+#pragma unroll
+            for (int k = 0; k < 16; ++k) w[k] = w[16 + k];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) w[32 + k] = w[40 + k];
+        }
+    }
+    return d * sf;
+}
 template <ggml_type TG, ggml_type TD>
 __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, unsigned gen, int seq) {
     const int tid = threadIdx.x, wave = tid / 64, lane = tid % 64, G = gridDim.x, b = blockIdx.x;
@@ -331,20 +369,39 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, unsigned gen, int 
                 constexpr int W = Q4K<TD>::W, GG = Q4K<TD>::G;
                 const uint8_t * base = A.Wd + (size_t) A.ids[t * KX + k] * A.dm + (size_t) r * A.dr;
                 if constexpr (TD == GGML_TYPE_Q6_K) {
-                    if (dc) {   // one ggml block a row: v4's tail layout (a word every 256 bytes)
-                        uint32_t w6[53];
-                        if (tld) {
-#pragma unroll
-                            for (int q = 0; q < 53; ++q) w6[q] = ((const Q4G uint32_t *) (base + q * 256))[lane];
-                        } else {
-#pragma unroll
-                            for (int q = 0; q < 53; ++q) w6[q] = __builtin_nontemporal_load((const Q4G uint32_t *) (base + q * 256) + lane);
-                        }
-                        a += q6k_blk<53, 0>(w6, yb, ys16 + 2 * k * nbl);
-                    } else {
+                    // dc: one ggml block a row, v4's tail layout (a word every 256 bytes). Else the row's one v4 superblock
+                    // (FF = 512: 2 blocks, 105 words, the second from byte 210), a block a trip: quads 13 bk .. + 12 and
+                    // one more word, the second block moved 2 bytes down (q4rd32's alignbyte), so both blocks run
+                    // through one copy of q6k_blk_r and a gets block 0 then block 1, as kq_sb added them
+                    static_assert(FF == 512 && W == 105, "one v4 Q6_K superblock a row");
+                    const int nbk = dc ? 1 : 2;
 #pragma unroll 1
-                        for (int sb = 0; sb < FF / (256 * GG); ++sb)
-                            kq_sb<TD>(base + (size_t) sb * W * 256, lane, yb + sb * 8 * GG * 9, ysum + k * NB + sb * 8 * GG, ys16 + 2 * k * NB + sb * 16 * GG, a);
+                    for (int bk = 0; bk < nbk; ++bk) {
+                        uint32_t w6[53];
+                        if (dc) {
+                            if (tld) {
+#pragma unroll
+                                for (int q = 0; q < 53; ++q) w6[q] = ((const Q4G uint32_t *) (base + q * 256))[lane];
+                            } else {
+#pragma unroll
+                                for (int q = 0; q < 53; ++q) w6[q] = __builtin_nontemporal_load((const Q4G uint32_t *) (base + q * 256) + lane);
+                            }
+                        } else {
+                            const uint8_t * s6 = base + (size_t) bk * 13 * 1024;
+#pragma unroll
+                            for (int q = 0; q < 13; ++q) {
+                                const q4u4 v = __builtin_nontemporal_load((const Q4G q4u4 *) (s6 + q * 1024) + lane);
+                                w6[4 * q] = v.x; w6[4 * q + 1] = v.y; w6[4 * q + 2] = v.z; w6[4 * q + 3] = v.w;
+                            }
+                            // word 52 of block 0 is quad 13's first; word 104 (block 1's last) is v4's tail word
+                            w6[52] = __builtin_nontemporal_load(bk ? (const Q4G uint32_t *) (base + 26 * 1024) + lane
+                                                                   : (const Q4G uint32_t *) (base + 13 * 1024) + 4 * lane);
+                            if (bk) {
+#pragma unroll
+                                for (int q = 0; q < 53; ++q) w6[q] = __builtin_amdgcn_alignbyte(q < 52 ? w6[q + 1] : 0u, w6[q], 2);
+                            }
+                        }
+                        a += q6k_blk_r(w6, yb + bk * 8 * 9, ys16 + 2 * k * nbl + 16 * bk);
                     }
                 } else {
 #pragma unroll 1
