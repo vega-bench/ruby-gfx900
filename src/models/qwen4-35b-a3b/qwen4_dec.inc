@@ -266,6 +266,13 @@ __global__ void __launch_bounds__(256) k_q4_hcup(const uint8_t * __restrict__ Wu
 // launch it was off a multiple of 60, so a 60-block launch waited for arrivals that never came), then blocks b < E / 64 run hcup's block b. hcup's weights
 // are loaded before the hcdown part. Every value is computed with the two kernels' own operations in their order.
 __device__ unsigned long long g9_hcf_arrive[64];   // indexed by gridDim.x (at most 60)
+#ifndef G9_HCF_ROLL
+#if defined(__gfx900__)
+#define G9_HCF_ROLL 1   // gfx900: rolled dot loops (cold straight-line code is bound by instruction fetch there)
+#else
+#define G9_HCF_ROLL 0
+#endif
+#endif
 
 template <int m>
 __global__ void __launch_bounds__(256) k_q4_hcf(const uint8_t * __restrict__ Wd, size_t rg_bytes, const uint8_t * __restrict__ Wu,
@@ -278,11 +285,13 @@ __global__ void __launch_bounds__(256) k_q4_hcf(const uint8_t * __restrict__ Wd,
     const int bx = blockIdx.x % n_rg, by = blockIdx.x / n_rg;
     const bool up = blockIdx.x < Q4_E / 64;
     uint32_t wu[Q4_RK / 64][17];
+#if !G9_HCF_ROLL
     if (up) {
         const uint8_t * base = Wu + (size_t) (wave * (Q4_E / 64) + blockIdx.x) * rgu_bytes;
 #pragma unroll
         for (int j = 0; j < Q4_RK / 64; ++j) q8v4_load(base + (size_t) j * 17 * 256, lane, wu[j]);
     }
+#endif
     // ---- k_q4_hcdown<m> block (bx, by), t = 0
     {
         __shared__ float sh[4];
@@ -296,6 +305,14 @@ __global__ void __launch_bounds__(256) k_q4_hcf(const uint8_t * __restrict__ Wd,
                 if (js < NSB) q8v4_load(base + (size_t) (s * NSB + js) * 17 * 256, lane, wv[i]);
             }
         }
+#if G9_HCF_ROLL
+        // gfx900: the down weights first (the first half needs them), the up weights stream in behind them
+        if (up) {
+            const uint8_t * base = Wu + (size_t) (wave * (Q4_E / 64) + blockIdx.x) * rgu_bytes;
+#pragma unroll
+            for (int j = 0; j < Q4_RK / 64; ++j) q8v4_load(base + (size_t) j * 17 * 256, lane, wu[j]);
+        }
+#endif
         __shared__ block_q8_1 yq[Q4_E / 32];
         __shared__ float red[4][64];
         const float * xr = R + (int64_t) s * Q4_E, * wr = w + (int64_t) s * Q4_E;
@@ -325,11 +342,24 @@ __global__ void __launch_bounds__(256) k_q4_hcf(const uint8_t * __restrict__ Wd,
         }
         __syncthreads();
         float acc = 0.0f;
+#if G9_HCF_ROLL
+        // gfx900: one copy of the dot code (instruction fetch), the next superblock's words moved into place; same order
+#pragma unroll 1
+        for (int i = 0; i < NI; ++i) {
+            const int js = p * 4 + wave + i * 4 * m;
+            if (js < NSB) q8v4_dot(wv[0], (const int *) (yq + 2 * js), acc);
+#pragma unroll
+            for (int q = 0; q + 1 < NI; ++q)
+#pragma unroll
+                for (int x = 0; x < 17; ++x) wv[q][x] = wv[q + 1][x];
+        }
+#else
 #pragma unroll
         for (int i = 0; i < NI; ++i) {
             const int js = p * 4 + wave + i * 4 * m;
             if (js < NSB) q8v4_dot(wv[i], (const int *) (yq + 2 * js), acc);
         }
+#endif
         red[wave][lane] = acc;
         __syncthreads();
         if (wave == 0) {
@@ -375,8 +405,19 @@ __global__ void __launch_bounds__(256) k_q4_hcf(const uint8_t * __restrict__ Wd,
         }
         __syncthreads();
         float g = 0.0f;
+#if G9_HCF_ROLL
+#pragma unroll 1
+        for (int j = 0; j < Q4_RK / 64; ++j) {
+            q8v4_dot(wu[0], (const int *) (yl + 2 * j), g);
+#pragma unroll
+            for (int q = 0; q + 1 < Q4_RK / 64; ++q)
+#pragma unroll
+                for (int x = 0; x < 17; ++x) wu[q][x] = wu[q + 1][x];
+        }
+#else
 #pragma unroll
         for (int j = 0; j < Q4_RK / 64; ++j) q8v4_dot(wu[j], (const int *) (yl + 2 * j), g);
+#endif
         if (bo) {
             const float wi = 2.0f * (1.0f / (1.0f + expf(-inj[s])));
             x += bov * wi;
