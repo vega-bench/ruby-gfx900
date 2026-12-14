@@ -19,6 +19,16 @@ static bool q4_hc_b() { static const bool on = !getenv("G9_HC_B") || atoi(getenv
 // the kernels that read a weight once for all columns: a decode_batch step's and (G9_VERIFY_B, default 1) the MTP verify's
 static bool q4_cols() { static const bool v = !getenv("G9_VERIFY_B") || atoi(getenv("G9_VERIFY_B")) != 0; return v || g_q4_slots; }
 static int q4_hc_dm() { static const int m = getenv("G9_HC_DM") ? std::max(1, std::min(4, atoi(getenv("G9_HC_DM")))) : 3; return m; }
+// most columns k_hcfn takes (G9_HC_FN): from 4 (two cards) or 5 the split launches are faster (MI50); gfx900, with k_hcfn's
+// column loop rolled: k_hcfn up to 8 (UD-Q4_K_XL, two MI25s, MTP auto code 146.3 -> 147.5 tok/s, 3 runs each), and up to
+// NMAX (16: the second norm pass on 4 blocks) for the wider lookup verifies
+static int q4_hc_fn() {
+    static const int fn = getenv("G9_HC_FN") ? atoi(getenv("G9_HC_FN")) : [] {
+        int d = 0; hipDeviceProp_t pr; G9_CK(hipGetDevice(&d)); G9_CK(hipGetDeviceProperties(&pr, d));
+        return strncmp(pr.gcnArchName, "gfx900", 6) == 0 ? (int) Qwen35::NMAX : 3;
+    }();
+    return fn;
+}
 
 void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const float * bo) {
     const QwenConfig & c = c_;
@@ -81,19 +91,17 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
                 }
                 fprintf(stderr, "hcf-ts dev %d, %llu calls (us: min/mean/max over blocks):%s\n", ts_dev_, h[7], l.c_str());
             }
-        } else if (q4_cols() && nt > 1 && nt <= 8 && m == 3 && q4_hc_b()) {
+        } else if (const bool fnk = nt <= q4_hc_fn() && inject && !card_shared && split_ == 0 && (!comm_ || rs_) && Wd.L.n_rg == 5;
+                   q4_cols() && nt > 1 && m == 3 && q4_hc_b() && (nt <= 8 || (nt <= NMAX && fnk))) {
             // q4-slotsmax: the down half for all B columns at once (k_hc_norm_b + k_hc_down_b, qwen4_slots.inc), then k_q4_hcup
+            // (2 .. 8 columns; 9 .. NMAX: k_hcfn only, else the C-column launches below)
             block_q8_1 * yqd = (block_q8_1 *) hgate_.p;   // [nt][hc][E / 32] q8_1 (hgate_ is the unfused path's; not used here)
-            // most columns it takes: from 4 (two cards) or 5 the launches below are faster (MI50); gfx900, with k_hcfn's column
-            // loop rolled: k_hcfn up to 8 (UD-Q4_K_XL, two MI25s, MTP auto code 146.3 -> 147.5 tok/s, 3 runs each)
-            static const int fn = getenv("G9_HC_FN") ? atoi(getenv("G9_HC_FN")) : [] {
-                int d = 0; hipDeviceProp_t pr; G9_CK(hipGetDevice(&d)); G9_CK(hipGetDeviceProperties(&pr, d));
-                return strncmp(pr.gcnArchName, "gfx900", 6) == 0 ? 8 : 3;
-            }();
-            if (nt <= fn && inject && !card_shared && split_ == 0 && (!comm_ || rs_) && Wd.L.n_rg == 5) {
+            if (fnk) {
 #define Q4_FN(N_) case N_: k_hcfn<N_><<<60, 256, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, R, bo, io, inn, nw, yqd, hl, ps, NL, sc, \
                     c.eps, (block_q8_1 *) q8b_.p, xo, qo); break;
-                switch (nt) { Q4_FN(2) Q4_FN(3) Q4_FN(4) Q4_FN(5) Q4_FN(6) Q4_FN(7) default: Q4_FN(8) }
+                static_assert(Qwen35::NMAX == 16, "k_hcfn cases: 2 .. NMAX");
+                switch (nt) { Q4_FN(2) Q4_FN(3) Q4_FN(4) Q4_FN(5) Q4_FN(6) Q4_FN(7) Q4_FN(8) Q4_FN(9) Q4_FN(10) Q4_FN(11) Q4_FN(12)
+                              Q4_FN(13) Q4_FN(14) Q4_FN(15) default: Q4_FN(16) }
 #undef Q4_FN
                 hinj_p_ ^= 1;
                 q8_src_ = xn_.as<float>();

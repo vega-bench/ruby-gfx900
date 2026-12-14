@@ -11,7 +11,7 @@
 // dense attention for B columns at once: the one-column kernels' bodies, a grid dimension over the columns (each
 // column's own KV cache, length and position from the table), so the columns' small launches run side by side.
 struct AttnBCol { uint8_t * kc, * vc; const __half * K, * V; int pos, n_kv, CH, nch; };
-struct AttnBTab { AttnBCol c[8]; };
+struct AttnBTab { AttnBCol c[16]; };   // decode_batch's B (<= BMAX) or forward_n's columns (<= NMAX)
 
 __global__ void k_attn_prep_b(AttnBTab tab, const float * __restrict__ qg, const float * __restrict__ kin, const float * __restrict__ vin,
         const float * __restrict__ qn, const float * __restrict__ kn, float * __restrict__ qout, float * __restrict__ gate,
@@ -336,7 +336,8 @@ bool Qwen35::q4_attn_cols(int il, int nt, int pbase) {
     const QwenConfig & c = c_;
     const int hd = c.head_dim, nh = c.n_head, nkv = c.n_head_kv;
     static const bool on = !getenv("G9_ATTN_COLS") || atoi(getenv("G9_ATTN_COLS")) != 0;
-    if (!on || nt < 2 || nt > 8 || hd != 256 || nh != 8 * nkv || kvq8_ || kvh_ || attn_old_) return false;
+    static_assert(sizeof(AttnBTab::c) / sizeof(AttnBCol) >= (size_t) NMAX, "AttnBTab: a column a forward_n token");
+    if (!on || nt < 2 || nt > NMAX || hd != 256 || nh != 8 * nkv || kvq8_ || kvh_ || attn_old_) return false;
     AttnBTab tab{};
     for (int b = 0; b < nt; ++b) {
         AttnBCol & a = tab.c[b];

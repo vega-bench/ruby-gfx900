@@ -1,4 +1,4 @@
-// The hc mixer for NT = 2 .. 8 columns in one launch, every weight read once for all columns (G9_HC_FN=0: k_hc_norm_b + k_hc_down_b +
+// The hc mixer for NT = 2 .. 16 columns in one launch, every weight read once for all columns (G9_HC_FN=0: k_hc_norm_b + k_hc_down_b +
 // k_hc_up_h). Each number is k_q4_hcdown<3> + k_q4_hcup<12>'s, in their order. Design after quartz's 8-row mix kernels (hc_di / hc_upq,
 // https://github.com/iacopPBK/gfx906-quartz, MIT). Not while another stream uses the card: the barriers need all 60 blocks resident.
 __device__ unsigned long long g9_hcfn_arrive;
@@ -79,6 +79,36 @@ template <int NT> __global__ void __launch_bounds__(256) k_hcfn(const uint8_t * 
 #pragma unroll
         for (int k = 0; k < 8; ++k) y[k] = sc * v[k] * wv8[k];
         q8_1_store8(y, yq + ((int64_t) t * Q4_HC + c) * (Q4_E / 32), tid);
+    }
+    if constexpr (NT * Q4_HC > 60) {   // NT 16: 64 norms on 60 blocks, blocks 0 .. 3 also take norm b + 60 (the same math, plain loads)
+        const int b2 = b + 60;
+        if (b2 < NT * Q4_HC) {
+            __shared__ float sh2[4];
+            const int c = b2 % Q4_HC, t = b2 / Q4_HC;
+            float4 * x4b = (float4 *) (R + ((int64_t) t * Q4_HC + c) * Q4_E) + 2 * tid;
+            const float4 * w4b = (const float4 *) (w + (int64_t) c * Q4_E) + 2 * tid;
+            const float wi = bo ? 2.0f * (1.0f / (1.0f + expf(-inj[t * Q4_HC + c]))) : 0.0f;
+            const float4 xa2 = x4b[0], xb2 = x4b[1], wa2 = w4b[0], wb2 = w4b[1];
+            float v[8] = {xa2.x, xa2.y, xa2.z, xa2.w, xb2.x, xb2.y, xb2.z, xb2.w};
+            const float wv8[8] = {wa2.x, wa2.y, wa2.z, wa2.w, wb2.x, wb2.y, wb2.z, wb2.w};
+            if (bo) {
+                const float4 * b4 = (const float4 *) (bo + (int64_t) t * Q4_E) + 2 * tid; const float4 ba2 = b4[0], bb2 = b4[1];
+                const float bv[8] = {ba2.x, ba2.y, ba2.z, ba2.w, bb2.x, bb2.y, bb2.z, bb2.w};
+#pragma unroll
+                for (int k = 0; k < 8; ++k) v[k] += bv[k] * wi;
+                x4b[0] = make_float4(v[0], v[1], v[2], v[3]); x4b[1] = make_float4(v[4], v[5], v[6], v[7]);
+            }
+            float ss = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) ss += v[k] * v[k];
+            ss = block_sum<256>(ss, sh2);
+            const float sc = rsqrtf(ss / Q4_E + eps);
+            if (tid == 0) scb[t * Q4_HC + c] = sc;
+            float y[8];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) y[k] = sc * v[k] * wv8[k];
+            q8_1_store8(y, yq + ((int64_t) t * Q4_HC + c) * (Q4_E / 32), tid);
+        }
     }
     hcfn_bar();
     {

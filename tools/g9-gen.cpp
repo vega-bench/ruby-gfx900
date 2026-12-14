@@ -366,7 +366,7 @@ int main(int argc, char ** argv) {
         m.reset();
         size_t s = 0; int it = 0, bad = 0, cols = 0; double md = 0;
         while (s < toks.size()) {
-            const int n = (int) std::min<size_t>(NM - it % (NM - 1), toks.size() - s);   // 8, 7, .. 2, 8, ..
+            const int n = (int) std::min<size_t>(NM - it % (NM - 1), toks.size() - s);   // NMAX, NMAX - 1, .. 2, NMAX, ..
             m.forward_n(&toks[s], n);
             G9_CK(hipStreamSynchronize(m.stream()));
             for (int i = 0; i < n; ++i) {

@@ -819,22 +819,36 @@ private:
         m.use_slot(s);
         static const int LKMAX = getenv("G9_LOOKUP_MAX") ? std::min(Qwen35::NMAX - 1, atoi(getenv("G9_LOOKUP_MAX"))) : 4;
         const int Dmax = mtp_d_, NM = Qwen35::NMAX, V = m.n_vocab();
+        // G9_VERIFY_N (2 .. NMAX, default NMAX): the most tokens a long lookup's cycle verifies (its drafts + 1).
+        // G9_LOOKUP_RUN_MIN (default 7, a whole run at NMAX 8): the fewest drafts a lookup run goes on with, so a match
+        // that offers 7 .. NV - 2 tokens still runs without the head (NV - 1 only would end runs that NMAX 8 kept)
+        static const int NV = getenv("G9_VERIFY_N") ? std::clamp(atoi(getenv("G9_VERIFY_N")), 2, (int) Qwen35::NMAX) : (int) Qwen35::NMAX;
+        static const int LRMIN = std::min(NV - 1, getenv("G9_LOOKUP_RUN_MIN") ? std::max(1, atoi(getenv("G9_LOOKUP_RUN_MIN"))) : 7);
+        // G9_LOOKUP_FIRST (default 7, NMAX 8's): the most lookup drafts a plain cycle offers; only a run (the last offer
+        // held whole) goes past it. Offering NV - 1 at once lost more on the wide checks that broke early than it kept
+        // (UD-Q4_K_XL, two MI25s, NV 16: redit 295 -> 302, mredit 288 -> 301 tok/s with the cap)
+        static const int LKFIRST = std::min(NV - 1, getenv("G9_LOOKUP_FIRST") ? std::max(1, atoi(getenv("G9_LOOKUP_FIRST"))) : 7);
+        // G9_LOOKUP_WIDE_LEN (default 24, LookupCtl's longest bucket): a run goes past LKFIRST drafts only on a match of
+        // this many tokens or more (a file copied back); shorter ones offer what a plain cycle does, so other replies
+        // draft as NMAX 8 did (prose, think, code: the same drafts accepted a cycle as 8cd7120)
+        static const int LKWIDE = getenv("G9_LOOKUP_WIDE_LEN") ? atoi(getenv("G9_LOOKUP_WIDE_LEN")) : 24;
         if (m.n_past() + Dmax + 1 >= n_ctx_) { out.finish = "length"; S.done = true; return; }
         std::vector<int32_t> d(NM), in(NM), ys(NM), nd(NM);
         std::vector<float> vs(NM);
         // a lookup run (G9_LOOKUP_RUN, default on; Qwen4): after a cycle that took a long lookup's drafts and kept all of
-        // them, a match with NMAX - 1 tokens to offer is checked without the MTP head (whose draft 0 only confirms the
+        // them, a match with LRMIN or more tokens to offer (past LKFIRST on a long match only) is checked without the MTP head (whose draft 0 only confirms the
         // match): the pairs wait in the slot's rows (hb, as DFlash2 cycles keep them) and the head reads them in one pass
         // when the run ends (feed_pairs: past 32 pairs on the prefill's GEMMs). Not near the host KV's next copy, or with
         // hb nearly full. It only picks drafts: the replies are the same.
         static const bool lk_run_on = !getenv("G9_LOOKUP_RUN") || atoi(getenv("G9_LOOKUP_RUN")) != 0;
         if (lk_run_on && S.lk_run && m.cfg().qwen4 && S.ctl.ngk == 0 && (!getenv("G9_LOOKUP") || atoi(getenv("G9_LOOKUP")) != 0) &&
-            S.pt.size() + NM + 1 <= (size_t) HBC && m.rows_to_flush() > NM + 1) {
+            S.pt.size() + NV + 1 <= (size_t) HBC && m.rows_to_flush() > NV + 1) {
             const auto r0 = clk::now();
             const int nh = (int) S.cur.size() + 1;
             int lc = 0;
-            const int len = lk_find(S, nh, nd.data(), NM - 1, lc);
-            if (len > 0 && lc == NM - 1 && m.n_past() + lc + 1 < n_ctx_) {
+            const int len = lk_find(S, nh, nd.data(), NV - 1, lc);
+            if (len < LKWIDE) lc = std::min(lc, LKFIRST);
+            if (len > 0 && lc >= LRMIN && m.n_past() + lc + 1 < n_ctx_) {
                 own(S);   // the pairs waiting so far to hb; this cycle's go after them
                 std::copy(nd.begin(), nd.begin() + lc, d.begin());
                 in[0] = S.y;
@@ -871,7 +885,7 @@ private:
         int lc = 0, lb = -1;   // a long match (LookupCtl): its tokens, its length's bucket
         const auto lt0 = clk::now();
         if (lk_on && ng == 0 && ctl.ngk == 0 && (m.cfg().qwen4 || !m.cfg().moe)) {
-            const int len = lk_find(S, nh, nd.data(), NM - 1, lc);
+            const int len = lk_find(S, nh, nd.data(), LKFIRST, lc);
             if (len > 0 && lc > 0 && m.n_past() + lc + 1 < n_ctx_) lb = LookupCtl::bucket(len);
             if (dense) {
                 S.copy.score([&](int i) { return i < nh - 1 ? S.cur[i] : S.y; }, nh);

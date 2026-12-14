@@ -2868,7 +2868,19 @@ void Qwen35::mv(const std::string & name, const float * x, int64_t K, float * ou
     if (!W.quant()) { mv_f32(W, 0, x, K, out, W.L.N, nt, st_); return; }
     if (q8_src_ != x) { quantize_q8_1(x, q8_.p, K, nt, st_); q8_src_ = x; }
     if (nt == 1) mvq(W, out);
-    else mv_q8(W, 0, q8_.p, K / QK8, out, W.L.N, nt, st_);
+    else mvq8n(W, q8_.p, K / QK8, out, W.L.N, nt);
+}
+
+void Qwen35::mvq8n(const DevMat & W, const void * y, int64_t ys, float * out, int64_t os, int nt, int ks, int64_t ps) {
+    if (nt <= CMAX) { mv_q8(W, 0, y, ys, out, os, nt, st_, ks, ps); return; }
+    // past CMAX: ceil(nt / CMAX) launches of nearly equal width (mv_q8's kernels take <= 8 columns; its own split of a wider
+    // call is 8 + the rest through the generic kernels, without the 2..8-column Q4_K / wide ones)
+    const int nl = (nt + CMAX - 1) / CMAX;
+    for (int l = 0, r = 0; l < nl; ++l) {
+        const int c = (nt - r) / (nl - l);
+        mv_q8(W, 0, (const block_q8_1 *) y + (size_t) r * ys, ys, out + (size_t) r * os, os, c, st_, ks, ps);
+        r += c;
+    }
 }
 
 int Qwen35::mv_split(const std::string & name, const float * x, int64_t K, float * out) {
@@ -2934,7 +2946,7 @@ void Qwen35::out_gdn(int il, int nt) {
     const DevMat & Wo = M(L(il, "ssm_out.weight"));
     const void * y = q8b_.p;
     if (rs_kcut(Wo, c_.ssm_inner)) {
-        mv_q8(Wo, 0, y, Wo.L.K / QK8, t_.as<float>(), Wo.L.N, nt, st_);
+        mvq8n(Wo, y, Wo.L.K / QK8, t_.as<float>(), Wo.L.N, nt);
         rs_ksum(nt);
         return;
     }
@@ -2945,7 +2957,7 @@ void Qwen35::out_gdn(int il, int nt) {
         part(PJOIN);
         y = rsj_.p;
     }
-    mv_q8(Wo, 0, y, Wo.L.K / QK8, t_.as<float>(), Wo.L.N, nt, st_);
+    mvq8n(Wo, y, Wo.L.K / QK8, t_.as<float>(), Wo.L.N, nt);
 }
 
 void Qwen35::out_gdn_f(int il, int nt) {
@@ -3080,7 +3092,8 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
     }
     const bool wide = nt > AQN && nt <= NMAX && !pertok && (!kvq8_ || aq8) && chf(pbase + 1) == chf(pbase + nt);   // a check of 6 to 8 tokens: two groups
     if ((nt > NMAX || wide) && !attn_old_ && c.n_head / c.n_head_kv == 6) {   // prefill chunk: groups of AQN query tokens
-        for (int g0 = 0, st = wide ? (nt + 1) / 2 : AQN; g0 < nt; g0 += st) {
+        // (a check of 11 to NMAX tokens: groups of AQN as a prefill chunk's; the kernels take at most AQN query tokens)
+        for (int g0 = 0, st = wide && nt <= 2 * AQN ? (nt + 1) / 2 : AQN; g0 < nt; g0 += st) {
             const int nq = std::min(st, nt - g0), nk = pbase + g0 + nq;
             const int n0 = pbase + g0 + 1, CH = chf(nk), nch = (nk + CH - 1) / CH;
             const dim3 gr(c.n_head_kv, nch);
@@ -3339,11 +3352,11 @@ void Qwen35::layer_moe(int il, int nt) {
         const int FS = (int) Su.L.N;
         if (Sg.quant() && Su.quant() && Sd.quant() && FS <= c.n_ff && FS % 256 == 0 && Sg.L.N == FS && Sd.L.K == FS) {
             if (nt > 1 || !mv_q8_pair(Sg, q8_.p, fg_.as<float>(), Su, q8_.p, fu_.as<float>(), st_)) {
-                mv_q8(Sg, 0, q8_.p, E / QK8, fg_.as<float>(), FS, nt, st_);
-                mv_q8(Su, 0, q8_.p, E / QK8, fu_.as<float>(), FS, nt, st_);
+                mvq8n(Sg, q8_.p, E / QK8, fg_.as<float>(), FS, nt);
+                mvq8n(Su, q8_.p, E / QK8, fu_.as<float>(), FS, nt);
             }
             k_swiglu_q8<<<dim3(FS / 256, nt), 256, 0, st_>>>(fg_.as<float>(), fu_.as<float>(), FS, FS, (block_q8_1 *) q8b_.p);
-            mv_q8(Sd, 0, q8b_.p, FS / QK8, msh_.as<float>(), E, nt, st_);
+            mvq8n(Sd, q8b_.p, FS / QK8, msh_.as<float>(), E, nt);
             shx = true;
         }
     }
@@ -3373,7 +3386,7 @@ void Qwen35::layer_gdn_n(int il, int nt, const int * slots, int C) {
     if (Wm) {
         const float * x = xn_.as<float>();
         if (q8_src_ != x) { quantize_q8_1(x, q8_.p, E, nt, st_); q8_src_ = x; }
-        mv_q8(*Wm, 0, q8_.p, E / QK8, qkvs, Wm->L.N, nt, st_);
+        mvq8n(*Wm, q8_.p, E / QK8, qkvs, Wm->L.N, nt);
         qst = zst = Wm->L.N; zp = qkvs + c.conv_dim();
     } else {
         mv(L(il, "attn_qkv.weight"), xn_.as<float>(), E, qkvs, nt);
@@ -3996,6 +4009,12 @@ void Qwen35::rs_merge(const float * va, const float * vb, int nrows, int K, int3
 }
 
 void Qwen35::topk_rows(const float * src, int64_t stride, int nrows, int K, int32_t * ids, float * vals, int nv) {
+    if (K >= 1 && K <= 64 && nrows * K > 512) {   // rows x K <= 512 a pass (a NMAX-wide verify with a sampler's top K): rows in turn
+        const int step = 512 / K;
+        for (int r = 0; r < nrows; r += step)
+            topk_rows(src + (size_t) r * stride, stride, std::min(step, nrows - r), K, ids + (size_t) r * K, vals + (size_t) r * K, nv);
+        return;
+    }
     if (ts_fan() && rs_) {   // each card's top K of its half rows, merged (the larger value first, the lower id on ties)
         const bool mtp = src >= mtplog_.as<float>() && src < mtplog_.as<float>() + mtplog_.n / 4;
         const int64_t off = src - (mtp ? mtplog_ : logits_).as<float>(), h = c_.n_vocab / 2;
@@ -4091,7 +4110,7 @@ void Qwen35::rs_lm(const float * x, float * out, int nt, int64_t ids) {
     if (nt > mv_cols_ || 2 * W.L.N != V || !W.quant()) throw std::runtime_error("row split: lm head");
     if (ids > 0 && ids < V && ids % (2 * RS_RUN) == 0) { W.L.N = ids / 2; if (!W.L.row) W.L.n_rg = W.L.N / 64; }
     if (q8_src_ != x) { quantize_q8_1(x, q8_.p, W.L.K, nt, st_); q8_src_ = x; }
-    mv_q8(W, 0, q8_.p, W.L.K / QK8, out + ts_rank_ * (V / 2), V, nt, st_);
+    mvq8n(W, q8_.p, W.L.K / QK8, out + ts_rank_ * (V / 2), V, nt);
 }
 
 void Qwen35::rs_row(bool mtp, int64_t off, float * out) const {

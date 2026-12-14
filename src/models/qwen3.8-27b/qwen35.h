@@ -90,7 +90,11 @@ public:
     bool rsplit() const { return rs_; }
 
     // ---- multi-token forward (MTP verify, chunked prefill) and the MTP head (ruby)
-    static constexpr int NMAX = 8;                  // tokens a forward_n (MTP draft depth <= 4, DFlash2 7 drafts)
+    // tokens a forward_n (MTP draft depth <= 4, DFlash2 7 drafts, lookup runs up to NMAX - 1). Past CMAX columns the
+    // matvecs run as launches of at most CMAX columns each (mvq8n; mv.hip's kernels are written for <= 8): each column's
+    // sums are those of one column, so a forward_n of any width still matches decode() bit for bit
+    static constexpr int NMAX = 16;
+    static constexpr int CMAX = 8;
     static constexpr int VMAX = 6;                  // columns a verify_batch (2 slots x 3); the saved GDN rows hold this many
     // feed n (1..NMAX) tokens at positions n_past .. n_past + n - 1 WITHOUT committing the recurrent state: logits
     // of every token (logits_n(i), device), the output-normed hidden of every token (h_n(i), device); KV rows are
@@ -240,6 +244,9 @@ private:
     void mvm(std::initializer_list<std::pair<std::string, float *>> mo, const float * x, int64_t K, int nt);
     void mvq(const DevMat & W, float * out);
     int mv_split(const std::string & name, const float * x, int64_t K, float * out);   // split-K partials; returns their count
+    // mv_q8 of nt (1..NMAX) columns in launches of at most CMAX (as even as possible: 12 -> 6 + 6, 16 -> 8 + 8); y: nt rows of
+    // ys q8_1 blocks, out: os floats apart (ks > 1: split-K partials ps floats apart, as mv_q8)
+    void mvq8n(const DevMat & W, const void * y, int64_t ys, float * out, int64_t os, int nt, int ks = 1, int64_t ps = 0);
     void norm_q8(const float * add, const float * w, int nt = 1);                              // x += add; xn = rms(x) * w (+ q8)                                       // matvec on the current q8 buffer
 
     const DevMat & M(const std::string & n) const;     // trunk weights, else the drafter file's
