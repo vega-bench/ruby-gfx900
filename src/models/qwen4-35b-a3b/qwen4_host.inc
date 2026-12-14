@@ -543,8 +543,13 @@ const float * Qwen35::q4_mtp(const float * h, const int32_t * toks, int n, int p
     const std::string nx = "blk." + std::to_string(il) + ".nextn.";
     h = ts_h(h, (size_t) n * HW);
     k_mtp_cat<256><<<dim3(c.hc, n), 256, 0, st_>>>(mtpe_.as<float>(), Vv(nx + "enorm.weight"), h, Vv(nx + "hnorm.weight"), cat_.as<float>(), E, c.eps);
-    for (int r = 0; r < NC; r += mnb_)   // the output rows (t, s) are the residual's layout
-        mv(nx + "eh_proj.weight", cat_.as<float>() + (size_t) r * 2 * E, 2 * E, hres_.as<float>() + (size_t) r * E, std::min(mnb_, NC - r));
+    // the output rows (t, s) are the residual's layout. A decode's pairs (n <= NMAX: up to 4 NMAX columns) go through matvecs
+    // of mv_cols_ columns: past mv_cols_ a call, mv() takes the prefill's path (the whole matrix to fp16, then a rocBLAS GEMM),
+    // about 0.75 ms more on gfx900 for each head call with 3 or more pairs (rocprof, MTP code: a draft step 1.18 -> 0.98 ms
+    // on average, 151.9 -> 154.3 tok/s). A prefill chunk's pairs keep the GEMM.
+    const int ehc = n <= NMAX ? mv_cols_ : mnb_;
+    for (int r = 0; r < NC; r += ehc)
+        mv(nx + "eh_proj.weight", cat_.as<float>() + (size_t) r * 2 * E, 2 * E, hres_.as<float>() + (size_t) r * E, std::min(ehc, NC - r));
     int pos4[4] = {pos0 + pos_off_, pos0 + pos_off_, pos0 + pos_off_, pos0 + pos_off_};
     HcCols hcv(hcc_, q4_hc_cv());
     hc_pre(L(il, "hc_attn_"), hres_.as<float>(), n, true);
