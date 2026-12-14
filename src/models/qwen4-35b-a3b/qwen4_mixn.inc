@@ -25,11 +25,23 @@ static __device__ __forceinline__ void hcfn_wait(unsigned long long target) {
     __syncthreads();
     __builtin_amdgcn_buffer_wbinvl1();
 }
+// G9_HC_CS (row split, qwen4_host.inc): the columns cut between the cards. This card mixes its NT columns (the pointers
+// below start at its first), the other card the np columns from p0; the blocks after the norm blocks apply the other
+// card's columns' inject to R (bo w, as a norm block does), and each up block swaps its xo values with the other card's
+// block of the same index through the row split's buffers (block 0 the new injects too). Every number is one card's.
+struct HcCs {
+    int on, np, p0, seq;
+    float * R; const float * bo, * inj;              // column 0 of all columns
+    float * xo; block_q8_1 * qo; float * inj_new;    // column 0 of all columns
+    int * mine; const int * other; int * fm; const int * fo; int * err; unsigned long long lim;
+};
+constexpr int HC_FS = 16, HC_CAP = 8 * 64 + 64, HC_OFF = 1 << 16;   // flag stride (TS_FS), ints a block, after k_ffn's
 // 60 blocks (5 row groups of down x 12), all resident: norm + q8_1 of each stream | barrier | down, split-K 12 | barrier | partial sums,
 // silu, inject | barrier | up, gate, mix. Weights are loaded while a block waits. yq: [NT][hc][E / 32], yl8: [NT][RK / 32] scratch
 template <int NT> __global__ void __launch_bounds__(256) k_hcfn(const uint8_t * __restrict__ Wd, size_t rg_bytes, const uint8_t * __restrict__ Wu, size_t rgu_bytes,
         float * __restrict__ R, const float * __restrict__ bo, const float * __restrict__ inj, float * __restrict__ inj_new, const float * __restrict__ w,
-        block_q8_1 * yq, float * part, int64_t ps, int NL, float * scb, float eps, block_q8_1 * yl8, float * __restrict__ xo, block_q8_1 * __restrict__ qo) {
+        block_q8_1 * yq, float * part, int64_t ps, int NL, float * scb, float eps, block_q8_1 * yl8, float * __restrict__ xo, block_q8_1 * __restrict__ qo,
+        const HcCs X) {
     constexpr int m = 3, ks = 12, NSB = Q4_E / 64, NI = (NSB + 4 * m - 1) / (4 * m), NY = Q4_RK / 32 * 9;
     const int tid = threadIdx.x, wave = tid / 64, lane = tid % 64, b = blockIdx.x;
     const int bx = b % 5, by = b / 5, s = by / m, p = by % m;
@@ -79,6 +91,33 @@ template <int NT> __global__ void __launch_bounds__(256) k_hcfn(const uint8_t * 
 #pragma unroll
         for (int k = 0; k < 8; ++k) y[k] = sc * v[k] * wv8[k];
         q8_1_store8(y, yq + ((int64_t) t * Q4_HC + c) * (Q4_E / 32), tid);
+    } else if constexpr (NT <= 8) {
+        if (X.on && bo && b < (NT + X.np) * Q4_HC) {   // the other card's column pt, stream b % hc: R += bo w
+            const int pt = X.p0 + b / Q4_HC - NT, s2 = b % Q4_HC;
+            float4 * y4 = (float4 *) (X.R + ((int64_t) pt * Q4_HC + s2) * Q4_E) + 2 * tid;
+            const float4 * b4 = (const float4 *) (X.bo + (int64_t) pt * Q4_E) + 2 * tid;
+            const float4 ya = y4[0], yb = y4[1], ba = b4[0], bb = b4[1];
+            const float wi = 2.0f * (1.0f / (1.0f + expf(-X.inj[pt * Q4_HC + s2])));
+            float v[8] = {ya.x, ya.y, ya.z, ya.w, yb.x, yb.y, yb.z, yb.w};
+            const float bv[8] = {ba.x, ba.y, ba.z, ba.w, bb.x, bb.y, bb.z, bb.w};
+#pragma unroll
+            for (int k = 0; k < 8; ++k) v[k] += bv[k] * wi;
+            y4[0] = make_float4(v[0], v[1], v[2], v[3]); y4[1] = make_float4(v[4], v[5], v[6], v[7]);
+        }
+    }
+    if constexpr (NT <= 8) {   // nt 16 split 8 + 8: 64 streams on 60 blocks, blocks 0 .. 3 also apply peer inject b + 60
+        if (X.on && bo && b + 60 < (NT + X.np) * Q4_HC) {
+            const int b2 = b + 60, pt = X.p0 + b2 / Q4_HC - NT, s2 = b2 % Q4_HC;
+            float4 * y4 = (float4 *) (X.R + ((int64_t) pt * Q4_HC + s2) * Q4_E) + 2 * tid;
+            const float4 * b4 = (const float4 *) (X.bo + (int64_t) pt * Q4_E) + 2 * tid;
+            const float4 ya = y4[0], yb = y4[1], ba = b4[0], bb = b4[1];
+            const float wi = 2.0f * (1.0f / (1.0f + expf(-X.inj[pt * Q4_HC + s2])));
+            float v[8] = {ya.x, ya.y, ya.z, ya.w, yb.x, yb.y, yb.z, yb.w};
+            const float bv[8] = {ba.x, ba.y, ba.z, ba.w, bb.x, bb.y, bb.z, bb.w};
+#pragma unroll
+            for (int k = 0; k < 8; ++k) v[k] += bv[k] * wi;
+            y4[0] = make_float4(v[0], v[1], v[2], v[3]); y4[1] = make_float4(v[4], v[5], v[6], v[7]);
+        }
     }
     if constexpr (NT * Q4_HC > 60) {   // NT 16: 64 norms on 60 blocks, blocks 0 .. 3 also take norm b + 60 (the same math, plain loads)
         const int b2 = b + 60;
@@ -215,5 +254,27 @@ template <int NT> __global__ void __launch_bounds__(256) k_hcfn(const uint8_t * 
         a *= 1.0f / (float) Q4_HC;
         xo[(int64_t) t * Q4_E + c] = a;
         q8_1_store_f(a, qo + (int64_t) t * (Q4_E / 32), c);
+        if constexpr (NT <= 8) if (X.on) X.mine[(X.seq & 1) * (1 << 17) + HC_OFF + b * HC_CAP + t * 64 + lane] = __float_as_int(a);
+    }
+    if constexpr (NT <= 8) {
+        if (!X.on) return;
+        const int o = (X.seq & 1) * (1 << 17) + HC_OFF + b * HC_CAP;
+        if (b == 0 && tid < NT * Q4_HC) X.mine[o + NT * 64 + tid] = __float_as_int(inj_new[tid]);   // written before the last barrier
+        __threadfence_system(); __syncthreads();
+        if (tid == 0) {
+            __hip_atomic_store(X.fm + (b * 2 + (X.seq & 1)) * HC_FS, X.seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            const unsigned long long t0 = wall_clock64();
+            while (__hip_atomic_load(X.fo + (b * 2 + (X.seq & 1)) * HC_FS, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) - X.seq < 0) {
+                __builtin_amdgcn_s_sleep(1);
+                if (wall_clock64() - t0 > X.lim) { atomicAdd(X.err, 1); break; }
+            }
+        }
+        __syncthreads(); __threadfence_system();
+        for (int t = wave; t < X.np; t += 4) {
+            const float a = __int_as_float(X.other[o + t * 64 + lane]);
+            X.xo[(int64_t) (X.p0 + t) * Q4_E + c] = a;
+            q8_1_store_f(a, X.qo + (int64_t) (X.p0 + t) * (Q4_E / 32), c);
+        }
+        if (b == 0 && tid < X.np * Q4_HC) X.inj_new[X.p0 * Q4_HC + tid] = __int_as_float(X.other[o + X.np * 64 + tid]);
     }
 }

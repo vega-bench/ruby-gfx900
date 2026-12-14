@@ -97,10 +97,34 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
             // (2 .. 8 columns; 9 .. NMAX: k_hcfn only, else the C-column launches below)
             block_q8_1 * yqd = (block_q8_1 *) hgate_.p;   // [nt][hc][E / 32] q8_1 (hgate_ is the unfused path's; not used here)
             if (fnk) {
-#define Q4_FN(N_) case N_: k_hcfn<N_><<<60, 256, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, R, bo, io, inn, nw, yqd, hl, ps, NL, sc, \
-                    c.eps, (block_q8_1 *) q8b_.p, xo, qo); break;
-                static_assert(Qwen35::NMAX == 16, "k_hcfn cases: 2 .. NMAX");
-                switch (nt) { Q4_FN(2) Q4_FN(3) Q4_FN(4) Q4_FN(5) Q4_FN(6) Q4_FN(7) Q4_FN(8) Q4_FN(9) Q4_FN(10) Q4_FN(11) Q4_FN(12)
+                // row split, from cs columns: each card mixes half of the columns (card 0 the first ceil(nt / 2)), applies the
+                // other half's inject to its copy of R, and k_hcfn swaps xo and the new injects (HcCs). Same sums in the same
+                // order, bit-identical. Two MI25s, UD-Q4_K_XL: G9_HC_CS=N switches it on from N columns (N >= 4), 0: off;
+                // default 5 on gfx900 (4 loses to swap overhead; 5..16 win), off on other GPUs (untested).
+                static const int cs = getenv("G9_HC_CS") ? atoi(getenv("G9_HC_CS")) : [] {
+                    int d = 0; hipDeviceProp_t pr; G9_CK(hipGetDevice(&d)); G9_CK(hipGetDeviceProperties(&pr, d));
+                    return strncmp(pr.gcnArchName, "gfx900", 6) == 0 ? 5 : 0;
+                }();
+                static_assert(Qwen35::NMAX == 16 && HC_FS == TS_FS && HC_OFF >= 60 * 1024 && (1 << 17) - HC_OFF >= 32 * HC_CAP
+                              && ((Qwen35::NMAX + 1) / 2) * 64 + ((Qwen35::NMAX + 1) / 2) * Q4_HC <= HC_CAP, "k_hcfn swap slots");
+                HcCs X{};
+                int nr = nt, c0 = 0;
+                if (cs >= 4 && nt >= cs && rs_ && comm_) {
+                    const int r = ts_rank_, n0 = (nt + 1) / 2;
+                    TsComm & CM = *comm_;
+                    c0 = r ? n0 : 0; nr = r ? nt - n0 : n0;
+                    X.on = 1; X.p0 = r ? 0 : n0; X.np = nt - nr; X.seq = (int) ++CM.seq2[r];
+                    X.R = R; X.bo = bo; X.inj = io; X.xo = xo; X.qo = qo; X.inj_new = inn;
+                    X.mine = CM.rb[r][r]; X.other = CM.rb[r][r ^ 1]; X.fm = CM.rf[r][r]; X.fo = CM.rf[r][r ^ 1];
+                    X.err = CM.derr[r]; X.lim = CM.limit[r];
+                }
+                float * Rc = R + (size_t) c0 * Q4_HC * E;
+                const float * boc = bo ? bo + (size_t) c0 * E : nullptr;
+                float * ioc = io + (size_t) c0 * Q4_HC, * innc = inn + (size_t) c0 * Q4_HC, * xoc = xo + (size_t) c0 * E;
+                block_q8_1 * qoc = qo + (size_t) c0 * (E / 32);
+#define Q4_FN(N_) case N_: k_hcfn<N_><<<60, 256, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, Rc, boc, ioc, innc, nw, yqd, hl, \
+                    (int64_t) nr * NL, NL, sc, c.eps, (block_q8_1 *) q8b_.p, xoc, qoc, X); break;
+                switch (nr) { Q4_FN(2) Q4_FN(3) Q4_FN(4) Q4_FN(5) Q4_FN(6) Q4_FN(7) Q4_FN(8) Q4_FN(9) Q4_FN(10) Q4_FN(11) Q4_FN(12)
                               Q4_FN(13) Q4_FN(14) Q4_FN(15) default: Q4_FN(16) }
 #undef Q4_FN
                 hinj_p_ ^= 1;
