@@ -177,6 +177,13 @@ static bool rs_ko(const QwenConfig & c) {
     static const int e = getenv("G9_RS_KO") ? atoi(getenv("G9_RS_KO")) : -1;
     return e < 0 ? c.moe : e != 0;
 }
+// G9_RS_FFN_COL: the trunk's routed experts' down cut by columns (each card the 256 intermediate channels its gate / up
+// rows make), so rs::k_ffn needs no exchange of the SwiGLU halves: each card sums its half of every output row and one
+// exchange adds the two partial outputs. Default on for qwen4 MoE; another sum order (KLD-gated). 0: the row cut.
+static bool rs_fcol(const QwenConfig & c) {
+    static const int e = getenv("G9_RS_FFN_COL") ? atoi(getenv("G9_RS_FFN_COL")) : -1;
+    return e < 0 ? (c.moe && c.qwen4) : e != 0;
+}
 static TensorSlice rs_slice(const QwenConfig & c, const TensorInfo & t) {
     TensorSlice s;
     auto has = [&](const char * n) { return t.name.find(n) != std::string::npos; };
@@ -186,6 +193,7 @@ static TensorSlice rs_slice(const QwenConfig & c, const TensorInfo & t) {
     else if (!c.moe && (has(".ffn_gate.weight") || has(".ffn_up.weight") || has(".ffn_down.weight"))) s = {1, t.ne[1]};   // Qwen3.8-27B, its MTP block's too
     else if (std::stoi(t.name.substr(4)) >= c.n_layer) return {};
     else if (has(".attn_output.weight") || has(".ssm_out.weight")) { if (!rs_ko(c)) return {}; s = ts_slice(c, t); }   // whole rows of heads, or G9_RS_KO
+    else if (has(".ffn_down_exps.weight") && rs_fcol(c)) s = {0, t.ne[0]};   // G9_RS_FFN_COL: columns
     else if (has(".ffn_gate_exps.weight") || has(".ffn_up_exps.weight") || has(".ffn_down_exps.weight")) s = {1, t.ne[1]};
     else if (has(".attn_") || has(".ssm_")) s = ts_slice(c, t);
     s.same = true;

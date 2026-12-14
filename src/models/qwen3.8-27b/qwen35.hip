@@ -2166,7 +2166,7 @@ __global__ void k_moe_out(const float * __restrict__ dn, int K, int n, const flo
         const int64_t row = srow ? srow[t * K + k] : (int64_t) t * K + k;
         a += w[t * K + k] * dn[row * n + i];
     }
-    out[t * os + i] = a + sh[t * os + i] * sg[t];
+    out[t * os + i] = sh ? a + sh[t * os + i] * sg[t] : a;   // sh null: no shared expert here (G9_RS_FFN_COL, rank 1)
 }
 
 #include "qwen4_vision_rope.inc"
@@ -3162,10 +3162,13 @@ void Qwen35::layer_moe(int il, int nt) {
         return;
     }
     if (c.qwen4 && q4_moe(il, nt)) return;
-    const int Fr = rs ? F / 2 : F, Er = rs ? E / 2 : E;   // rows of gate / up and of down held here
+    // G9_RS_FFN_COL (tsplit.inc rs_fcol): the down holds this card's half of the columns for every row; its partial
+    // outputs are summed (rs_ksum) instead of the SwiGLU halves joined before it and the output halves after it
+    const bool fcol = rs && M(L(il, "ffn_down_exps.weight")).L.K == F / 2;
+    const int Fr = rs ? F / 2 : F, Er = rs && !fcol ? E / 2 : E;   // rows of gate / up and of down held here
     // row split: SwiGLU writes this card's half rows to myq_ (free by then), both halves meet in mhq_
     block_q8_1 * hql = (block_q8_1 *) (rs ? myq_.p : mhq_.p);
-    auto hjoin = [&](int n) { if (rs) { part(PFFN); comm_->join(ts_rank_, myq_.p, Fr / 32 * 9, mhq_.p, F / 32 * 9, Fr / 32 * 9, n, st_); part(PJOIN); } };
+    auto hjoin = [&](int n) { if (rs && !fcol) { part(PFFN); comm_->join(ts_rank_, myq_.p, Fr / 32 * 9, mhq_.p, F / 32 * 9, Fr / 32 * 9, n, st_); part(PJOIN); } };
     const float * Wr32 = c.qwen4 ? Vv(L(il, "ffn_gate_inp.weight")) : nullptr;   // qwen4: raw fp32 rows (k_router_f32)
     const DevMat * Wrp = Wr32 ? nullptr : &M(L(il, "ffn_gate_inp.weight"));
     if (Wrp && Wrp->quant()) throw std::runtime_error("qwen35: a quantized router (ffn_gate_inp) is not supported");
@@ -3321,7 +3324,8 @@ void Qwen35::layer_moe(int il, int nt) {
         if (!mrg) run(1, myq_.p, E / QK8, up, GS);
         k_swiglu_q8<<<dim3((Fr + 255) / 256, nr), 256, 0, st_>>>(gp, up, Fr, GS, hql);
         hjoin(nr);
-        run(2, mhq_.p, F / QK8, mdn_.as<float>(), Er);
+        if (fcol) run(2, hql, Fr / QK8, mdn_.as<float>(), Er);
+        else run(2, mhq_.p, F / QK8, mdn_.as<float>(), Er);
         srow = srw;
         }
     }
@@ -3344,8 +3348,10 @@ void Qwen35::layer_moe(int il, int nt) {
         }
     }
     if (!shx) ffn_dense(il, nt, "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight", msh_.as<float>());
-    const int eo = rs ? ts_rank_ * Er : 0;
-    k_moe_out<<<dim3((Er + 255) / 256, nt), 256, 0, st_>>>(mdn_.as<float>(), K, Er, wts, srow, msh_.as<float>() + eo, sg, t_.as<float>() + eo, E);
+    const int eo = rs && !fcol ? ts_rank_ * Er : 0;
+    k_moe_out<<<dim3((Er + 255) / 256, nt), 256, 0, st_>>>(mdn_.as<float>(), K, Er, wts, srow, fcol && ts_rank_ ? nullptr : msh_.as<float>() + eo, sg,
+                                                          t_.as<float>() + eo, E);
+    if (fcol) { rs_ksum(nt); return; }
     if (rs) { part(PFFN); comm_->join(ts_rank_, t_.as<float>() + eo, E, t_.p, E, Er, nt, st_); part(PJOIN); }
 }
 
