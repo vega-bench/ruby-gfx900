@@ -17,6 +17,7 @@ struct FfnArgs {
     unsigned * bar; int card, two;          // two: rows split over 2 cards
     int * mine; const int * other; int * fm; const int * fo; int * err; unsigned long long lim; float scale;
     unsigned long long * ts;                // G9_FFN_TS: per-block phase ticks (debug), null: off
+    float * shx; unsigned * shf;            // one column: the shared expert's down rows, computed by idle blocks, and their flags
 };
 #define RS_TS(ph) if (A.ts && threadIdx.x == 0) { const unsigned long long n_ = wall_clock64(); A.ts[blockIdx.x * 16 + (ph)] += n_ - tp_; tp_ = n_; }
 __device__ __forceinline__ void gbar(const FfnArgs & A, unsigned gen) {
@@ -52,10 +53,60 @@ __device__ __forceinline__ void xswap(const FfnArgs & A, int * src, int n, int c
     __syncthreads();
 }
 constexpr int MR = 12;   // most rounds (items a block) of a phase
+
+// gfx900: a cold instruction cache line costs about 0.25 us, and straight-line code runs once a launch, so k_ffn was bound
+// by instruction fetch (the emulated sdot4 makes a K-quant superblock ~600 instructions). kq_sb_r is kq_sb for Q4_K / Q5_K
+// with the same arithmetic in the same order: the words are still loaded at once, but the 8 sub-blocks run 2 a trip through
+// one copy of the code, the next trip's qs words moved into place (24 v_mov a trip).
+template <ggml_type T>
+static __device__ __forceinline__ void kq_sb_r(const uint8_t * __restrict__ sb, int lane, const int * __restrict__ yb, const int * __restrict__ ysum,
+                                               float & acc) {
+    constexpr bool q5 = T == GGML_TYPE_Q5_K;
+    constexpr int W = Q4K<T>::W, QS = q5 ? 12 : 4, SC = 4;   // first qs word; scale bytes
+    uint32_t w[W];
+    v4_words<W>(sb, lane, w);
+    const float d = q8_h2f(w[0] & 0xFFFFu), dmin = q8_h2f(w[0] >> 16);
+    uint32_t scp[2] = {0u, 0u}, mp[2] = {0u, 0u};   // q4k_blk's (sc, m) of sub-block ib in byte ib % 4 of word ib / 4
+#pragma unroll
+    for (int ib = 0; ib < 8; ++ib) {
+        uint32_t sc, m;
+        if (ib < 4) { sc = q4rd8(w, SC + ib) & 63; m = q4rd8(w, SC + ib + 4) & 63; }
+        else {
+            sc = (q4rd8(w, SC + ib + 4) & 0xF) | ((q4rd8(w, SC + ib - 4) >> 6) << 4);
+            m = (q4rd8(w, SC + ib + 4) >> 4) | ((q4rd8(w, SC + ib) >> 6) << 4);
+        }
+        scp[ib / 4] |= sc << (8 * (ib % 4)); mp[ib / 4] |= m << (8 * (ib % 4));
+    }
+    float sd = 0.0f, sm = 0.0f;
+#pragma unroll 1
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t scw = j < 2 ? scp[0] : scp[1], mw = j < 2 ? mp[0] : mp[1];
+#pragma unroll
+        for (int sub = 0; sub < 2; ++sub) {
+            const int ib = 2 * j + sub, sh = 16 * (j & 1) + 8 * sub;
+            const int sc = (int) ((scw >> sh) & 0xFFu), m = (int) ((mw >> sh) & 0xFFu);
+            const int * y = yb + ib * 9;
+            int dot = 0;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                uint32_t q = (w[QS + k] >> (4 * sub)) & 0x0F0F0F0Fu;
+                if constexpr (q5) q |= ((w[4 + k] >> ib) & 0x01010101u) << 4;
+                dot = g9_sdot4((int) q, y[1 + k], dot, false);
+            }
+            const float d8 = q8_h2f((uint32_t) y[0] & 0xFFFFu);
+            sd += d8 * (float) (dot * sc);
+            sm += d8 * (float) (ysum[ib] * m);
+        }
+#pragma unroll
+        for (int k = 0; k < 24; ++k) w[QS + k] = w[QS + 8 + k];
+    }
+    acc += d * sd - dmin * sm;
+}
 template <ggml_type TG, ggml_type TD>
 __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, unsigned gen, int seq) {
     const int tid = threadIdx.x, wave = tid / 64, lane = tid % 64, G = gridDim.x, b = blockIdx.x;
     unsigned long long tp_ = A.ts && tid == 0 ? wall_clock64() : 0;
+    const unsigned tok = gen;   // this launch's flag value (gen grows by 3 a launch)
     // ---- router logits: a wave a row, all columns (the weights read once)
     for (int n = b * 8 + wave; n < NE + 1; n += 8 * G) {
         const float4 * w4 = (const float4 *) (n < NE ? A.Wr + (size_t) n * Q4_E : A.ws);
@@ -91,6 +142,7 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, unsigned gen, int 
 #pragma unroll
             for (int j = 0; j < 4; ++j) kv[j] = pv[e + 64 * j];
             int myid = 0; float myw = 0.0f, s = 0.0f;
+#pragma unroll 1
             for (int k = 0; k < KX; ++k) {
                 float bv = kv[0]; int bj = 0;
 #pragma unroll
@@ -126,6 +178,7 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, unsigned gen, int 
             const bool shx = z >= nz;
             const int t = shx ? z - nz : z / KX;
             if (t != lt) { __syncthreads(); q4_yload(A.y + (size_t) t * (Q4_E / 32), Q4_E / 32, yi, ysum, ys16); lt = t; }
+            if (nr == 0) { RS_TS(10) }
             float ag = 0.0f, au = 0.0f;
             if (wave < 8) {
                 if (TG == GGML_TYPE_Q8_0 || shx) {
@@ -145,7 +198,7 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, unsigned gen, int 
 #pragma unroll 1   // gate then up through the same code (instruction fetch, see above); each sum as before
                         for (int m2 = 0; m2 < 2; ++m2) {
                             float a = m2 ? au : ag;
-                            kq_sb<TG>((m2 ? A.Wu : A.Wg) + off + (size_t) sb * W * 256, lane, yi + sb * 8 * GG * 9, ysum + sb * 8 * GG, ys16 + sb * 16 * GG, a);
+                            kq_sb_r<TG>((m2 ? A.Wu : A.Wg) + off + (size_t) sb * W * 256, lane, yi + sb * 8 * GG * 9, ysum + sb * 8 * GG, a);
                             if (m2) au = a; else ag = a;
                         }
                     }
@@ -153,6 +206,7 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, unsigned gen, int 
                 rg[wave][lane] = ag; ru[wave][lane] = au;
             }
             __syncthreads();
+            if (nr == 0) { RS_TS(11) }
             if (wave == 0) {
                 float g = 0.0f, u = 0.0f;
 #pragma unroll
@@ -182,6 +236,25 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, unsigned gen, int 
         __shared__ float dn[8][64];
         __shared__ float lo[MR * 64];
         const int ng = A.two ? Q4_E / 128 : Q4_E / 64, g0 = A.two ? A.card * ng : 0, k = wave;
+        // one column: blocks with no routed item compute the shared expert's rows (item i in block G - 1 - i) at the same time
+        const bool hlp = A.shx && C * ng * 2 <= G;
+        if (hlp && b >= G - C * ng) {
+            const int i = G - 1 - b, t = i / ng, r = g0 + i % ng;
+            if (wave == 0) {
+                const uint8_t * base = A.Sd + (size_t) r * A.sdr;
+                const int * yb = (const int *) (A.shq + (size_t) t * NB);
+                float a = 0.0f;
+#pragma unroll 1
+                for (int sb = 0; sb < FF / 64; sb += 2) {
+                    uint32_t wv[17], wx[17];
+                    q8v4_load(base + (size_t) sb * 17 * 256, lane, wv); q8v4_load(base + (size_t) (sb + 1) * 17 * 256, lane, wx);
+                    q8v4_dot(wv, yb + sb * 2 * 9, a); q8v4_dot(wx, yb + (sb + 1) * 2 * 9, a);
+                }
+                A.shx[i * 64 + lane] = a;
+                __threadfence();
+                if (lane == 0) __hip_atomic_store(A.shf + i, tok, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            }
+        }
         int nr = 0, lt = -1;
         for (int i = b; i < C * ng; i += G, ++nr) {
             const int t = i / ng, r = g0 + i % ng;
@@ -199,6 +272,7 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, unsigned gen, int 
                 __syncthreads();
                 lt = t;
             }
+            if (nr == 0) { RS_TS(14) }
             float a = 0.0f;
             const int * yb = yi + k * NB * 9;
             if (TD == GGML_TYPE_Q8_0) {
@@ -213,8 +287,11 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, unsigned gen, int 
                 constexpr int W = Q4K<TD>::W, GG = Q4K<TD>::G;
                 const uint8_t * base = A.Wd + (size_t) A.ids[t * KX + k] * A.dm + (size_t) r * A.dr;
 #pragma unroll 1
-                for (int sb = 0; sb < FF / (256 * GG); ++sb)
-                    kq_sb<TD>(base + (size_t) sb * W * 256, lane, yb + sb * 8 * GG * 9, ysum + k * NB + sb * 8 * GG, ys16 + 2 * k * NB + sb * 16 * GG, a);
+                for (int sb = 0; sb < FF / (256 * GG); ++sb) {
+                    if constexpr (TD == GGML_TYPE_Q6_K)
+                        kq_sb<TD>(base + (size_t) sb * W * 256, lane, yb + sb * 8 * GG * 9, ysum + k * NB + sb * 8 * GG, ys16 + 2 * k * NB + sb * 16 * GG, a);
+                    else kq_sb_r<TD>(base + (size_t) sb * W * 256, lane, yb + sb * 8 * GG * 9, ysum + k * NB + sb * 8 * GG, a);
+                }
             }
             dn[k][lane] = a;
             __syncthreads();
@@ -226,8 +303,19 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, unsigned gen, int 
             __syncthreads();
         }
         RS_TS(7)
+        if (hlp) {   // the helper's rows (nr is 0 or 1 here)
+            if (nr && tid == 0) {
+                const unsigned long long t0 = wall_clock64();
+                while ((int) (__hip_atomic_load(A.shf + b, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) - tok) < 0) {
+                    __builtin_amdgcn_s_sleep(1);
+                    if (wall_clock64() - t0 > A.lim) { atomicAdd(A.err, 1); break; }
+                }
+            }
+            __syncthreads();
+            if (nr && wave == 0) lo[lane] += __hip_atomic_load(A.shx + b * 64 + lane, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) * A.sg[b / ng];
+        }
         // the shared expert: item j of this block in wave j % 8, all at once
-        for (int j = wave; j < nr; j += 8) {
+        else for (int j = wave; j < nr; j += 8) {
             const int i = b + j * G, t = i / ng, r = g0 + i % ng;
             const uint8_t * base = A.Sd + (size_t) r * A.sdr;
             const int * yb = (const int *) (A.shq + (size_t) t * NB);
@@ -355,6 +443,12 @@ bool Qwen35::q4_moe_rs(int il, int nt) {
     A.bar = rs_bar_.as<unsigned>(); A.card = r; A.two = 1;
     A.mine = C.rb[r][r]; A.other = C.rb[r][r ^ 1]; A.fm = C.rf[r][r]; A.fo = C.rf[r][r ^ 1]; A.err = C.derr[r]; A.lim = C.limit[r];
     A.scale = c.expert_weights_scale;
+    static const bool shh = !getenv("G9_RS_SHH") || atoi(getenv("G9_RS_SHH")) != 0;   // one column: shared expert down on idle blocks
+    static float * shx[16] = {};
+    if (shh && nt == 1 && ts_dev_ < 16) {
+        if (!shx[ts_dev_]) { G9_CK(hipMalloc((void **) &shx[ts_dev_], 64 * 64 * 4 + 64 * 4)); G9_CK(hipMemsetAsync(shx[ts_dev_], 0, 64 * 64 * 4 + 64 * 4, st_)); }
+        A.shx = shx[ts_dev_]; A.shf = (unsigned *) (shx[ts_dev_] + 64 * 64);
+    }
     static const bool ts_on = getenv("G9_FFN_TS") != nullptr;
     static unsigned long long * tsb[2] = {};
     static long tsn[2] = {};
@@ -371,14 +465,14 @@ bool Qwen35::q4_moe_rs(int il, int nt) {
         G9_CK(hipMemsetAsync(tsb[r], 0, sizeof h, st_));
         int khz = 0; G9_CK(hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, ts_dev_));
         const double us = 1e3 / khz;
-        static const char * nm[16] = {"router", "gbar1", "route", "gbar2", "gu", "xswap1", "gbar3", "down", "shared", "xswap2", "", "", "spin1", "spin2", "", "n"};
+        static const char * nm[16] = {"router", "gbar1", "route", "gbar2", "gu", "xswap1", "gbar3", "down", "shared", "xswap2", "gu.y", "gu.dot", "spin1", "spin2", "dn.y", "n"};
         std::string l;
         double tot0 = 0;
-        for (int k = 0; k < 14; ++k) {
+        for (int k = 0; k < 15; ++k) {
             if (!*nm[k]) continue;
             double mx = 0, sm = 0; int nb = 0;
             for (int bb = 0; bb < 60; ++bb) { if (!h[bb * 16 + 15]) continue; const double v = h[bb * 16 + k] * us / h[bb * 16 + 15]; mx = std::max(mx, v); sm += v; ++nb; }
-            if (k < 10) tot0 += h[k] * us / std::max<unsigned long long>(1, h[15]);
+            if (k != 12 && k != 13) tot0 += h[k] * us / std::max<unsigned long long>(1, h[15]);
             char c[96]; snprintf(c, 96, " %s %.1f/%.1f/%.1f", nm[k], h[k] * us / std::max<unsigned long long>(1, h[15]), nb ? sm / nb : 0, mx); l += c;
         }
         fprintf(stderr, "ffn-ts card %d, %llu calls (us: block0/mean/max):%s | block0 total %.1f\n", r, h[15], l.c_str(), tot0);
