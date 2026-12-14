@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <vector>
 
 namespace g9 {
 
@@ -127,6 +128,24 @@ struct LookupCtl {
         if (best < MIN) return 0;
         while (c < nmax && at + 1 + c < n) { out[c] = h(at + 1 + c); ++c; }
         return best;
+    }
+    // the same match of the end of h(0 .. n - 1) in another array a (a's -1 entries end a stretch: no match or draft crosses
+    // them); the latest of equals
+    template <class H> static int find_in(const std::vector<int32_t> & a, const H & h, int n, int32_t * out, int nmax, int & c) {
+        c = 0;
+        const int na = (int) a.size();
+        if (n < MIN + 1 || na < MIN + 1) return 0;
+        const int32_t l0 = h(n - 1), l1 = h(n - 2);
+        int best = 0, at = -1;
+        for (int i = na - 2; i >= MIN - 1 && best < CAP; --i) {
+            if (a[i] != l0 || a[i - 1] != l1) continue;
+            int q = 2;
+            while (q < CAP && q <= i && q < n && a[i - q] == h(n - 1 - q)) ++q;
+            if (q > best) { best = q; at = i; }
+        }
+        if (best < MIN) return 0;
+        while (c < nmax && at + 1 + c < na && a[at + 1 + c] >= 0) { out[c] = a[at + 1 + c]; ++c; }
+        return c > 0 ? best : 0;
     }
     // a match is on offer (and the head's first draft agrees with it): take it?
     bool pick(int b) {

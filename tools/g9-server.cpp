@@ -157,9 +157,60 @@ static TokLogprob token_logprob(const float * lg, int V, int32_t t, int n) {
     }
     return r;
 }
+// Claude Code's Read tool (and cat -n) number every line of a file it shows ("     1→import json", "     1\timport json"),
+// and a reply that writes the file out again (Write, Edit, a code block) leaves the numbers out: the long lookups
+// (LookupCtl) then never match more than one line of the prompt, and every line's end and start is a broken draft. The
+// numbered runs of the prompt (3 or more lines numbered n, n + 1, ...) without their numbers, tokenized on their own and
+// put end to end with -1 between them, are a second place for those lookups (G9_LOOKUP_STRIP, default on; 0: off). It only
+// picks drafts: the replies are the same.
+static std::vector<int32_t> lookup_strip(const Text & tx, const std::vector<int32_t> & T) {
+    std::vector<int32_t> alt;
+    static const bool on = !getenv("G9_LOOKUP_STRIP") || atoi(getenv("G9_LOOKUP_STRIP")) != 0;
+    if (!on || T.size() < 16) return alt;
+    std::string s;
+    s.reserve(T.size() * 4);
+    for (int32_t t : T) s += tx.piece(t);
+    static const char * arrow = "\xe2\x86\x92";   // U+2192
+    if (s.find(arrow) == std::string::npos && s.find('\t') == std::string::npos) return alt;
+    std::string seg;
+    int nl = 0;
+    long prev = -2;
+    auto flush = [&] {
+        if (nl >= 3) {
+            const std::vector<int32_t> v = tx.tokenize(seg, false, false);
+            if (!alt.empty()) alt.push_back(-1);
+            alt.insert(alt.end(), v.begin(), v.end());
+        }
+        seg.clear(); nl = 0; prev = -2;
+    };
+    for (size_t i = 0; i < s.size();) {
+        size_t e = s.find('\n', i);
+        if (e == std::string::npos) e = s.size();
+        size_t k = i, d;
+        while (k < e && s[k] == ' ') ++k;
+        for (d = k; d < e && s[d] >= '0' && s[d] <= '9'; ++d) {}
+        long num = -1;
+        size_t body = 0;
+        if (d > k && d - k <= 9) {
+            if (e - d >= 3 && s.compare(d, 3, arrow) == 0) body = d + 3;
+            else if (d < e && s[d] == '\t' && d - i >= 6) body = d + 1;   // cat -n: "%6d\t"
+            if (body) num = atol(s.c_str() + k);
+        }
+        if (num >= 0 && nl > 0 && num == prev + 1) { seg += '\n'; seg.append(s, body, e - body); ++nl; prev = num; }
+        else {
+            flush();
+            if (num >= 0) { seg.append(s, body, e - body); nl = 1; prev = num; }
+        }
+        i = e + 1;
+    }
+    flush();
+    return alt;
+}
+
 // One request: the HTTP thread that made it waits here and streams its text; the engine thread fills it in.
 struct Job {
     std::vector<int32_t> T;
+    std::vector<int32_t> alt;       // the prompt's numbered lines without their numbers (lookup_strip), for LookupCtl
     const std::chrono::steady_clock::time_point t_in = std::chrono::steady_clock::now();
     GenReq r;
     std::mutex mu;
@@ -387,6 +438,13 @@ public:
         for (auto & im : r.imgs) if (im.seq) throw std::runtime_error("internal: sequential image rows on the M-RoPE engine");
         auto j = std::make_shared<Job>();
         j->T = T; j->r = r;
+        if (mtp_d_ > 0) {   // in this thread, before the queue: the engine never waits for it
+            const auto ta = clk::now();
+            j->alt = lookup_strip(*tx, T);
+            if (getenv("G9_LOOKUP_LOG") && !j->alt.empty())
+                fprintf(stderr, "g9-server: lookup: %zu tokens of numbered lines without their numbers (%.1f ms)\n", j->alt.size(),
+                        std::chrono::duration<double, std::milli>(clk::now() - ta).count());
+        }
         { std::lock_guard<std::mutex> lk(qm_); q_.push_back(j); }
         qcv_.notify_one();
         for (;;) {
@@ -728,6 +786,21 @@ private:
                 std::chrono::duration<double, std::milli>(clk::now() - ta).count(), arch_->entries(), arch_->bytes_used() / 1048576.0);
     }
 
+    // the long lookup (LookupCtl) of slot S's tokens then y (nh of them): the match in those tokens, or the one in the
+    // request's numbered lines without their numbers (Job::alt, lookup_strip) when that is longer
+    int lk_find(const Slot & S, int nh, int32_t * out, int nmax, int & c) const {
+        auto h = [&](int i) { return i < nh - 1 ? S.cur[i] : S.y; };
+        const int len = LookupCtl::find(h, nh, out, nmax, c);
+        const std::vector<int32_t> & a = S.job->alt;
+        if (a.empty() || len >= LookupCtl::CAP) return len;
+        int32_t o2[Qwen35::NMAX];
+        int c2 = 0;
+        const int l2 = LookupCtl::find_in(a, h, nh, o2, std::min(nmax, (int) Qwen35::NMAX), c2);
+        if (l2 <= len) return len;
+        std::copy(o2, o2 + c2, out);
+        c = c2;
+        return l2;
+    }
     // one MTP cycle for slot s (greedy: mode 1, sampled: mode 2), the only active slot
     void mtp_cycle(int s) {
         Slot & S = S_[s];
@@ -760,7 +833,7 @@ private:
             const auto r0 = clk::now();
             const int nh = (int) S.cur.size() + 1;
             int lc = 0;
-            const int len = LookupCtl::find([&](int i) { return i < nh - 1 ? S.cur[i] : S.y; }, nh, nd.data(), NM - 1, lc);
+            const int len = lk_find(S, nh, nd.data(), NM - 1, lc);
             if (len > 0 && lc == NM - 1 && m.n_past() + lc + 1 < n_ctx_) {
                 own(S);   // the pairs waiting so far to hb; this cycle's go after them
                 std::copy(nd.begin(), nd.begin() + lc, d.begin());
@@ -798,7 +871,7 @@ private:
         int lc = 0, lb = -1;   // a long match (LookupCtl): its tokens, its length's bucket
         const auto lt0 = clk::now();
         if (lk_on && ng == 0 && ctl.ngk == 0 && (m.cfg().qwen4 || !m.cfg().moe)) {
-            const int len = LookupCtl::find([&](int i) { return i < nh - 1 ? S.cur[i] : S.y; }, nh, nd.data(), NM - 1, lc);
+            const int len = lk_find(S, nh, nd.data(), NM - 1, lc);
             if (len > 0 && lc > 0 && m.n_past() + lc + 1 < n_ctx_) lb = LookupCtl::bucket(len);
             if (dense) {
                 S.copy.score([&](int i) { return i < nh - 1 ? S.cur[i] : S.y; }, nh);
