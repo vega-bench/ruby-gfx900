@@ -16,6 +16,7 @@ struct FfnArgs {
     const float * x; const block_q8_1 * y; float * lg; int * ids; float * wts, * sg; block_q8_1 * hq, * shq; float * out;
     unsigned * bar; int card, two;          // two: rows split over 2 cards
     int dcol;                               // G9_RS_FFN_COL: the routed down cut by columns (this card's 256 channels, all rows)
+    int ord;                                // G9_RS_ORD: more than one column, repeats of an expert side by side, plain loads
     int * mine; const int * other; int * fm; const int * fo; int * err; unsigned long long lim; float scale;
     unsigned long long * ts;                // G9_FFN_TS: per-block phase ticks (debug), null: off
     float * shx; unsigned * shf;            // one column: the shared expert's down rows, computed by idle blocks, and their flags
@@ -55,17 +56,32 @@ __device__ __forceinline__ void xswap(const FfnArgs & A, int * src, int n, int c
 }
 constexpr int MR = 12;   // most rounds (items a block) of a phase
 
+// v4_words, or with tl plain loads that stay in L2 (more than one column: the items of an expert that several columns
+// picked run side by side, so the later reads of its words hit L2 instead of HBM)
+template <int W>
+static __device__ __forceinline__ void v4_words_tl(const uint8_t * __restrict__ sb, int lane, uint32_t (&w)[W], bool tl) {
+    if (!tl) { v4_words<W>(sb, lane, w); return; }
+    constexpr int Q = W / 4;
+#pragma unroll
+    for (int q = 0; q < Q; ++q) {
+        const q4u4 v = ((const Q4G q4u4 *) (sb + q * 1024))[lane];
+        w[4 * q] = v.x; w[4 * q + 1] = v.y; w[4 * q + 2] = v.z; w[4 * q + 3] = v.w;
+    }
+#pragma unroll
+    for (int k = 4 * Q; k < W; ++k) w[k] = ((const Q4G uint32_t *) (sb + Q * 1024 + (k - 4 * Q) * 256))[lane];
+}
+
 // gfx900: a cold instruction cache line costs about 0.25 us, and straight-line code runs once a launch, so k_ffn was bound
 // by instruction fetch (the emulated sdot4 makes a K-quant superblock ~600 instructions). kq_sb_r is kq_sb for Q4_K / Q5_K
 // with the same arithmetic in the same order: the words are still loaded at once, but the 8 sub-blocks run 2 a trip through
 // one copy of the code, the next trip's qs words moved into place (24 v_mov a trip).
 template <ggml_type T>
 static __device__ __forceinline__ void kq_sb_r(const uint8_t * __restrict__ sb, int lane, const int * __restrict__ yb, const int * __restrict__ ysum,
-                                               float & acc) {
+                                               float & acc, bool tl = false) {
     constexpr bool q5 = T == GGML_TYPE_Q5_K;
     constexpr int W = Q4K<T>::W, QS = q5 ? 12 : 4, SC = 4;   // first qs word; scale bytes
     uint32_t w[W];
-    v4_words<W>(sb, lane, w);
+    v4_words_tl<W>(sb, lane, w, tl);
     const float d = q8_h2f(w[0] & 0xFFFFu), dmin = q8_h2f(w[0] >> 16);
     uint32_t scp[2] = {0u, 0u}, mp[2] = {0u, 0u};   // q4k_blk's (sc, m) of sub-block ib in byte ib % 4 of word ib / 4
 #pragma unroll
@@ -173,9 +189,26 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, unsigned gen, int 
         __shared__ int yi[Q4_E / 32 * 9], ysum[Q4_E / 32], ys16[Q4_E / 16];
         __shared__ float rg[8][64], ru[8][64];
         __shared__ int lh[MR * 18];
+        // more than one column: the routed rows z in expert order (ties by z), so the items of an expert that several
+        // columns picked run in the same round and its words, loaded plainly (tl), come from L2 after the first read.
+        // Each item's sums are unchanged (the rows only move between blocks).
+        __shared__ int zo[16 * KX], sid[16 * KX];
+        const bool tl = C > 1 && A.ord;
+        if (tl) {
+            for (int z = tid; z < nz; z += BT) sid[z] = A.ids[z];
+            __syncthreads();
+            for (int z = tid; z < nz; z += BT) {
+                const int e = sid[z];
+                int rk = 0;
+                for (int q = 0; q < nz; ++q) { const int f = sid[q]; rk += f < e || (f == e && q < z); }
+                zo[rk] = z;
+            }
+            __syncthreads();
+        }
+        auto zof = [&](int zi) { return tl && zi < nz ? zo[zi] : zi; };
         int lt = -1, nr = 0;
         for (int i = b; i < nit; i += G, ++nr) {
-            const int z = i / nrg, r = r0 + i % nrg;
+            const int z = zof(i / nrg), r = r0 + i % nrg;
             const bool shx = z >= nz;
             const int t = shx ? z - nz : z / KX;
             if (t != lt) { __syncthreads(); q4_yload(A.y + (size_t) t * (Q4_E / 32), Q4_E / 32, yi, ysum, ys16); lt = t; }
@@ -189,7 +222,7 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, unsigned gen, int 
                     for (int q = 0; q < Q4_E / 512; ++q) {
                         const int sb = wave + 8 * q;
                         uint32_t wv[17], wx[17];
-                        q8v4_load(wg + (size_t) sb * 17 * 256, lane, wv); q8v4_load(wu + (size_t) sb * 17 * 256, lane, wx);
+                        v4_words_tl<17>(wg + (size_t) sb * 17 * 256, lane, wv, tl); v4_words_tl<17>(wu + (size_t) sb * 17 * 256, lane, wx, tl);
                         q8v4_dot(wv, yi + sb * 2 * 9, ag); q8v4_dot(wx, yi + sb * 2 * 9, au);
                     }
                 } else if constexpr (TG != GGML_TYPE_Q8_0) {
@@ -199,7 +232,7 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, unsigned gen, int 
 #pragma unroll 1   // gate then up through the same code (instruction fetch, see above); each sum as before
                         for (int m2 = 0; m2 < 2; ++m2) {
                             float a = m2 ? au : ag;
-                            kq_sb_r<TG>((m2 ? A.Wu : A.Wg) + off + (size_t) sb * W * 256, lane, yi + sb * 8 * GG * 9, ysum + sb * 8 * GG, a);
+                            kq_sb_r<TG>((m2 ? A.Wu : A.Wg) + off + (size_t) sb * W * 256, lane, yi + sb * 8 * GG * 9, ysum + sb * 8 * GG, a, tl);
                             if (m2) au = a; else ag = a;
                         }
                     }
@@ -218,7 +251,7 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, unsigned gen, int 
         }
         auto put = [&](int rr) {   // the items' q8_1 blocks to VRAM; rr: their first row group (mine, then the other card's)
             for (int k = tid; k < nr * 18; k += BT) {
-                const int i = b + (k / 18) * G, z = i / nrg, r = rr + i % nrg;
+                const int i = b + (k / 18) * G, z = zof(i / nrg), r = rr + i % nrg;
                 int * d = (int *) (z >= nz ? A.shq + (size_t) (z - nz) * (FF / 32) : A.hq + (size_t) z * (FF / 32)) + r * 18;
                 d[k % 18] = lh[k];
             }
@@ -242,6 +275,11 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, unsigned gen, int 
         const int nbl = dc ? NB / 2 : NB, bo = dc ? A.card * (NB / 2) : 0;
         const int s0b = dc ? A.card * (FF / 128) : 0, s1b = s0b + (dc ? FF / 128 : FF / 64);
         const int ng = dc ? Q4_E / 64 : A.two ? Q4_E / 128 : Q4_E / 64, g0 = A.two && !dc ? A.card * ng : 0, k = wave;
+        // more than one column: items row group major (the same rows of every column side by side: an expert that several
+        // columns picked, and the shared expert, are read once from HBM and then from L2, with plain loads, tld)
+        const bool tld = C > 1 && A.ord;
+        auto it_t = [&](int i) { return tld ? i % C : i / ng; };
+        auto it_r = [&](int i) { return tld ? i / C : i % ng; };
         // one column: blocks with no routed item compute the shared expert's rows (item i in block G - 1 - i) at the same time
         const bool hlp = A.shx && C * ng * 2 <= G;
         if (hlp && b >= G - C * ng) {
@@ -263,7 +301,7 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, unsigned gen, int 
         }
         int nr = 0, lt = -1;
         for (int i = b; i < C * ng; i += G, ++nr) {
-            const int t = i / ng, r = g0 + i % ng;
+            const int t = it_t(i), r = g0 + it_r(i);
             if (t != lt) {
                 __syncthreads();
                 const int * s0 = (const int *) (A.hq + (size_t) t * KX * NB);
@@ -286,7 +324,7 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, unsigned gen, int 
 #pragma unroll 1
                 for (int sb = 0; sb < nbl / 2; sb += 2) {
                     uint32_t wv[17], wx[17];
-                    q8v4_load(base + (size_t) sb * 17 * 256, lane, wv); q8v4_load(base + (size_t) (sb + 1) * 17 * 256, lane, wx);
+                    v4_words_tl<17>(base + (size_t) sb * 17 * 256, lane, wv, tld); v4_words_tl<17>(base + (size_t) (sb + 1) * 17 * 256, lane, wx, tld);
                     q8v4_dot(wv, yb + sb * 2 * 9, a); q8v4_dot(wx, yb + (sb + 1) * 2 * 9, a);
                 }
             } else if constexpr (TD != GGML_TYPE_Q8_0) {
@@ -295,8 +333,13 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, unsigned gen, int 
                 if constexpr (TD == GGML_TYPE_Q6_K) {
                     if (dc) {   // one ggml block a row: v4's tail layout (a word every 256 bytes)
                         uint32_t w6[53];
+                        if (tld) {
 #pragma unroll
-                        for (int q = 0; q < 53; ++q) w6[q] = __builtin_nontemporal_load((const Q4G uint32_t *) (base + q * 256) + lane);
+                            for (int q = 0; q < 53; ++q) w6[q] = ((const Q4G uint32_t *) (base + q * 256))[lane];
+                        } else {
+#pragma unroll
+                            for (int q = 0; q < 53; ++q) w6[q] = __builtin_nontemporal_load((const Q4G uint32_t *) (base + q * 256) + lane);
+                        }
                         a += q6k_blk<53, 0>(w6, yb, ys16 + 2 * k * nbl);
                     } else {
 #pragma unroll 1
@@ -305,7 +348,7 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, unsigned gen, int 
                     }
                 } else {
 #pragma unroll 1
-                    for (int sb = 0; sb < nbl / 8; ++sb) kq_sb_r<TD>(base + (size_t) sb * W * 256, lane, yb + sb * 8 * 9, ysum + k * nbl + sb * 8, a);
+                    for (int sb = 0; sb < nbl / 8; ++sb) kq_sb_r<TD>(base + (size_t) sb * W * 256, lane, yb + sb * 8 * 9, ysum + k * nbl + sb * 8, a, tld);
                 }
             }
             dn[k][lane] = a;
@@ -336,16 +379,16 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, unsigned gen, int 
             for (int j0 = 0; j0 < nr; j0 += 2) {
                 const int j = j0 + wave / 4, q = wave % 4;
                 if (j < nr) {
-                    const int i = b + j * G, t = i / ng, r = i % ng, sb = s0b + q;
+                    const int i = b + j * G, t = it_t(i), r = it_r(i), sb = s0b + q;
                     uint32_t wv[17];
-                    q8v4_load(A.Sd + (size_t) r * A.sdr + (size_t) sb * 17 * 256, lane, wv);
+                    v4_words_tl<17>(A.Sd + (size_t) r * A.sdr + (size_t) sb * 17 * 256, lane, wv, tld);
                     float a = 0.0f;
                     q8v4_dot(wv, (const int *) (A.shq + (size_t) t * NB) + sb * 2 * 9, a);
                     shp[wave / 4][q][lane] = a;
                 }
                 __syncthreads();
                 if (wave < 2 && j0 + wave < nr) {
-                    const int jj = j0 + wave, t = (b + jj * G) / ng;
+                    const int jj = j0 + wave, t = it_t(b + jj * G);
                     lo[jj * 64 + lane] += (((shp[wave][0][lane] + shp[wave][1][lane]) + shp[wave][2][lane]) + shp[wave][3][lane]) * A.sg[t];
                 }
                 __syncthreads();
@@ -353,7 +396,7 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, unsigned gen, int 
         }
         // the shared expert: item j of this block in wave j % 8, all at once
         else for (int j = wave; j < nr; j += 8) {
-            const int i = b + j * G, t = i / ng, r = g0 + i % ng;
+            const int i = b + j * G, t = it_t(i), r = g0 + it_r(i);
             const uint8_t * base = A.Sd + (size_t) r * A.sdr;
             const int * yb = (const int *) (A.shq + (size_t) t * NB);
             float a = 0.0f;
@@ -367,12 +410,12 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, unsigned gen, int 
         }
         __syncthreads();
         RS_TS(8)
-        auto put = [&](int gg) { for (int q = tid; q < nr * 64; q += BT) { const int i = b + (q / 64) * G; A.out[(size_t) (i / ng) * Q4_E + (gg + i % ng) * 64 + q % 64] = lo[q]; } };
+        auto put = [&](int gg) { for (int q = tid; q < nr * 64; q += BT) { const int i = b + (q / 64) * G; A.out[(size_t) it_t(i) * Q4_E + (gg + it_r(i)) * 64 + q % 64] = lo[q]; } };
         if (dc) {   // the other card's partial of the same rows; own + other (commutative: both cards get the same floats)
             if (nr) {
                 for (int q = tid; q < nr * 64; q += BT) lo2[q] = lo[q];
                 xswap(A, (int *) lo, nr * 64, 1024, seq, 13);
-                for (int q = tid; q < nr * 64; q += BT) { const int i = b + (q / 64) * G; A.out[(size_t) (i / ng) * Q4_E + (i % ng) * 64 + q % 64] = lo2[q] + lo[q]; }
+                for (int q = tid; q < nr * 64; q += BT) { const int i = b + (q / 64) * G; A.out[(size_t) it_t(i) * Q4_E + it_r(i) * 64 + q % 64] = lo2[q] + lo[q]; }
             }
             ++seq;
         } else {
@@ -495,6 +538,8 @@ bool Qwen35::q4_moe_rs(int il, int nt) {
     // the kernel counts row groups over the whole matrix; the routed experts hold this rank's half only
     A.Wg = Wg.d - (size_t) r * (F / 128) * A.gr; A.Wu = Wu.d - (size_t) r * (F / 128) * A.gr;
     A.Wd = fcol ? Wd.d : Wd.d - (size_t) r * (E / 128) * A.dr; A.dcol = fcol;
+    static const int ord = getenv("G9_RS_ORD") ? atoi(getenv("G9_RS_ORD")) : 1;
+    A.ord = ord;
     A.Sg = Sg.mat(0); A.Su = Su.mat(0); A.Sd = Sd.mat(0);
     A.x = x; A.y = (const block_q8_1 *) q8_.p; A.lg = mlog_.as<float>();
     A.ids = msel_.as<int>(); A.wts = (float *) (A.ids + (size_t) mnb_ * K); A.sg = A.wts + (size_t) mnb_ * K;
