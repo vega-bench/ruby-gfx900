@@ -100,7 +100,8 @@ struct TsComm {
             const int m = (int) std::min(TS_FLOATS, n - o);
             const uint32_t q = ++seq[r];
             const int slot = q & 1;
-            const int nb = std::max(1, std::min(TS_NB, (m + 2047) / 2048));
+            static const int g = getenv("G9_TS_G") && atoi(getenv("G9_TS_G")) >= 64 ? atoi(getenv("G9_TS_G")) : 256;   // floats a block (PCIe latency: more blocks for short sums)
+            const int nb = std::max(1, std::min(TS_NB, (m + g - 1) / g));
             int * fm = dflags[r] + (size_t) (r * 2 + slot) * TS_NB * TS_FS;
             int * fo = dflags[r] + (size_t) ((r ^ 1) * 2 + slot) * TS_NB * TS_FS;
             k_ts_sum<<<nb, 256, 0, s>>>(x + o, dbuf[r][r] + slot * TS_FLOATS, dbuf[r][r ^ 1] + slot * TS_FLOATS, m, fm, fo, (int) q,
@@ -168,6 +169,14 @@ private:
 
 // the row split's cut (G9_RSPLIT): the heads' input rows, the trunk's routed experts' and the lm head's output rows
 static TensorSlice ts_slice(const QwenConfig & c, const TensorInfo & t);
+// G9_RS_KO: the trunk's attn_output and ssm_out cut by columns as the tensor split's (each card the columns of its own
+// heads), their two partial outputs summed (TsComm::sum) instead of joining the heads' outputs for a whole matrix a card.
+// Default on for MoE (Qwen4 UD-Q4_K_XL, dual MI25: decode +5-6 %, 180 MB a card less; another sum order: g9-kld 4 x 512
+// decode 0.0295 vs 0.0283, prefill 0.0144 vs 0.0173, within the noise), off for dense (not measured). 0 / 1 forces it.
+static bool rs_ko(const QwenConfig & c) {
+    static const int e = getenv("G9_RS_KO") ? atoi(getenv("G9_RS_KO")) : -1;
+    return e < 0 ? c.moe : e != 0;
+}
 static TensorSlice rs_slice(const QwenConfig & c, const TensorInfo & t) {
     TensorSlice s;
     auto has = [&](const char * n) { return t.name.find(n) != std::string::npos; };
@@ -175,7 +184,8 @@ static TensorSlice rs_slice(const QwenConfig & c, const TensorInfo & t) {
     else if (t.name.rfind("blk.", 0) != 0) return {};
     else if (has(".attn_q.weight") || has(".attn_k.weight") || has(".attn_v.weight")) s = ts_slice(c, t);   // the MTP block's too
     else if (!c.moe && (has(".ffn_gate.weight") || has(".ffn_up.weight") || has(".ffn_down.weight"))) s = {1, t.ne[1]};   // Qwen3.8-27B, its MTP block's too
-    else if (std::stoi(t.name.substr(4)) >= c.n_layer || has(".attn_output.weight") || has(".ssm_out.weight")) return {};   // these two read whole rows of heads
+    else if (std::stoi(t.name.substr(4)) >= c.n_layer) return {};
+    else if (has(".attn_output.weight") || has(".ssm_out.weight")) { if (!rs_ko(c)) return {}; s = ts_slice(c, t); }   // whole rows of heads, or G9_RS_KO
     else if (has(".ffn_gate_exps.weight") || has(".ffn_up_exps.weight") || has(".ffn_down_exps.weight")) s = {1, t.ne[1]};
     else if (has(".attn_") || has(".ssm_")) s = ts_slice(c, t);
     s.same = true;

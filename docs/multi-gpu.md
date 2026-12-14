@@ -70,9 +70,12 @@ docker run ... -e G9_RSPLIT=0,1 ...         # Qwen4-35B-A3B: both cards work on 
 ```
 
 Both cards run every layer together. Each matrix is cut by its output rows and each card keeps half of the attention and
-GDN heads, so every number is computed on one card with the one-card arithmetic and the halves are exchanged whole: the
-replies are the one-card replies, byte for byte. The small hyper-connection mixers, the router, the shared experts and the
-MTP block's experts run on both cards. The exchange goes through host memory, no peer-to-peer copies.
+GDN heads, so every number is computed on one card with the one-card arithmetic and the halves are exchanged whole. The
+two matrices that read whole rows of heads (`attn_output`, `ssm_out`) are cut by columns instead: each card multiplies
+its own heads' half and the two partial outputs are summed (`G9_RS_KO`, default for Qwen4: decode +5-6 % on two MI25s,
+KLD unchanged within the noise). That is another sum order, so the replies are byte-identical to one card only with
+`G9_RS_KO=0`. The small hyper-connection mixers, the router, the shared experts and the MTP block's experts run on both
+cards. The exchange goes through host memory, no peer-to-peer copies.
 
 - Qwen4-35B-A3B only; works with the separate MTP head file and with several slots.
 - Works with the DFlash2 drafter (`--dflash`) too.

@@ -184,6 +184,8 @@ private:
     void ffn_dense_rs(int il, int nt, const char * gate, const char * up, const char * down, float * out);   // rsplit27.inc
     const float * rs_draft_head(const float * x);
     void out_attn(int il, int nt);         // attn_output on ao_ -> t_
+    bool rs_kcut(const DevMat & W, int64_t k_mine) const;   // G9_RS_KO: W cut by columns (K = this card's heads' half)
+    void rs_ksum(int nt);                  // G9_RS_KO: t_ (nt x n_embd) += the other card's partial
     bool rs_ = false;                      // row split (G9_RSPLIT; qwen4_rsplit.inc): block outputs are whole on both cards
     DevBuf rs_bar_;                        // its kernels' grid barrier counter, and the next arrival round
     unsigned rs_gen_ = 0;

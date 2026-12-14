@@ -278,10 +278,13 @@ template <int m>
 __global__ void __launch_bounds__(256) k_q4_hcf(const uint8_t * __restrict__ Wd, size_t rg_bytes, const uint8_t * __restrict__ Wu,
         size_t rgu_bytes, int n_rg, float * __restrict__ R, const float * __restrict__ bo, const float * __restrict__ inj,
         float * __restrict__ inj_new, const float * __restrict__ w, float * __restrict__ part, int64_t ps, int NL,
-        float * __restrict__ scb, float eps, float * __restrict__ xo, block_q8_1 * __restrict__ qo) {
+        float * __restrict__ scb, float eps, float * __restrict__ xo, block_q8_1 * __restrict__ qo, unsigned long long * __restrict__ hts) {
     constexpr int ks = 4 * m;
     constexpr int NSB = Q4_E / 64, NI = (NSB + 4 * m - 1) / (4 * m);
     const int tid = threadIdx.x, wave = tid / 64, lane = tid % 64;
+    // G9_HCF_TS (debug): per-block phase ticks, null: off
+    unsigned long long tp_ = hts && tid == 0 ? wall_clock64() : 0;
+#define HCF_TS(ph) if (hts && tid == 0) { const unsigned long long n_ = wall_clock64(); hts[blockIdx.x * 8 + (ph)] += n_ - tp_; tp_ = n_; }
     const int bx = blockIdx.x % n_rg, by = blockIdx.x / n_rg;
     const bool up = blockIdx.x < Q4_E / 64;
     uint32_t wu[Q4_RK / 64][17];
@@ -341,6 +344,7 @@ __global__ void __launch_bounds__(256) k_q4_hcf(const uint8_t * __restrict__ Wd,
             q8_1_store8(y, yq, tid);
         }
         __syncthreads();
+        HCF_TS(0)
         float acc = 0.0f;
 #if G9_HCF_ROLL
         // gfx900: one copy of the dot code (instruction fetch), the next superblock's words moved into place; same order
@@ -368,6 +372,7 @@ __global__ void __launch_bounds__(256) k_q4_hcf(const uint8_t * __restrict__ Wd,
             if (row < NL) part[by * ps + row] = a;
         }
     }
+    HCF_TS(1)
     // ---- grid barrier
     __threadfence();
     __syncthreads();
@@ -376,6 +381,8 @@ __global__ void __launch_bounds__(256) k_q4_hcf(const uint8_t * __restrict__ Wd,
         while (__hip_atomic_load(&g9_hcf_arrive[gridDim.x], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < target) __builtin_amdgcn_s_sleep(1);
     }
     __syncthreads();
+    HCF_TS(2)
+    if (hts && tid == 0) hts[blockIdx.x * 8 + 7] += 1;
     if (!up) return;
     __builtin_amdgcn_buffer_wbinvl1();   // the partials and scb were written by other CUs
     // ---- k_q4_hcup<ks> block blockIdx.x, t = 0
@@ -404,6 +411,7 @@ __global__ void __launch_bounds__(256) k_q4_hcf(const uint8_t * __restrict__ Wd,
             }
         }
         __syncthreads();
+        HCF_TS(3)
         float g = 0.0f;
 #if G9_HCF_ROLL
 #pragma unroll 1
@@ -434,7 +442,9 @@ __global__ void __launch_bounds__(256) k_q4_hcf(const uint8_t * __restrict__ Wd,
             xo[c] = a;
             q8_1_store_f(a, qo, c);
         }
+        HCF_TS(4)
     }
+#undef HCF_TS
 }
 
 // ---------------------------------------------------------------- hc mixer, C columns side by side (q4-200)

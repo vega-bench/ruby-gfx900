@@ -2920,9 +2920,24 @@ void Qwen35::part(int kind, bool end) {
 
 // the heads' outputs are cut by heads, kd / 2 (GDN: in each of the kd-wide chunks) or half the attention heads at a time;
 // the output matrices are whole, so their inputs are joined first
+// G9_RS_KO: a matrix of the heads' outputs cut by columns (its K = this card's half): each card multiplies its own heads'
+// half, the two partial outputs are summed (the same two fp32 numbers on both cards: bit-identical mirrored state)
+bool Qwen35::rs_kcut(const DevMat & W, int64_t k_mine) const { return rs_ && W.L.K == k_mine; }
+void Qwen35::rs_ksum(int nt) {
+    part(POTHER);
+    comm_->sum(ts_rank_, t_.as<float>(), (size_t) nt * c_.n_embd, st_);
+    part(PJOIN);
+    q8_src_ = nullptr;
+}
+
 void Qwen35::out_gdn(int il, int nt) {
     const DevMat & Wo = M(L(il, "ssm_out.weight"));
     const void * y = q8b_.p;
+    if (rs_kcut(Wo, c_.ssm_inner)) {
+        mv_q8(Wo, 0, y, Wo.L.K / QK8, t_.as<float>(), Wo.L.N, nt, st_);
+        rs_ksum(nt);
+        return;
+    }
     if (rs_) {
         const int KD = c_.key_dim(), w = KD / 32 * 9;
         part(PGDN);
@@ -2935,6 +2950,11 @@ void Qwen35::out_gdn(int il, int nt) {
 
 void Qwen35::out_gdn_f(int il, int nt) {
     if (!rs_) { mv(L(il, "ssm_out.weight"), gn_.as<float>(), c_.ssm_inner, t_.as<float>(), nt); return; }
+    if (rs_kcut(M(L(il, "ssm_out.weight")), c_.ssm_inner)) {
+        mv(L(il, "ssm_out.weight"), gn_.as<float>(), c_.ssm_inner, t_.as<float>(), nt);
+        rs_ksum(nt);
+        return;
+    }
     const int KD = c_.key_dim();
     if (rs_out_i8(L(il, "ssm_out.weight"), gn_.as<float>(), KD, nt)) return;
     comm_->join(ts_rank_, gn_.p, KD, rsj_.p, 2 * KD, KD, nt * (c_.ssm_inner / KD), st_);
@@ -2958,6 +2978,11 @@ bool Qwen35::rs_out_i8(const std::string & name, const float * x, int kd, int nt
 void Qwen35::out_attn(int il, int nt) {
     const int K = c_.n_head * c_.head_dim;
     if (!rs_) { mv(L(il, "attn_output.weight"), ao_.as<float>(), K, t_.as<float>(), nt); return; }
+    if (rs_kcut(M(L(il, "attn_output.weight")), K)) {
+        mv(L(il, "attn_output.weight"), ao_.as<float>(), K, t_.as<float>(), nt);
+        rs_ksum(nt);
+        return;
+    }
     if (rs_out_i8(L(il, "attn_output.weight"), ao_.as<float>(), K, nt)) return;
     part(PATT);
     comm_->join(ts_rank_, ao_.p, K, rsj_.p, 2 * K, K, nt, st_);

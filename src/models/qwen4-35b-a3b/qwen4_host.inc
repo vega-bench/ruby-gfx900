@@ -50,8 +50,37 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
         static const bool hf = !getenv("G9_HC_F") || atoi(getenv("G9_HC_F")) != 0;   // one column: k_q4_hcf (one launch); G9_HC_F=0 off
         // one card only (layer split and tensor split keep the two launches: not tested with k_q4_hcf)
         if (hf && !card_shared && nt == 1 && m == 3 && split_ == 0 && (!comm_ || rs_) && Wd.L.n_rg * 12 >= Q4_E / 64 && Wd.L.n_rg * 12 <= 60) {
+            // G9_HCF_TS (debug): per-block phase times, printed every 8000 calls a card
+            static const bool hts_on = getenv("G9_HCF_TS") != nullptr;
+            static unsigned long long * htb[16] = {};
+            static long htn[16] = {};
+            unsigned long long * hts = nullptr;
+            if (hts_on && ts_dev_ < 16) {
+                if (!htb[ts_dev_]) { G9_CK(hipMalloc((void **) &htb[ts_dev_], 64 * 8 * 8)); G9_CK(hipMemsetAsync(htb[ts_dev_], 0, 64 * 8 * 8, st_)); }
+                hts = htb[ts_dev_];
+            }
             k_q4_hcf<3><<<dim3((unsigned) Wd.L.n_rg * 12), 256, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, (int) Wd.L.n_rg,
-                R, bo, io, inn, nw, hl, ps, NL, sc, c.eps, xo, qo);
+                R, bo, io, inn, nw, hl, ps, NL, sc, c.eps, xo, qo, hts);
+            if (hts && ++htn[ts_dev_] % 8000 == 0) {
+                unsigned long long h[64 * 8];
+                G9_CK(hipStreamSynchronize(st_));
+                G9_CK(hipMemcpy(h, hts, sizeof h, hipMemcpyDeviceToHost));
+                G9_CK(hipMemsetAsync(hts, 0, sizeof h, st_));
+                int khz = 0; G9_CK(hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, ts_dev_));
+                const double us = 1e3 / khz;
+                static const char * nm[5] = {"norm", "down", "bar", "uprd", "up"};
+                std::string l;
+                const int G = (int) Wd.L.n_rg * 12;
+                for (int k = 0; k < 5; ++k) {
+                    double mx = 0, sm = 0, mn = 1e30; int nb = 0;
+                    for (int bb = 0; bb < G; ++bb) {
+                        if (!h[bb * 8 + 7] || (k >= 3 && bb >= Q4_E / 64)) continue;
+                        const double v = h[bb * 8 + k] * us / h[bb * 8 + 7]; mx = std::max(mx, v); mn = std::min(mn, v); sm += v; ++nb;
+                    }
+                    char cb[96]; snprintf(cb, 96, " %s %.1f/%.1f/%.1f", nm[k], nb ? mn : 0, nb ? sm / nb : 0, mx); l += cb;
+                }
+                fprintf(stderr, "hcf-ts dev %d, %llu calls (us: min/mean/max over blocks):%s\n", ts_dev_, h[7], l.c_str());
+            }
         } else if (q4_cols() && nt > 1 && nt <= 8 && m == 3 && q4_hc_b()) {
             // q4-slotsmax: the down half for all B columns at once (k_hc_norm_b + k_hc_down_b, qwen4_slots.inc), then k_q4_hcup
             block_q8_1 * yqd = (block_q8_1 *) hgate_.p;   // [nt][hc][E / 32] q8_1 (hgate_ is the unfused path's; not used here)

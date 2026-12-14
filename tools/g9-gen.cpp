@@ -353,6 +353,10 @@ int main(int argc, char ** argv) {
         for (int32_t t : toks) { m.decode(t); m.logits_to_host(row.data()); la.push_back(row); }
         m.reset();
         m.prefill(toks.data(), (int) toks.size(), false, all.data());
+        if (const char * dp = getenv("G9_PF_DUMP")) {   // debug: [P][V] decode logits then [P][V] prefill logits, fp32
+            FILE * fo = fopen(dp, "wb");
+            if (fo) { for (auto & r : la) fwrite(r.data(), 4, V, fo); fwrite(all.data(), 4, all.size(), fo); fclose(fo); }
+        }
         return check_pf(la, all, V);
     }
     if (check_n) {   // decode() logits of every prompt position vs forward_n chunks of every width 2 .. NMAX with alternating partial commits
