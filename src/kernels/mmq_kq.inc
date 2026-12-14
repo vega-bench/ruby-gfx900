@@ -171,11 +171,11 @@ static __device__ __forceinline__ void kq_vec_dot(const int * __restrict__ x, co
                         if constexpr (T == GGML_TYPE_Q4_K) {
                             const int * v = &x_qs[i * (KQ_TNE + 1) + k0 / 2];
 #pragma unroll
-                            for (int jj = 0; jj < 8; ++jj) sumi_d = __builtin_amdgcn_sdot4((v[jj] >> (4 * ii)) & 0x0F0F0F0F, u[ii * 8 + jj], sumi_d, false);
+                            for (int jj = 0; jj < 8; ++jj) sumi_d = g9_sdot4((v[jj] >> (4 * ii)) & 0x0F0F0F0F, u[ii * 8 + jj], sumi_d, false);
                         } else {
                             const int * v = &x_qs[i * (2 * KQ_TNE + 1) + k0];
 #pragma unroll
-                            for (int jj = 0; jj < 8; ++jj) sumi_d = __builtin_amdgcn_sdot4(v[ii * 8 + jj], u[ii * 8 + jj], sumi_d, false);
+                            for (int jj = 0; jj < 8; ++jj) sumi_d = g9_sdot4(v[ii * 8 + jj], u[ii * 8 + jj], sumi_d, false);
                         }
                         const float2 ds8f = __half22float2(ds8[ii]);
                         sumf_d += ds8f.x * (sc[ii] * sumi_d);
@@ -209,10 +209,10 @@ static __device__ __forceinline__ void kq_vec_dot(const int * __restrict__ x, co
                         int sx = 0, sy = 0;
 #pragma unroll
                         for (int ii = ii0; ii < ii0 + 2; ++ii) {
-                            sx = __builtin_amdgcn_sdot4(v[2 * ii + 0], u[2 * ii + 0], sx, false);
-                            sx = __builtin_amdgcn_sdot4(v[2 * ii + 1], u[2 * ii + 1], sx, false);
-                            sy = __builtin_amdgcn_sdot4(v[2 * ii + 4], u[2 * ii + 4], sy, false);
-                            sy = __builtin_amdgcn_sdot4(v[2 * ii + 5], u[2 * ii + 5], sy, false);
+                            sx = g9_sdot4(v[2 * ii + 0], u[2 * ii + 0], sx, false);
+                            sx = g9_sdot4(v[2 * ii + 1], u[2 * ii + 1], sx, false);
+                            sy = g9_sdot4(v[2 * ii + 4], u[2 * ii + 4], sy, false);
+                            sy = g9_sdot4(v[2 * ii + 5], u[2 * ii + 5], sy, false);
                         }
                         sumf_d += d8[ii0 / 4] * (sc[ii0 / 2 + 0] * sx + sc[ii0 / 2 + 1] * sy);
                     }

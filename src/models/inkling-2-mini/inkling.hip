@@ -5,6 +5,7 @@
 // expert and runs each expert's matrices once for all its tokens. The stream and block states are pool rows.
 #include "inkling.h"
 #include "device.h"
+#include "g9_dot.h"
 #include "mv.h"
 #include <hip/hip_fp16.h>
 #include <algorithm>
@@ -832,7 +833,7 @@ __global__ void __launch_bounds__(256) k_attn(const float * __restrict__ q, cons
                 const int * k4 = (const int *) kw;
                 int si = 0;
 #pragma unroll
-                for (int j = 0; j < DL / 4; ++j) si = __builtin_amdgcn_sdot4(qi[j], k4[j], si, false);
+                for (int j = 0; j < DL / 4; ++j) si = g9_sdot4(qi[j], k4[j], si, false);
                 s = (float) si * (dk * qd);
             } else {
                 const int8_t * k8 = (const int8_t *) kw;
@@ -1005,7 +1006,7 @@ __global__ void __launch_bounds__(256) k_attn_pf(const float * __restrict__ q, c
             for (int j = 0; j < KPL; ++j) {
                 const h2t kv = Ks[ln + j * LPT][d2];
 #pragma unroll
-                for (int g = 0; g < G; ++g) s[g][j] = __builtin_amdgcn_fdot2(qv[g], kv, s[g][j], false);
+                for (int g = 0; g < G; ++g) s[g][j] = g9_fdot2(qv[g], kv, s[g][j], false);
             }
         }
         float mt[G];
@@ -1151,7 +1152,7 @@ __global__ void __launch_bounds__(256) k_attn_dec(const float * __restrict__ q, 
             for (int gg = 0; gg < G; ++gg) {
                 float t = 0.0f;
 #pragma unroll
-                for (int j = 0; j < 4; ++j) t = __builtin_amdgcn_fdot2(qh[gg][j], hh[j], t, false);
+                for (int j = 0; j < 4; ++j) t = g9_fdot2(qh[gg][j], hh[j], t, false);
 #pragma unroll
                 for (int o2 = 1; o2 < 16; o2 <<= 1) t += __shfl_xor(t, o2, 64);
                 s[gg] = t;

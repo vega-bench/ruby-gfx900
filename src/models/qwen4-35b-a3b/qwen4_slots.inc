@@ -313,8 +313,8 @@ __global__ void __launch_bounds__(512) k_q4_gu_g(const uint8_t * __restrict__ Wg
             int lo = 0, hi = 0;
 #pragma unroll
             for (int k = 0; k < 4; ++k) {
-                lo = __builtin_amdgcn_sdot4(0x01010101, yi[b * 9 + 1 + k], lo, false);
-                hi = __builtin_amdgcn_sdot4(0x01010101, yi[b * 9 + 5 + k], hi, false);
+                lo = g9_sdot4(0x01010101, yi[b * 9 + 1 + k], lo, false);
+                hi = g9_sdot4(0x01010101, yi[b * 9 + 5 + k], hi, false);
             }
             ysum[b] = lo + hi; ys16[2 * b] = lo; ys16[2 * b + 1] = hi;
         }

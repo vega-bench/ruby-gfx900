@@ -4,6 +4,7 @@
 #include "gemm.h"
 #include <hip/hip_fp16.h>
 #include "device.h"
+#include "g9_dot.h"
 #include "mv.h"
 #include <rocblas/rocblas.h>
 #include <algorithm>
@@ -860,14 +861,14 @@ k_mmq(const int8_t * __restrict__ wq, const float * __restrict__ ws, const int8_
 #pragma unroll
                     for (int j = 0; j < 4; ++j) {
                         int s0 = 0;
-                        s0 = __builtin_amdgcn_sdot4(w0.x, x[j][0].x, s0, false);
-                        s0 = __builtin_amdgcn_sdot4(w0.y, x[j][0].y, s0, false);
-                        s0 = __builtin_amdgcn_sdot4(w0.z, x[j][0].z, s0, false);
-                        s0 = __builtin_amdgcn_sdot4(w0.w, x[j][0].w, s0, false);
-                        s0 = __builtin_amdgcn_sdot4(w1.x, x[j][1].x, s0, false);
-                        s0 = __builtin_amdgcn_sdot4(w1.y, x[j][1].y, s0, false);
-                        s0 = __builtin_amdgcn_sdot4(w1.z, x[j][1].z, s0, false);
-                        s0 = __builtin_amdgcn_sdot4(w1.w, x[j][1].w, s0, false);
+                        s0 = g9_sdot4(w0.x, x[j][0].x, s0, false);
+                        s0 = g9_sdot4(w0.y, x[j][0].y, s0, false);
+                        s0 = g9_sdot4(w0.z, x[j][0].z, s0, false);
+                        s0 = g9_sdot4(w0.w, x[j][0].w, s0, false);
+                        s0 = g9_sdot4(w1.x, x[j][1].x, s0, false);
+                        s0 = g9_sdot4(w1.y, x[j][1].y, s0, false);
+                        s0 = g9_sdot4(w1.z, x[j][1].z, s0, false);
+                        s0 = g9_sdot4(w1.w, x[j][1].w, s0, false);
                         acc[i][j] = fmaf(sa * d[j], (float) s0, acc[i][j]);
                     }
                 }
@@ -886,10 +887,10 @@ k_mmq(const int8_t * __restrict__ wq, const float * __restrict__ ws, const int8_
 #pragma unroll
                     for (int j = 0; j < 4; ++j) {
                         int s0 = 0;
-                        s0 = __builtin_amdgcn_sdot4(w.x, x[j].x, s0, false);
-                        s0 = __builtin_amdgcn_sdot4(w.y, x[j].y, s0, false);
-                        s0 = __builtin_amdgcn_sdot4(w.z, x[j].z, s0, false);
-                        s0 = __builtin_amdgcn_sdot4(w.w, x[j].w, s0, false);
+                        s0 = g9_sdot4(w.x, x[j].x, s0, false);
+                        s0 = g9_sdot4(w.y, x[j].y, s0, false);
+                        s0 = g9_sdot4(w.z, x[j].z, s0, false);
+                        s0 = g9_sdot4(w.w, x[j].w, s0, false);
                         acc[i][j] = fmaf(sa * d[j], (float) s0, acc[i][j]);
                     }
                 }
@@ -1037,10 +1038,10 @@ k_mmq3(const int8_t * __restrict__ wq, const int8_t * __restrict__ wsi, const fl
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     int s0 = 0, s1 = 0;
-                    s0 = __builtin_amdgcn_sdot4(w0.x, x[j][0].x, s0, false); s0 = __builtin_amdgcn_sdot4(w0.y, x[j][0].y, s0, false);
-                    s0 = __builtin_amdgcn_sdot4(w0.z, x[j][0].z, s0, false); s0 = __builtin_amdgcn_sdot4(w0.w, x[j][0].w, s0, false);
-                    s1 = __builtin_amdgcn_sdot4(w1.x, x[j][1].x, s1, false); s1 = __builtin_amdgcn_sdot4(w1.y, x[j][1].y, s1, false);
-                    s1 = __builtin_amdgcn_sdot4(w1.z, x[j][1].z, s1, false); s1 = __builtin_amdgcn_sdot4(w1.w, x[j][1].w, s1, false);
+                    s0 = g9_sdot4(w0.x, x[j][0].x, s0, false); s0 = g9_sdot4(w0.y, x[j][0].y, s0, false);
+                    s0 = g9_sdot4(w0.z, x[j][0].z, s0, false); s0 = g9_sdot4(w0.w, x[j][0].w, s0, false);
+                    s1 = g9_sdot4(w1.x, x[j][1].x, s1, false); s1 = g9_sdot4(w1.y, x[j][1].y, s1, false);
+                    s1 = g9_sdot4(w1.z, x[j][1].z, s1, false); s1 = g9_sdot4(w1.w, x[j][1].w, s1, false);
                     const int sm = __mul24(s0, m0) + __mul24(s1, m1);   // |sm| < 2^24 for every V3 type: exact as a float
                     acc[i][j] = fmaf((float) sm, d[j], acc[i][j]);
                 }
@@ -1248,7 +1249,23 @@ void Gemm::run(const DevMat & W, const float * x, int64_t ldx, float * out, int6
     run_multi(&w1, 1, x, ldx, &out, nt);
 }
 
-static bool gemm_i8on() { static const bool v = !(getenv("G9_GEMM_I8") && !strcmp(getenv("G9_GEMM_I8"), "0")); return v; }
+// the int8 GEMM (k_mmq / k_mmq3) needs v_dot4_i32_i8 to be fast. gfx900 (MI25) has no dot instructions (g9_dot.h emulates
+// them at ~3 ALU ops a byte), but it has packed fp16 FMA, so there the default is the fp16 dequant + rocBLAS path.
+// G9_GEMM_I8=1 / 0 forces either. Row-split prefill without the int8 path falls back to the float join (rs_out_i8).
+static bool gemm_i8_default() {
+    int dev = 0;
+    hipDeviceProp_t pr;
+    if (hipGetDevice(&dev) != hipSuccess || hipGetDeviceProperties(&pr, dev) != hipSuccess) return true;
+    return strncmp(pr.gcnArchName, "gfx900", 6) != 0;
+}
+static bool gemm_i8on() {
+    static const bool v = [] {
+        const char * e = getenv("G9_GEMM_I8");
+        if (e && *e) return strcmp(e, "0") != 0;
+        return gemm_i8_default();
+    }();
+    return v;
+}
 bool Gemm::int8_path(const DevMat & W) { return gemm_i8on() && W.L.K % 128 == 0 && dq8_supported(W.L.type); }
 
 void Gemm::run_multi(const DevMat * const * W, int nw, const float * x, int64_t ldx, float * const * out, int nt) {

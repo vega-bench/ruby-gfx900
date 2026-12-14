@@ -47,8 +47,8 @@ __global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(G9_FAS
 #pragma unroll
                     for (int i = 0; i < 2; ++i) {
                         const int u0 = YQ(i, k), u1 = YQ(i, k + 4);
-                        const int dot1 = __builtin_amdgcn_sdot4(g[2 * i + 1], u1, __builtin_amdgcn_sdot4(g[2 * i], u0, 0, false), false);
-                        const int dot2 = __builtin_amdgcn_sdot4(0x01010101, u1, __builtin_amdgcn_sdot4(0x01010101, u0, 0, false), false);
+                        const int dot1 = g9_sdot4(g[2 * i + 1], u1, g9_sdot4(g[2 * i], u0, 0, false), false);
+                        const int dot2 = g9_sdot4(0x01010101, u1, g9_sdot4(0x01010101, u0, 0, false), false);
                         sumf_d += YD(i) * (dot1 * sc[i]);
                         sumf_m += YD(i) * (dot2 * m[i]);
                     }

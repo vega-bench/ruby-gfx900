@@ -22,14 +22,7 @@ namespace fk {
 
 typedef unsigned int u4v __attribute__((ext_vector_type(4)));
 
-static __device__ __forceinline__ int dot4(int a, int b, int c) {
-#if defined(__gfx906__)
-    return __builtin_amdgcn_sdot4(a, b, c, false);
-#else
-    return c + (int) (int8_t) a * (int8_t) b + (int) (int8_t) (a >> 8) * (int8_t) (b >> 8) +
-           (int) (int8_t) (a >> 16) * (int8_t) (b >> 16) + (int) (int8_t) (a >> 24) * (int8_t) (b >> 24);
-#endif
-}
+static __device__ __forceinline__ int dot4(int a, int b, int c) { return g9_sdot4(a, b, c, false); }   // g9_dot.h
 // a 16-byte load at a 4-byte aligned address (gfx9's unaligned mode)
 static __device__ __forceinline__ u4v ld16(const void * p) { return *(const u4v *) p; }
 // weight loads: streamed once, so nontemporal (slc) keeps them from evicting the activations; G906_NT=0 for plain loads
@@ -156,7 +149,7 @@ template <> struct kq<GGML_TYPE_IQ4_XS> {
     // the table lookup for the low nibble of each byte (the high nibbles are ignored): two v_perm picks from the two
     // 8-entry halves, then a third v_perm picks hi or lo per byte by bit 3 (fewer ops than a mask + select)
     static __device__ __forceinline__ int lut_s(uint32_t q) {
-#if defined(__gfx906__) && !defined(G906_LUT_OLD)
+#if G9_HAS_PERM && !defined(G906_LUT_OLD)
         const uint32_t t0 = 0xBFAD9881u, t1 = 0xF6EADDCFu, t2 = 0x26190D01u, t3 = 0x71594535u;
         const uint32_t sel = q & 0x07070707u;
         const uint32_t lo = __builtin_amdgcn_perm(t1, t0, sel), hi = __builtin_amdgcn_perm(t3, t2, sel);
@@ -170,7 +163,7 @@ template <> struct kq<GGML_TYPE_IQ4_XS> {
         // kvalues_iq4nl {-127,-104,-83,-65,-49,-35,-22,-10, 1,13,25,38,53,69,89,113} as 4 little-endian dwords
         const uint32_t t0 = 0xBFAD9881u, t1 = 0xF6EADDCFu, t2 = 0x26190D01u, t3 = 0x71594535u;
         const uint32_t sel = (uint32_t) idx & 0x07070707u;
-#if defined(__gfx906__)
+#if G9_HAS_PERM
         const uint32_t lo = __builtin_amdgcn_perm(t1, t0, sel), hi = __builtin_amdgcn_perm(t3, t2, sel);
 #else
         uint32_t lo = 0, hi = 0;
@@ -226,7 +219,7 @@ template <int V, bool H> struct kq_r4 {
         const uint32_t t1 = V == 0 ? 0x3E342C24u : V == 1 ? 0x0F0D0B09u : 0u;
         const uint32_t t2 = V == 0 ? 0xE4ECF4FCu : V == 1 ? 0xF9FBFDFFu : 0x00D5E7F8u;
         const uint32_t t3 = V == 0 ? 0xC2CCD4DCu : V == 1 ? 0xF1F3F5F7u : 0u;
-#if defined(__gfx906__)
+#if G9_HAS_PERM
         const uint32_t sel = q & 0x07070707u;
         if constexpr (V == 2) {   // codes 0-2 / 8-10: bits 0-1 pick from t0 or t2 (bytes 0..3 of perm(hi, lo) = lo)
             const uint32_t fs = (q & 0x03030303u) | ((q >> 1) & 0x04040404u);

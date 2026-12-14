@@ -6,6 +6,7 @@
 #include "vecdotq.cuh"
 #include "mv.h"
 #include "device.h"
+#include "g9_dot.h"
 #include <cstring>
 #include <string>
 #include <unordered_map>

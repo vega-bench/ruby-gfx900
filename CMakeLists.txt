@@ -10,7 +10,16 @@ set(CMAKE_HIP_STANDARD 17)
 if (NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release)
 endif()
-set(CMAKE_HIP_ARCHITECTURES gfx906)
+# the GPU target: gfx906 (MI50 / MI60, the default) or gfx900 (MI25 / Vega 10: no v_dot*, see src/kernels/g9_dot.h).
+# -DGPU_TARGETS=gfx900 or -DAMDGPU_TARGETS=gfx900 picks it.
+if (DEFINED GPU_TARGETS AND NOT GPU_TARGETS STREQUAL "")
+    set(CMAKE_HIP_ARCHITECTURES ${GPU_TARGETS})
+elseif (DEFINED AMDGPU_TARGETS AND NOT AMDGPU_TARGETS STREQUAL "")
+    set(CMAKE_HIP_ARCHITECTURES ${AMDGPU_TARGETS})
+else()
+    set(CMAKE_HIP_ARCHITECTURES gfx906)
+endif()
+message(STATUS "g9: HIP target ${CMAKE_HIP_ARCHITECTURES}")
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 # ---- vendored llama.cpp (optional HIP vision encoder) ----

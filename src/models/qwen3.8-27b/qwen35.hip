@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include "device.h"
+#include "g9_dot.h"
 #include <hip/hip_fp16.h>
 #include <cmath>
 #include <cstring>
@@ -258,7 +259,7 @@ static __device__ __forceinline__ void gdn_head_body(int h, const block_q8_1 * _
             const float d8_0 = __half2float(__half(hr));
             int sumi = 0;
 #pragma unroll
-            for (int k = 0; k < 8; ++k) sumi = __builtin_amdgcn_sdot4(*(const int *) (w + 2 + 4 * k), *(const int *) (xq[i].qs + 4 * k), sumi, false);
+            for (int k = 0; k < 8; ++k) sumi = g9_sdot4(*(const int *) (w + 2 + 4 * k), *(const int *) (xq[i].qs + 4 * k), sumi, false);
             p = d8_0 * __low2float(xq[i].ds) * (float) sumi;
         }
 #pragma unroll
@@ -450,7 +451,7 @@ __global__ void __launch_bounds__(512) k_gdn_head_n(int nt, const block_q8_1 * _
                 const float d8_0 = __half2float(__half(hr));
                 int sumi = 0;
 #pragma unroll
-                for (int k = 0; k < 8; ++k) sumi = __builtin_amdgcn_sdot4(*(const int *) (w + 2 + 4 * k), *(const int *) (xb.qs + 4 * k), sumi, false);
+                for (int k = 0; k < 8; ++k) sumi = g9_sdot4(*(const int *) (w + 2 + 4 * k), *(const int *) (xb.qs + 4 * k), sumi, false);
                 p = d8_0 * __low2float(xb.ds) * (float) sumi;
             }
 #pragma unroll
@@ -614,7 +615,7 @@ __global__ void __launch_bounds__(512) k_gdn_head_nb(int nt, const block_q8_1 * 
             const float d8_0 = __half2float(__half(hr));
             int sumi = 0;
 #pragma unroll
-            for (int k = 0; k < 8; ++k) sumi = __builtin_amdgcn_sdot4(*(const int *) (w + 2 + 4 * k), *(const int *) (xb.qs + 4 * k), sumi, false);
+            for (int k = 0; k < 8; ++k) sumi = g9_sdot4(*(const int *) (w + 2 + 4 * k), *(const int *) (xb.qs + 4 * k), sumi, false);
             p = d8_0 * __low2float(xb.ds) * (float) sumi;
         }
 #pragma unroll
@@ -775,7 +776,7 @@ __global__ void __launch_bounds__(512) k_gdn_pf_pre(int nt, const block_q8_1 * _
             const float d8_0 = __half2float(__half(hr));
             int sumi = 0;
 #pragma unroll
-            for (int k = 0; k < 8; ++k) sumi = __builtin_amdgcn_sdot4(*(const int *) (w + 2 + 4 * k), *(const int *) (xb.qs + 4 * k), sumi, false);
+            for (int k = 0; k < 8; ++k) sumi = g9_sdot4(*(const int *) (w + 2 + 4 * k), *(const int *) (xb.qs + 4 * k), sumi, false);
             p = d8_0 * __low2float(xb.ds) * (float) sumi;
         }
 #pragma unroll
@@ -854,7 +855,7 @@ __global__ void __launch_bounds__(256) k_gdn_pf_pre2(int nt, const block_q8_1 * 
             const float d8_0 = __half2float(__half(hr));
             int sumi = 0;
 #pragma unroll
-            for (int k = 0; k < 8; ++k) sumi = __builtin_amdgcn_sdot4(*(const int *) (w + 2 + 4 * k), *(const int *) (xb.qs + 4 * k), sumi, false);
+            for (int k = 0; k < 8; ++k) sumi = g9_sdot4(*(const int *) (w + 2 + 4 * k), *(const int *) (xb.qs + 4 * k), sumi, false);
             p = d8_0 * __low2float(xb.ds) * (float) sumi;
         }
 #pragma unroll
@@ -955,7 +956,7 @@ __global__ void __launch_bounds__(256) k_gdn_pf_pre3(int nt, const block_q8_1 * 
                     const float d8_0 = __half2float(__half(hr));
                     int sumi = 0;
 #pragma unroll
-                    for (int k = 0; k < 8; ++k) sumi = __builtin_amdgcn_sdot4(*(const int *) (w + 2 + 4 * k), *(const int *) (xb.qs + 4 * k), sumi, false);
+                    for (int k = 0; k < 8; ++k) sumi = g9_sdot4(*(const int *) (w + 2 + 4 * k), *(const int *) (xb.qs + 4 * k), sumi, false);
                     p = d8_0 * __low2float(xb.ds) * (float) sumi;
                 }
 #pragma unroll
@@ -1609,7 +1610,7 @@ __global__ void __launch_bounds__(256) k_attn_split2(const float * __restrict__ 
 #pragma unroll
                     for (int e = 0; e < 4; ++e)
 #pragma unroll
-                        for (int r = 0; r < GR; ++r) s[r] = __builtin_amdgcn_fdot2(qh[r][4 * c + e], h2[e], s[r], false);
+                        for (int r = 0; r < GR; ++r) s[r] = g9_fdot2(qh[r][4 * c + e], h2[e], s[r], false);
                 } else {
                     const __half2 * h2 = (const __half2 *) &kw[u];
 #pragma unroll
@@ -1636,7 +1637,7 @@ __global__ void __launch_bounds__(256) k_attn_split2(const float * __restrict__ 
                     for (int r = 0; r < GR; ++r) {
                         int si = 0;
 #pragma unroll
-                        for (int e = 0; e < 4; ++e) si = __builtin_amdgcn_sdot4(qi[r][4 * c + e], kv[e], si, false);
+                        for (int e = 0; e < 4; ++e) si = g9_sdot4(qi[r][4 * c + e], kv[e], si, false);
                         s[r] += (float) si * (dk * qd[r][c >> 1]);
                     }
                 } else {

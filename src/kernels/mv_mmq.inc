@@ -59,9 +59,9 @@ template <> struct Mmq<GGML_TYPE_NVFP4> {
         for (int ib = 0; ib < 2; ++ib) {
             int sa = 0, sb = 0;
 #pragma unroll
-            for (int i = 0; i < 4; ++i) sa = __builtin_amdgcn_sdot4(q[8 * ib + i], MQ(ib, i), sa, false);
+            for (int i = 0; i < 4; ++i) sa = g9_sdot4(q[8 * ib + i], MQ(ib, i), sa, false);
 #pragma unroll
-            for (int i = 4; i < 8; ++i) sb = __builtin_amdgcn_sdot4(q[8 * ib + i], MQ(ib, i), sb, false);
+            for (int i = 4; i < 8; ++i) sb = g9_sdot4(q[8 * ib + i], MQ(ib, i), sb, false);
             const float c = fmaf(d[2 * ib + 1], (float) sb, d[2 * ib] * (float) sa);
             acc = fmaf(c, MD(ib), acc);
         }
@@ -83,7 +83,7 @@ template <> struct Mmq<GGML_TYPE_Q8_0> {
         for (int ib = 0; ib < 2; ++ib) {
             int s = 0;
 #pragma unroll
-            for (int i = 0; i < 8; ++i) s = __builtin_amdgcn_sdot4(q[8 * ib + i], MQ(ib, i), s, false);
+            for (int i = 0; i < 8; ++i) s = g9_sdot4(q[8 * ib + i], MQ(ib, i), s, false);
             acc = fmaf(d[ib] * MD(ib), (float) s, acc);
         }
     }
@@ -187,7 +187,7 @@ template <> struct Mmqk<GGML_TYPE_Q4_K> {
         for (int ib = 0; ib < 2; ++ib) {
             int t = 0;
 #pragma unroll
-            for (int i = 0; i < 8; ++i) t = __builtin_amdgcn_sdot4(q[8 * ib + i], MQ(ib, i), t, false);
+            for (int i = 0; i < 8; ++i) t = g9_sdot4(q[8 * ib + i], MQ(ib, i), t, false);
             acc = fmaf(s[ib] * (float) t, MD(ib), acc);
             acc = fmaf(-s[2 + ib], MS(ib), acc);
         }
@@ -245,9 +245,9 @@ template <> struct Mmqk<GGML_TYPE_Q6_K> {
         for (int ib = 0; ib < 2; ++ib) {
             int ta = 0, tb = 0;
 #pragma unroll
-            for (int i = 0; i < 4; ++i) ta = __builtin_amdgcn_sdot4(q[8 * ib + i], MQ(ib, i), ta, false);
+            for (int i = 0; i < 4; ++i) ta = g9_sdot4(q[8 * ib + i], MQ(ib, i), ta, false);
 #pragma unroll
-            for (int i = 4; i < 8; ++i) tb = __builtin_amdgcn_sdot4(q[8 * ib + i], MQ(ib, i), tb, false);
+            for (int i = 4; i < 8; ++i) tb = g9_sdot4(q[8 * ib + i], MQ(ib, i), tb, false);
             acc = fmaf(fmaf(s[2 * ib + 1], (float) tb, s[2 * ib] * (float) ta), MD(ib), acc);
         }
     }
@@ -286,7 +286,7 @@ template <> struct Mmqk<GGML_TYPE_IQ4_XS> {
         for (int ib = 0; ib < 2; ++ib) {
             int t = 0;
 #pragma unroll
-            for (int i = 0; i < 8; ++i) t = __builtin_amdgcn_sdot4(q[8 * ib + i], MQ(ib, i), t, false);
+            for (int i = 0; i < 8; ++i) t = g9_sdot4(q[8 * ib + i], MQ(ib, i), t, false);
             acc = fmaf(s[ib] * (float) t, MD(ib), acc);
         }
     }

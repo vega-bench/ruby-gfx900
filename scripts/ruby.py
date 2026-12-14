@@ -27,6 +27,10 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 GB = 1e9
 TIERS = ["2x32", "1x32", "2x16", "1x16"]          # tried in this order: the biggest the machine has first
 GFX906_IDS = {"0x66a0", "0x66a1", "0x66a2", "0x66a3", "0x66a7", "0x66af"}   # MI50, MI60, Radeon VII, Radeon Pro VII
+# gfx900 (Vega 10) for an engine built with -DGPU_TARGETS=gfx900: MI25 (0x6860), WX 9100 / MI25 flashed to it (0x6861),
+# other Vega 10 boards (0x6862-0x686f, RX Vega 56 / 64 0x687f). The "gfx906" flag below means "a card this engine runs on".
+GFX900_IDS = {"0x%04x" % d for d in range(0x6860, 0x6870)} | {"0x687f"}
+GFX906_IDS = GFX906_IDS | GFX900_IDS
 AUTO_CTX = 32768                                  # g9-server's default context, lowered to what fits when not given
 IMAGE = "ghcr.io/g0ldd1/ruby-gfx906:latest"
 DOCKER_RUN = ("docker run --rm -it --device=/dev/kfd --device=/dev/dri --group-add video \\\n"

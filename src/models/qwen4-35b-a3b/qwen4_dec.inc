@@ -42,8 +42,8 @@ static __device__ __forceinline__ void q8v4_dot(const uint32_t (&w)[17], const i
         for (int h = 0; h < 4; ++h) {
             const int a0 = (int) __builtin_amdgcn_alignbyte(w[2 * h + 1], w[2 * h], 2);
             const int a1 = (int) __builtin_amdgcn_alignbyte(w[2 * h + 2], w[2 * h + 1], 2);
-            int sumi = __builtin_amdgcn_sdot4(a0, yb[1 + 2 * h], 0, false);
-            sumi = __builtin_amdgcn_sdot4(a1, yb[2 + 2 * h], sumi, false);
+            int sumi = g9_sdot4(a0, yb[1 + 2 * h], 0, false);
+            sumi = g9_sdot4(a1, yb[2 + 2 * h], sumi, false);
             acc += dw * dy * sumi;
         }
     }
@@ -51,8 +51,8 @@ static __device__ __forceinline__ void q8v4_dot(const uint32_t (&w)[17], const i
         const float dw = q8_h2f(w[8] >> 16), dy = q8_h2f((uint32_t) yb[9] & 0xFFFFu);
 #pragma unroll
         for (int h = 0; h < 4; ++h) {
-            int sumi = __builtin_amdgcn_sdot4((int) w[9 + 2 * h], yb[10 + 2 * h], 0, false);
-            sumi = __builtin_amdgcn_sdot4((int) w[10 + 2 * h], yb[11 + 2 * h], sumi, false);
+            int sumi = g9_sdot4((int) w[9 + 2 * h], yb[10 + 2 * h], 0, false);
+            sumi = g9_sdot4((int) w[10 + 2 * h], yb[11 + 2 * h], sumi, false);
             acc += dw * dy * sumi;
         }
     }
@@ -581,7 +581,7 @@ static __device__ __forceinline__ float q4k_blk(const uint32_t (&w)[W], const in
         for (int k = 0; k < 8; ++k) {
             uint32_t q = (q4rd32(w, QS + 32 * j + 4 * k) >> (4 * sub)) & 0x0F0F0F0Fu;
             if constexpr (q5) q |= ((q4rd32(w, BO + 16 + 4 * k) >> ib) & 0x01010101u) << 4;
-            dot = __builtin_amdgcn_sdot4((int) q, yb[ib * 9 + 1 + k], dot, false);
+            dot = g9_sdot4((int) q, yb[ib * 9 + 1 + k], dot, false);
         }
         const float d8 = q8_h2f((uint32_t) yb[ib * 9] & 0xFFFFu);
         sd += d8 * (float) (dot * sc);
@@ -606,7 +606,7 @@ static __device__ __forceinline__ float q6k_blk(const uint32_t (&w)[W], const in
 #pragma unroll
             for (int k = 4 * h; k < 4 * h + 4; ++k) {
                 const uint32_t q = ((q4rd32(w, QL + 4 * k) >> ((g >> 1) * 4)) & 0x0F0F0F0Fu) | (((q4rd32(w, QH + 4 * k) >> (2 * g)) & 0x03030303u) << 4);
-                dot = __builtin_amdgcn_sdot4((int) q, yb[ib * 9 + 1 + k], dot, false);
+                dot = g9_sdot4((int) q, yb[ib * 9 + 1 + k], dot, false);
             }
             const int sc = (int) (int8_t) q4rd8(w, BO + 192 + 8 * n + 2 * g + h);
             sf += d8 * (float) ((dot - 32 * ys16[2 * ib + h]) * sc);
@@ -637,8 +637,8 @@ static __device__ __forceinline__ void q4_yload(const block_q8_1 * __restrict__ 
         int lo = 0, hi = 0;
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
-            lo = __builtin_amdgcn_sdot4(0x01010101, yi[b * 9 + 1 + k], lo, false);
-            hi = __builtin_amdgcn_sdot4(0x01010101, yi[b * 9 + 5 + k], hi, false);
+            lo = g9_sdot4(0x01010101, yi[b * 9 + 1 + k], lo, false);
+            hi = g9_sdot4(0x01010101, yi[b * 9 + 5 + k], hi, false);
         }
         ysum[b] = lo + hi; ys16[2 * b] = lo; ys16[2 * b + 1] = hi;
     }
@@ -722,8 +722,8 @@ __global__ void __launch_bounds__(576) k_q4_down(const uint8_t * __restrict__ Wd
             int lo = 0, hi = 0;
 #pragma unroll
             for (int q = 0; q < 4; ++q) {
-                lo = __builtin_amdgcn_sdot4(0x01010101, yi[b * 9 + 1 + q], lo, false);
-                hi = __builtin_amdgcn_sdot4(0x01010101, yi[b * 9 + 5 + q], hi, false);
+                lo = g9_sdot4(0x01010101, yi[b * 9 + 1 + q], lo, false);
+                hi = g9_sdot4(0x01010101, yi[b * 9 + 5 + q], hi, false);
             }
             ysum[b] = lo + hi; ys16[2 * b] = lo; ys16[2 * b + 1] = hi;
         }

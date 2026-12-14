@@ -51,8 +51,8 @@ template <> struct Fast<GGML_TYPE_IQ3_XXS> {
             for (int l = 0; l < 4; ++l) {
                 const uint32_t g1 = lds[rd8(BO + 2 + 8 * ib + 2 * l)], g2 = lds[rd8(BO + 2 + 8 * ib + 2 * l + 1)];
                 const uint32_t s8 = ksigns8(__builtin_amdgcn_ubfe(aux, 7 * l, 7));
-                sumi = __builtin_amdgcn_sdot4(apply_sgn(g1, s8 & 15), YQ(ib, 2 * l), sumi, false);
-                sumi = __builtin_amdgcn_sdot4(apply_sgn(g2, s8 >> 4), YQ(ib, 2 * l + 1), sumi, false);
+                sumi = g9_sdot4(apply_sgn(g1, s8 & 15), YQ(ib, 2 * l), sumi, false);
+                sumi = g9_sdot4(apply_sgn(g2, s8 >> 4), YQ(ib, 2 * l + 1), sumi, false);
             }
             const int ls = aux >> 28;
             sumi = (ls * sumi + sumi / 2) / 2;
@@ -82,8 +82,8 @@ template <> struct Fast<GGML_TYPE_IQ3_S> {
                 const uint32_t i1 = ((qq >> (16 * (l & 1))) & 0xFF) | ((qh << (8 - 2 * l)) & 0x100);
                 const uint32_t i2 = ((qq >> (16 * (l & 1) + 8)) & 0xFF) | ((qh << (7 - 2 * l)) & 0x100);
                 const uint32_t sp = (sg >> (8 * l)) & 0xFF;
-                sumi = __builtin_amdgcn_sdot4(apply_sgn(lds[i1], sp & 15), YQ(ib, 2 * l), sumi, false);
-                sumi = __builtin_amdgcn_sdot4(apply_sgn(lds[i2], sp >> 4), YQ(ib, 2 * l + 1), sumi, false);
+                sumi = g9_sdot4(apply_sgn(lds[i1], sp & 15), YQ(ib, 2 * l), sumi, false);
+                sumi = g9_sdot4(apply_sgn(lds[i2], sp >> 4), YQ(ib, 2 * l + 1), sumi, false);
             }
             sumi *= 1 + 2 * ((rd8(BO + 106 + ib / 2) >> (4 * (ib & 1))) & 0x0F);
             s += dw * YD(ib) * sumi;
@@ -110,8 +110,8 @@ template <> struct Fast<GGML_TYPE_IQ2_S> {
                 const uint32_t gi = ((qs >> (8 * l)) & 0xFF) | ((qh << (8 - 2 * l)) & 0x300);
                 const uint32_t sp = (sg >> (8 * l)) & 0xFF;
                 int & acc = l < 2 ? s0 : s1;
-                acc = __builtin_amdgcn_sdot4(apply_sgn(lds[2 * gi], sp & 15), YQ(ib, 2 * l), acc, false);
-                acc = __builtin_amdgcn_sdot4(apply_sgn(lds[2 * gi + 1], sp >> 4), YQ(ib, 2 * l + 1), acc, false);
+                acc = g9_sdot4(apply_sgn(lds[2 * gi], sp & 15), YQ(ib, 2 * l), acc, false);
+                acc = g9_sdot4(apply_sgn(lds[2 * gi + 1], sp >> 4), YQ(ib, 2 * l + 1), acc, false);
             }
             const int ls0 = sc & 0x0F, ls1 = sc >> 4;
             const int sumi = (s0 * ls0 + s1 * ls1 + (s0 + s1) / 2) / 4;
@@ -137,8 +137,8 @@ template <> struct Fast<GGML_TYPE_IQ2_XXS> {
             for (int k = 0; k < 4; ++k) {
                 const uint32_t gi = (q2 >> (8 * k)) & 0xFF;
                 const uint32_t s8 = ksigns8(__builtin_amdgcn_ubfe(aux, 7 * k, 7));
-                sumi = __builtin_amdgcn_sdot4(apply_sgn(lds[2 * gi], s8 & 15), YQ(ib, 2 * k), sumi, false);
-                sumi = __builtin_amdgcn_sdot4(apply_sgn(lds[2 * gi + 1], s8 >> 4), YQ(ib, 2 * k + 1), sumi, false);
+                sumi = g9_sdot4(apply_sgn(lds[2 * gi], s8 & 15), YQ(ib, 2 * k), sumi, false);
+                sumi = g9_sdot4(apply_sgn(lds[2 * gi + 1], s8 >> 4), YQ(ib, 2 * k + 1), sumi, false);
             }
             const int ls = aux >> 27 | 1;
             sumi = sumi * ls / 8;
@@ -167,8 +167,8 @@ template <> struct Fast<GGML_TYPE_IQ2_XS> {
                 const uint32_t gi = q & 0x1FF;
                 const uint32_t s8 = ksigns8(q >> 9);
                 int & acc = l < 2 ? s0 : s1;
-                acc = __builtin_amdgcn_sdot4(apply_sgn(lds[2 * gi], s8 & 15), YQ(ib, 2 * l), acc, false);
-                acc = __builtin_amdgcn_sdot4(apply_sgn(lds[2 * gi + 1], s8 >> 4), YQ(ib, 2 * l + 1), acc, false);
+                acc = g9_sdot4(apply_sgn(lds[2 * gi], s8 & 15), YQ(ib, 2 * l), acc, false);
+                acc = g9_sdot4(apply_sgn(lds[2 * gi + 1], s8 >> 4), YQ(ib, 2 * l + 1), acc, false);
             }
             const int ls0 = sc & 0x0F, ls1 = sc >> 4;
             const int sumi = (s0 * ls0 + s1 * ls1 + (s0 + s1) / 2) / 4;
@@ -202,8 +202,8 @@ template <> struct Fast<GGML_TYPE_IQ4_XS> {
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const uint32_t q = rd32(BO + 8 + 16 * ib + 4 * j);
-                sumi = __builtin_amdgcn_sdot4(tab16(q & 0x0F0F0F0Fu, t), YQ(ib, j), sumi, false);
-                sumi = __builtin_amdgcn_sdot4(tab16((q >> 4) & 0x0F0F0F0Fu, t), YQ(ib, j + 4), sumi, false);
+                sumi = g9_sdot4(tab16(q & 0x0F0F0F0Fu, t), YQ(ib, j), sumi, false);
+                sumi = g9_sdot4(tab16((q >> 4) & 0x0F0F0F0Fu, t), YQ(ib, j + 4), sumi, false);
             }
             const int ls = ((rd8(BO + 4 + ib / 2) >> (4 * (ib & 1))) & 0x0F) | (((sh >> (2 * ib)) & 0x03) << 4);
             sumi *= ls - 32;
@@ -228,8 +228,8 @@ template <> struct Fast<GGML_TYPE_IQ4_NL> {
 #pragma unroll
             for (int l = 0; l < 2; ++l) {
                 const uint32_t q = rd32(BO + 2 + 4 * (2 * h + l));
-                sumi = __builtin_amdgcn_sdot4(tab16(q & 0x0F0F0F0Fu, t), YQ(0, 2 * h + l), sumi, false);
-                sumi = __builtin_amdgcn_sdot4(tab16((q >> 4) & 0x0F0F0F0Fu, t), YQ(0, 2 * h + l + 4), sumi, false);
+                sumi = g9_sdot4(tab16(q & 0x0F0F0F0Fu, t), YQ(0, 2 * h + l), sumi, false);
+                sumi = g9_sdot4(tab16((q >> 4) & 0x0F0F0F0Fu, t), YQ(0, 2 * h + l + 4), sumi, false);
             }
             s += h2f_bits(rd16(BO)) * YD(0) * sumi;
         }
@@ -248,8 +248,8 @@ template <> struct Fast<GGML_TYPE_Q8_0> {
         float s = 0.0f;
 #pragma unroll
         for (int h = 0; h < 4; ++h) {
-            int sumi = __builtin_amdgcn_sdot4((int) rd32(BO + 2 + 8 * h), YQ(0, 2 * h), 0, false);
-            sumi = __builtin_amdgcn_sdot4((int) rd32(BO + 6 + 8 * h), YQ(0, 2 * h + 1), sumi, false);
+            int sumi = g9_sdot4((int) rd32(BO + 2 + 8 * h), YQ(0, 2 * h), 0, false);
+            sumi = g9_sdot4((int) rd32(BO + 6 + 8 * h), YQ(0, 2 * h + 1), sumi, false);
             s += dw * YD(0) * sumi;
         }
         return s;
@@ -275,10 +275,10 @@ template <> struct Fast<GGML_TYPE_NVFP4> {
             for (int i = 0; i < 2; ++i) {
                 const int is = 2 * h + i, ib = is >> 1, i8 = (is & 1) * 4;
                 const uint32_t q0 = rd32(BO + 4 + 8 * is), q1 = rd32(BO + 8 + 8 * is);
-                int sumi = __builtin_amdgcn_sdot4(tab16(q0 & 0x0F0F0F0Fu, t), YQ(ib, i8 + 0), 0, false);
-                sumi = __builtin_amdgcn_sdot4(tab16((q0 >> 4) & 0x0F0F0F0Fu, t), YQ(ib, i8 + 2), sumi, false);
-                sumi = __builtin_amdgcn_sdot4(tab16(q1 & 0x0F0F0F0Fu, t), YQ(ib, i8 + 1), sumi, false);
-                sumi = __builtin_amdgcn_sdot4(tab16((q1 >> 4) & 0x0F0F0F0Fu, t), YQ(ib, i8 + 3), sumi, false);
+                int sumi = g9_sdot4(tab16(q0 & 0x0F0F0F0Fu, t), YQ(ib, i8 + 0), 0, false);
+                sumi = g9_sdot4(tab16((q0 >> 4) & 0x0F0F0F0Fu, t), YQ(ib, i8 + 2), sumi, false);
+                sumi = g9_sdot4(tab16(q1 & 0x0F0F0F0Fu, t), YQ(ib, i8 + 1), sumi, false);
+                sumi = g9_sdot4(tab16((q1 >> 4) & 0x0F0F0F0Fu, t), YQ(ib, i8 + 3), sumi, false);
                 const float d = __uint_as_float(lds[rd8(BO + is)]) * YD(ib);
                 c += d * (float) sumi;
             }
@@ -321,7 +321,7 @@ template <> struct FastN<GGML_TYPE_IQ3_XXS> {
             for (int t = 0; t < NT; ++t) {
                 int sumi = 0;
 #pragma unroll
-                for (int i = 0; i < 8; ++i) sumi = __builtin_amdgcn_sdot4(g[i], YQT(t, ib, i), sumi, false);
+                for (int i = 0; i < 8; ++i) sumi = g9_sdot4(g[i], YQT(t, ib, i), sumi, false);
                 sumi = (ls * sumi + sumi / 2) / 2;
                 s[t] += dw * YDT(t, ib) * sumi;
             }
@@ -359,7 +359,7 @@ template <> struct FastN<GGML_TYPE_IQ3_S> {
             for (int t = 0; t < NT; ++t) {
                 int sumi = 0;
 #pragma unroll
-                for (int i = 0; i < 8; ++i) sumi = __builtin_amdgcn_sdot4(g[i], YQT(t, ib, i), sumi, false);
+                for (int i = 0; i < 8; ++i) sumi = g9_sdot4(g[i], YQT(t, ib, i), sumi, false);
                 sumi *= sc;
                 s[t] += dw * YDT(t, ib) * sumi;
             }
@@ -377,9 +377,9 @@ template <int NT, class YP> static __device__ __forceinline__ void fastn_iq2h(co
     for (int t = 0; t < NT; ++t) {
         int s0 = 0, s1 = 0;
 #pragma unroll
-        for (int i = 0; i < 4; ++i) s0 = __builtin_amdgcn_sdot4(g[i], YQT(t, ib, i), s0, false);
+        for (int i = 0; i < 4; ++i) s0 = g9_sdot4(g[i], YQT(t, ib, i), s0, false);
 #pragma unroll
-        for (int i = 4; i < 8; ++i) s1 = __builtin_amdgcn_sdot4(g[i], YQT(t, ib, i), s1, false);
+        for (int i = 4; i < 8; ++i) s1 = g9_sdot4(g[i], YQT(t, ib, i), s1, false);
         const int sumi = (s0 * ls0 + s1 * ls1 + (s0 + s1) / 2) / 4;
         s[t] += dw * YDT(t, ib) * sumi;
     }
@@ -463,7 +463,7 @@ template <> struct FastN<GGML_TYPE_IQ2_XXS> {
             for (int t = 0; t < NT; ++t) {
                 int sumi = 0;
 #pragma unroll
-                for (int i = 0; i < 8; ++i) sumi = __builtin_amdgcn_sdot4(g[i], YQT(t, ib, i), sumi, false);
+                for (int i = 0; i < 8; ++i) sumi = g9_sdot4(g[i], YQT(t, ib, i), sumi, false);
                 sumi = sumi * ls / 8;
                 s[t] += dw * YDT(t, ib) * sumi;
             }
@@ -497,8 +497,8 @@ template <> struct FastN<GGML_TYPE_IQ4_XS> {
                 int sumi = 0;
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    sumi = __builtin_amdgcn_sdot4(lo[j], YQT(t, ib, j), sumi, false);
-                    sumi = __builtin_amdgcn_sdot4(hi[j], YQT(t, ib, j + 4), sumi, false);
+                    sumi = g9_sdot4(lo[j], YQT(t, ib, j), sumi, false);
+                    sumi = g9_sdot4(hi[j], YQT(t, ib, j + 4), sumi, false);
                 }
                 sumi *= ls - 32;
                 s[t] += dw * YDT(t, ib) * sumi;

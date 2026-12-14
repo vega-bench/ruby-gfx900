@@ -178,7 +178,7 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, unsigned gen, int 
                 for (int q = tid; q < KX * NB; q += BT) {
                     int l0 = 0, h0 = 0;
 #pragma unroll
-                    for (int j = 0; j < 4; ++j) { l0 = __builtin_amdgcn_sdot4(0x01010101, yi[q * 9 + 1 + j], l0, false); h0 = __builtin_amdgcn_sdot4(0x01010101, yi[q * 9 + 5 + j], h0, false); }
+                    for (int j = 0; j < 4; ++j) { l0 = g9_sdot4(0x01010101, yi[q * 9 + 1 + j], l0, false); h0 = g9_sdot4(0x01010101, yi[q * 9 + 5 + j], h0, false); }
                     ysum[q] = l0 + h0; ys16[2 * q] = l0; ys16[2 * q + 1] = h0;
                 }
                 __syncthreads();
