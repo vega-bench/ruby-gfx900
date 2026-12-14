@@ -411,6 +411,7 @@ private:
         DraftSwitch sw; bool in_sw = false;       // which drafter, per cycle
         DflCtl dc;                                // DFlash2: drafts to verify
         bool keep_pairs = false;                  // settle: append the cycle's pairs to hb
+        bool lk_run = false;                      // the last cycle took a long lookup's drafts, all of them
         SpecCtl ctl;                              // MTP: depth and lookup drafts (spec_ctl.h)
         CopyCtl::Reply copy;                      // dense models: this reply's copied stretches
         std::unique_ptr<Sampler> smp;
@@ -646,6 +647,7 @@ private:
         S.bl_ok = mtp_d_ > 0;
         S.ctl = SpecCtl();
         S.copy = CopyCtl::Reply();
+        S.lk_run = false;
         if (getenv("G9_DFLASH_LOG") && S.sw.n[0] + S.sw.n[1])   // the slot's last reply
             fprintf(stderr, "g9-server: drafts: mtp %ld cycles %.0f tok/s, dflash2 %ld cycles %.0f tok/s, %ld switches\n", S.sw.n[0], 1e3 * S.sw.rate(0), S.sw.n[1], 1e3 * S.sw.rate(1), S.sw.n_sw);
         S.sw = DraftSwitch();
@@ -709,6 +711,35 @@ private:
         if (m.n_past() + Dmax + 1 >= n_ctx_) { out.finish = "length"; S.done = true; return; }
         std::vector<int32_t> d(NM), in(NM), ys(NM), nd(NM);
         std::vector<float> vs(NM);
+        // a lookup run (G9_LOOKUP_RUN, default on; Qwen4): after a cycle that took a long lookup's drafts and kept all of
+        // them, a match with NMAX - 1 tokens to offer is checked without the MTP head (whose draft 0 only confirms the
+        // match): the pairs wait in the slot's rows (hb, as DFlash2 cycles keep them) and the head reads them in one pass
+        // when the run ends (feed_pairs: past 32 pairs on the prefill's GEMMs). Not near the host KV's next copy, or with
+        // hb nearly full. It only picks drafts: the replies are the same.
+        static const bool lk_run_on = !getenv("G9_LOOKUP_RUN") || atoi(getenv("G9_LOOKUP_RUN")) != 0;
+        if (lk_run_on && S.lk_run && m.cfg().qwen4 && S.ctl.ngk == 0 && (!getenv("G9_LOOKUP") || atoi(getenv("G9_LOOKUP")) != 0) &&
+            S.pt.size() + NM + 1 <= (size_t) HBC && m.rows_to_flush() > NM + 1) {
+            const auto r0 = clk::now();
+            const int nh = (int) S.cur.size() + 1;
+            int lc = 0;
+            const int len = LookupCtl::find([&](int i) { return i < nh - 1 ? S.cur[i] : S.y; }, nh, nd.data(), NM - 1, lc);
+            if (len > 0 && lc == NM - 1 && m.n_past() + lc + 1 < n_ctx_) {
+                own(S);   // the pairs waiting so far to hb; this cycle's go after them
+                std::copy(nd.begin(), nd.begin() + lc, d.begin());
+                in[0] = S.y;
+                for (int k = 0; k < lc; ++k) in[k + 1] = d[k];
+                m.forward_n(in.data(), lc + 1);
+                S.keep_pairs = true;
+                struct R { bool & b; ~R() { b = false; } } r{S.keep_pairs};
+                const long acc0 = out.accepted;
+                settle(s, d, lc, -1, lc, -1);
+                const int got = (int) (out.accepted - acc0);
+                S.lk_run = got == lc;
+                lkc_.seen(LookupCtl::bucket(len), true, got + 1, std::chrono::duration<double, std::milli>(clk::now() - r0).count());
+                return;
+            }
+        }
+        S.lk_run = false;
         if ((int) S.pt.size() > NM) feed_pairs(s, NM);
         const int np = (int) S.pt.size();
         SpecCtl & ctl = S.ctl;
@@ -745,7 +776,7 @@ private:
         ng = ctl.take(ng, nd.data(), md0);
         if (lb >= 0 && nd[0] != md0) lb = -1;   // the head disagrees: no offer
         if (lb >= 0 && dense) ng = cpc_.pick(S.copy, lc, Dmax);
-        else if (lb >= 0 && lkc_.pick(lb)) ng = lc;
+        else if (lb >= 0 && lkc_.pick(lb)) { ng = lc; S.lk_run = true; }
         if (ng > 0) std::copy(nd.begin(), nd.begin() + ng, d.begin());
         int dd = ng > 0 ? ng : 1;
         for (int k = 1; ng == 0 && k < std::min(Dmax, ctl.mtp_depth()) && more; ++k, ++dd) {
@@ -760,6 +791,7 @@ private:
         settle(s, d, D, md0, ng, -1);
         const double lms = std::chrono::duration<double, std::milli>(clk::now() - lt0).count();
         if (lb >= 0) lkc_.seen(lb, ng > 0, (int) (out.accepted - acc0) + 1, lms);   // dense: for the log only
+        S.lk_run = S.lk_run && ng > 0 && out.accepted - acc0 == D;
         if (dense && lk_on) cpc_.seen(ng > 0, D + 1, lms);
     }
     LookupCtl lkc_;   // lookup or head drafts, by measured rate, over all replies
