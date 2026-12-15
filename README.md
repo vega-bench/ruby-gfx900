@@ -66,15 +66,28 @@ Model: **Qwen4-35B-A3B `UD-Q4_K_XL`** + 12-07 `Q8_0` MTP head (`--mtp auto`), `G
 
 ### 1. Build inside ROCm 6.3.4 container
 
+The stock `rocm/dev-ubuntu-24.04:6.3.4-complete` image has no `cmake`/`ninja`, so build a small image on top of it
+first ([`mi25-kit/Dockerfile.build`](mi25-kit/Dockerfile.build)). The GPU target is picked with `-DGPU_TARGETS`
+(`CMakeLists.txt` defaults to `gfx906`); check that CMake prints `g9: HIP target gfx900`.
+
 ```bash
+docker build -t ruby-gfx900-build -f mi25-kit/Dockerfile.build mi25-kit
+
 docker run --rm -it \
   --device=/dev/kfd --device=/dev/dri \
-  --group-add video --group-add render \
-  --ipc=host --ulimit memlock=-1 \
+  --group-add "$(getent group video | cut -d: -f3)" --group-add "$(getent group render | cut -d: -f3)" \
+  -u "$(id -u):$(id -g)" -e HOME=/tmp \
   -v "$PWD:/work" -w /work \
-  rocm/dev-ubuntu-24.04:6.3.4-complete \
-  bash -c 'cmake -B build -DG9_ARCH=gfx900 && cmake --build build -j'
+  ruby-gfx900-build \
+  bash -c 'cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+             -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++ -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ \
+             -DGPU_TARGETS=gfx900 \
+           && cmake --build build -j --target g9-server g9-gen g9-kld g9-api-test \
+           && ./build/bin/g9-api-test'
 ```
+
+The first build takes about 40 minutes: `src/kernels/mv.hip` is one large translation unit that compiles on a single
+core.
 
 ### 2. Run `g9-server` (Dual MI25, 192K Host-KV Context, Claude Code Ready)
 

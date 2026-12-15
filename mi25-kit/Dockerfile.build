@@ -1,0 +1,6 @@
+# Build image for gfx900: the ROCm 6.3.4 dev image has neither cmake nor ninja, and CMake needs /opt/rocm on its
+# prefix path to find HIP. Build it once:  docker build -t ruby-gfx900-build -f mi25-kit/Dockerfile.build mi25-kit
+FROM rocm/dev-ubuntu-24.04:6.3.4-complete
+RUN apt-get update && apt-get install -y --no-install-recommends cmake ninja-build ccache \
+    && rm -rf /var/lib/apt/lists/*
+ENV CMAKE_PREFIX_PATH=/opt/rocm
