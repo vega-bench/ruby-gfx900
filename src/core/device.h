@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 
@@ -30,9 +31,34 @@ inline long long g9_pinned_room() {
     return tot < 0 ? -1 : std::max(0ll, tot - used);
 }
 constexpr long long G9_PINNED_SPARE = 1536ll << 20;   // left in the pool for the runtime and the small buffers
-inline const bool g9_userptr_default = [] {   // a pool that is full already (another program's): the old way, so that we start at all
-    const long long r = g9_pinned_room();
-    if (r < 0 || r >= G9_PINNED_SPARE) setenv("HSA_USERPTR_FOR_PAGED_MEM", "0", 0);
+// Keep the production ROCr 1.18 environment unchanged. Linux reports the mapped file behind the .so.1 symlink.
+// If ROCr is loaded later or has another name, the pair below also works with the old thunk (it ignores the second setting).
+inline bool g9_legacy_gtt() {
+    FILE * f = fopen("/proc/self/maps", "r");
+    if (!f) return false;
+    char line[4096];
+    bool legacy = false;
+    while (fgets(line, sizeof line, f))
+        if (std::strstr(line, "/libhsa-runtime64.so.1.18.0\n")) { legacy = true; break; }
+    fclose(f);
+    return legacy;
+}
+
+inline const bool g9_userptr_default = [] {
+    const char * u = getenv("HSA_USERPTR_FOR_PAGED_MEM");
+    if (u && std::strcmp(u, "0")) return true;
+    if (!u) {
+        const long long r = g9_pinned_room();
+        if (r >= 0 && r < G9_PINNED_SPARE) return true;
+    }
+    // ROCr 1.22 otherwise backs the AQL pointer page with SVM, without the BO KFD requires.
+    // Disable that fallback first. With an explicit SVM opt-in, leave USERPTR to the caller.
+    if (!g9_legacy_gtt()) {
+        const char * s = getenv("HSA_SVM_FOR_PAGED_MEM");
+        if (s && std::strcmp(s, "0")) return true;
+        if (setenv("HSA_SVM_FOR_PAGED_MEM", "0", 0)) return true;
+    }
+    setenv("HSA_USERPTR_FOR_PAGED_MEM", "0", 0);
     return true;
 }();
 
