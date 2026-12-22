@@ -868,7 +868,8 @@ int main(int argc, char ** argv) {
         std::vector<std::vector<float>> la;
         std::vector<float> row(V);
         for (int32_t t : toks) { m.decode(t); m.logits_to_host(row.data()); la.push_back(row); }
-        if (getenv("G9_LOGIT_HASH")) {   // the same prompt with other flags or another build must print the same number
+        const char * logit_hash = getenv("G9_LOGIT_HASH");
+        if (logit_hash && !strcmp(logit_hash, "1")) {   // the same prompt with other flags or another build must print the same number
             uint64_t h = 1469598103934665603ull;
             for (auto & r : la) for (float f : r) { uint32_t u; memcpy(&u, &f, 4); h = (h ^ u) * 1099511628211ull; }
             printf("decode logits: %zu rows, hash %016llx\n", la.size(), (unsigned long long) h);
