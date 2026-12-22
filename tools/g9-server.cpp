@@ -869,6 +869,9 @@ private:
                 return;
             }
             while (a < e) {
+                // Unlike GEMM prefill, this loop does not call the chunk-boundary yield hook.
+                // Both row-split ranks have finished the preceding forward, commit and MTP calls.
+                if (m.rsplit()) gone_edge(s, m);
                 const int n = std::min(NM, e - a);
                 m.forward_n(&T[a], n);
                 m.commit(n);

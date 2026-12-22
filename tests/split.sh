@@ -36,5 +36,16 @@ else
       else res S.qwen4.$k.start FAIL "server with $v=0,1 did not come up"; fi
       srv_stop "qwen4-S-$k"; gpu_clean "after qwen4 S $k" || true
     done
+    # Issue #57: cancel between committed forward_n batches with the built-in MTP head.
+    if srv_start qwen4-S-row-abort "$(dirname "$M")" "$(basename "$M")" $env G9_RSPLIT=0,1 G9_PREFILL_N=1 \
+      CTX=16384 SLOTS=4 MTP=2 KV=q8_0 ALIAS=qwen4-35b-a3b; then
+      if python3 -I "$T/row_abort.py" "$PORT" --forward-n > "$OUT/S-row-abort.txt" 2>&1; then
+        res S.qwen4.row-abort PASS "slot released and kept prefix reused (S-row-abort.txt)"
+      else
+        res S.qwen4.row-abort FAIL "row-split cancellation or retry failed (S-row-abort.txt)"
+      fi
+    else res S.qwen4.row-abort.start FAIL "row-split forward_n server did not come up"; fi
+    srv_stop qwen4-S-row-abort
+    gpu_clean "after qwen4 S row abort" || true
   fi
 fi

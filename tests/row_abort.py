@@ -1,6 +1,6 @@
 """Issue #57. Disconnect mid-prefill, verify slot release and a new reply.
 
-  tests/row_abort.py PORT [--warm] [--vision] [--rounds N] [--paras N]
+  tests/row_abort.py PORT [--warm] [--vision] [--forward-n] [--rounds N] [--paras N]
 
 --rounds N: N disconnects in a row on one server, each later in the read than the one before (the slots keep what was read), and
 after each the greedy follow-up must equal the reply of the untouched server. --paras N: the long prompt's length (default 9000,
@@ -60,13 +60,24 @@ def check(port):
             url = "data:image/png;base64," + base64.b64encode(png).decode()
             call(route, prompt([{"type": "text", "text": "Describe this image."},
                                 {"type": "image_url", "image_url": {"url": url}}], False), timeout=120)
+    check_kept_prefix = "--forward-n" in sys.argv
+    prefix = "Reply with only OK.\n\n"
     para = "long text used to occupy context and test GPU release after client abort"
     probe = dict(prompt("Name three primes, then say OK.", False), temperature=0, max_tokens=24)
     reference = call(route, probe, timeout=60)["choices"][0]["message"] if rounds > 1 else None
     for number in range(rounds):
         # A different first word on odd rounds: a cold read beside the kept prefix of the even ones.
-        text = ("Reply with only OK.\n\n" if number % 2 == 0 else f"Round {number}.\n\n") + para * paras + " a" * (5 * paras)
-        disconnect(port, call, route, prompt(text, True), 100 + 1500 * number)
+        lead = prefix if number % 2 == 0 else f"Round {number}.\n\n"
+        long_text = para * 800 if check_kept_prefix and "--paras" not in sys.argv else para * paras + " a" * (5 * paras)
+        disconnect(port, call, route, prompt(lead + long_text, True), 100 + 1500 * number)
+        if check_kept_prefix:
+            # Run with G9_PREFILL_N=1 and the default G9_READ_KEEP=1. A shorter
+            # retry shares the cancelled prefix without reading the original tail.
+            result = call(route, prompt(lead + para * 32, False), timeout=50)
+            reused = result["timings"]["cache_n"]
+            if reused <= 100 or result["usage"]["completion_tokens"] <= 0:
+                raise RuntimeError(f"Cancelled prefix was not resumed: {reused} cached tokens")
+            print("PASS retry reused", reused, "tokens", flush=True)
         result = call(route, prompt("Say OK.", False), timeout=50)
         if not result.get("choices") or result["usage"]["completion_tokens"] <= 0:
             raise RuntimeError("No follow-up generation")
