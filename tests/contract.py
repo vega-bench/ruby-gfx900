@@ -177,3 +177,30 @@ try:
     say(b"data: {" in got and a["content"] != "", "disconnect", f"next request served in {time.time() - t0:.1f}s: {a['content']!r}")
 except Exception as e:
     say(False, "disconnect", f"failed: {e}")
+
+# A later user turn removes the empty thinking block from the previous tool turn.
+if name in ("qwen35-4b", "qwen35-9b"):
+    try:
+        history = [{"role": "system", "content": "tool replay\n" + "Keep answers short.\n" * 220},
+                   {"role": "user", "content": "Say OK."}]
+        request = {"messages": history, "max_tokens": 4, "temperature": 0, "stream": False,
+                   "chat_template_kwargs": {"enable_thinking": False},
+                   "tools": [{"type": "function", "function": {"name": "Bash", "parameters": {
+                       "type": "object", "properties": {"command": {"type": "string"}}}}}]}
+        def prefix_timings():
+            status, _, raw = req("POST", "/v1/chat/completions", request)
+            reply = json.loads(raw)
+            if status != 200 or reply["usage"]["completion_tokens"] <= 0:
+                raise RuntimeError(f"bad completion HTTP {status}")
+            return reply["timings"]
+        first = prefix_timings()
+        history.extend([{"role": "assistant", "content": "", "tool_calls": [
+            {"id": "call_replay", "type": "function", "function": {
+                "name": "Bash", "arguments": json.dumps({"command": "echo ruby"})}}]},
+            {"role": "tool", "tool_call_id": "call_replay", "content": "ruby"},
+            {"role": "user", "content": "What did the command print?"}])
+        total = first["prompt_n"] + first["cache_n"]
+        reused = prefix_timings()["cache_n"]
+        say(total >= 256 and .95 * total <= reused <= total, "tool-prefix", f"{reused}/{total} tokens reused")
+    except Exception as e:
+        say(False, "tool-prefix", str(e))
