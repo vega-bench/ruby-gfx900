@@ -269,6 +269,20 @@ else
   else res I.desk.start FAIL "server did not come up with host KV and SLOTS=2"; fi
   srv_stop qwen4-I-desk; gpu_clean "after I desk" || finish
   fi
+  if ! declare -F part >/dev/null || part IK; then
+  # chat resume on slots that have read an image (resume_image.py): chats kept in host RAM come back with the replies of
+  # their first read, and are not read again
+  mp=$(gate qwen4 2)
+  if [ -z "$mp" ] || [ "$mp" = - ]; then res I.resimg.start FAIL "no projector for qwen4 in gate.conf"
+  elif SRV_VOL="-v $(models_dir):/all:ro" srv_start qwen4-I-resimg "$(dirname "$M")" "$(basename "$M")" $env CTX=16384 SLOTS=2 G9_CHAT_RESUME_MB=8192 MMPROJ="/all/$mp"; then
+    if timeout -k 15 2400 python3 -I "$T/resume_image.py" "$PORT" "$T/img" --seed 234567 > "$OUT/I-resimg.txt" 2>&1; then
+      if python3 -I "$T/resume_image_verdict.py" "$OUT/I-resimg.txt"; then
+        while read -r st c detail; do res "$c" "$st" "$detail"; done < "$OUT/I-resimg.txt"
+      else res I.resimg FAIL "incomplete or invalid output (I-resimg.txt)"; fi
+    else res I.resimg FAIL "runner exit $? (I-resimg.txt)"; fi
+  else res I.resimg.start FAIL "server did not come up with SLOTS=2, chat resume and a projector"; fi
+  srv_stop qwen4-I-resimg; gpu_clean "after I resimg" || finish
+  fi
   # prompt checkpoints spilling to host RAM in a container with a memory limit: a failed host allocation drops
   # checkpoints and the server keeps going (PR 16)
   if SRV_DOCKER="--memory=8g" srv_start qwen4-I-ckpt "$(dirname "$M")" "$(basename "$M")" $env; then
@@ -278,16 +292,6 @@ else
     [[ "$s" == "true oom=false"* ]] && res I.ckpt.alive PASS "server still up under --memory=8g" || res I.ckpt.alive FAIL "server state after: $s"
   else res I.ckpt.start FAIL "server did not come up under --memory=8g"; fi
   srv_stop qwen4-I-ckpt; gpu_clean "after I ckpt" || finish
-  # chat resume on slots that have read an image (resume_image.py): chats kept in host RAM come back with the replies of
-  # their first read, and are not read again
-  mp=$(gate qwen4 2)
-  if [ -z "$mp" ] || [ "$mp" = - ]; then res I.resimg.start FAIL "no projector for qwen4 in gate.conf"
-  elif SRV_VOL="-v $(models_dir):/all:ro" srv_start qwen4-I-resimg "$(dirname "$M")" "$(basename "$M")" $env SLOTS=2 G9_CHAT_RESUME_MB=8192 MMPROJ="/all/$mp"; then
-    timeout 2400 python3 -I "$T/resume_image.py" $PORT "$T/img" > "$OUT/I-resimg.txt" 2>&1
-    grep -qE '^(PASS|FAIL) ' "$OUT/I-resimg.txt" || res I.resimg FAIL "no result (I-resimg.txt)"
-    while read -r st c detail; do res "$c" "$st" "$detail"; done < <(grep -E '^(PASS|FAIL) ' "$OUT/I-resimg.txt")
-  else res I.resimg.start FAIL "server did not come up with SLOTS=2, chat resume and a projector"; fi
-  srv_stop qwen4-I-resimg; gpu_clean "after I resimg" || finish
 fi
 
 fi

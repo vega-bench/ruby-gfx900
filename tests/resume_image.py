@@ -31,7 +31,13 @@ ap.add_argument("port"); ap.add_argument("img")
 ap.add_argument("--lines", type=int, default=480)       # notes a chat: about 18 tokens each
 ap.add_argument("--seed", type=int, default=int(time.time()) % 900000 + 100000)   # in every prompt's first line: nothing kept from an earlier run matches
 ap.add_argument("--text-only", action="store_true"); ap.add_argument("--save"); ap.add_argument("--same-as")
+ap.add_argument("--workers", type=int, default=1, help="concurrent text requests per wave")
+ap.add_argument("--pool", type=int, help="require aligned and cut prefixes after images")
 a = ap.parse_args()
+if a.lines < 40 or a.workers < 1 or (a.pool is not None and a.pool < 2):
+    ap.error("invalid lines, workers or pool")
+if a.save and a.same_as:
+    ap.error("use separate fresh servers to save and compare")
 B = "http://127.0.0.1:%s" % a.port
 fails = 0
 def say(ok, c, d=""):
@@ -42,7 +48,13 @@ def chat(msgs, max_tokens=200):
     b = {"messages": msgs, "max_tokens": max_tokens, "temperature": 0, "chat_template_kwargs": {"enable_thinking": False}}
     r = urllib.request.Request(B + "/v1/chat/completions", data=json.dumps(b).encode(), headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(r, timeout=900) as f: j = json.load(f)
-    return j["choices"][0]["message"].get("content") or "", j["usage"]["prompt_tokens"], j["timings"]["cache_n"]
+    choice, np, cn = j["choices"][0], j["usage"]["prompt_tokens"], j["timings"]["cache_n"]
+    text = choice["message"]["content"]
+    if not isinstance(text, str) or not text.strip() or choice["finish_reason"] != "stop":
+        raise ValueError("empty or unfinished reply")
+    if type(np) != int or type(cn) != int or not 0 <= cn < np:
+        raise ValueError("invalid prompt/cache counters")
+    return text, np, cn
 WORDS = ("amber", "birch", "cedar", "delta", "ember", "flint", "grove")
 def code(i, k): return "%s-%d" % (WORDS[(i + 2 * k) % 7], (a.seed * (k + 3) + 7919 * i + 131 * k) % 9000 + 1000)
 def note(i, k): return "Note %d.%d: shelf %d holds %d boxes of %s." % (i, k, (k * 7 + i) % 97, (k * 13 + i) % 51,
@@ -51,8 +63,21 @@ def notes(i, k0, k1, plant): return "\n".join(note(i, k) + (" Code word %d of le
                                               for k in range(k0, k1))
 im = lambda f: {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(open(a.img + "/" + f, "rb").read()).decode()}}
 txt = lambda t: {"type": "text", "text": t}
-try: K = max(2, len(json.load(urllib.request.urlopen(B + "/slots", timeout=30))))
-except Exception: K = 2
+from concurrent.futures import ThreadPoolExecutor
+with urllib.request.urlopen(B + "/slots", timeout=30) as response:
+    slots = json.load(response)
+if not isinstance(slots, list) or len(slots) < 2 or a.workers > len(slots):
+    ap.error("require at least two slots and enough for all workers")
+K = len(slots)
+
+def requests(prompts):
+    if a.workers == 1:
+        yield from map(chat, prompts)
+    else:
+        with ThreadPoolExecutor(max_workers=a.workers) as pool:
+            for start in range(0, len(prompts), a.workers):
+                yield from pool.map(chat, prompts[start:start+a.workers])
+
 M = K + 2
 n = [a.lines + 7 * i for i in range(M)]   # a different length a chat: the restore point cuts a pool at different rows
 plant = [{n[i] // 20: 1, n[i] * 7 // 20: 2, n[i] * 13 // 20: 3, n[i] - 6: 4} for i in range(M)]
@@ -64,14 +89,17 @@ out, ntok = {}, {}
 def round_(name, prompts, want=None, full=False, least=None, codes=None):
     """each prompt once: replies; checks them against `want`, their code words, and the tokens reused"""
     got, diff, cold, miss, d = [], [], [], [], []
-    for i, m in enumerate(prompts):
-        r, np_, cn = chat(m)
+    offsets = set()
+    for i, (r, np_, cn) in enumerate(requests(prompts)):
+        if a.pool: offsets.add(cn % a.pool)
         got.append(r); d.append("%d/%d" % (cn, np_))
         if want and r != want[i]: diff.append(i)
         if codes and not has(r, i, codes): miss.append(i)
-        if full and cn > np_ // 2: cold.append(i)
+        if full and cn != 0: cold.append(i)
         if not full and cn < (least[i] if least else np_ - 1): cold.append(i)
         ntok.setdefault(name, []).append(np_)
+    if a.pool and name == "after":
+        say(0 in offsets and len(offsets) > 1, "boundary", "cache remainders %s" % sorted(offsets))
     out[name] = got
     reuse = "reused/prompt tokens " + " ".join(d)
     if full: say(not cold, name + ".read", reuse + ("; chats %s were not read in full: not a new --seed on this server?" % cold if cold else ""))
@@ -102,10 +130,20 @@ try:
     round_("repeat", Q, want=cont)
 except Exception as e:
     say(False, "requests", "a request failed: %r" % e)
-if a.save: json.dump(out, open(a.save, "w"), indent=1, ensure_ascii=False)
+def complete(data):
+    return (isinstance(data, dict) and set(data) == {"ref", "control", "after", "cont", "repeat"}
+            and all(isinstance(v, list) and len(v) == M and
+                    all(isinstance(t, str) and t.strip() for t in v) for v in data.values()))
+
+if fails or not complete(out):
+    raise SystemExit(1)
 if a.same_as:
-    try:
-        old = json.load(open(a.same_as))
-        bad = ["%s %d" % (k, i) for k in old for i in range(len(old[k])) if i >= len(out.get(k, [])) or out[k][i] != old[k][i]]
-        say(not bad, "same-as", "every reply equals the run without images" if not bad else "differ from %s: %s" % (a.same_as, ", ".join(bad[:8])))
-    except Exception as e: say(False, "same-as", "cannot compare with %s: %r" % (a.same_as, e))
+    with open(a.same_as, encoding="utf-8") as f:
+        old = json.load(f)
+    say(complete(old) and old == out, "same-as", "exact reference including continued replies")
+    if fails:
+        raise SystemExit(1)
+if a.save:
+    with open(a.save, "x", encoding="utf-8") as f:
+        json.dump(out, f, ensure_ascii=False)
+say(True, "complete", "all rounds verified")
