@@ -3040,6 +3040,7 @@ int main(int argc, char ** argv) {
     // embedding / reranker models first: the chat model's fit check then sees the VRAM they hold
     try { rag.load(); } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
     bool small_schema_room = false, tool_checkpoint = false;
+    bool vision_prefix = false;
     Arch arch = Arch::QWEN35;
     std::vector<int> cards;
     int ink_dev = 0;   // Inkling's card (ink_card)
@@ -3052,6 +3053,10 @@ int main(int argc, char ** argv) {
         tool_checkpoint = arch == Arch::QWEN35 && !mc.qwen.moe && !mc.qwen.qwen4 &&
                           (!getenv("G9_TOOL_CHECKPOINT") || atoi(getenv("G9_TOOL_CHECKPOINT")) != 0);
         small_schema_room = arch == Arch::QWEN35 && !mc.qwen.moe && mc.qwen.n_embd == 2560 && mc.qwen.n_layer == 32;
+        // A later image cannot retroactively checkpoint the first text turn. Require an explicit projector.
+        vision_prefix = !mmproj.empty() && !sys_checkpoint && !getenv("G9_SYS_CHECKPOINT") && !edit_checkpoint &&
+                        n_slots == 1 && dflash_path.empty() && arch == Arch::QWEN35 && !mc.qwen.moe && !mc.qwen.qwen4 &&
+                        mc.qwen.n_layer == 32 && (mc.qwen.n_embd == 2560 || mc.qwen.n_embd == 4096);
         if (arch != Arch::QWEN35 && arch != Arch::INKLING && arch != Arch::GLIMMER && arch != Arch::FLINT) throw std::runtime_error("unsupported architecture");
         if (arch == Arch::GLIMMER) {
             if (n_slots > Glimmer::MAX_SLOTS) { fprintf(stderr, "g9-server: Muse Glimmer: --slots %d at most\n", Glimmer::MAX_SLOTS); n_slots = Glimmer::MAX_SLOTS; }
@@ -3697,6 +3702,14 @@ int main(int argc, char ** argv) {
         if (images.empty()) {
             p.toks = tx.prompt_tokens(cp);
             if (sys_checkpoint && !ink_chat) g.sys_end = sys_boundary(in, not_listed, p.toks);
+            // Only a long system prompt followed by a short first question. Reuse the existing snapshot
+            // pool and retain the normal end checkpoint. Never split the image prefill itself.
+            if (vision_prefix && cards.size() == 1 && think_set && !think && re.is_null() && schema.is_null() &&
+                in.tools.empty() && in.messages.size() == 2 && in.messages[0].role == "system" &&
+                in.messages[1].role == "user" && p.toks.size() >= 256) {
+                const int cut = sys_boundary(in, not_listed, p.toks);
+                if (cut > 0 && p.toks.size() - (size_t) cut <= 32) g.sys_end = cut;
+            }
             // Dense Qwen templates omit the empty thinking block from older tool turns.
             // Keep the usual end checkpoint too. Only cut on an exact token suffix.
             if (tool_checkpoint && !g.sys_end && !think && !in.tools.empty() && p.toks.size() >= 256) {
