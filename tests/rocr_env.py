@@ -22,12 +22,18 @@ def main():
     subprocess.run([*shlex.split(os.environ.get("CXX", "c++")), "-std=c++17",
                     "-I", str(ROOT / "tests/ckpt-image/hip_shim"),
                     "-I", str(ROOT / "src/core"), str(ROOT / "tests/rocr-env.cpp"),
-                    "-Wl,--wrap=fopen", "-o", str(probe)], check=True)
+                    "-Wl,--wrap=fopen,--wrap=setenv", "-o", str(probe)], check=True)
     cases = (
         ("legacy production", PREFIX + "1.18.0", None, {}, ("0", ABSENT, "64")),
         ("legacy patch and deleted map", PREFIX + "1.18.2 (deleted)", None, {}, ("0", ABSENT, "64")),
         ("nonruntime filename", PREFIX + "1.18.0.backup", None, {}, ("0", "0", "64")),
         ("basename with extra words", PREFIX + "1.18.0 copy", None, {}, ("0", "0", "64")),
+        ("mapped data beside 1.22", PREFIX.replace("r-xp", "r--p") + "1.18.0\n" + MODERN, None, {}, ("0", "0", "64")),
+        ("legacy mapped code", PREFIX.replace("r-xp", "r--p") + "1.18.0\n" + PREFIX + "1.18.0", None, {}, ("0", ABSENT, "64")),
+        ("installed version fixture", PREFIX + "1.21.0", None, {}, ("0", "0", "64")),
+        ("1.22 SVM write fails", MODERN, None, {"TEST_SVM_FAIL": "1"}, (ABSENT, ABSENT, "64")),
+        ("1.22 explicit empty SVM", MODERN, None, {NAMES[1]: ""}, (ABSENT, "", "64")),
+        ("1.22 forced USERPTR on", MODERN, 0, {NAMES[0]: "1", NAMES[1]: "0"}, ("1", "0", "64")),
         ("new thunk", MODERN, None, {}, ("0", "0", "64")),
         ("unknown runtime", None, None, {}, ("0", "0", "64")),
         ("pool below reserve", MODERN, (1536 << 20) - 1, {}, (ABSENT, ABSENT, "64")),
@@ -40,7 +46,7 @@ def main():
         ("both overrides and custom blit", MODERN, None, dict(zip(NAMES, ("0", "1", "32"))), ("0", "1", "32")),
     )
     env = {key: value for key, value in os.environ.items()
-           if key not in (*NAMES, "TEST_ROCR_MAPS", "TEST_GTT_ROOM")}
+           if key not in (*NAMES, "TEST_ROCR_MAPS", "TEST_GTT_ROOM", "TEST_SVM_FAIL", "TEST_REAL_MAPS")}
     for label, maps, room, overrides, expected in cases:
         child = dict(env, **overrides)
         if maps is not None:

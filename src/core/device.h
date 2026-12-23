@@ -35,6 +35,12 @@ constexpr long long G9_PINNED_SPARE = 1536ll << 20;   // left in the pool for th
 // Linux lists the mapped filename behind the .so.1 symlink. Match the ROCr
 // 1.18 family by basename, including an unlinked library still in use.
 inline bool g9_legacy_rocr_mapping(std::string_view line) {
+    // Ignore data-only mappings of old libraries, e.g. a file being inspected.
+    const auto end = line.find(' ');
+    if (end == std::string_view::npos) return false;
+    const auto perm = line.find_first_not_of(' ', end);
+    if (perm == std::string_view::npos || line.size() - perm < 5 ||
+        line[perm + 2] != 'x' || line[perm + 4] != ' ') return false;
     const auto slash = line.rfind('/');
     if (slash == std::string_view::npos) return false;
     line.remove_prefix(slash + 1);
