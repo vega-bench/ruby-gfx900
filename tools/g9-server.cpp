@@ -3051,7 +3051,7 @@ int main(int argc, char ** argv) {
         const ModelConfig mc = load_config(ff);
         arch = mc.arch;
         tool_checkpoint = arch == Arch::QWEN35 && !mc.qwen.moe && !mc.qwen.qwen4 &&
-                          (!getenv("G9_TOOL_CHECKPOINT") || atoi(getenv("G9_TOOL_CHECKPOINT")) != 0);
+                          getenv("G9_TOOL_CHECKPOINT") && std::string(getenv("G9_TOOL_CHECKPOINT")) == "1";
         small_schema_room = arch == Arch::QWEN35 && !mc.qwen.moe && mc.qwen.n_embd == 2560 && mc.qwen.n_layer == 32;
         // A later image cannot retroactively checkpoint the first text turn. Require an explicit projector.
         vision_prefix = !mmproj.empty() && !sys_checkpoint && !getenv("G9_SYS_CHECKPOINT") && !edit_checkpoint &&
