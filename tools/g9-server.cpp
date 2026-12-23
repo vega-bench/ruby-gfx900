@@ -822,7 +822,7 @@ private:
                 arch_->load(ref, rows, m.state_regions(), st);
                 m.set_n_past((int) ak);
                 m.restore_checkpoint_prefix(T.data(), (int) ak);
-                m.set_pos_off(0);
+                m.seq_restored((int) ak);   // text rows: position offset 0, also in the pool positions of a slot that read an image
                 S.ck->clear();   // the slot's checkpoints were taken over the rows just replaced
                 m.prepare_checkpoint();
                 S.ck->save(std::vector<int32_t>(T.begin(), T.begin() + ak), st);

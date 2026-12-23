@@ -125,9 +125,12 @@ public:
     std::vector<StateRegion> state_regions();       // recurrent state + the pending MTP h (CheckpointStore)
     // chat resume (g9-server): the current slot's per-row buffers for rows [0, n), each a prefix of its buffer: K and V of
     // every attention layer (the MTP head's too) and, qwen4, the indexer's raw keys and the pooled keys of complete
-    // blocks. Empty when they are not plain prefixes on one card: host KV, a layer or tensor split, or a slot that has
-    // read an image (its pool position table).
+    // blocks. Empty when they are not plain prefixes on one card: host KV, or a layer or tensor split.
     std::vector<StateRegion> seq_regions(int n);
+    // chat resume: rows [0, n) were just restored through seq_regions(n) and are text (RoPE position = row). A slot that
+    // has read an image takes the position of a pool's first row from its table: those of the pools that begin in the
+    // restored rows are the slot's previous conversation's until they are written again here.
+    void seq_restored(int n);
     void prepare_checkpoint();
     void restore_checkpoint_prefix(const int32_t * tokens, int n);
     void set_n_past(int n);   // host KV: rows past n come from the ring again
