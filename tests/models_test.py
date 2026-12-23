@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Checks for Ruby's model management (`ruby pull`, `ruby list`, `ruby serve`). One "PASS|FAIL NAME DETAIL" line a check.
 
-  tests/models_test.py [--image IMAGE | --build-dir DIR] [--out DIR] [--no-gpu] [--only plan,pull,router_body,router,gpu]
+  tests/models_test.py [--image IMAGE | --build-dir DIR] [--out DIR] [--no-gpu] [--only plan,pull,router_ports,router_body,router,gpu]
 
   plan    `ruby pull --dry-run` for every model on 1x16, 1x32, 2x16, 2x32 (and a mixed 32+16 pair): the quant, layout,
           context and server command picked; --quant / --ctx overrides; machines nothing fits
   pull    downloads from tests/fake_hf.py (never Hugging Face): resume after a dropped connection, sha256, the token
           not sent past a redirect to another host, a second pull downloads nothing, a bad sha256, --offline, a
           different file of the same name, the registry
+  router_ports  port allocation checks without a backend or container
   router_body  in-memory HTTP request checks, no container or model
   router  `ruby serve` with tests/fake_g9_server.py backends (no GPU): placement on the cards, two models loaded
           together, least-recently-used unloading of only what is needed, a busy model never unloaded mid-stream,
@@ -21,6 +22,7 @@ scripts of this tree in the rocm-gfx906:latest container, g9-server from DIR/bin
 GPU. Nothing is ever downloaded from the internet.
 """
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -274,18 +276,53 @@ def check_pull(tmp):
 
 # ------------------------------------------------------------------------------------------------------------ router
 
+def router_ports(count):
+    # --network host: a later backend may not listen for minutes. Keep all
+    # its ports out of the kernel's automatic client range for the whole run.
+    # A bound sentinel leases the aligned block to cooperating fixtures.
+    with open("/proc/sys/net/ipv4/ip_local_port_range") as f:
+        low, high = map(int, f.read().split())
+    width = 16
+    if not 1 <= count <= width - 2:
+        raise ValueError("router fixture requires 1..14 backends")
+    for base in range(10240, 65536, width):
+        if base <= high and base + width - 1 >= low:
+            continue
+        guard = socket.socket()
+        try:
+            guard.bind(("127.0.0.1", base))
+            for port in range(base + 1, base + count + 2):
+                with socket.socket() as probe:
+                    probe.bind(("127.0.0.1", port))
+            return guard, base + 1, base + 2
+        except OSError as exc:
+            guard.close()
+            if exc.errno != errno.EADDRINUSE:
+                raise
+    raise RuntimeError("no free router block outside the ephemeral port range")
+
+
 class RouterRun:
     """ruby serve in the background (a process, or a container when it needs the GPU / the image)."""
 
     def __init__(self, tmp, reg, mdir, vram, env, gpu=False, server_bin=None, tag="r"):
-        self.port = free_port()
+        with open(reg) as f:
+            models = set(json.load(f)["models"])
+        self.guard, self.port, backend_port = router_ports(len(models))
         self.url = "http://127.0.0.1:%d" % self.port
         self.log = os.path.join(tmp, "router-%s.log" % tag)
         args = ["serve", "--registry", reg, "--models-dir", mdir, "--host", "127.0.0.1", "--port", str(self.port), "--vram", vram]
         if server_bin:
             args += ["--server-bin", server_bin]
-        env = dict(env, RUBY_LOG_DIR=os.path.join(tmp, "backend-logs-" + tag), RUBY_BACKEND_PORT=str(free_port() + 0))
-        self.name = None
+        env = dict(env, RUBY_LOG_DIR=os.path.join(tmp, "backend-logs-" + tag), RUBY_BACKEND_PORT=str(backend_port))
+        self.name = self.p = None
+        try:
+            self.start(args, env, tmp, mdir, gpu, tag, models)
+        except Exception:
+            self.guard.close()
+            raise
+
+    def start(self, args, env, tmp, mdir, gpu, tag, models):
         self.env_key = env.get("API_KEY")
         if gpu or A.image:
             self.name = "ruby-models-test-%s-%d" % (tag, os.getpid())
@@ -299,9 +336,14 @@ class RouterRun:
             e.update(env)
             self.p = subprocess.Popen(ruby_cmd(args), env=e, stdout=open(self.log, "w"), stderr=subprocess.STDOUT)
         for _ in range(100):
-            if http("GET", self.url + "/health", timeout=2)[0] == 200:
-                break
+            status, body = http("GET", self.url + "/health", timeout=2)
+            health = jget(body) if status == 200 else None
+            if (isinstance(health, dict) and health.get("status") == "ok"
+                    and isinstance(health.get("models"), dict) and set(health["models"]) == models):
+                return
             time.sleep(0.2)
+        self.stop()
+        raise RuntimeError("router %s did not become ready (last HTTP %s), see %s" % (tag, status, self.log))
 
     def text(self):
         if self.name and not getattr(self, "gone", False):
@@ -311,6 +353,12 @@ class RouterRun:
         return open(self.log).read() if os.path.exists(self.log) else ""
 
     def stop(self):
+        try:
+            self._stop()
+        finally:
+            self.guard.close()
+
+    def _stop(self):
         if self.name:
             self.text()
             subprocess.run(["docker", "stop", "-t", "60", self.name], capture_output=True)
@@ -356,6 +404,43 @@ def stream_text(body, reasoning=None):
                 if reasoning is not None:
                     reasoning.append((c.get("delta") or {}).get("reasoning_content") or "")
     return "".join(out), done
+
+
+def check_router_ports(tmp):
+    from unittest.mock import patch
+
+    with open("/proc/sys/net/ipv4/ip_local_port_range") as f:
+        low, high = map(int, f.read().split())
+    reg = os.path.join(tmp, "ports-reg.json")
+    with open(reg, "w") as f:
+        json.dump({"models": {"a": {}, "b": {}}}, f)
+    health = (200, '{"status":"ok","models":{"a":"unloaded","b":"unloaded"}}')
+    # Reproduce the original allocator returning an ephemeral base for both
+    # host-network runs. Inspect the real launch arguments without starting them.
+    with patch.object(A, "image", "fixture"), patch(__name__ + ".free_port", return_value=low), \
+            patch(__name__ + ".http", return_value=health), patch.object(subprocess, "run") as run:
+        ports = []
+        runs = []
+        try:
+            for tag in ("first", "second"):
+                r = RouterRun(tmp, reg, tmp, "20", {}, tag=tag)
+                runs.append(r)
+                cmd = run.call_args[0][0]
+                start = int(next(x for x in cmd if x.startswith("RUBY_BACKEND_PORT=")).split("=")[1])
+                ports.extend([r.port, start, start + 1])
+            res(all(not low <= p <= high for p in ports), "router_ports.outside", ports)
+            res(len(set(ports)) == 6, "router_ports.distinct", ports)
+        finally:
+            for r in runs:
+                r.stop()
+        res(all(r.guard.fileno() == -1 for r in runs), "router_ports.release")
+        with patch(__name__ + ".http", return_value=(200, '{}')) as probe, patch.object(time, "sleep"):
+            try:
+                RouterRun(tmp, reg, tmp, "20", {}, tag="wrong")
+            except RuntimeError as e:
+                res("did not become ready" in str(e) and probe.call_count == 100, "router_ports.readiness")
+            else:
+                res(False, "router_ports.readiness", "accepted unrelated health response")
 
 
 def check_router_body(tmp):
@@ -657,13 +742,14 @@ def main():
     ap.add_argument("--build-dir", default=os.path.join(ROOT, "build"))
     ap.add_argument("--out")
     ap.add_argument("--no-gpu", action="store_true")
-    ap.add_argument("--only", default="plan,pull,router_body,router,gpu")
+    ap.add_argument("--only", default="plan,pull,router_ports,router_body,router,gpu")
     A = ap.parse_args()
     only = A.only.split(",")
     tmp = os.path.abspath(A.out or tempfile.mkdtemp(prefix="ruby-models-"))
     tmp = os.path.join(tmp, "models-test") if A.out else tmp
     os.makedirs(tmp, exist_ok=True)
-    for part, fn in (("plan", check_plan), ("pull", check_pull), ("router_body", check_router_body),
+    for part, fn in (("plan", check_plan), ("pull", check_pull), ("router_ports", check_router_ports),
+                     ("router_body", check_router_body),
                      ("router", check_router), ("gpu", check_gpu)):
         if part not in only or (part == "gpu" and A.no_gpu):
             continue
