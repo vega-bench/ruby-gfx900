@@ -214,7 +214,9 @@ class Harness:
 
     def run_tool(self, call):
         name, raw = call["function"]["name"], call["function"]["arguments"] or "{}"
-        print(c(CYAN, "  ⚙ %s" % name) + " " + c(PALE, raw[:300]))
+        # Interactive commands have a separate preview immediately before confirmation.
+        summary = "" if self.interactive and name == "run_command" else " " + c(PALE, raw[:300])
+        print(c(CYAN, "  ⚙ %s" % name) + summary)
         t = self.tools.get(name)
         if not t: return "error: there is no tool called %s" % name
         try: args = json.loads(raw)
