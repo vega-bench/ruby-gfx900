@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Checks for Ruby's model management (`ruby pull`, `ruby list`, `ruby serve`). One "PASS|FAIL NAME DETAIL" line a check.
 
-  tests/models_test.py [--image IMAGE | --build-dir DIR] [--out DIR] [--no-gpu] [--only plan,pull,router,gpu]
+  tests/models_test.py [--image IMAGE | --build-dir DIR] [--out DIR] [--no-gpu] [--only plan,pull,router_body,router,gpu]
 
   plan    `ruby pull --dry-run` for every model on 1x16, 1x32, 2x16, 2x32 (and a mixed 32+16 pair): the quant, layout,
           context and server command picked; --quant / --ctx overrides; machines nothing fits
   pull    downloads from tests/fake_hf.py (never Hugging Face): resume after a dropped connection, sha256, the token
           not sent past a redirect to another host, a second pull downloads nothing, a bad sha256, --offline, a
           different file of the same name, the registry
+  router_body  in-memory HTTP request checks, no container or model
   router  `ruby serve` with tests/fake_g9_server.py backends (no GPU): placement on the cards, two models loaded
           together, least-recently-used unloading of only what is needed, a busy model never unloaded mid-stream,
           streaming, merged /v1/models, API key, unknown model, a model that fails to load, a split model, unload
@@ -357,6 +358,70 @@ def stream_text(body, reasoning=None):
     return "".join(out), done
 
 
+def check_router_body(tmp):
+    import io
+    from types import SimpleNamespace
+    sys.path.insert(0, os.path.join(ROOT, "scripts"))
+    try:
+        from ruby_router import Handler
+    finally:
+        sys.path.pop(0)
+
+    class Local(Handler):
+        api_key = "test"
+        max_body = 8
+        router = SimpleNamespace(of_type=lambda kind: "test", typ=lambda name: "chat")
+
+        def proxy(self, name, body):
+            self.send_json(200, {"received": body.decode()})
+
+        def log_message(self, *args):
+            pass
+
+    def check(name, headers, data, code, *, key=True, method="POST", unread=False, expect=False):
+        auth = "Authorization: Bearer test\r\n" if key else ""
+        wait = "Expect: 100-continue\r\n" if expect else ""
+        head = f"{method} /v1/chat/completions HTTP/1.1\r\n{auth}{wait}{headers}\r\n\r\n"
+        h = Local.__new__(Local)
+        h.rfile = io.BytesIO((head + data).encode())
+        h.wfile = io.BytesIO()
+        h.close_connection = True
+        h.handle_one_request()
+        response = h.wfile.getvalue()
+        if expect and code == 200:
+            interim = b"HTTP/1.1 100 Continue\r\n\r\n"
+            response = response[len(interim):] if response.startswith(interim) else b"missing interim response"
+        ok = response.startswith(f"HTTP/1.1 {code} ".encode())
+        if unread:
+            ok &= h.rfile.tell() == len(head)
+        if code >= 400:
+            ok &= h.close_connection and b"Connection: close\r\n" in response
+        else:
+            ok &= b'"received": "12345678"' in response and not h.close_connection
+        res(ok, "router_body." + name, response.splitlines()[0].decode())
+
+    fixed = "Content-Length: 8"
+    chunked = "Transfer-Encoding: chunked"
+    for method in ("POST", "PUT", "DELETE"):
+        check(method, fixed, "12345678", 401, key=False, unread=True, method=method)
+    check("expect", chunked, "0\r\n\r\n", 401, key=False, unread=True, expect=True)
+    check("fixed", fixed, "12345678", 200)
+    check("valid_expect", fixed, "12345678", 200, expect=True)
+    check("trailer", chunked, "8\r\n12345678\r\n0\r\nX-Test: ok\r\n\r\n", 200)
+    check("incomplete", chunked, "8\r\n12345678\r\n0\r\n", 400)
+    check("chunks", chunked, "4;ext=x\r\n1234\r\n4\r\n5678\r\n0\r\n\r\n", 200)
+    check("over", "Content-Length: 9", "123456789", 413, unread=True)
+    check("over_expect", "Content-Length: 9", "123456789", 413, unread=True, expect=True)
+    check("cumulative", chunked, "4\r\n1234\r\n5\r\n56789\r\n0\r\n\r\n", 413)
+    check("short", fixed, "123", 400)
+    check("bad_length", "Content-Length: -1", "0", 400, unread=True)
+    check("bad_chunk", chunked, "z\r\n", 400)
+    check("ambiguous", fixed + "\r\n" + chunked, "0\r\n\r\n", 400, unread=True)
+    Local.api_key = None
+    check("no_key", fixed, "12345678", 200, key=False)
+    check("no_key_limit", "Content-Length: 9", "123456789", 413, key=False, unread=True)
+
+
 def check_router(tmp):
     mdir = os.path.join(tmp, "fake-models")
     os.makedirs(mdir, exist_ok=True)
@@ -592,13 +657,14 @@ def main():
     ap.add_argument("--build-dir", default=os.path.join(ROOT, "build"))
     ap.add_argument("--out")
     ap.add_argument("--no-gpu", action="store_true")
-    ap.add_argument("--only", default="plan,pull,router,gpu")
+    ap.add_argument("--only", default="plan,pull,router_body,router,gpu")
     A = ap.parse_args()
     only = A.only.split(",")
     tmp = os.path.abspath(A.out or tempfile.mkdtemp(prefix="ruby-models-"))
     tmp = os.path.join(tmp, "models-test") if A.out else tmp
     os.makedirs(tmp, exist_ok=True)
-    for part, fn in (("plan", check_plan), ("pull", check_pull), ("router", check_router), ("gpu", check_gpu)):
+    for part, fn in (("plan", check_plan), ("pull", check_pull), ("router_body", check_router_body),
+                     ("router", check_router), ("gpu", check_gpu)):
         if part not in only or (part == "gpu" and A.no_gpu):
             continue
         try:

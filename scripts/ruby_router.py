@@ -429,6 +429,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     router = None
     api_key = None
     request_timeout = 3600.0
+    max_body = 100 << 20  # match cpp-httplib in g9-server
 
     def log_message(self, fmt, *a):
         if os.environ.get("RUBY_ACCESS_LOG"):
@@ -441,6 +442,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(b)))
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(b)
@@ -456,18 +459,68 @@ class Handler(http.server.BaseHTTPRequestHandler):
         import hmac
         return hmac.compare_digest(k.encode(), self.api_key.encode())
 
+    def reject_body(self, status, msg, typ="invalid_request_error"):
+        # Unread bytes must never become another request on this connection.
+        self.close_connection = True
+        self.error(status, msg, typ)
+        return False
+
+    def accept_body(self):
+        if not self.authorized():
+            return self.reject_body(401, "invalid API key", "authentication_error")
+        lengths = self.headers.get_all("Content-Length", [])
+        encodings = self.headers.get_all("Transfer-Encoding", [])
+        if encodings:
+            if lengths or len(encodings) != 1 or encodings[0].strip().lower() != "chunked":
+                return self.reject_body(400, "invalid request framing")
+            self.body_length = None
+        else:
+            raw = lengths[0].strip() if lengths else "0"
+            if len(lengths) > 1 or not raw.isascii() or not raw.isdecimal():
+                return self.reject_body(400, "invalid content length")
+            raw = raw.lstrip("0") or "0"
+            if len(raw) > len(str(self.max_body)) or int(raw) > self.max_body:
+                return self.reject_body(413, "request body too large")
+            self.body_length = int(raw)
+        return True
+
+    def handle_expect_100(self):
+        if self.command in ("POST", "PUT", "DELETE") and not self.accept_body():
+            return False
+        return super().handle_expect_100()
+
     def read_body(self):
-        n = self.headers.get("Content-Length")
-        if self.headers.get("Transfer-Encoding", "").lower() == "chunked":
-            out = b""
-            while True:
-                size = int(self.rfile.readline().split(b";")[0].strip() or b"0", 16)
-                if size == 0:
-                    self.rfile.readline()
-                    return out
-                out += self.rfile.read(size)
-                self.rfile.readline()
-        return self.rfile.read(int(n)) if n else b""
+        def exact(n):
+            data = self.rfile.read(n)
+            if len(data) != n:
+                raise ValueError
+            return data
+
+        if self.body_length is not None:
+            return exact(self.body_length)
+        out = bytearray()
+        while True:
+            line = self.rfile.readline(8192)
+            digits = line[:-2].split(b";", 1)[0].strip()
+            if not line.endswith(b"\r\n") or not digits or digits.strip(b"0123456789abcdefABCDEF"):
+                raise ValueError
+            size = int(digits, 16)
+            if size > self.max_body - len(out):
+                raise OverflowError
+            if not size:
+                # Discard trailers up to a bounded final empty line.
+                remaining = 65536
+                while remaining:
+                    line = self.rfile.readline(remaining)
+                    if line == b"\r\n":
+                        return out
+                    if not line.endswith(b"\r\n") or b":" not in line:
+                        raise ValueError
+                    remaining -= len(line)
+                raise ValueError
+            out.extend(exact(size))
+            if exact(2) != b"\r\n":
+                raise ValueError
 
     # ---------------------------------------------------------------------------------------------------- routes
 
@@ -516,14 +569,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.do_POST()
 
     def do_POST(self):
+        if not self.accept_body():
+            return
         u = urllib.parse.urlsplit(self.path)
         R = self.router
         try:
             body = self.read_body()
+        except OverflowError:
+            return self.reject_body(413, "request body too large")
         except (ValueError, OSError):
-            return self.error(400, "could not read the request body")
-        if not self.authorized():
-            return self.error(401, "invalid API key", "authentication_error")
+            return self.reject_body(400, "could not read the request body")
         model = None
         if body:
             try:
