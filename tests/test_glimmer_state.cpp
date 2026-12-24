@@ -6,8 +6,8 @@
 // air-cooled cards past 80 C HBM (a prefill of 3000 tokens alone reaches 76), so on a shared bench machine each part is a run of
 // its own, the deep ones with G9_PCHUNK=256 (a ring of 2303 rows wraps sooner than one of 3071).
 //
-// Not a CMake target (it needs g9core and the model): link it by hand against build/libg9core.a, see
-// bench/verification/w12-track2.txt.
+// The CMake target test_glimmer_state (G9_GLIMMER_TESTS); it needs a card and the model. A comparison a run leaves out says SKIP and why:
+// "ok" always has a number of rows behind it.
 //   graphs:   decode() and forward_n() of several widths at depths below, across and past the ring's wrap: graphs on = off
 //   prefill:  tokens read as a chunk = the same tokens decoded, at depths around the wrap (KLD; both paths round differently)
 //   rewind:   min_rewind() / rewind_floor() after a wrap, and a rewind by the ring gives the first pass's logits again
@@ -33,6 +33,7 @@
 
 using namespace g9;
 static int g_fail = 0;
+static void skip(const std::string & what) { printf("  SKIP %s\n", what.c_str()); fflush(stdout); }
 static void check(bool ok, const std::string & what) { printf("  %s %s\n", ok ? "ok  " : "FAIL", what.c_str()); fflush(stdout); g_fail += !ok; }
 using Rows = std::vector<std::vector<float>>;
 
@@ -132,44 +133,54 @@ int main(int argc, char ** argv) {
 
     // ---- graphs and the rewind by the ring, at depths around the wrap
     if (part("graphs")) {
-    int bad_g = 0, bad_v = 0, bad_c = 0, rows_g = 0;
+    int bad_g = 0, bad_v = 0, bad_c = 0, rows_g = 0, n_wrap = 0;
+    int cmp_g = 0, cmp_v = 0, cmp_c = 0, cmp_past = 0, n_depth = 0;   // rows compared; of verify = decode, those past the ring's wrap
     bool okr = true;
     m.reset(); dc.reset();
     int at = 0;
     for (int d : depths({70, 900, W - 30, W + 5, 2 * W - 12, LEN - 40})) {
-        if (d <= at || d + 40 > LEN) continue;
-        cool(); m.prefill(&T[at], d - at); at = d;
+        if (d <= at || d + 40 > LEN) { skip("graphs at " + std::to_string(d) + ": not past the last depth, or no 40 tokens after it (--n " + std::to_string(LEN) + ")"); continue; }
+        cool(); m.prefill(&T[at], d - at); at = d; ++n_depth; n_wrap += d > W;
         for (int pass = 0; pass < (widths[0] != 1 ? 0 : only.empty() ? 2 : 1); ++pass) {   // seen, captured, then replays
             m.set_graphs(false);
             const Rows a = dec(d, 24); rewind(d);
             m.set_graphs(true);
             const Rows b = dec(d, 24); rewind(d);
-            bad_g += diff(a, b); rows_g += 24;
+            bad_g += diff(a, b); rows_g += 24; cmp_g += 24;
         }
         for (int n : widths) {
             cool();
             m.set_graphs(false);
             const Rows a = n > 1 ? ver(d, n) : dec(d, 1); rewind(d);
-            if (only.empty() || d < W) { const Rows c = dec(d, n); rewind(d); bad_c += diff(a, c); }   // (the ring changes nothing here)
+            if (n > 1) {   // on both sides of the wrap (a column alone is a decode already)
+                const Rows c = dec(d, n); rewind(d);
+                bad_c += diff(a, c); cmp_c += n; cmp_past += std::max(0, std::min(n, d + n - W));
+            }
             m.set_graphs(true);
-            for (int k = 0; k < 4; ++k) { bad_v += diff(a, n > 1 ? ver(d, n) : dec(d, 1)); rewind(d); rows_g += n; }
+            for (int k = 0; k < 4; ++k) { bad_v += diff(a, n > 1 ? ver(d, n) : dec(d, 1)); rewind(d); rows_g += n; cmp_v += n; }
         }
         if (d > W) okr = okr && m.min_rewind() > 0 && m.rewind_floor(m.min_rewind()) == m.min_rewind() && m.rewind_floor(m.min_rewind() - 1) == 0;
         else okr = okr && m.min_rewind() == 0;
     }
     int cap = 0; int64_t rep = 0;
     m.graph_stats(cap, rep);
-    check(bad_g == 0, "decode: graphs on = off, by bits (" + std::to_string(bad_g) + " rows differ)");
-    check(bad_v == 0, "verify of 1 .. 24 columns: graphs on = off, by bits (" + std::to_string(bad_v) + " rows differ)");
-    check(bad_c == 0, "verify columns = decode, by bits (" + std::to_string(bad_c) + " rows differ)");
+    auto rows = [&](int bad, int n, const std::string & what, const std::string & why) {   // no row compared is not a pass
+        if (n) check(bad == 0, what + ", by bits (" + std::to_string(bad) + " of " + std::to_string(n) + " rows differ)");
+        else skip(what + ": 0 rows compared, " + why);
+    };
+    const std::string none = n_depth ? "" : "no depth was run";
+    rows(bad_g, cmp_g, "decode: graphs on = off", n_depth ? "--widths does not start at 1" : none);
+    rows(bad_v, cmp_v, "verify of the widths: graphs on = off", none);
+    rows(bad_c, cmp_c, "verify columns = decode, " + std::to_string(cmp_past) + " rows past the ring's wrap", n_depth ? "no width above 1" : none);
+    check(n_depth > 0, std::to_string(n_depth) + " depths run");
     check(getenv("G9_GRAPH") || getenv("G9_GL_GRAPH") || (cap > 0 && rep > 0), std::to_string(cap) + " graphs captured, " + std::to_string(rep) + " replays, " + std::to_string(rows_g) + " rows");
-    check(okr, "min_rewind() and rewind_floor() around the wrap");
+    if (n_depth) check(okr, "min_rewind() and rewind_floor() at " + std::to_string(n_depth) + " depths, " + std::to_string(n_wrap) + " past the wrap");
     }
     if (part("prefill")) {
         m.reset(); dc.reset();
         int p = 0;
         for (int d : depths({W - 1024, W - 20, W + 5, 2 * W - 20, LEN - 60})) {
-            if (d <= p || d + 48 > LEN) continue;
+            if (d <= p || d + 48 > LEN) { skip("prefill at " + std::to_string(d) + ": not past the last depth, or no 48 tokens after it (--n " + std::to_string(LEN) + ")"); continue; }
             cool(); m.prefill(&T[p], d - p); p = d;
             const Rows a = dec(d, 48); rewind(d);
             std::vector<float> b((size_t) 48 * V);
@@ -283,7 +294,7 @@ int main(int argc, char ** argv) {
         m.reset(); dc.reset();
         int p = 0;
         for (int d : depths({40, 700, 2000, 2290, 2600, W + 50, LEN - 100})) {
-            if (d <= p || d >= LEN) continue;
+            if (d <= p || d + 24 > LEN) { skip("drafts at " + std::to_string(d) + ": not past the last depth, or no 24 tokens after it (--n " + std::to_string(LEN) + ")"); continue; }
             cool(); m.prefill(&T[p], d - p); p = d;
             for (int k = 0; k < 24; ++k, ++p) {
                 int32_t x[2][dfl2::P]; float c[2][dfl2::P]; int n[2];
@@ -298,8 +309,9 @@ int main(int argc, char ** argv) {
                 m.decode(T[p]);
             }
         }
-        check(bad == 0, "drafts and their probabilities: graphs on = off, by bits (" + std::to_string(bad) + " differ)");
-        printf("  a draft: %.3f ms plain, %.3f ms by graph (%d each)\n", ms[0] / nd, ms[1] / nd, nd);
+        if (!nd) skip("drafts and their probabilities: 0 drafts compared, no depth was run");
+        else check(bad == 0, "drafts and their probabilities: graphs on = off, by bits (" + std::to_string(bad) + " differ)");
+        if (nd) printf("  a draft: %.3f ms plain, %.3f ms by graph (%d each)\n", ms[0] / nd, ms[1] / nd, nd);
     }
     printf("%s (%d failures)\n", g_fail ? "FAILED" : "PASSED", g_fail);
     return g_fail ? 1 : 0;

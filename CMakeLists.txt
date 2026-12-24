@@ -99,7 +99,7 @@ set_source_files_properties(src/models/muse-glimmer/glimmer.hip PROPERTIES COMPI
 # k_gl_w4 (Glimmer's verify / decode with G9_GL_W4=1 and the DFlash-2 drafter): the same bits whichever caller, any launch width
 set_source_files_properties(src/models/muse-glimmer/gl_w4.hip PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 if (G9_GFX900)
-    target_compile_definitions(g9core PRIVATE G9_GFX900)
+    target_compile_definitions(g9core PUBLIC G9_GFX900)   # PUBLIC: g9-server and g9-info pick defaults by it (G9_VISION_GPU)
     set_source_files_properties(src/kernels/mv_gfx900.hip PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-fopenmp")   # -fopenmp: lm9_pack
 endif()
 find_package(hip REQUIRED)
@@ -114,7 +114,7 @@ if (MTMD_VIDEO)   # mtmd's ffmpeg decoder is built: video input (src/text/video.
     target_compile_definitions(g9text PRIVATE G9_VIDEO)
 endif()
 target_include_directories(g9text PUBLIC ${LCPP}/tools/mtmd ${LCPP}/vendor)   # vendor: nlohmann/json.hpp (glimmer_chat.h)
-# the Glimmer ViT-G/14 encoder runs on the CPU: -O3, and its AVX-512 kernels where the building CPU has them (the
+# the Glimmer ViT-G/14 encoder's CPU side (all of it without G9_VISION_GPU): -O3, and its AVX-512 kernels where the building CPU has them (the
 # 0.9997-cosine parity against mtmd was measured so); RUBY_PORTABLE keeps the generic loops
 set(G9_GLV_OPTS -O3)
 if (NOT RUBY_PORTABLE)
@@ -205,6 +205,8 @@ set_target_properties(g9-flint-tools-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${
 #   test_glimmer_chat                  CPU only, no model file: the chat template, defer_loading cache, the reply parser
 #   test_dflash2 DRAFTER.gguf          CPU only (no HIP calls): the DFlash-2 drafter's manifest, TQ1 repack, shared kernel math
 #   test_glimmer_vision MMPROJ.gguf    CPU only: the ViT-G/14 encoder binds and encodes (--ref: parity against an mtmd dump)
+#   test_glimmer_vision_gpu MMPROJ.gguf --gpu 0 [--cache DIR]   a card: the same test, and the tower on the card against the CPU encoder
+#   test_glimmer_state MODEL.gguf [DFLASH.gguf]   a card (G9_TSPLIT=0,1: two): the KV ring, graphs, checkpoints and drafts by bits
 #   test_glimmer_api                   CPU only: /v1/messages bodies -> Glimmer prompts (defer_loading prefix stability, effort)
 option(G9_GLIMMER_TESTS "build the Muse Glimmer unit tests" ON)
 if (G9_GLIMMER_TESTS)
@@ -219,6 +221,15 @@ if (G9_GLIMMER_TESTS)
     target_include_directories(test_glimmer_vision PRIVATE src/text)
     target_link_libraries(test_glimmer_vision PRIVATE OpenMP::OpenMP_CXX)
     set_target_properties(test_glimmer_vision PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+    # the same test with g9core. The test calls glimmer_vision_gpu_need_bytes (G9_VISION_GPU_TEST), a strong reference that takes
+    # glimmer.hip's object out of libg9core.a: the encoder's own reference, glimmer_vision_gpu_make, is weak and would stay null
+    add_executable(test_glimmer_vision_gpu tests/test_glimmer_vision.cpp)
+    target_compile_definitions(test_glimmer_vision_gpu PRIVATE G9_VISION_GPU_TEST)
+    target_link_libraries(test_glimmer_vision_gpu PRIVATE g9text)
+    set_target_properties(test_glimmer_vision_gpu PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+    add_executable(test_glimmer_state tests/test_glimmer_state.cpp)
+    target_link_libraries(test_glimmer_state PRIVATE g9core)
+    set_target_properties(test_glimmer_state PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
     # CPU only: Claude Code bodies through g9api::anthropic_to_oai + glimmer::render (g9-server's Glimmer prepare)
     add_executable(test_glimmer_api tests/test_glimmer_api.cpp src/text/glimmer_chat.cpp)
     target_link_libraries(test_glimmer_api PRIVATE llama-common)

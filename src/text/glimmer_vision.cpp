@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -663,8 +664,8 @@ struct GlimmerVisionEncoder::Impl {
     size_t n_bound = 0, n_file = 0, bytes = 0;
     std::unique_ptr<GlimmerVisionGpu> gpu;     // enable_gpu
 
-    bool run_gpu(const std::vector<float> & X, int gw, int gh, int pf, const std::vector<int32_t> & perm, const std::vector<std::pair<int, int>> & segs,
-                 const std::vector<int32_t> & pos_w, const std::vector<int32_t> & pos_h, GlimmerVisionOutput & out) const;
+    bool run_gpu(const float * f0, const float * f1, const std::vector<float> & pos, int gw, int gh, int pf, const std::vector<int32_t> & perm,
+                 const std::vector<std::pair<int, int>> & segs, const std::vector<int32_t> & pos_w, const std::vector<int32_t> & pos_h, GlimmerVisionOutput & out) const;
     void load(const std::string & path);
     GlimmerVisionOutput run(const float * f0, const float * f1, int w, int h, bool video) const;
 };
@@ -807,11 +808,12 @@ void GlimmerVisionEncoder::Impl::load(const std::string & path) {
                 hp.n_merge, hp.proj_dim, n_bound, n_file, bytes / 1073741824.0);
 }
 
-// the tower and the projector on the card, from the patches in window order; false: not possible (said once), the CPU goes on
-bool GlimmerVisionEncoder::Impl::run_gpu(const std::vector<float> & X, int gw, int gh, int pf, const std::vector<int32_t> & perm,
-        const std::vector<std::pair<int, int>> & segs, const std::vector<int32_t> & pos_w, const std::vector<int32_t> & pos_h, GlimmerVisionOutput & out) const {
+// the whole graph on the card, from the pixels (rounded as patch_embd takes them) and the position rows in window order; false: not
+// possible (said), the CPU goes on
+bool GlimmerVisionEncoder::Impl::run_gpu(const float * f0, const float * f1, const std::vector<float> & pos, int gw, int gh, int pf,
+        const std::vector<int32_t> & perm, const std::vector<std::pair<int, int>> & segs, const std::vector<int32_t> & pos_w, const std::vector<int32_t> & pos_h,
+        GlimmerVisionOutput & out) const {
     const int T = gw * gh, ds = hp.n_merge;
-    if (T > gpu->max_patches()) return false;
     std::vector<int32_t> at(T);   // raster patch -> its row in window order
     for (int i = 0; i < T; ++i) at[perm[i]] = i;
     out.nx = gw / pf / ds;
@@ -827,14 +829,16 @@ bool GlimmerVisionEncoder::Impl::run_gpu(const std::vector<float> & X, int gw, i
     const std::vector<float> cs = rope_table(hp.n_embd / hp.n_head, pos_w, pos_h, hp.rope_theta);
     out.embd.resize((size_t) out.n_tokens * out.n_embd);
     GlimmerVisionGpuJob j;
-    j.T = T; j.x = X.data(); j.pos_w = pos_w.data(); j.pos_h = pos_h.data();
+    j.T = T; j.gw = gw; j.f0 = f0; j.f1 = f1; j.perm = perm.data(); j.pos = pos.data(); j.pos_w = pos_w.data(); j.pos_h = pos_h.data();
     j.cs = cs.data(); j.n_pos = (int) (cs.size() / (hp.n_embd / hp.n_head / 2));
     j.segs = segs; j.n_out = out.n_tokens; j.n_pool = pf * pf; j.src = src.data(); j.out = out.embd.data();
     if (opt.debug) j.debug = &opt.debug;
+    const auto t0 = clk::now();
     try { gpu->run(j); } catch (const std::exception & e) {
         fprintf(stderr, "glimmer_vision: the card could not encode a %dx%d-patch image (%s): on the CPU instead\n", gw, gh, e.what());
         return false;
     }
+    out.gpu_ms = ms_since(t0);
     out.gpu = true;
     return true;
 }
@@ -846,7 +850,9 @@ bool GlimmerVisionEncoder::enable_gpu(int dev, std::string & info) {
     auto m = [](const Mat & x) { GlimmerVisionGpuDesc::M y; y.data = x.data; y.bf16 = x.bf16; y.K = x.K; y.N = x.N; return y; };
     d.D = I.hp.n_embd; d.F = I.hp.n_ff; d.NH = I.hp.n_head; d.n_merge = I.hp.n_merge; d.sparse_factor = I.hp.sparse_factor; d.eps = I.hp.eps;
     d.bf16_act = I.opt.bf16_activations;
-    d.max_patches = std::max(I.opt.max_tokens, I.hp.video_max_frame_tokens * I.hp.video_pool * I.hp.video_pool) * d.n_merge * d.n_merge;
+    d.max_patches = glimmer_vision_max_patches(I.hp, I.opt.max_tokens);
+    d.patch = I.hp.patch_size;
+    d.patch_w = (I.opt.f16_patch_embd ? I.patch_w16 : I.patch_w).data();
     for (const Layer & L : I.layers)
         d.layers.push_back({m(L.q), m(L.k), m(L.v), m(L.o), m(L.up), m(L.down), L.bq, L.bk, L.bv, L.bo, L.bup, L.bdown, L.ln1_w, L.ln1_b, L.ln2_w, L.ln2_b});
     d.mm0 = m(I.mm0); d.mm1 = m(I.mm1); d.mm2 = m(I.mm2);
@@ -872,6 +878,83 @@ GlimmerVisionOutput GlimmerVisionEncoder::Impl::run(const float * f0, const floa
     auto dbg = [&](const char * name, const std::vector<float> & v, int rows, int cols) {
         if (opt.debug) opt.debug(name, v.data(), rows, cols);
     };
+
+    // ---- window grouping (pos_grid x pos_grid patch windows, raster over windows), RoPE positions (1-based)
+    const int win = hp.pos_grid;
+    std::vector<int32_t> perm;
+    perm.reserve(T);
+    std::vector<std::pair<int, int>> segs;
+    for (int wy = 0; wy < (gh + win - 1) / win; ++wy)
+        for (int wx = 0; wx < (gw + win - 1) / win; ++wx) {
+            const int off = (int) perm.size();
+            for (int yy = 0; yy < win; ++yy)
+                for (int xx = 0; xx < win; ++xx) {
+                    const int gy = wy * win + yy, gx = wx * win + xx;
+                    if (gy < gh && gx < gw) perm.push_back(gy * gw + gx);
+                }
+            if ((int) perm.size() > off) segs.push_back({off, (int) perm.size() - off});
+        }
+    std::vector<int32_t> pos_w(T), pos_h(T);
+    for (int i = 0; i < T; ++i) {
+        pos_w[i] = perm[i] % gw + 1;
+        pos_h[i] = perm[i] / gw + 1;
+    }
+    const std::vector<std::pair<int, int>> global_seg = {{0, T}};
+
+    // ---- the learned position table [G*G][D] (row y*G + x), bilinearly resized to the patch grid (ggml_interpolate:
+    // half-pixel centers, edge clamp, no antialias): xo[D] += raster patch t's row. mtmd's swap_pos_wh resizes to
+    // (n_patches_y, n_patches_x), which on a 1280x720 input is an 84x48 UPSCALE, i.e. (width, height): plain raster
+    // (checked against its graph dump: a (height, width) reading is off by rel 0.96 on non-square grids).
+    const auto add_pos = [&](int t, float * xo) {
+        const int G = hp.pos_grid;
+        const int ne0 = gw, ne1 = gh;
+        const float sf0 = (float) ne0 / G, sf1 = (float) ne1 / G;
+        const int i0 = t % ne0, i1 = t / ne0;
+        const float yf = ((float) i1 + 0.5f) / sf1 - 0.5f;
+        int64_t y0 = (int64_t) std::floor(yf), y1 = y0 + 1;
+        y0 = std::max<int64_t>(0, std::min<int64_t>(y0, G - 1));
+        y1 = std::max<int64_t>(0, std::min<int64_t>(y1, G - 1));
+        float dy = std::max(0.0f, std::min(yf - (float) y0, 1.0f));
+        const float xf = ((float) i0 + 0.5f) / sf0 - 0.5f;
+        int64_t xa = (int64_t) std::floor(xf), xb = xa + 1;
+        xa = std::max<int64_t>(0, std::min<int64_t>(xa, G - 1));
+        xb = std::max<int64_t>(0, std::min<int64_t>(xb, G - 1));
+        float dx = std::max(0.0f, std::min(xf - (float) xa, 1.0f));
+        const float * a = pos_tab + (size_t) (xa + G * y0) * D;
+        const float * b = pos_tab + (size_t) (xb + G * y0) * D;
+        const float * c = pos_tab + (size_t) (xa + G * y1) * D;
+        const float * d = pos_tab + (size_t) (xb + G * y1) * D;
+        for (int e = 0; e < D; ++e)
+            xo[e] += a[e] * (1 - dx) * (1 - dy) + b[e] * dx * (1 - dy) + c[e] * (1 - dx) * dy + d[e] * dx * dy;
+    };
+
+    if (gpu && T <= gpu->max_patches()) {   // from here on the card: the patch embedding below too, of the same operands
+        std::vector<float> pos((size_t) T * D, 0.0f), r0, r1;
+#pragma omp parallel for num_threads(nth)
+        for (int i = 0; i < T; ++i) add_pos(perm[i], &pos[(size_t) i * D]);
+        const float * p0 = f0, * p1 = f1;
+        if (opt.f16_patch_embd) {
+            const size_t n = (size_t) 3 * w * h;
+            const auto round = [&](const float * f, std::vector<float> & r) {
+                r.resize(n);
+#pragma omp parallel for num_threads(nth)
+                for (size_t i = 0; i < n; ++i) r[i] = round_f16(f[i]);
+                return (const float *) r.data();
+            };
+            p0 = round(f0, r0);
+            p1 = f1 == f0 ? p0 : round(f1, r1);
+        }
+        GlimmerVisionOutput out;
+        if (run_gpu(p0, p1, pos, gw, gh, pf, perm, segs, pos_w, pos_h, out)) {
+            out.in_w = w;
+            out.in_h = h;
+            out.encode_ms = ms_since(t_start);
+            if (opt.verbose)
+                fprintf(stderr, "glimmer_vision: %dx%d px -> %d patches (%zu windows) -> %dx%d = %d rows x %d in %.0f ms (GPU)\n",
+                        w, h, T, segs.size(), out.nx, out.ny, out.n_tokens, out.n_embd, out.encode_ms);
+            return out;
+        }
+    }
 
     // ---- patchify: im2col of both frames, (frame, c, ky, kx) per token, raster token order t = x + gw*y
     const int pk = 3 * P * P, K2 = 2 * pk;
@@ -904,77 +987,13 @@ GlimmerVisionOutput GlimmerVisionEncoder::Impl::run(const float * f0, const floa
     cols.shrink_to_fit();
     dbg("patch_embd", x0, T, D);
 
-    // ---- + learned position table [G*G][D] (row y*G + x), bilinearly resized to the patch grid (ggml_interpolate:
-    // half-pixel centers, edge clamp, no antialias) and added in raster order. mtmd's swap_pos_wh resizes to
-    // (n_patches_y, n_patches_x), which on a 1280x720 input is an 84x48 UPSCALE, i.e. (width, height): plain raster
-    // (checked against its graph dump: a (height, width) reading is off by rel 0.96 on non-square grids).
-    {
-        const int G = hp.pos_grid;
-        const int ne0 = gw, ne1 = gh;
-        const float sf0 = (float) ne0 / G, sf1 = (float) ne1 / G;
 #pragma omp parallel for num_threads(nth)
-        for (int t = 0; t < T; ++t) {
-            const int i0 = t % ne0, i1 = t / ne0;
-            const float yf = ((float) i1 + 0.5f) / sf1 - 0.5f;
-            int64_t y0 = (int64_t) std::floor(yf), y1 = y0 + 1;
-            y0 = std::max<int64_t>(0, std::min<int64_t>(y0, G - 1));
-            y1 = std::max<int64_t>(0, std::min<int64_t>(y1, G - 1));
-            float dy = std::max(0.0f, std::min(yf - (float) y0, 1.0f));
-            const float xf = ((float) i0 + 0.5f) / sf0 - 0.5f;
-            int64_t xa = (int64_t) std::floor(xf), xb = xa + 1;
-            xa = std::max<int64_t>(0, std::min<int64_t>(xa, G - 1));
-            xb = std::max<int64_t>(0, std::min<int64_t>(xb, G - 1));
-            float dx = std::max(0.0f, std::min(xf - (float) xa, 1.0f));
-            const float * a = pos_tab + (size_t) (xa + G * y0) * D;
-            const float * b = pos_tab + (size_t) (xb + G * y0) * D;
-            const float * c = pos_tab + (size_t) (xa + G * y1) * D;
-            const float * d = pos_tab + (size_t) (xb + G * y1) * D;
-            float * xo = x0.data() + (size_t) t * D;
-            for (int e = 0; e < D; ++e)
-                xo[e] += a[e] * (1 - dx) * (1 - dy) + b[e] * dx * (1 - dy) + c[e] * (1 - dx) * dy + d[e] * dx * dy;
-        }
-    }
-
+    for (int t = 0; t < T; ++t) add_pos(t, x0.data() + (size_t) t * D);
     dbg("after_posemb", x0, T, D);
-
-    // ---- window grouping (pos_grid x pos_grid patch windows, raster over windows), RoPE positions (1-based)
-    const int win = hp.pos_grid;
-    std::vector<int32_t> perm;
-    perm.reserve(T);
-    std::vector<std::pair<int, int>> segs;
-    for (int wy = 0; wy < (gh + win - 1) / win; ++wy)
-        for (int wx = 0; wx < (gw + win - 1) / win; ++wx) {
-            const int off = (int) perm.size();
-            for (int yy = 0; yy < win; ++yy)
-                for (int xx = 0; xx < win; ++xx) {
-                    const int gy = wy * win + yy, gx = wx * win + xx;
-                    if (gy < gh && gx < gw) perm.push_back(gy * gw + gx);
-                }
-            if ((int) perm.size() > off) segs.push_back({off, (int) perm.size() - off});
-        }
-    std::vector<int32_t> pos_w(T), pos_h(T);
-    for (int i = 0; i < T; ++i) {
-        pos_w[i] = perm[i] % gw + 1;
-        pos_h[i] = perm[i] / gw + 1;
-    }
-    const std::vector<std::pair<int, int>> global_seg = {{0, T}};
 
     std::vector<float> X((size_t) T * D);
 #pragma omp parallel for num_threads(nth)
     for (int i = 0; i < T; ++i) std::memcpy(&X[(size_t) i * D], &x0[(size_t) perm[i] * D], D * sizeof(float));
-
-    if (gpu) {
-        GlimmerVisionOutput out;
-        if (run_gpu(X, gw, gh, pf, perm, segs, pos_w, pos_h, out)) {
-            out.in_w = w;
-            out.in_h = h;
-            out.encode_ms = ms_since(t_start);
-            if (opt.verbose)
-                fprintf(stderr, "glimmer_vision: %dx%d px -> %d patches (%zu windows) -> %dx%d = %d rows x %d in %.0f ms (GPU)\n",
-                        w, h, T, segs.size(), out.nx, out.ny, out.n_tokens, out.n_embd, out.encode_ms);
-            return out;
-        }
-    }
 
     layer_norm(X.data(), X.data(), T, D, pre_ln_w, pre_ln_b, hp.eps, nth);
 
@@ -1184,6 +1203,19 @@ std::vector<float> GlimmerVisionEncoder::normalize_planar(const uint8_t * rgb, i
     return out;
 }
 
+// G9_VISION_PROF=1: where an image's time went, CPU against GPU (the parts on the card: glimmer_vision_gpu.inc)
+static void prof_line(const GlimmerVisionOutput & o) {
+    static const char * e = getenv("G9_VISION_PROF");
+    if (!e || atoi(e) == 0) return;
+    const double host = o.encode_ms - o.gpu_ms;
+    if (o.gpu)
+        fprintf(stderr, "glimmer vision: %dx%d px: CPU preprocessing %.1f ms (resize + normalize %.1f, position table + pixel rounding %.1f), GPU %.1f ms\n",
+                o.in_w, o.in_h, o.preprocess_ms + host, o.preprocess_ms, host, o.gpu_ms);
+    else
+        fprintf(stderr, "glimmer vision: %dx%d px: CPU preprocessing %.1f ms (resize + normalize), CPU encode %.1f ms, GPU not used\n",
+                o.in_w, o.in_h, o.preprocess_ms, host);
+}
+
 GlimmerVisionOutput GlimmerVisionEncoder::encode_rgb(const uint8_t * rgb, int w, int h) const {
     const auto t0 = clk::now();
     int tw, th;
@@ -1193,6 +1225,7 @@ GlimmerVisionOutput GlimmerVisionEncoder::encode_rgb(const uint8_t * rgb, int w,
     const double pre = ms_since(t0);
     GlimmerVisionOutput o = impl_->run(planar.data(), nullptr, tw, th, false);
     o.preprocess_ms = pre;
+    prof_line(o);
     return o;
 }
 
@@ -1207,6 +1240,7 @@ GlimmerVisionOutput GlimmerVisionEncoder::encode_video_pair(const uint8_t * rgb0
     const double pre = ms_since(t0);
     GlimmerVisionOutput o = impl_->run(p0.data(), p1.data(), tw, th, true);
     o.preprocess_ms = pre;
+    prof_line(o);
     return o;
 }
 

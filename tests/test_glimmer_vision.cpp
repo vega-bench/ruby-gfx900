@@ -3,9 +3,10 @@
 //   g++ -O3 -fopenmp -march=native -std=c++17 -Isrc/text src/text/glimmer_vision.cpp tests/test_glimmer_vision.cpp -o test_glimmer_vision
 //   ./test_glimmer_vision /path/mmproj-Muse-Glimmer-1.5-30B-BF16.gguf [--size WxH] [--threads N] [--dump out.f32] [--ref ref.f32]
 //
-// --gpu DEV: also the tower on that card against this CPU encode (images and a video pair), in a build that links g9core:
-//   the same two objects + build/libg9core.a (see bench/verification/w12-track2.txt); the CMake target has no GPU code and says so.
-//   --cache DIR keeps the CPU's rows there (minutes an image on a small machine); --fill only makes them, without the card.
+// --gpu DEV: also the tower on that card against this CPU encode (images and a video pair): the CMake target test_glimmer_vision_gpu
+//   (this file with g9core, G9_VISION_GPU_TEST); test_glimmer_vision has no GPU code and says so.
+//   --cache DIR keeps the CPU's rows there (minutes an image on a small machine), a file for each set of options that changes them;
+//   --fill only makes them, without the card.
 //
 // Checks: the GGUF binds completely (every tensor used, none missing), the preprocessing sizes match mtmd's
 // muse_glimmer_grid_size, a synthetic image encodes to [n, 6656] finite rows, twice bit-identically. --dump
@@ -180,6 +181,9 @@ int main(int argc, char ** argv) {
         };
         g9::GlimmerVisionEncoder ge(path, opt);
         std::string info;
+#ifdef G9_VISION_GPU_TEST   // this reference also brings g9core's glimmer.o in: glimmer_vision_gpu_make alone is a weak one
+        printf("  the fit check keeps %.0f MB free for it\n", g9::glimmer_vision_gpu_need_bytes(path, opt.max_tokens) / 1048576.0);
+#endif
         if (!fill) {
             const auto tg = std::chrono::steady_clock::now();
             const bool on = ge.enable_gpu(gpu, info);
@@ -193,7 +197,9 @@ int main(int argc, char ** argv) {
             const auto rgb = synthetic_rgb(w, h);
             auto run = [&](const g9::GlimmerVisionEncoder & e) { return video ? e.encode_video_pair(rgb.data(), rgb.data(), w, h) : e.encode_rgb(rgb.data(), w, h); };
             g9::GlimmerVisionOutput c;
-            const std::string file = cache + "/" + name + ".f32";
+            // what the rows depend on is in the name (the options left at their defaults: as before)
+            const std::string file = cache + "/" + name + (opt.bf16_activations ? "" : "-fp32-acts") + (opt.f16_patch_embd ? "" : "-fp32-patch") +
+                                     (opt.max_tokens == 1024 ? "" : "-max" + std::to_string(opt.max_tokens)) + ".f32";
             std::ifstream f;
             if (!cache.empty()) f.open(file, std::ios::binary);
             if (f) {

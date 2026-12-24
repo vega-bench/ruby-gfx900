@@ -8,6 +8,7 @@
 #include <map>
 #include <set>
 #include <stdexcept>
+#include <string_view>
 
 namespace g9::glimmer {
 
@@ -624,13 +625,13 @@ namespace {
 const char * const kTerms[] = {"<|eom|>", "<|eot|>", "<|end_of_text|>", "<|start|>"};
 
 // the longest suffix of s[from, end) that is a proper prefix of one of pats (it may still become that pattern)
-size_t holdback(const std::string & s, size_t from, const char * const * pats, size_t np) {
+size_t holdback(const std::string & s, size_t from, size_t end, const char * const * pats, size_t np) {
     size_t best = 0;
-    const size_t avail = s.size() - from;
+    const size_t avail = end - from;
     for (size_t k = 0; k < np; ++k) {
         const size_t pl = strlen(pats[k]);
         for (size_t L = std::min(avail, pl - 1); L > best; --L)
-            if (s.compare(s.size() - L, L, pats[k], L) == 0) { best = L; break; }
+            if (s.compare(end - L, L, pats[k], L) == 0) { best = L; break; }
     }
     return best;
 }
@@ -706,81 +707,6 @@ const char * const kInvokeEnd = "</atem:invoke>";
 const char * const kParam = "<atem:parameter name=\"";
 const char * const kParamEnd = "</atem:parameter>";
 
-// the calls in one tool message's body so far. partial: body is a prefix; a call shows once its name is whole, its
-// arguments as they come (a string parameter's text as it streams, any other once closed), the closing } at
-// </atem:invoke> (or the end of a final body).
-std::vector<ToolCall> parse_atem(const std::string & body, bool partial, const ToolIndex & ix, const std::string & recipient) {
-    std::vector<ToolCall> calls;
-    size_t i = 0;
-    for (;;) {
-        const size_t k = body.find(kInvoke, i);
-        if (k == std::string::npos) break;
-        const size_t ns = k + strlen(kInvoke);
-        const size_t q = body.find("\">", ns);
-        if (q == std::string::npos) break;
-        ToolCall tc;
-        tc.name = unesc_attr(body.substr(ns, q - ns));
-        tc.recipient = recipient;
-        std::string & out = tc.arguments;
-        out = "{";
-        bool first = true, closed = false;
-        size_t j = q + 2;
-        for (;;) {
-            const size_t pe = body.find(kParam, j);
-            const size_t ie = body.find(kInvokeEnd, j);
-            if (ie != std::string::npos && (pe == std::string::npos || ie < pe)) {
-                out += "}";
-                closed = true;
-                i = ie + strlen(kInvokeEnd);
-                break;
-            }
-            if (pe == std::string::npos) {
-                if (!partial) { out += "}"; closed = true; i = body.size(); }
-                break;
-            }
-            const size_t pn = pe + strlen(kParam);
-            const size_t pq = body.find("\">", pn);
-            if (pq == std::string::npos) {
-                if (!partial) { out += "}"; closed = true; i = body.size(); }
-                break;
-            }
-            const std::string pname = unesc_attr(body.substr(pn, pq - pn));
-            const size_t vs = pq + 2;
-            const size_t ve = body.find(kParamEnd, vs);
-            const int is_str = ix.string_param(tc.name, pname);
-            const std::string key = (first ? "" : ",") + json_str(pname) + ":";
-            if (ve != std::string::npos) {
-                std::string v;
-                utf8_take(body, vs, ve, true, v);
-                out += key + value_json(v, is_str);
-                first = false;
-                j = ve + strlen(kParamEnd);
-                continue;
-            }
-            if (!partial) {   // cut off at the end of the reply: the rest is the value
-                std::string v;
-                utf8_take(body, vs, body.size(), true, v);
-                out += key + value_json(v, is_str) + "}";
-                closed = true;
-                i = body.size();
-                break;
-            }
-            if (is_str == 1) {   // a string so far: its text, less what may be the start of </atem:parameter>
-                static const char * const pats[] = {kParamEnd};
-                const size_t hb = holdback(body, vs, pats, 1);
-                std::string v;
-                utf8_take(body, vs, body.size() - hb, false, v);
-                out += key + "\"";
-                json_escape_into(out, v.data(), v.size());
-            }
-            break;
-        }
-        calls.push_back(std::move(tc));
-        if (!closed) break;
-    }
-    return calls;
-}
-
 enum class Kind { Reasoning, Content, Tool, ToolAsText };
 
 }  // namespace
@@ -797,23 +723,34 @@ struct StreamParser::Impl {
     Kind kind = Kind::Content;
     size_t body_start = 0, emitted_to = 0, scan_from = 0;
     bool sep_done = false;    // this message's text started (its "\n\n" separator, if any, written)
-    std::vector<size_t> msg_calls;   // this message's calls (indexes into msg.tool_calls)
+    size_t n_calls = 0;       // this message's calls, the last ones of msg.tool_calls
     Msg msg;
+
+    // Where reading a tool message's ATEM block stands. What was read is never read again, so a long argument (a Write's
+    // file) costs its length once, however many pieces it comes in.
+    enum class Atem { Seek, Params, Value } st = Atem::Seek;   // before an <atem:invoke>; inside it; inside a parameter's value
+    size_t at = 0;            // buf up to here is done with
+    size_t value_start = 0;
+    std::string pname;        // the open parameter
+    int is_str = 0;           // may_be_string() of it
+    bool first = true, str_open = false;   // no parameter written yet; the open string value's opening quote is written
 
     explicit Impl(ParseOptions o) : opt(std::move(o)) {
         ix.build(opt.tools);
         if (!opt.prefilled_recipient.empty()) begin_body(opt.prefilled_recipient, 0);
     }
 
-    void begin_body(const std::string & rcp, size_t at) {
+    void begin_body(const std::string & rcp, size_t from) {
         recipient = rcp;
         if (rcp == "self") kind = opt.extract_reasoning ? Kind::Reasoning : Kind::Content;
         else if (rcp.empty() || rcp == "user" || rcp == "commentary") kind = Kind::Content;
         else kind = ix.any ? Kind::Tool : Kind::ToolAsText;
         in_body = true;
-        body_start = emitted_to = scan_from = at;
+        body_start = emitted_to = scan_from = from;
         sep_done = false;
-        msg_calls.clear();
+        n_calls = 0;
+        st = Atem::Seek;
+        at = from;
     }
 
     void emit_text(Delta & d, const std::string & s) {
@@ -829,50 +766,103 @@ struct StreamParser::Impl {
         dt += s;
     }
 
-    // the body read up to `end`; final: that is the whole body
-    void emit_body(Delta & d, size_t end, bool final) {
+    size_t find_to(const char * pat, size_t from, size_t end) const { return std::string_view(buf.data(), end).find(pat, from); }
+    // nothing before the last strlen(pat) - 1 bytes of buf[0, end) can be the start of pat any more
+    void scanned(const char * pat, size_t end) { at = std::max(at, end - std::min(end, strlen(pat) - 1)); }
+
+    void open_call(Delta & d, const std::string & name) {
+        ToolCall c;
+        c.name = name;
+        c.recipient = recipient;
+        ToolCallDelta td;
+        td.index = msg.tool_calls.size();
+        td.name = name;
+        msg.tool_calls.push_back(c);
+        d.tool_calls.push_back(td);
+        ++n_calls;
+        first = true;
+        add_args(d, "{");
+    }
+    void add_args(Delta & d, const std::string & s) {   // to the last call
+        if (s.empty()) return;
+        const size_t ix_ = msg.tool_calls.size() - 1;
+        msg.tool_calls[ix_].arguments += s;
+        if (d.tool_calls.empty() || d.tool_calls.back().index != ix_) { ToolCallDelta td; td.index = ix_; d.tool_calls.push_back(td); }
+        d.tool_calls.back().arguments += s;
+    }
+    void close_call(Delta & d) {
+        add_args(d, "}");
+        msg.tool_calls.back().complete = true;
+    }
+
+    // a tool message's body up to `end`. A call shows once its name is whole, its arguments as they come: a string
+    // parameter's text as it streams, any other once its </atem:parameter> is read. The closing } is written at
+    // </atem:invoke> and nowhere else: a call cut off before it (max_tokens, an early <|eot|>) stays without, so its
+    // arguments are not JSON and nobody runs half a command or writes half a file (StreamGuard::unfinished_call).
+    void read_atem(Delta & d, size_t end, bool final) {
+        for (;;) {
+            if (st == Atem::Seek) {
+                const size_t k = find_to(kInvoke, at, end);
+                if (k == std::string::npos) { scanned(kInvoke, end); return; }
+                const size_t ns = k + strlen(kInvoke), q = find_to("\">", ns, end);
+                if (q == std::string::npos) { at = k; return; }
+                open_call(d, unesc_attr(buf.substr(ns, q - ns)));
+                at = q + 2;
+                st = Atem::Params;
+            }
+            if (st == Atem::Params) {
+                const size_t pe = find_to(kParam, at, end), ie = find_to(kInvokeEnd, at, end);
+                if (ie != std::string::npos && (pe == std::string::npos || ie < pe)) {
+                    close_call(d);
+                    at = ie + strlen(kInvokeEnd);
+                    st = Atem::Seek;
+                    continue;
+                }
+                if (pe == std::string::npos) { scanned(kParam, end); return; }   // the longer of the two tags
+                const size_t pn = pe + strlen(kParam), pq = find_to("\">", pn, end);
+                if (pq == std::string::npos) { at = pe; return; }
+                pname = unesc_attr(buf.substr(pn, pq - pn));
+                is_str = ix.string_param(msg.tool_calls.back().name, pname);
+                str_open = false;
+                at = value_start = pq + 2;
+                st = Atem::Value;
+            }
+            const size_t ve = find_to(kParamEnd, at, end);
+            const bool whole = ve != std::string::npos;
+            const std::string key = (first ? "" : ",") + json_str(pname) + ":";
+            std::string v, out;
+            if (is_str == 1) {   // a string so far: its text, less what may be the start of </atem:parameter>
+                static const char * const pats[] = {kParamEnd};
+                if (!str_open) { out = key + "\""; str_open = true; }
+                at += utf8_take(buf, at, whole ? ve : end - holdback(buf, at, end, pats, 1), whole || final, v);
+                json_escape_into(out, v.data(), v.size());
+                if (whole) out += "\"";
+            } else if (whole) {
+                utf8_take(buf, value_start, ve, true, v);
+                out = key + value_json(v, is_str);
+            } else scanned(kParamEnd, end);
+            add_args(d, out);
+            if (!whole) return;
+            first = false;
+            at = ve + strlen(kParamEnd);
+            st = Atem::Params;
+        }
+    }
+
+    // the body read up to `end`; final: there is no more of it; closed: a delimiter ended it (else the reply did)
+    void emit_body(Delta & d, size_t end, bool final, bool closed) {
         if (kind == Kind::Tool) {
-            const std::string body = buf.substr(body_start, end - body_start);
-            std::vector<ToolCall> calls = parse_atem(body, !final, ix, recipient);
-            if (final && calls.empty()) {
-                if (ix.known(recipient)) {   // a call with no ATEM block: no arguments
-                    ToolCall tc;
-                    tc.name = tc.recipient = recipient;
-                    tc.arguments = "{}";
-                    calls.push_back(tc);
-                } else {   // a recipient that is no tool: the text is the reply's
-                    std::string s;
-                    utf8_take(buf, emitted_to, end, true, s);
-                    emitted_to = end;
-                    kind = Kind::Content;
-                    emit_text(d, s);
-                    return;
-                }
+            read_atem(d, end, final);
+            if (!final || n_calls > 0) return;
+            if (ix.known(recipient)) {
+                // no call in the body. A closed message without any ATEM text is a call without arguments; one that was cut
+                // off, or closed inside <atem:function_calls> or <atem:invoke ..>, is a call we did not get
+                static const char * const tag[] = {"<atem:"};
+                open_call(d, recipient);
+                if (closed && find_to(tag[0], body_start, end) == std::string::npos && holdback(buf, body_start, end, tag, 1) == 0) close_call(d);
+                return;
             }
-            for (size_t k = 0; k < calls.size(); ++k) {
-                if (k >= msg_calls.size()) {
-                    msg_calls.push_back(msg.tool_calls.size());
-                    ToolCall nc;
-                    nc.name = calls[k].name;
-                    nc.recipient = calls[k].recipient;
-                    msg.tool_calls.push_back(nc);
-                    ToolCallDelta td;
-                    td.index = msg_calls.back();
-                    td.name = nc.name;
-                    d.tool_calls.push_back(td);
-                }
-                ToolCall & have = msg.tool_calls[msg_calls[k]];
-                const std::string & now = calls[k].arguments;
-                if (now.size() > have.arguments.size() && now.compare(0, have.arguments.size(), have.arguments) == 0) {
-                    const std::string add = now.substr(have.arguments.size());
-                    have.arguments = now;
-                    ToolCallDelta * td = nullptr;
-                    for (auto & x : d.tool_calls) if (x.index == msg_calls[k]) td = &x;
-                    if (!td) { d.tool_calls.push_back(ToolCallDelta{msg_calls[k], "", ""}); td = &d.tool_calls.back(); }
-                    td->arguments += add;
-                }
-            }
-            return;
+            kind = Kind::Content;   // a recipient that is no tool: the text is the reply's
         }
         std::string s;
         emitted_to += utf8_take(buf, emitted_to, end, final, s);
@@ -938,17 +928,17 @@ struct StreamParser::Impl {
                 if (f < t) { t = f; tl = strlen(kTerms[k]); which = k; }
             }
             if (t != std::string::npos) {
-                emit_body(d, t, true);
+                emit_body(d, t, true, true);
                 in_body = false;
                 if (which == 3) { pos = t; consumed = t; }                 // <|start|> without <|eom|>
                 else { pos = t + tl; consumed = pos; }
                 if (which == 1 || which == 2) done = true;                 // <|eot|>, <|end_of_text|>
-                else if (kind == Kind::Tool && !msg_calls.empty() && !opt.parallel_tool_calls) done = true;
+                else if (kind == Kind::Tool && n_calls > 0 && !opt.parallel_tool_calls) done = true;
                 continue;
             }
-            if (final) { emit_body(d, buf.size(), true); in_body = false; done = true; break; }
-            const size_t hb = holdback(buf, std::max(emitted_to, body_start), kTerms, 4);
-            emit_body(d, buf.size() - hb, false);
+            if (final) { emit_body(d, buf.size(), true, false); in_body = false; done = true; break; }
+            const size_t hb = holdback(buf, std::max(emitted_to, body_start), buf.size(), kTerms, 4);
+            emit_body(d, buf.size() - hb, false, false);
             scan_from = buf.size();
             break;
         }

@@ -14,8 +14,10 @@
 //   --post-LN, un-gather--> (video: 2x2 average pool) --2x2 pixel shuffle (6144 = 1536 x 4, channel-major)
 //   --mm.0 6144->4096, GELU(erf), mm.1 4096->4096, GELU(erf), mm.2 4096->6656--> rows for the decoder.
 #pragma once
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <memory>
 #include <string>
@@ -58,6 +60,8 @@ struct GlimmerVisionGpuDesc {
     struct M { const void * data = nullptr; bool bf16 = true; int K = 0, N = 0; };   // [N][K]
     struct L { M q, k, v, o, up, down; const float * bq, * bk, * bv, * bo, * bup, * bdown, * ln1_w, * ln1_b, * ln2_w, * ln2_b; };
     int D = 0, F = 0, NH = 0, n_merge = 2, sparse_factor = 4, max_patches = 4096;
+    int patch = 14;             // the patch embedding: 2 frames x 3 channels x patch x patch pixels -> D
+    const float * patch_w = nullptr;   // [D][2 * 3 * patch * patch], as the CPU's product takes them (Options::f16_patch_embd)
     float eps = 1e-5f;
     bool bf16_act = true;       // Options::bf16_activations: the matmuls' inputs rounded to bf16
     std::vector<L> layers;
@@ -65,8 +69,10 @@ struct GlimmerVisionGpuDesc {
     const float * pre_w = nullptr, * pre_b = nullptr, * post_w = nullptr, * post_b = nullptr;
 };
 struct GlimmerVisionGpuJob {
-    int T = 0;                                      // patches
-    const float * x = nullptr;                      // [T][D] after the position table, in window order
+    int T = 0, gw = 0;                              // patches; of them a row of the picture
+    const float * f0 = nullptr, * f1 = nullptr;     // the two frames' pixels [3][gh * patch][gw * patch], rounded as the CPU's; a still image: f1 = f0
+    const int32_t * perm = nullptr;                 // [T]: window order -> raster patch
+    const float * pos = nullptr;                    // [T][D] the resized position table, in window order: added to the patch embedding
     const int32_t * pos_w = nullptr, * pos_h = nullptr;
     const float * cs = nullptr;                     // [n_pos][head dim / 4][cos, sin]
     int n_pos = 0;
@@ -83,6 +89,31 @@ public:
     virtual int max_patches() const = 0;
     virtual std::string info() const = 0;
 };
+// patches of the largest picture an encoder takes: an image of max_tokens rows, or a video frame pair
+inline int glimmer_vision_max_patches(const GlimmerVisionHParams & hp, int max_tokens) {
+    return std::max(max_tokens, hp.video_max_frame_tokens * hp.video_pool * hp.video_pool) * hp.n_merge * hp.n_merge;
+}
+// VRAM the tower of this mmproj takes on the home card, with what glimmer_vision_gpu_make wants free beside it: its buffers and
+// the streamed weights' slots (G9_VISION_RESIDENT=1: all weights). For the fit check before the model is loaded (fit_extra).
+// From the file's shapes only: no card needed. In g9core (glimmer_vision_gpu.inc). Throws when the file is no Glimmer projector.
+size_t glimmer_vision_gpu_need_bytes(const std::string & mmproj_path, int max_tokens);
+// G9_VISION_GPU without a card to ask (g9-info): 1 / auto yes, 0 no, unset or empty: in a gfx900 build (G9_GFX900). g9-server
+// asks the card itself (GlimmerImages::want_gpu)
+static inline bool glimmer_vision_gpu_wanted() {
+    const char * e = getenv("G9_VISION_GPU");
+    if (e && *e) return std::string(e) == "auto" || atoi(e) != 0;
+#ifdef G9_GFX900
+    return true;
+#else
+    return false;
+#endif
+}
+// G9_GL_IMAGE_MAX_TOKENS, else G9_VISION_MAX_TOKENS: rows an image at most (Options::max_tokens), as GlimmerImages reads them
+static inline int glimmer_image_max_tokens() {
+    const char * e = getenv("G9_GL_IMAGE_MAX_TOKENS");
+    if (!e || !*e) e = getenv("G9_VISION_MAX_TOKENS");
+    return e && atoi(e) > 0 ? std::max(16, std::min(4096, atoi(e))) : 1024;
+}
 // null with the reason in `why` when the card has no room or the file another shape. Weak: a program without g9core has none.
 __attribute__((weak)) std::unique_ptr<GlimmerVisionGpu> glimmer_vision_gpu_make(const GlimmerVisionGpuDesc & d, int dev, std::string & why);
 
@@ -92,7 +123,8 @@ struct GlimmerVisionOutput {
     int n_embd = 0;               // proj_dim (6656)
     int in_w = 0, in_h = 0;       // the resized input the encoder saw, pixels
     std::vector<float> embd;      // n_tokens * n_embd, row-major
-    double preprocess_ms = 0, encode_ms = 0;
+    double preprocess_ms = 0, encode_ms = 0;   // resize + normalize; the rest
+    double gpu_ms = 0;            // of encode_ms: on the card, copies included (the rest is the CPU's position table and pixel rounding)
     bool gpu = false;             // encoded on the card
 };
 
@@ -145,7 +177,8 @@ public:
     void target_size(int img_w, int img_h, bool video, int & out_w, int & out_h) const;
     int n_output_tokens(int img_w, int img_h, bool video = false) const;
 
-    // Run the tower on card dev from now on (the patches and the position table stay on the CPU). False with the reason in
+    // Run the tower on card dev from now on, the patch embedding too (resizing the picture and the position table stays on the
+    // CPU; G9_VISION_PROF=1 prints the time of both sides). False with the reason in
     // info when it cannot: then, and for any image the card fails on, the CPU encodes. Call it before the first encode.
     bool enable_gpu(int dev, std::string & info);
     bool on_gpu() const;

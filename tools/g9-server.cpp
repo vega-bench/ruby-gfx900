@@ -29,7 +29,8 @@
 // (G9_TSPLIT=a,b), prompts rendered by src/text/glimmer_chat (no Jinja; tool calls in ATEM XML, reasoning_effort / Claude
 // Code's output_config.effort, defer_loading tools left out of the system prompt), lossless speculative decoding from prompt
 // lookups (G9_LOOKUP_STRIP) and the DFlash-2 drafter (--dflash-file F, or an --mtp-file of architecture dflash; --dflash-n-max
-// N, default 15; --mtp 0: off), images through the CPU ViT-G/14 encoder of a muse-glimmer-1.5 --mmproj.
+// N, default 15; --mtp 0: off), images through the ViT-G/14 encoder of a muse-glimmer-1.5 --mmproj (on
+// the home card with G9_VISION_GPU, the default of a gfx900 build, else on the CPU).
 #include "httplib.h"
 #include <nlohmann/json.hpp>
 #include "chat.h"
@@ -3062,7 +3063,23 @@ int main(int argc, char ** argv) {
                 fit_extra = (size_t) sd.st_size + DFlash2Drafter::scratch_bytes(mc.glim.n_vocab) + DFlash2Ctx::bytes() + ((size_t) 64 << 20);
             }
             const int chunk = getenv("G9_PCHUNK") ? std::max(Glimmer::NMAX + 1, atoi(getenv("G9_PCHUNK"))) : GlimmerOptions().prefill_chunk;
-            n_ctx = fit_glimmer_ctx(ff, mc.glim, chunk, dflash_path.empty() ? 0 : dfl2::NTAP, n_ctx, ctx_given, argv[1]);
+            const auto fit = [&] { return fit_glimmer_ctx(ff, mc.glim, chunk, dflash_path.empty() ? 0 : dfl2::NTAP, n_ctx, ctx_given, argv[1]); };
+            // --mmproj: room for the vision tower on the home card, which is made after the engine (GlimmerImages). It encodes on
+            // the CPU when the card has none, so where a --ctx (or the model) fits only without that room, it goes without
+            const char * ts = getenv("G9_TSPLIT");
+            const size_t vis_room = !mmproj.empty() && GlimmerImages::want_gpu(ts && *ts ? atoi(ts) : 0) && GlimmerImages::is_glimmer(mmproj)
+                                  ? glimmer_vision_gpu_need_bytes(mmproj, glimmer_image_max_tokens()) : 0;
+            fit_extra += vis_room;
+            try {
+                n_ctx = fit();
+                if (vis_room) fprintf(stderr, "fit: %.1f GB of that kept for the vision tower on the home card (G9_VISION_GPU=0: images on the CPU)\n", vis_room / 1e9);
+            } catch (const std::exception &) {
+                if (!vis_room) throw;
+                fit_extra -= vis_room;
+                n_ctx = fit();   // throws when it does not fit either way
+                fprintf(stderr, "g9-server: Muse Glimmer: no room for the vision tower (%.1f GB) beside --ctx %d: images will be encoded on the CPU, slowly. "
+                                "A smaller --ctx puts it on the card\n", vis_room / 1e9, n_ctx);
+            }
             mtp_d = dflash_path.empty() ? 0 : dfl_n_max;   // the log line's "mtp": DFlash-2 drafts a cycle
         }
         if (arch == Arch::FLINT) {
@@ -3152,7 +3169,7 @@ int main(int argc, char ** argv) {
     std::unique_ptr<Vision> vis;   // --mmproj: image input; encoding is serialised (one mtmd context)
     std::mutex vis_mu;
     const bool glim = arch == Arch::GLIMMER;
-    std::unique_ptr<GlimmerImages> gvis;   // Muse Glimmer --mmproj: its own CPU encoder (GlimmerVisionEncoder), not mtmd
+    std::unique_ptr<GlimmerImages> gvis;   // Muse Glimmer --mmproj: its own encoder (GlimmerVisionEncoder, CPU or card), not mtmd
     if (!mmproj.empty() && glim) {
         if (!GlimmerImages::is_glimmer(mmproj)) {
             fprintf(stderr, "g9-server: --mmproj %s: projector type \"%s\", not muse-glimmer-1.5\n", mmproj.c_str(),
@@ -3345,7 +3362,19 @@ int main(int argc, char ** argv) {
                     std::chrono::duration<double, std::milli>(clk::now() - t0).count());
         return b >= 256 && b < (int) toks.size() - 1 ? b : 0;
     };
-    auto prepare = [&](json body) {
+    // Muse Glimmer encodes a prompt's images inside prepare(), seconds each: the client's socket is watched from here on (as
+    // run_whole does later) and prepare() throws ReadGone at the next image once it has left
+    using Gone = std::shared_ptr<std::atomic<bool>>;
+    auto watch_client = [&](const httplib::Request & rq, const Gone & gone) -> std::unique_ptr<KeepAlive> {
+        if (!gvis || !whole_probe()) return nullptr;
+        return std::make_unique<KeepAlive>([](const char *, size_t) { return true; }, std::chrono::milliseconds(0), "", gone,
+                                           [&rq] { return !rq.is_connection_closed(); });
+    };
+    auto client_left = [](httplib::Response & res) {
+        fprintf(stderr, "g9-server: the client left while its images were encoded: request dropped (the finished ones are kept)\n");
+        res.status = 499;
+    };
+    auto prepare = [&](json body, const Gone & gone = nullptr) {
         Prep p;
         GenReq & g = p.g;
         g9api::drop_nulls(body);
@@ -3411,8 +3440,10 @@ int main(int argc, char ** argv) {
                 int hits = 0;
                 double enc_ms = 0;
                 const auto te = clk::now();
+                const auto left = [&] { if (gone && gone->load(std::memory_order_relaxed)) throw ReadGone(); };
                 for (int32_t t : p.toks) {
                     if (t != gl::tok::kPatch) { out.push_back(t); continue; }
+                    left();
                     std::string id;
                     bool hit = false;
                     double ms = 0;
@@ -3432,10 +3463,12 @@ int main(int argc, char ** argv) {
                     }
                     g.imgs.push_back(im);
                 }
+                left();
                 p.toks.swap(out);
                 g.enc_hits = hits;
-                fprintf(stderr, "g9-server: %zu image%s (%d from the encoder cache) in %.0f ms (Muse Glimmer CPU encoder, %.0f ms encoding), %zu prompt tokens\n",
-                        npatch, npatch == 1 ? "" : "s", hits, std::chrono::duration<double, std::milli>(clk::now() - te).count(), enc_ms, p.toks.size());
+                fprintf(stderr, "g9-server: %zu image%s (%d from the encoder cache) in %.0f ms (Muse Glimmer encoder on the %s, %.0f ms encoding), %zu prompt tokens\n",
+                        npatch, npatch == 1 ? "" : "s", hits, std::chrono::duration<double, std::milli>(clk::now() - te).count(),
+                        gvis->enc->on_gpu() ? "GPU" : "CPU", enc_ms, p.toks.size());   // (an image the card failed on: its own line says CPU)
             }
             if (body.value("logprobs", false)) {
                 const int n = body.value("top_logprobs", 0);
@@ -3457,7 +3490,16 @@ int main(int argc, char ** argv) {
                 for (auto & tc : m.tool_calls) { common_chat_tool_call x; x.name = tc.name; x.arguments = tc.arguments; c.tool_calls.push_back(x); }
                 return c;   // tool call ids: given by the API layer (oai_message, the stream's first delta, AnthBlocks)
             };
-            p.parse = [po, to_msg](const std::string & text, bool partial) { return to_msg(gl::parse(text, po, partial)); };
+            // the stream's steps give the whole reply so far each time: only what is new in it is read
+            struct Live { gl::StreamParser sp; std::string fed; bool finished = false; };
+            auto live = std::make_shared<Live>(Live{gl::StreamParser(po), "", false});
+            p.parse = [po, to_msg, live](const std::string & text, bool partial) {
+                if (live->finished || text.compare(0, live->fed.size(), live->fed) != 0) *live = Live{gl::StreamParser(po), "", false};   // not a longer one
+                live->sp.feed(text.substr(live->fed.size()));
+                live->fed = text;
+                if (!partial) { live->sp.finish(); live->finished = true; }
+                return to_msg(live->sp.msg());
+            };
             p.consumed = [po](const std::string & text) { size_t e = std::string::npos; gl::parse(text, po, false, &e); return e; };
             return p;
         }
@@ -3719,7 +3761,10 @@ int main(int argc, char ** argv) {
         json body;
         if (auto e = parse_body(rq, body); !e.empty()) { oai_err(res, 400, e); return; }
         Prep p;
-        try { p = prepare(body); } catch (const std::exception & e) { oai_err(res, 400, e.what()); return; }
+        const auto gone = std::make_shared<std::atomic<bool>>(false);
+        try { const auto watch = watch_client(rq, gone); p = prepare(body, gone); }
+        catch (const ReadGone &) { client_left(res); return; }
+        catch (const std::exception & e) { oai_err(res, 400, e.what()); return; }
         if (too_long(p)) { oai_too_long(res, p); return; }
         const std::string id = rand_id("chatcmpl-");
         const int64_t created = time(nullptr);
@@ -3753,7 +3798,7 @@ int main(int argc, char ** argv) {
             }
             return json{{"content", c}};
         };
-        p.g.gone = std::make_shared<std::atomic<bool>>(false);
+        p.g.gone = gone;
         if (!p.stream) {
             Reply r;
             try { r = run_whole(eng, p, &rq); } catch (const std::exception & e) { oai_err(res, 500, e.what(), "server_error"); return; }
@@ -3873,7 +3918,9 @@ int main(int argc, char ** argv) {
         const std::string model = body.is_object() && body.contains("model") && body["model"].is_string() && !body["model"].get<std::string>().empty()
                                 ? body["model"].get<std::string>() : alias;
         Prep p;
+        const auto gone = std::make_shared<std::atomic<bool>>(false);
         try {
+            const auto watch = watch_client(rq, gone);
             if (gen) {
                 g9api::drop_nulls(body);
                 const bool has_img = body.is_object() && body.contains("images") && body["images"].is_array() && !body["images"].empty();
@@ -3887,11 +3934,12 @@ int main(int argc, char ** argv) {
                 if (body.value("raw", false)) {
                     if (has_img) throw std::invalid_argument("images are not supported with raw");
                     p = prepare_raw(body.value("prompt", std::string()), o);
-                } else p = prepare(o);
-            } else p = prepare(g9api::ollama_chat_to_oai(body));
-        } catch (const std::exception & e) { ollama_err(res, 400, e.what()); return; }
+                } else p = prepare(o, gone);
+            } else p = prepare(g9api::ollama_chat_to_oai(body), gone);
+        } catch (const ReadGone &) { client_left(res); return; }
+        catch (const std::exception & e) { ollama_err(res, 400, e.what()); return; }
         if (too_long(p)) { ollama_err(res, 400, too_long_msg(p)); return; }
-        p.g.gone = std::make_shared<std::atomic<bool>>(false);
+        p.g.gone = gone;
         if (!p.stream) {
             Reply r;
             try { r = run_whole(eng, p, &rq); } catch (const std::exception & e) { ollama_err(res, 500, e.what()); return; }
@@ -4002,11 +4050,14 @@ int main(int argc, char ** argv) {
         if (auto e = parse_body(rq, body); !e.empty()) { anth_err(res, 400, e); return; }
         Prep p;
         std::vector<std::string> user_stops;
+        const auto gone = std::make_shared<std::atomic<bool>>(false);
         try {
+            const auto watch = watch_client(rq, gone);
             const json o = g9api::anthropic_to_oai(body);
             if (o.contains("stop")) for (auto & s : o["stop"]) user_stops.push_back(s.get<std::string>());
-            p = prepare(o);
-        } catch (const std::exception & e) { anth_err(res, 400, e.what()); return; }
+            p = prepare(o, gone);
+        } catch (const ReadGone &) { client_left(res); return; }
+        catch (const std::exception & e) { anth_err(res, 400, e.what()); return; }
         // G9_CTX_ROOM > 0 overrides reply room on all routes; when unset/0, /v1/messages still reserves min(max_tokens, 20000, n_ctx/4)
         // via g9api::anth_prompt_too_long so Claude Code's compaction summary fits in what the reported maximum leaves.
         if (ctx_room > 0) {
@@ -4030,7 +4081,7 @@ int main(int argc, char ** argv) {
             for (auto & s : user_stops) if (s == o.stop_word) return s;
             return "";
         };
-        p.g.gone = std::make_shared<std::atomic<bool>>(false);
+        p.g.gone = gone;
         if (!p.stream) {
             Reply r;
             try { r = run_whole(eng, p, &rq); } catch (const std::exception & e) { anth_err(res, 500, e.what(), "api_error"); return; }

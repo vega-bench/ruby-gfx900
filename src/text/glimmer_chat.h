@@ -142,8 +142,11 @@ std::pair<int, int> image_grid(int width, int height, int patch_hw, int max_toke
 // ---------------------------------------------------------------- parsing the reply
 struct ToolCall {
     std::string name;        // from <atem:invoke name="...">, else the recipient
-    std::string arguments;   // a JSON object as text, compact ({"a":"b","n":5}); only grows while streaming
+    // a JSON object as text, compact ({"a":"b","n":5}); only grows while streaming. Its closing } is written when the
+    // call's </atem:invoke> is read and only then: a call the reply was cut off in never becomes valid JSON
+    std::string arguments;
     std::string recipient;   // the message header's to=... (usually the same name; "tool" is allowed too)
+    bool complete = false;   // </atem:invoke> was read (or it is a closed message to a tool without any ATEM text: no arguments)
 };
 
 struct Msg {
@@ -177,7 +180,8 @@ struct ParseOptions {
 // starts right after the generation prompt. Pieces may split anything: a special token's text, an ATEM tag, a UTF-8
 // character. Text that could still turn out to be a delimiter (a cut-off "<|eo", "</atem:param") or an unfinished
 // UTF-8 character is held back until the next piece settles it. Everything emitted is final: reasoning, content and
-// each call's arguments only grow, so OpenAI / Anthropic stream deltas can be sent as is.
+// each call's arguments only grow, so OpenAI / Anthropic stream deltas can be sent as is. feed() reads a piece once (and a
+// few bytes before it), whatever came before: a reply costs its length, not its length squared.
 class StreamParser {
 public:
     explicit StreamParser(ParseOptions opt = {});
@@ -185,7 +189,7 @@ public:
     StreamParser(StreamParser &&) noexcept;
     StreamParser & operator=(StreamParser &&) noexcept;
     Delta feed(const std::string & piece);
-    Delta finish();                      // the end of generation: flushes anything held back, closes an open call
+    Delta finish();                      // the end of generation: flushes text held back; an open call stays open (ToolCall::complete)
     const Msg & msg() const;             // all emitted so far
     bool done() const;                   // <|eot|> / <|end_of_text|> read (or another role's message started)
     size_t consumed() const;             // byte offset just past the last message delimiter read; npos: none yet

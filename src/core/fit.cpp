@@ -410,8 +410,7 @@ FitPlan fit_ink(const GGUFFile & f, const InklingConfig & c, int n_ubatch, int c
 }
 
 FitPlan fit_glimmer_est(const GGUFFile & f, const GlimmerConfig & c0, int chunk, int n_taps, int rank) {
-    FitPlan p;
-    p.ink = true;   // one sequence, no MTP head, no q8_0 KV: the hints that fit
+    FitPlan p;   // its hints: fit_glimmer_ctx (not Inkling's, p.ink)
     const bool tied = f.find("output.weight") == nullptr;
     const GlimmerConfig c = rank >= 0 ? glimmer_ts_config(c0) : c0;
     size_t lm = 0, big = 0;   // the lm head (rank 0 / one card); the largest prefill GEMM group (int8 weights + scales)
@@ -441,7 +440,7 @@ FitPlan fit_glimmer_est(const GGUFFile & f, const GlimmerConfig & c0, int chunk,
     const size_t q8 = (size_t) (std::max(E, F) / 32) * 36;
     p.fixed = T * (4 * E * 4 + q8 + 3 * HQ * 4 + 2 * HK * 4 + 2 * F * 4) + lg_bytes +
               T * (size_t) n_taps * E * 4 + (size_t) 1024 * 16 * 130 * 4 + ((size_t) 256 << 20) + 2 * (big * 3 / 2) + SPARE + MISC;
-    if (rank != 1) p.weights += fit_extra;   // beside it on the home card: g9-server's DFlash2 drafter (weights, ring, scratch)
+    if (rank != 1) p.weights += fit_extra;   // beside it on the home card: g9-server's DFlash2 drafter (weights, ring, scratch), the vision tower
     return p;
 }
 
@@ -461,6 +460,10 @@ FitCards fit_glimmer_cards(const GGUFFile & f, const GlimmerConfig & c, int chun
     return r;
 }
 
+// what to try when a model or a --ctx does not fit
+struct FitHints { std::string model, ctx; };
+static int fit_ctx_hints(const FitPlan & p, int n_ctx, bool ctx_given, int n_slots, const std::string & model_path, const FitHints & hints);
+
 int fit_glimmer_ctx(const GGUFFile & f, const GlimmerConfig & c, int chunk, int n_taps, int n_ctx, bool ctx_given, const std::string & model_path) {
     int nd = 0;
     G9_CK(hipGetDeviceCount(&nd));
@@ -468,10 +471,27 @@ int fit_glimmer_ctx(const GGUFFile & f, const GlimmerConfig & c, int chunk, int 
     if (fc.c.size() == 2)
         fprintf(stderr, "fit: tensor split: card %d most that fits --ctx %d, card %d --ctx %d\n", fc.c[0].dev, fc.c[0].p.max_ctx(1), fc.c[1].dev,
                 fc.c[1].p.max_ctx(1));
-    return fit_ctx(fc.c[fc.tight(1)].p, std::min(n_ctx, c.n_ctx_train), ctx_given, 1, model_path);
+    // one sequence, f16 KV, no MTP head: what is left to give is the second card, what is loaded beside the model, the chunk
+    std::string what;
+    if (fc.c.size() == 1) what += "G9_TSPLIT=0,1 to split it over two cards, ";
+    if (fit_extra && fc.tight(1) == 0) what += "running without --dflash-file, or --mmproj with G9_VISION_GPU=0 (" + std::to_string(fit_extra / MB) + " MB are kept for them), ";
+    if (chunk > 256) what += "G9_PCHUNK=256 (smaller prefill buffers), ";
+    FitHints h;
+    h.model = "  Try " + what + "a smaller quant of Muse Glimmer, or close other programs using the GPU.";
+    h.ctx = "\n  To make room: " + what + "or close other programs using the GPU.";
+    return fit_ctx_hints(fc.c[fc.tight(1)].p, std::min(n_ctx, c.n_ctx_train), ctx_given, 1, model_path, h);
 }
 
 int fit_ctx(const FitPlan & p, int n_ctx, bool ctx_given, int n_slots, const std::string & model_path) {
+    FitHints h;
+    h.model = p.ink ? "  Try a smaller quant (an IQ3_S file of Inkling 2 Mini needs about 13 GB), or close other programs using the GPU."
+                    : "  Try a smaller quant (on a 16 GB card: an IQ3_XXS or IQ2_S file of Qwen3.8-27B), --mtp 0 to leave the\n"
+                      "  MTP head off, or close other programs using the GPU.";
+    if (!p.ink) h.ctx = "\n  --kv q8_0 halves the KV cache, and fewer --slots need less.";
+    return fit_ctx_hints(p, n_ctx, ctx_given, n_slots, model_path, h);
+}
+
+static int fit_ctx_hints(const FitPlan & p, int n_ctx, bool ctx_given, int n_slots, const std::string & model_path, const FitHints & hints) {
     const int mx = p.max_ctx(n_slots);
     // what G9_CKPT_VRAM=0 would give back (the server's VRAM checkpoints), as a hint when the fit is short
     FitPlan p0 = p;
@@ -486,10 +506,7 @@ int fit_ctx(const FitPlan & p, int n_ctx, bool ctx_given, int n_slots, const std
         char b[1024];
         snprintf(b, sizeof b,
                  "%s does not fit on this card: it needs %.1f GB with a minimal context (weights %.1f GB) and %.1f GB is free (of %.1f GB).\n%s",
-                 name.c_str(), gb(p.need(4096, n_slots)), gb(p.weights), gb(p.free), gb(p.total),
-                 p.ink ? "  Try a smaller quant (an IQ3_S file of Inkling 2 Mini needs about 13 GB), or close other programs using the GPU."
-                       : "  Try a smaller quant (on a 16 GB card: an IQ3_XXS or IQ2_S file of Qwen3.8-27B), --mtp 0 to leave the\n"
-                         "  MTP head off, or close other programs using the GPU.");
+                 name.c_str(), gb(p.need(4096, n_slots)), gb(p.weights), gb(p.free), gb(p.total), hints.model.c_str());
         throw std::runtime_error(std::string(b) + (mx0 >= 4096 ? ck : ""));
     }
     auto summary = [&](int ctx) {
@@ -508,8 +525,7 @@ int fit_ctx(const FitPlan & p, int n_ctx, bool ctx_given, int n_slots, const std
     char b[1024];
     snprintf(b, sizeof b,
              "--ctx %d does not fit: it needs %.1f GB and %.1f GB is free (of %.1f GB). The most that fits is --ctx %d%s.%s",
-             n_ctx, gb(p.need(n_ctx, n_slots)), gb(p.free), gb(p.total), mx, n_slots > 1 ? " per slot" : "",
-             p.ink ? "" : "\n  --kv q8_0 halves the KV cache, and fewer --slots need less.");
+             n_ctx, gb(p.need(n_ctx, n_slots)), gb(p.free), gb(p.total), mx, n_slots > 1 ? " per slot" : "", hints.ctx.c_str());
     throw std::runtime_error(std::string(b) + ck);
 }
 

@@ -1,11 +1,12 @@
-// g9-info MODEL.gguf [--keys] [--tensors] [--layouts] [--fit [GB[,GB..]|gpu]] [--mtp-file F|none] [--dflash-file F] [--slots N]:
+// g9-info MODEL.gguf [--keys] [--tensors] [--layouts] [--fit [GB[,GB..]|gpu]] [--mtp-file F|none] [--dflash-file F] [--mmproj F] [--slots N]:
 // config from metadata, type histogram, kernel coverage.
 // --fit [GB]: the VRAM fit check's figures on the CPU (weights, buffers, KV a token, MTP head as the engine would load it)
 //   and the most context that fits in GB free a card, as g9-server (default 16 GiB less 0.2 GB, as ruby pull: an
 //   estimate of a 16 GB card's free memory). GB,GB: the free memory of card 0, card 1, ..; gpu: read from the cards, which
 //   gives the server's own number. It is the server's check itself (fit_qwen_cards / fit_glimmer_cards), so it follows the same
 //   environment: G9_RSPLIT, G9_TSPLIT, G9_SPLIT (a line a card; the card with the least room decides), G9_KV_HOST, G9_CKPT_VRAM, ..
-// --mtp-file, --dflash-file, --slots: as g9-server's (only --fit reads them).
+// --mtp-file, --dflash-file, --slots: as g9-server's (only --fit reads them). --mmproj (Muse Glimmer): room for the vision tower on
+//   the home card too, as g9-server keeps it (G9_VISION_GPU; G9_GL_IMAGE_MAX_TOKENS, G9_VISION_SPARE_MB, G9_VISION_RESIDENT).
 // --layouts: one tab-separated line per matrix the engine uploads, with the layout it picks (input for kernel tuning):
 //   M name type_id type K N n_mat used visits role layout ktype glu
 // type_id / type: the GGUF type; K: row length; N: rows a matrix; n_mat: matrices (experts) in the tensor;
@@ -28,6 +29,7 @@
 #include "mtp_head.h"
 #include "../src/models/qwen4-35b-a3b/dflash2.h"
 #include "../src/models/muse-glimmer/dflash2.h"
+#include "../src/text/glimmer_vision.h"
 #include <sys/stat.h>
 #include <cstdio>
 #include <cstring>
@@ -99,7 +101,7 @@ static void layouts(const GGUFFile & f, const ModelConfig & mc) {
 struct FitArgs {
     std::vector<double> gb = {16.0 * 1.073741824 - 0.2};   // free a card (the last one for every further card): as ruby pull, the card less 0.2 GB
     bool gpu = false;                                       // read from the cards
-    std::string mtp_file, dflash;
+    std::string mtp_file, dflash, mmproj;
     int slots = 1;
 
     int n_dev() const {
@@ -178,8 +180,18 @@ static void fit_report(const char * path, const GGUFFile & f, const QwenConfig &
 static void fit_report_glimmer(const GGUFFile & f, const GlimmerConfig & c, const FitArgs & a) {
     const int chunk = getenv("G9_PCHUNK") ? std::max(Glimmer::NMAX + 1, atoi(getenv("G9_PCHUNK"))) : GlimmerOptions().prefill_chunk;
     fit_extra = a.dflash.empty() ? 0 : a.dflash_size() + DFlash2Drafter::scratch_bytes(c.n_vocab) + DFlash2Ctx::bytes() + ((size_t) 64 << 20);
-    printf("  fit (estimate: the engine's own formula, one sequence, %s, prefill chunk %d%s)%s%s:\n", a.what().c_str(), chunk, split_env().c_str(),
-           a.dflash.empty() ? "" : ": drafter ", a.dflash.c_str());
+    std::string vis;
+    if (!a.mmproj.empty()) {   // as g9-server
+        const size_t v = glimmer_vision_gpu_need_bytes(a.mmproj, glimmer_image_max_tokens());   // throws when it is no Glimmer projector
+        char b[160];
+        if (glimmer_vision_gpu_wanted()) {
+            fit_extra += v;
+            snprintf(b, sizeof b, ", %.2f GB kept on the home card for the vision tower", v / 1e9);
+        } else snprintf(b, sizeof b, ", vision on the CPU (G9_VISION_GPU=1: %.2f GB of the home card)", v / 1e9);
+        vis = b;
+    }
+    printf("  fit (estimate: the engine's own formula, one sequence, %s, prefill chunk %d%s)%s%s%s:\n", a.what().c_str(), chunk, split_env().c_str(),
+           a.dflash.empty() ? "" : ": drafter ", a.dflash.c_str(), vis.c_str());
     const char * ts = getenv("G9_TSPLIT");
     const bool both = !(ts && *ts);
     for (int split = 0; split < (both ? 2 : 1); ++split) {
@@ -197,7 +209,7 @@ static void fit_report_glimmer(const GGUFFile & f, const GlimmerConfig & c, cons
 }
 
 int main(int argc, char ** argv) {
-    if (argc < 2) { fprintf(stderr, "usage: g9-info MODEL.gguf [--keys] [--tensors] [--layouts] [--fit [GB[,GB..]|gpu]] [--mtp-file F|none] [--dflash-file F] [--slots N]\n"); return 1; }
+    if (argc < 2) { fprintf(stderr, "usage: g9-info MODEL.gguf [--keys] [--tensors] [--layouts] [--fit [GB[,GB..]|gpu]] [--mtp-file F|none] [--dflash-file F] [--mmproj F] [--slots N]\n"); return 1; }
     bool keys = false, tens = false, lays = false, fit = false;
     FitArgs fa;
     for (int i = 2; i < argc; ++i) {
@@ -213,9 +225,9 @@ int main(int argc, char ** argv) {
                     if (atof(q) > 0) fa.gb.push_back(atof(q));
                 ++i;
             }
-        } else if (o == "--mtp-file" || o == "--dflash-file" || o == "--slots") {
+        } else if (o == "--mtp-file" || o == "--dflash-file" || o == "--mmproj" || o == "--slots") {
             if (!v) { fprintf(stderr, "g9-info: %s needs a value\n", o.c_str()); return 1; }
-            if (o == "--mtp-file") fa.mtp_file = v; else if (o == "--dflash-file") fa.dflash = v; else fa.slots = std::max(1, atoi(v));
+            if (o == "--mtp-file") fa.mtp_file = v; else if (o == "--dflash-file") fa.dflash = v; else if (o == "--mmproj") fa.mmproj = v; else fa.slots = std::max(1, atoi(v));
             ++i;
         }
     }
@@ -254,6 +266,7 @@ int main(int argc, char ** argv) {
         for (auto & [k, v] : hist) printf(" %s %.1f%% (%d)", k.c_str(), 100.0 * v.first / total, v.second);
         printf("\n  matrices without a v4 layout: %.3f GB\n", unsup / 1e9);
         printf("  matrices without a decode or prefill kernel: %.3f GB%s\n", gap / 1e9, gap ? " (Qwen: the load stops, G9_LOAD_CHECK; else the first prompt fails)" : "");
+        if (fit && !fa.mmproj.empty() && mc.arch != Arch::GLIMMER) printf("  --mmproj: counted for Muse Glimmer only\n");
         if (fit && qwen) fit_report(argv[1], f, mc.qwen, fa);
         if (fit && mc.arch == Arch::GLIMMER) fit_report_glimmer(f, mc.glim, fa);
     } catch (std::exception & e) {
