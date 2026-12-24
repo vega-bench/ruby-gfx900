@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.13-wave13 (`gfx900` / Vega 10 — Muse Glimmer 1.5)
+
+- **Muse Glimmer 1.5 DFlash-2 adaptive speculation & lookup (`G9_GL_DFL_ADAPT=1`):**
+  - Added `GlDflCtl` adaptive verify width controller (`src/core/dfl_ctl.h`) choosing discrete HIP-graph-friendly widths `{4, 6, 8, 12, 16}` from drafter confidence and measured timings: **+27.6–32.9%** cold code (`78.8 / 82.0 → 104.7 tok/s`), **+41.9%** cold chat (`49.4 → 70.1 tok/s`), **+50–55%** server chat (`38 → 57–59 tok/s` greedy/seeded), **0/75 diffs** across all greedy, seeded, streamed, and stop-sequence server parity checks.
+  - Fixed `G9_LOOKUP_STRIP` bypass on numbered `Read → Write` prompts (now compares numbered and stripped matches, preferring stripped on ties) and reduced default `G9_GL_LOOKUP_N` from `23` to `15` (staying inside 16-column single-pass `GLW4_NT` with direct activation packing); scaled `G9_GL_LK_POOR` proportionally.
+  - Overlapped asynchronous `draft_queue()` with host text emission (batched once per pass) and made `glimmer::StreamParser` incremental (eliminating O(n²) full-reply re-parses during streaming).
+  - Expanded DFlash-2 context ring to `WIN + 1280` rows (preserving full 2047-token drafter context across 1024-token rewinds), switched ingest to 16-row FP16 chunks (`G9_DFL_ING=16`, `+0.8%` long prefill), fixed greedy stop-token over-commit, skipped drafter ingest on `logprobs` requests, and fixed `g9-gen --temp` sampled speculation.
+- **Muse Glimmer 1.5 core kernels, prefill & correctness hazards:**
+  - Zero-padded unaligned prefill tails (`nt % 4 != 0 → (nt + 3) & ~3`, `G9_GL_PF_PAD=1`): **`pp354` +43.1%** (`315.8 → 451.8 tok/s`), **`pp2402` +7.8%** (`488.7 → 526.6 tok/s`, prefill KLD `0.000430`, 48/48 top-1).
+  - Double-buffered scalar activation loads in `k_gl_w4_f16` (`G9_GL_W4_DB=1`, zero VGPR spills): **`W=16` verify +6.1%** (`77.55 → 82.25 tok/s`), **`W=8` +3.2%**, draft latency `7.91 → 7.55 ms`, 100% bit-identical (`--check-n` 0/24 diffs, `dgraph_check` 0/43,412 differing args).
+  - Pipelined 8-chunk loads in `k_gl_comb` (exact sum order preserved), explicit `fmaf` in `k_gl_attn` PV loop, thread-safe per-shape Tensile rejection table in `gemm.hip`, per-stream `W4PartPool` (fixing `G9_TSPLIT=a,a` race), unsigned subtraction on all P2P sequence spin waits in `tsplit.inc` & `dflash2.hip`, and `k_gl_w4_f16` layout guard.
+- **Muse Glimmer 1.5 serving correctness, GPU vision, fit & CMake parity:**
+  - **Fixed truncated tool-call bug:** `parse_atem(partial=false)` no longer synthesizes a closing `}` without `</atem:invoke>` (and guards partial names), so `StreamGuard::unfinished_call()` properly prevents cut-off `Write`/`Bash` calls from returning as runnable JSON (`test_glimmer_chat` 199/199 PASS including byte-prefix fuzz + 960 `StreamGuard` cuts).
+  - **Fixed `G9_VISION_GPU` default-on on `gfx900`** (was silently defaulting to CPU in `g9-server-glimmer.inc`), accepted `auto` & `G9_VISION_MAX_TOKENS`, guarded `stbi` image dimensions before allocation, and unlocked cache reads during GPU encode.
+  - **GPU ViT-G/14 vision improvements:** offloaded patch embedding to GPU (`2.4 ms`), padded power-of-two attention score strides (`ldS`), and switched `k_glv_w` to direct bf16→fp32 unpack: `896×896` **+11.5% faster** (`3,232–3,294 → 2,890–2,905 ms`, **180× vs CPU**, worst-row cosine `0.924 → 0.973`), `1280×720` `2,931 → 2,859 ms` (worst-row `0.898 → 0.922`).
+  - Added `--mmproj` VRAM reservation (`1.21 GB` on home card) to `g9-server` fit and `g9-info --fit --mmproj`, fixed `fit.cpp` Glimmer OOM hint (no longer suggests Inkling quants), wired client disconnect checks (`r.gone`) into Glimmer queue/decode/vision encode, added proper CMake targets for `test_glimmer_state` and `test_glimmer_vision_gpu`, and enabled non-vacuous `verify = decode` past SWA wrap in `test_glimmer_state` (0/18 rows differ).
+
 ## v0.12-wave12 (`gfx900` / Vega 10)
 
 - **Muse Glimmer 1.5 30B serving parity (`G9_TSPLIT=0,1` + DFlash-2):**

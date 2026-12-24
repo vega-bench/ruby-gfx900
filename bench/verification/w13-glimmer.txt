@@ -1,0 +1,88 @@
+Wave 13: Muse Glimmer 1.5 30B (core kernels, DFlash-2 adaptive speculation & lookup, serving correctness, GPU vision)
+Host: toaster, 2 cards (gfx900 MI25, 250 W cap), ROCm 6.3.4 container ruby-gfx900-build:latest. 2026-12-24 (UTC).
+
+Build & verification discipline
+  All 11 targets (g9-gen, g9-server, g9-info, g9-kld, g9-api-test, g9-loader-test, test_dflash2, test_glimmer_chat,
+  test_glimmer_api, test_glimmer_state, test_glimmer_vision_gpu) built cleanly via CMake/Ninja under -DG9_GLIMMER_TESTS=ON
+  (zero manual link hacks; G9_GFX900 propagated PUBLIC on g9core).
+  Every GPU run ran under /tmp/bench.lock with thermal checks (cool start < 48 C edge/HBM for ABBA benches) and kernel-log
+  auditing (0 amdgpu / AER / IOMMU / page fault / ring timeout / GPU reset events throughout).
+
+1. Unit, API, Loader & Fit gates
+  test_glimmer_chat:   199 passed, 0 failed (includes byte-prefix truncation fuzz: no cut tool call emits closing '}')
+  test_glimmer_api:    13 passed, 0 failed
+  g9-api-test:         ALL PASS
+  g9-loader-test:      ALL PASS
+  test_dflash2:        142 passed, 0 failed (expanded CAP = WIN + 1280 ring, ING = 16)
+  g9-info --fit gpu --dflash-file DFLASH --mmproj MMPROJ (G9_TSPLIT=0,1):
+    reserves 1.21 GB on home card for vision tower -> max --ctx 655360 (17.14 / 17.15 GB card 0, 13.88 / 17.15 GB card 1)
+  fit.cpp OOM hint (G9_TSPLIT=0,0):
+    "Try G9_TSPLIT=0,1 to split it over two cards, G9_PCHUNK=256 (smaller prefill buffers), a smaller quant of Muse Glimmer..."
+    (no longer suggests Inkling quants)
+
+2. Core kernel parity, graph safety & state gates (G9_TSPLIT=0,1)
+  g9-gen --check-n (G9_GL_W4_DB=1):
+    0 of 24 columns differ (max |diff| 0) -> PASS
+  G9_GL_W4_DB=0 vs G9_GL_W4_DB=1 greedy bit-identity (-n 48, --temp 0):
+    both md5 4f8792ce716ccf97c38532de839b45ff -> PASS (bit-identical)
+  dgraph_check.so + G9_GRAPH_CHECK=1 (G9_GRAPH_ARGS from dgraph_args.py, longprompt.txt):
+    plain decode:      2 keys (2 seen again), 1044 launches, 21924 args compared, 0 differ, 0 copies/events -> PASS
+    adaptive DFlash-2: 6 keys (6 seen again), 2278 launches, 21488 args compared, 0 differ, 0 copies/events -> PASS
+  test_glimmer_state (G9_PCHUNK=256, ring of 2303 rows):
+    graphs:2308 --widths 1,2,16: 0/24 decode diffs, 0/76 verify diffs, 0/18 verify=decode diffs past SWA wrap -> PASS
+    draft:2320:                  0 diffs (plain 34.4 ms -> graph 7.67 ms) -> PASS
+    ckpt:2400:                   153 MB checkpoint (911 ms save / 583 ms restore), same logits, same drafts, +200 tok exact -> PASS
+    prefill:3060 (G9_PCHUNK=1024): KLD against decode mean 0.000430 max 0.006278, top-1 48 / 48 -> PASS
+  test_glimmer_ckpt.py --mode spec (5 modes: off, 0, 1, 2 [adaptive], fixed x 15 replies = 75 replies):
+    greedy, stop, stream, seeded (t=0.8, seed=42, top_k=40), seeded-all (top_k=0) x {chat, code, edit}:
+    PASSED (0 differ across all 75 replies)
+      0 (plain):       chat/greedy 41, chat/seeded 40, code/greedy  40, code/seeded  40, edit/greedy  41, edit/seeded  40 tok/s
+      1 (lookup):      chat/greedy 41, chat/seeded 40, code/greedy  41, code/seeded  40, edit/greedy 205, edit/seeded 199 tok/s
+      fixed (W12-15):  chat/greedy 38, chat/seeded 38, code/greedy 189, code/seeded 179, edit/greedy 256, edit/seeded 272 tok/s
+      2 (W13 adapt):   chat/greedy 57, chat/seeded 59, code/greedy 179, code/seeded 210, edit/greedy 245, edit/seeded 249 tok/s
+                       (+50% chat/greedy, +55% chat/seeded, +17% code/seeded vs fixed; lookup active 5 cycles 61/75 on numbered edit)
+  test_glimmer_ckpt.py state1/state2/fresh/compare (G9_PCHUNK=256, tests/longprompt.txt):
+    a, again (logprobs/greedy/seeded), resume (2774 tok restored in 24.4 ms), newchat (1013 tok sys-ckpt): bit-identical
+    edit (2767/2776 reused via ring rewind, 9-tok forward_n tail vs fresh GEMM chunk): identical 12/12 tokens, ~0.001 logprob delta
+
+3. GPU ViT-G/14 Vision (test_glimmer_vision_gpu --gpu 0 --cache /vcache, G9_VISION_PROF=1)
+  Changes: G9_VISION_GPU defaults ON on gfx900, GPU patch embedding (2.4 ms), padded attention score stride (ldS),
+  direct bf16->fp32 unpack in k_glv_w.
+  case             CPU ms    W12 card ms   W13 card ms (1st/2nd/3rd)   speedup vs W12   cosine avg    min       rows < 0.99
+  image-256x256     41020      346           593 /  359 /  397         ~even            0.999788      0.994386  0 / 100
+  image-896x896    521407     3232-3294     2905 / 2890 / 2915         +11.5% (180x CPU)0.999652      0.973434  4 / 1024 (W12 min 0.924)
+  image-1280x720   443376     2931-2942     2883 / 2887 / 2859         +2.5%            0.999524      0.922219  5 / 1008 (W12 min 0.898)
+  video-640x480     66370     1276-1281     1353 / 1270 / 1254         +1.5%            0.999320      0.965851  2 / 108
+  All 4 cases PASSED (0 failures), bit-identical across repeats.
+
+4. ABBA Speed Benchmarks (G9_TSPLIT=0,1, order A B B A, cool start < 48 C)
+
+  4a. Prefill tail alignment padding (G9_GL_PF_PAD: A=0, B=1):
+    pp=354:   A = 312.3/311.2, 319.1/320.7 (mean 315.8 tok/s, 1.12 s)
+              B = 451.5/452.2, 451.5/452.1 (mean 451.8 tok/s, 0.78 s) -> +43.1 %
+    pp=2402:  A = 489.2/488.6, 488.3/488.5 (mean 488.7 tok/s, 4.92 s)
+              B = 526.8/527.0, 526.5/526.1 (mean 526.6 tok/s, 4.56 s) -> +7.8 % (W12 baseline: 421.1 tok/s)
+
+  4b. Tensile N cap check (G9_GEMM_NN_MAXN: A=0, B=16384 on pp=1024):
+    A (0, uncapped): 559.9/560.1, 559.1/558.8 (mean 559.5 tok/s, 1.83 s) -> kept as default (0)
+    B (16384 cap):   546.6/546.6, 546.4/546.4 (mean 546.5 tok/s, 1.87 s) -> -2.3 % (rejected as default)
+    Post-fix default pp=1024 verification: 560.0 / 559.6 tok/s (1.83 s).
+
+  4c. k_gl_w4_f16 double-buffered scalar loads (G9_GL_W4_DB: A=0, B=1, bit-identical):
+    Plain decode (-n 96, --temp 0):
+      A = 41.1 / 41.1 (mean 41.10 tok/s) | B = 41.2 / 41.1 (mean 41.15 tok/s) -> neutral
+    W=8 verify (--dflash-n-max 7, ADAPT=0, -n 128, --temp 0):
+      A = 103.3 / 100.6 (mean 101.95 tok/s) | B = 106.9 / 103.6 (mean 105.25 tok/s) -> +3.2 %
+    W=16 verify (--dflash-n-max 15, ADAPT=0, -n 128, --temp 0):
+      A = 77.8 / 77.3 (mean 77.55 tok/s, draft 7.91 ms) | B = 82.8 / 81.7 (mean 82.25 tok/s, draft 7.55 ms) -> +6.1 %
+
+  4d. Adaptive DFlash-2 verify width (G9_GL_DFL_ADAPT: A=0 [fixed 15, DB=1], B=1 [adaptive, DB=1], -n 128, --temp 0):
+    Cold C++17 ring-buffer code:
+      A = 82.7 / 81.3 (mean 82.00 tok/s, 1.56 s; W12 baseline 78.8 tok/s)
+      B = 105.0 / 104.3 (mean 104.65 tok/s, 1.225 s; widths 5:3, 7:26, 15:1) -> +27.6 % over DB=1 fixed (+32.9 % over W12)
+    Cold prose/chat:
+      A = 49.5 / 49.3 (mean 49.40 tok/s, 2.595 s)
+      B = 70.4 / 69.8 (mean 70.10 tok/s, 1.825 s; widths 3:1, 5:38, 7:7) -> +41.9 % (bit-identical output)
+
+  4e. DFlash-2 FP16 ingest chunking (G9_DFL_ING: A=64, B=16, 4986-tok prompt with DFlash-2):
+    A = 519.2 / 522.4 (mean 520.8 tok/s) | B = 524.7 / 524.8 (mean 524.8 tok/s) -> +0.8 %

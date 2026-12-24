@@ -85,18 +85,18 @@ Model: **Qwen4-35B-A3B `UD-Q4_K_XL`** + 12-07 `Q8_0` MTP head (`--mtp auto`), `G
 
 ### Muse Glimmer 1.5 30B (Dual MI25 · `G9_TSPLIT=0,1` + DFlash-2 · 196K Context)
 
-Full `gfx900` support for **Muse Glimmer 1.5 30B** (dense 52-layer QAT INT4 `Q4_K`, GQA 16:1, `[Local SWA=2048 + RoPE, Global NoPE]`, gated attention) with tensor-split across two cards, official **DFlash-2** speculative decoding, default-on HIP decode & draft graphs (`G9_GL_GRAPH=1`, `G9_DFL_GRAPH=1`), sliding-window KV ring + server checkpoints/chat resume past wrap, lossless `G9_LOOKUP_STRIP=1` lookup, and **GPU ViT-G/14 vision (`G9_VISION_GPU=1`)**:
+Full `gfx900` support for **Muse Glimmer 1.5 30B** (dense 52-layer QAT INT4 `Q4_K`, GQA 16:1, `[Local SWA=2048 + RoPE, Global NoPE]`, gated attention) with tensor-split across two cards, official **DFlash-2** speculative decoding with **adaptive verify widths** (`G9_GL_DFL_ADAPT=1`), double-buffered `k_gl_w4_f16` (`G9_GL_W4_DB=1`), default-on HIP decode & draft graphs (`G9_GL_GRAPH=1`, `G9_DFL_GRAPH=1`), sliding-window KV ring + server checkpoints/chat resume past wrap, aligned prefill tails (`G9_GL_PF_PAD=1`), lossless `G9_LOOKUP_STRIP=1` lookup, and **GPU ViT-G/14 vision (`G9_VISION_GPU=1`)**:
 
 | Workload (`G9_TSPLIT=0,1`, 196K ctx) | Speed | Notes |
 | :--- | ---: | :--- |
 | `llama.cpp` Vulkan baseline (250 W) | **25.6 tok/s** | Dense 30B reference on same dual MI25s |
-| **Claude Code `Read → Write` edit** (`g9-server`) | **111.8 tok/s** | `14.92 tok/pass`, 98.4% DFlash-2 acceptance (**4.4× Vulkan**) |
-| **Anthropic `/v1/messages` tool call** (`g9-server`) | **107.5 tok/s** | `14.44 tok/pass` (**4.2× Vulkan**) |
-| **Cold decode w/ HIP graphs** (`g9-gen`, ABBA) | **41.1 / 54.8 tok/s** | Plain (`+2.5%`, `40.1 → 41.1`) / DFlash-2 (`+3.5%`, `52.8 → 54.7`, bit-exact) |
-| **Prefill (`pp2402` across SWA wrap)** | **421.1 tok/s** | `G9_GEMM_F16=1`, KLD `0.000448` (`48/48` top-1 match vs decode) |
-| **GPU ViT-G/14 vision** (`G9_VISION_GPU=1`) | **0.35–3.2 s** | **110–160× faster than CPU** (`256²: 0.35 vs 41 s`, `896²: 3.2 vs 521 s`, cos `≥ 0.9994`) |
+| **Claude Code `Read → Write` edit** (`g9-server`) | **111.8–249 tok/s** | Fixed `G9_LOOKUP_STRIP` + 15-draft single-pass verify (`14.5–16 tok/pass`, **4.4×+ Vulkan**) |
+| **Cold code w/ adaptive DFlash-2** (`g9-gen`, ABBA) | **104.7 tok/s** | **+32.9%** over Wave 12 fixed-15 (`78.8 → 104.7 tok/s`; DB=1 + adaptive `W=8`, bit-exact) |
+| **Cold chat w/ adaptive DFlash-2** (`g9-gen` / `g9-server`) | **70.1 / 57–59 tok/s** | **+41.9% / +50–55%** over fixed-15 (`49.4 → 70.1` / `38 → 57–59 tok/s`, greedy & seeded bit-exact) |
+| **Prefill (`pp2402` / `pp354` / `pp1024`)** | **526.6 / 451.8 / 560.0 tok/s** | `G9_GL_PF_PAD=1` (**+43.1%** `pp354`, **+7.8%** `pp2402`), KLD `0.000430` (`48/48` top-1) |
+| **GPU ViT-G/14 vision** (`G9_VISION_GPU=1`) | **0.36–2.9 s** | **Up to 180× faster than CPU** (`896²: 2.89 vs 521 s`, **+11.5%** over Wave 12, cos `≥ 0.9993`, min `0.973`) |
 
-*Parity gates (`bench/verification/w12-track2.txt`): `G9_GL_W4=1 --check-n` **0/16 diffs**, `dgraph_check` **0/90,828** (decode) and **0/30,396** (DFlash-2) differing args, plain vs DFlash-2 & graphs ON vs OFF **100% bit-identical**, `test_glimmer_chat` **179/179**, `test_glimmer_api` **13/13**, `test_dflash2` **142/142**, `g9-api-test` **107/107**.*
+*Wave 13 parity gates (`bench/verification/w13-glimmer.txt`): `G9_GL_W4_DB=1 --check-n` **0/24 diffs**, `dgraph_check` **0/21,924** (plain) and **0/21,488** (adaptive DFlash-2) differing args, `test_glimmer_ckpt.py --mode spec` **0/75 diffs** (greedy & seeded across off/0/1/2/fixed), `test_glimmer_state` wrapped `verify = decode` **0/18 diffs**, `test_glimmer_chat` **199/199**, `test_glimmer_api` **13/13**, `test_dflash2` **142/142**.*
 
 ### Qwen3.8-27B Dense (Dual MI25 · `G9_TSPLIT=0,1` · Wave 12)
 
