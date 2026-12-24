@@ -48,7 +48,8 @@ inline int gl_w4_ntl(int cw) { return cw == 1 ? 1 : (cw + 1) & ~1; }
 
 // true when k_gl_w4_f16 (packed v_pk_fma_f16, 16-dword half2 records) is active (G9_GL_W4_F16, default 1 on gfx900)
 bool gl_w4_use_f16();
-// Q4_K, one matrix, whole 256-weight superblocks, in ROW (ggml rows) or v4 with one block a superblock (g 1, W 36)
+// Q4_K, one matrix, whole 256-weight superblocks, in v4 with one block a superblock (g 1, W 36), or in ROW (ggml rows) while
+// gl_w4_use_f16() is off: k_gl_w4_f16 reads v4 only (gl_w4_mv_f32, and gl_w4_mv_y with fp16 records, throw on a ROW matrix)
 bool gl_w4_ok(const DevMat & W);
 // scratch for the packed activations of nt columns at row length K (gl_w4_mv grows a smaller one, which syncs the device)
 size_t gl_w4_rec_bytes(int64_t K, int nt);

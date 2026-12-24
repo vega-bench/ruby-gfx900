@@ -5,8 +5,10 @@
 #include <atomic>
 #include <climits>
 #include <cstdlib>
+#include <map>
 #include <mutex>
 #include <stdexcept>
+#include <utility>
 
 namespace g9 {
 namespace {
@@ -369,16 +371,31 @@ k_gl_w4(GlW4A A, const uint32_t * __restrict__ ylg, int * __restrict__ flag, flo
     }
 }
 
-// k_gl_w4_f16: packed v_pk_fma_f16 Q4_K matvec for v4 layout (1 .. 16 columns, 16-dword half2 activation records, 0 spills).
+// CF columns' (1 or 2) records come out of n and the next CF's are asked for, at q + nx, before the dots: scalar loads return in any
+// order, so a wait is for all of them, and two columns a wait give the next records 32 v_pk_fma_f16 to arrive in instead of 16.
+template <int CF>
+static __device__ __forceinline__ void gl_cols_f16(const uint32_t (&wq)[16], const GL_CAS uint32_t * & q, gl_u32x16 (&n)[CF], int64_t nx, uint32_t * hacc) {
+    gl_u32x16 y[CF];
+#pragma unroll
+    for (int k = 0; k < CF; ++k) gl_sync_s(q, n[k][15]);
+#pragma unroll
+    for (int k = 0; k < CF; ++k) { y[k] = n[k]; n[k] = *(const GL_CAS gl_u32x16 *) (q + nx + k * GW_REC_H); }
+#pragma unroll
+    for (int k = 0; k < CF; ++k) gl_dot16_f16(wq, y[k], hacc[k]);
+}
+
+// k_gl_w4_f16: packed v_pk_fma_f16 Q4_K matvec for v4 layout only (1 .. 16 columns, 16-dword half2 activation records, 0 spills).
 // Dequantizes 32 nibbles per sub-block to 16 half2s in 32 packed fp16 ops, accumulates 1 superblock (256 weights) in
 // half2 hacc[NT] (1 VGPR/col -> <= 64 VGPRs, 0 spills, 4 waves/SIMD at NT=16), and flushes to fp32 LDS once per superblock
 // (zero fp16 drift across K, bit-identical across NT=1..16, single __syncthreads() epilogue).
-template <int NT, int S, bool TOP_PREF, int PARTS = 1>
+// CF: columns' records in flight (gl_cols_f16), 2 with G9_GL_W4_DB (default) at NT >= 4; the same bits as 1.
+template <int NT, int S, bool TOP_PREF, int PARTS, int CF>
 __global__ void __launch_bounds__(S * 64)
 #ifdef __HIP_DEVICE_COMPILE__
 __attribute__((amdgpu_waves_per_eu(TOP_PREF ? 2 : 4)))
 #endif
 k_gl_w4_f16(GlW4A A, const uint32_t * __restrict__ ylg, int * __restrict__ flag, float * __restrict__ pbuf) {
+    static_assert(NT % CF == 0, "whole groups of columns");
     constexpr int W_TOT = S * PARTS;
     constexpr bool REG_ACC = (NT <= 4);
     constexpr int64_t SBS = 36 * 256;
@@ -409,7 +426,9 @@ k_gl_w4_f16(GlW4A A, const uint32_t * __restrict__ ylg, int * __restrict__ flag,
     if (wave < nsb) {
         constexpr int64_t SBR = 8 * NT * GW_REC_H;
         const GL_CAS uint32_t * q = (const GL_CAS uint32_t *) ylg + (int64_t) wave * SBR;
-        gl_u32x16 n = *(const GL_CAS gl_u32x16 *) q;
+        gl_u32x16 n[CF];
+#pragma unroll
+        for (int k = 0; k < CF; ++k) n[k] = *(const GL_CAS gl_u32x16 *) (q + k * GW_REC_H);
         const uint8_t * sb_p = base_p + (int64_t) wave * SBS;
         uint32_t hacc[NT];
         if constexpr (TOP_PREF) {
@@ -458,12 +477,9 @@ k_gl_w4_f16(GlW4A A, const uint32_t * __restrict__ ylg, int * __restrict__ flag,
                             wq[2 * c] = a; wq[2 * c + 1] = b;
                         }
 #pragma unroll
-                        for (int t = 0; t < NT; ++t) {
-                            gl_sync_s(q, n[15]);
-                            const gl_u32x16 y = n;
-                            const int64_t nx = sb == 7 && t == NT - 1 ? (int64_t) W_TOT * SBR : (int64_t) (sb * NT + t + 1) * GW_REC_H;
-                            n = *(const GL_CAS gl_u32x16 *) (q + nx);
-                            gl_dot16_f16(wq, y, hacc[t]);
+                        for (int t = 0; t < NT; t += CF) {
+                            const int64_t nx = sb == 7 && t == NT - CF ? (int64_t) W_TOT * SBR : (int64_t) (sb * NT + t + CF) * GW_REC_H;
+                            gl_cols_f16<CF>(wq, q, n, nx, hacc + t);
                         }
                     }
                 }
@@ -522,12 +538,9 @@ k_gl_w4_f16(GlW4A A, const uint32_t * __restrict__ ylg, int * __restrict__ flag,
                             q1 = __builtin_nontemporal_load((const GL_GAS gl_u32x4 *) (nq_p + QST + loff));
                         }
 #pragma unroll
-                        for (int t = 0; t < NT; ++t) {
-                            gl_sync_s(q, n[15]);
-                            const gl_u32x16 y = n;
-                            const int64_t nx = sb == 7 && t == NT - 1 ? (int64_t) W_TOT * SBR : (int64_t) (sb * NT + t + 1) * GW_REC_H;
-                            n = *(const GL_CAS gl_u32x16 *) (q + nx);
-                            gl_dot16_f16(wq, y, hacc[t]);
+                        for (int t = 0; t < NT; t += CF) {
+                            const int64_t nx = sb == 7 && t == NT - CF ? (int64_t) W_TOT * SBR : (int64_t) (sb * NT + t + CF) * GW_REC_H;
+                            gl_cols_f16<CF>(wq, q, n, nx, hacc + t);
                         }
                         __builtin_amdgcn_sched_barrier(0);
                     }
@@ -600,31 +613,27 @@ k_gl_w4_f16(GlW4A A, const uint32_t * __restrict__ ylg, int * __restrict__ flag,
     }
 }
 
+// the PARTS == 2 launches' flags and part sums (2 MiB), one set a stream: launches of one stream follow each other, those of two streams
+// on a card (G9_TSPLIT=a,a: both ranks; a drafter's own stream) run at the same time. Never freed: graphs hold the pointers.
 struct W4PartPool {
-    static constexpr int MAX_DEV = 8;
     static constexpr int MAX_RG = 256;
+    struct Buf { int * fl = nullptr; float * pb = nullptr; };
     std::mutex mu;
-    int * fl[MAX_DEV] = {};
-    float * pbuf[MAX_DEV] = {};
-    bool get(int *& out_fl, float *& out_pb) {
+    std::map<std::pair<int, hipStream_t>, Buf> m;
+    Buf get(hipStream_t st) {
         int dev = 0;
         G9_CK(hipGetDevice(&dev));
-        if (dev < 0 || dev >= MAX_DEV) return false;
-        int * f = fl[dev];
-        float * pb = pbuf[dev];
-        if (!f) {
-            std::lock_guard<std::mutex> lk(mu);
-            f = fl[dev]; pb = pbuf[dev];
-            if (!f) {
-                G9_CK(hipMalloc((void **) &f, (size_t) MAX_RG * 16 * sizeof(int)));
-                G9_CK(hipMemset(f, 0, (size_t) MAX_RG * 16 * sizeof(int)));
-                G9_CK(hipMalloc((void **) &pb, (size_t) MAX_RG * 2 * GW_NT * 64 * sizeof(float)));
-                G9_CK(hipDeviceSynchronize());
-                fl[dev] = f; pbuf[dev] = pb;
-            }
+        std::lock_guard<std::mutex> lk(mu);
+        Buf & b = m[{dev, st}];
+        if (!b.fl) {
+            // the flags are zeroed on st, ahead of its launches. No wait for the card here: with both ranks on it, the other one's
+            // all-reduce may be spinning there for a sum this thread has yet to launch
+            constexpr size_t fb = (size_t) MAX_RG * 16 * sizeof(int);
+            G9_CK(hipMalloc((void **) &b.pb, (size_t) MAX_RG * 2 * GW_NT * 64 * sizeof(float)));
+            G9_CK(hipMalloc((void **) &b.fl, fb));
+            G9_CK(hipMemsetAsync(b.fl, 0, fb, st));
         }
-        out_fl = f; out_pb = pb;
-        return true;
+        return b;
     }
 };
 static W4PartPool g_w4_parts;
@@ -644,18 +653,28 @@ static void launch_w4_impl(int ntl, dim3 g, const GlW4A & a, const uint32_t * y,
     }
 }
 
+template <int NT, int S, bool TOP_PREF, int PARTS>
+static void launch_w4_f16_nt(dim3 g, const GlW4A & a, const uint32_t * y, int * fl, float * pb, hipStream_t st) {
+    if constexpr (NT >= 4) {
+        // G9_GL_W4_DB (default 1): two columns' activation records in flight; 0: one (A/B, the same bits)
+        static const bool db = !getenv("G9_GL_W4_DB") || atoi(getenv("G9_GL_W4_DB")) != 0;
+        if (db) { k_gl_w4_f16<NT, S, TOP_PREF, PARTS, 2><<<g, S * 64, 0, st>>>(a, y, fl, pb); return; }
+    }
+    k_gl_w4_f16<NT, S, TOP_PREF, PARTS, 1><<<g, S * 64, 0, st>>>(a, y, fl, pb);
+}
+
 template <int S, bool TOP_PREF_SMALL, int PARTS>
 static void launch_w4_f16_impl(int ntl, dim3 g, const GlW4A & a, const uint32_t * y, int * fl, float * pb, hipStream_t st) {
     switch (ntl) {
-        case 1:  k_gl_w4_f16<1,  S, TOP_PREF_SMALL, PARTS><<<g, S * 64, 0, st>>>(a, y, fl, pb); break;
-        case 2:  k_gl_w4_f16<2,  S, TOP_PREF_SMALL, PARTS><<<g, S * 64, 0, st>>>(a, y, fl, pb); break;
-        case 4:  k_gl_w4_f16<4,  S, TOP_PREF_SMALL, PARTS><<<g, S * 64, 0, st>>>(a, y, fl, pb); break;
-        case 6:  k_gl_w4_f16<6,  S, false, PARTS><<<g, S * 64, 0, st>>>(a, y, fl, pb); break;
-        case 8:  k_gl_w4_f16<8,  S, false, PARTS><<<g, S * 64, 0, st>>>(a, y, fl, pb); break;
-        case 10: k_gl_w4_f16<10, S, false, PARTS><<<g, S * 64, 0, st>>>(a, y, fl, pb); break;
-        case 12: k_gl_w4_f16<12, S, false, PARTS><<<g, S * 64, 0, st>>>(a, y, fl, pb); break;
-        case 14: k_gl_w4_f16<14, S, false, PARTS><<<g, S * 64, 0, st>>>(a, y, fl, pb); break;
-        default: k_gl_w4_f16<16, S, false, PARTS><<<g, S * 64, 0, st>>>(a, y, fl, pb); break;
+        case 1:  launch_w4_f16_nt<1,  S, TOP_PREF_SMALL, PARTS>(g, a, y, fl, pb, st); break;
+        case 2:  launch_w4_f16_nt<2,  S, TOP_PREF_SMALL, PARTS>(g, a, y, fl, pb, st); break;
+        case 4:  launch_w4_f16_nt<4,  S, TOP_PREF_SMALL, PARTS>(g, a, y, fl, pb, st); break;
+        case 6:  launch_w4_f16_nt<6,  S, false, PARTS>(g, a, y, fl, pb, st); break;
+        case 8:  launch_w4_f16_nt<8,  S, false, PARTS>(g, a, y, fl, pb, st); break;
+        case 10: launch_w4_f16_nt<10, S, false, PARTS>(g, a, y, fl, pb, st); break;
+        case 12: launch_w4_f16_nt<12, S, false, PARTS>(g, a, y, fl, pb, st); break;
+        case 14: launch_w4_f16_nt<14, S, false, PARTS>(g, a, y, fl, pb, st); break;
+        default: launch_w4_f16_nt<16, S, false, PARTS>(g, a, y, fl, pb, st); break;
     }
 }
 
@@ -663,11 +682,9 @@ static void dispatch_w4(int S, int ntl, const GlW4A & a, const uint32_t * y, hip
     const int nrg = a.rg0[GW_JOBS];
     static const int p2_max = getenv("G9_GL_W4_P2") ? atoi(getenv("G9_GL_W4_P2")) : 96;
     if (S == 8 && nrg <= p2_max && nrg <= W4PartPool::MAX_RG && a.nsb >= 12) {
-        int * fl = nullptr; float * pb = nullptr;
-        if (g_w4_parts.get(fl, pb)) {
-            launch_w4_impl<4, false, 2>(ntl, dim3((unsigned) nrg, 2), a, y, fl, pb, st);
-            return;
-        }
+        const W4PartPool::Buf b = g_w4_parts.get(st);
+        launch_w4_impl<4, false, 2>(ntl, dim3((unsigned) nrg, 2), a, y, b.fl, b.pb, st);
+        return;
     }
     const dim3 g((unsigned) nrg);
     if (S == 4) {
@@ -683,11 +700,9 @@ static void dispatch_w4_f16(int S, int ntl, const GlW4A & a, const uint32_t * y,
     const int nrg = a.rg0[GW_JOBS];
     static const int p2_max = getenv("G9_GL_W4_P2") ? atoi(getenv("G9_GL_W4_P2")) : 96;
     if (S == 8 && nrg <= p2_max && nrg <= W4PartPool::MAX_RG && a.nsb >= 12) {
-        int * fl = nullptr; float * pb = nullptr;
-        if (g_w4_parts.get(fl, pb)) {
-            launch_w4_f16_impl<4, false, 2>(ntl, dim3((unsigned) nrg, 2), a, y, fl, pb, st);
-            return;
-        }
+        const W4PartPool::Buf b = g_w4_parts.get(st);
+        launch_w4_f16_impl<4, false, 2>(ntl, dim3((unsigned) nrg, 2), a, y, b.fl, b.pb, st);
+        return;
     }
     const dim3 g((unsigned) nrg);
     if (S == 4) {
@@ -721,6 +736,12 @@ static void build_w4_args(const DevMat * const * W, int nw, float * const * out,
     S = s_env == 4 ? 4 : s_env == 8 ? 8 : (A.rg0[GW_JOBS] >= 1024 ? 4 : 8);
 }
 
+// k_gl_w4_f16 would read a ROW matrix as v4: wrong numbers, reads past its end. gl_w4_ok keeps callers away; this is for one that did not ask
+static void need_v4(const DevMat * const * W, int nw) {
+    for (int j = 0; j < nw; ++j)
+        if (W[j]->L.row) throw std::runtime_error("gl_w4: the fp16 kernel needs the v4 layout, not ROW (gl_w4_ok)");
+}
+
 } // namespace
 
 bool gl_w4_use_f16() {
@@ -737,6 +758,7 @@ bool gl_w4_use_f16() {
 bool gl_w4_ok(const DevMat & W) {
     const V4Layout & L = W.L;
     if (L.type != GGML_TYPE_Q4_K || L.n_mat != 1 || L.r4 || L.rem || L.K % 256 || L.K / 256 > INT_MAX / GW_SMAX) return false;
+    if (L.row && gl_w4_use_f16()) return false;   // k_gl_w4_f16 reads v4 only: such a matrix takes the callers' q8_1 path (mv_q8)
     return L.row ? L.row_bytes == (size_t) (L.K / 256) * 144 : L.g == 1 && L.W == 36 && L.nsb_full == L.K / 256;
 }
 
@@ -753,7 +775,7 @@ void gl_w4_mv_y(const DevMat * const * W, int nw, const uint32_t * ylg, float * 
     build_w4_args(W, nw, out, os, A, S);
     A.nt = nt;
     const int ntl = ntl_of(nt);
-    if (gl_w4_use_f16()) dispatch_w4_f16(S, ntl, A, ylg, st);
+    if (gl_w4_use_f16()) { need_v4(W, nw); dispatch_w4_f16(S, ntl, A, ylg, st); }
     else                 dispatch_w4(S, ntl, A, ylg, st);
 }
 
@@ -762,6 +784,7 @@ void gl_w4_mv_f32(const DevMat * const * W, int nw, const float * x, float * con
     GlW4A A;
     int S = 8;
     build_w4_args(W, nw, out, os, A, S);
+    need_v4(W, nw);
     const int64_t K = W[0]->L.K;
     const int nl = (nt + GW_NT - 1) / GW_NT;
     for (int l = 0, c0 = 0; l < nl; ++l) {

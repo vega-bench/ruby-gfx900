@@ -23,6 +23,10 @@ constexpr size_t GTS_FLOATS = (size_t) 1 << 22;   // floats a launch (16 MiB); c
 constexpr size_t GTS_HALVES = GTS_FLOATS * 2;     // halves a launch in the same 16 MiB slot (prefill fp16 all-reduce)
 static_assert(GLTS_SLOT_BYTES == GTS_FLOATS * 4 && GLTS_SLOT_FLAGS == GTS_NB * GTS_FS, "the slots as dflash2.hip finds them");
 
+// the peer's flag has not reached sum seq yet. Sequence numbers wrap: the difference is taken unsigned (a signed one that overflows
+// is undefined, and the compiler may turn have - seq < 0 into have < seq)
+static __device__ __forceinline__ bool gl_ts_behind(int have, int seq) { return (int32_t) ((uint32_t) have - (uint32_t) seq) < 0; }
+
 __global__ void __launch_bounds__(256) k_gl_ts_sum(float * __restrict__ x, float * __restrict__ mine, const float * __restrict__ other,
         int n, int * f_mine, const int * f_other, DInt seq_, int * err, unsigned long long limit) {
     const int seq = seq_.get(dint_base(g_gl_step.seq)), sl = seq & 1;
@@ -38,7 +42,7 @@ __global__ void __launch_bounds__(256) k_gl_ts_sum(float * __restrict__ x, float
         __threadfence_system();
         const volatile int * fo = f_other + blockIdx.x * GTS_FS;
         const unsigned long long t0 = wall_clock64();
-        while (*fo - seq < 0) {
+        while (gl_ts_behind(*fo, seq)) {
             __builtin_amdgcn_s_sleep(2);
             if (wall_clock64() - t0 > limit) { *(volatile int *) err = seq; break; }   // never hang the card
         }
@@ -70,7 +74,7 @@ __global__ void __launch_bounds__(256) k_gl_ts_sum_h(const __half * __restrict__
         __threadfence_system();
         const volatile int * fo = f_other + blockIdx.x * GTS_FS;
         const unsigned long long t0 = wall_clock64();
-        while (*fo - seq < 0) {
+        while (gl_ts_behind(*fo, seq)) {
             __builtin_amdgcn_s_sleep(2);
             if (wall_clock64() - t0 > limit) { *(volatile int *) err = seq; break; }   // never hang the card
         }
@@ -139,7 +143,7 @@ __global__ void __launch_bounds__(MBS) k_gl_ts_mix_row4(
         __threadfence_system();
         const volatile int * fo = f_other + tk * GTS_FS;
         const unsigned long long t0 = wall_clock64();
-        while (*fo - seq < 0) {
+        while (gl_ts_behind(*fo, seq)) {
             __builtin_amdgcn_s_sleep(2);
             if (wall_clock64() - t0 > limit) { *(volatile int *) err = seq; break; }
         }
@@ -252,7 +256,7 @@ __global__ void __launch_bounds__(MBS) k_gl_ts_mix_h(
         __threadfence_system();
         const volatile int * fo = f_other + b * GTS_FS;
         const unsigned long long t0 = wall_clock64();
-        while (*fo - seq < 0) {
+        while (gl_ts_behind(*fo, seq)) {
             __builtin_amdgcn_s_sleep(2);
             if (wall_clock64() - t0 > limit) { *(volatile int *) err = seq; break; }
         }

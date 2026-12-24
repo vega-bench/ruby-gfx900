@@ -1628,7 +1628,7 @@ static bool gemm_kcg() {
     return v;
 }
 // run_multi's Tensile solution: G9_GEMM_NN_SOL only when it is set (no gain measured on Qwen4 or Qwen3.8-27B). run_multi_h (Muse Glimmer)
-// has its own default, gemm_nn_sol_state
+// has its own default, gemm_nn_sol_h
 static int gemm_nn_sol_multi() {
     static const int v = getenv("G9_GEMM_NN_SOL") ? atoi(getenv("G9_GEMM_NN_SOL")) : 0;
     return v;
@@ -1763,16 +1763,28 @@ void Gemm::run_multi(const DevMat * const * W, int nw, const float * x, int64_t 
 }
 
 
-// gfx900 (ROCm 6.3.4): Tensile NN solution 603980426 hits 18.2-19.5 TF across ffndn/qkvg/Wo with zero transpose,
-// and NN standard hits 20.37 TF on wide N > 16384 (ffngu 19968). Auto-disables cleanly if unsupported on another ROCm.
-static int & gemm_nn_sol_state() {
+// gfx900 (ROCm 6.3.4): Tensile NN solution 603980426 hits 18.2-20+ TF across ffngu/ffndn/qkvg/Wo with zero transpose
+// (ABBA pp1024 on dual MI25s: 559.5 tok/s uncapped vs 546.5 tok/s capped at 16384). G9_GEMM_NN_MAXN caps N if set (>0; 0: any).
+static int gemm_nn_sol_h() {
 #ifdef G9_GFX900
-    static int v = getenv("G9_GEMM_NN_SOL") ? atoi(getenv("G9_GEMM_NN_SOL")) : 603980426;
+    static const int v = getenv("G9_GEMM_NN_SOL") ? atoi(getenv("G9_GEMM_NN_SOL")) : 603980426;
 #else
-    static int v = getenv("G9_GEMM_NN_SOL") ? atoi(getenv("G9_GEMM_NN_SOL")) : 0;
+    static const int v = getenv("G9_GEMM_NN_SOL") ? atoi(getenv("G9_GEMM_NN_SOL")) : 0;
 #endif
     return v;
 }
+static bool gemm_nn_width(int64_t N) {
+    static const long mx = getenv("G9_GEMM_NN_MAXN") ? atol(getenv("G9_GEMM_NN_MAXN")) : 0;
+    return mx <= 0 || N <= mx;
+}
+// the shapes rocBLAS refused that solution for (it launched nothing): only they fall back. The two ranks' threads share it
+struct NnRefused {
+    std::mutex mu;
+    std::set<std::tuple<int64_t, int, int64_t>> s;
+    bool has(int64_t N, int nt, int64_t K) { std::lock_guard<std::mutex> l(mu); return s.count(std::make_tuple(N, nt, K)) != 0; }
+    void add(int64_t N, int nt, int64_t K) { std::lock_guard<std::mutex> l(mu); s.insert(std::make_tuple(N, nt, K)); }
+};
+static NnRefused g_nn_refused;
 
 bool Gemm::wants_nt_h(int64_t N, int64_t K, int nt) {
 #ifdef G9_GFX900
@@ -1783,7 +1795,8 @@ bool Gemm::wants_nt_h(int64_t N, int64_t K, int nt) {
     static const int btrans_env = getenv("G9_GEMM_BTRANS") ? atoi(getenv("G9_GEMM_BTRANS")) : btrans_def;
     const bool f16c = gemm_f16(K);
     if (!f16c || (nt & 3) != 0) return false;
-    if (btrans_env != 2 && gemm_nn_sol_state() > 0) return false;
+    // N past G9_GEMM_NN_MAXN stays on NN too (rocBLAS's own choice); a shape the solution was refused for may go NT
+    if (btrans_env != 2 && gemm_nn_sol_h() > 0 && !g_nn_refused.has(N, nt, K)) return false;
     return btrans_env == 2 || (btrans_env == 1 && nt >= 32 && N <= 20480 && (nt <= 1536 || N > 12288) && !(K <= 2048 && nt >= 1024));
 }
 
@@ -1809,14 +1822,14 @@ void Gemm::run_multi_h(const DevMat * const * W, int nw, const void * x, void * 
     const int nc = ch ? (int) (K / kc) : 1;
     const int64_t kk = K / nc;
     bool ran_nn_sol = false;
-    int & nn_sol = gemm_nn_sol_state();
-    if (!ch && f16c && !x_trans && nn_sol > 0 && nt >= 64 && (nt & 3) == 0 && !wants_nt_h(N, K, nt)) {
+    const int nn_sol = gemm_nn_sol_h();
+    if (!ch && f16c && !x_trans && nn_sol > 0 && gemm_nn_width(N) && nt >= 64 && (nt & 3) == 0 && !g_nn_refused.has(N, nt, K) && !wants_nt_h(N, K, nt)) {
         const rocblas_status st_sol = rocblas_gemm_ex((rocblas_handle) h_, rocblas_operation_none, rocblas_operation_none,
             (rocblas_int) N, nt, (rocblas_int) K, &ah, wp, rocblas_datatype_f16_r, (rocblas_int) N, xh, rocblas_datatype_f16_r, (rocblas_int) K,
             &bh, out, rocblas_datatype_f16_r, (rocblas_int) N, out, rocblas_datatype_f16_r, (rocblas_int) N,
             rocblas_datatype_f16_r, rocblas_gemm_algo_solution_index, nn_sol, 0);
         if (st_sol == rocblas_status_success) ran_nn_sol = true;
-        else nn_sol = 0;   // unsupported on this ROCm/GPU: fall back cleanly
+        else g_nn_refused.add(N, nt, K);   // not for this shape (or this ROCm / GPU): it falls back below, the others keep it
     }
     const bool use_nt = !ran_nn_sol && !ch && (x_trans || wants_nt_h(N, K, nt));
     if (ch) grow(oh_, (size_t) nc * ps * 2, st_);
