@@ -66,9 +66,10 @@ constexpr int RK = 256;                  // selector rank
 constexpr int TOP = 16;                  // selector top-k
 constexpr int NTAP = 5;                  // target layers tapped
 constexpr int TW = NTAP * E;             // 33280 floats a tap row (fc input)
-constexpr int CAP = WIN + 256;           // ring rows a sequence: the window + 256 positions of rollback room
+constexpr int CAP = WIN + 1280;          // ring rows a sequence: the window + 1280 positions of rollback room (a rewind of
+                                         // up to 1281 tokens leaves the next draft its whole window; 20 KB a row)
 constexpr int NSPL = 16;                 // attention key splits
-constexpr int ING = 64;                  // ingest rows a chunk (matvec path)
+constexpr int ING = 64;                  // ingest rows a chunk at most (the buffers' size; on k_gl_w4 G9_DFL_ING, default 16)
 constexpr int NSEG = 16;                 // top-k segments a row (first pass); NSEG * TOP = 256 = second pass's block
 constexpr int LAT = TOP + TOP * TOP;     // lattice floats a position: TOP candidate ids, then scores [pred][cand]
 
@@ -363,7 +364,8 @@ private:
     void smv(const std::string & name, const float * x, float * out, int nt, const uint32_t * xh = nullptr);   // a BF16 / TQ1R small matrix on fp32 (or fp16) rows
     const DevMat & M(const std::string & n) const;
     const float * V(const std::string & n) const;
-    void ingest_rows(DevBuf & ring, const float * taps, int n, int pos0);
+    void ingest_rows(DevBuf & ring, const float * taps, int n, int pos0);   // n <= ING
+    int ingest_chunk() const;               // rows an ingest_rows call
     struct Graphs;                          // draft graphs (docs/dev/decode-graphs.md), G9_DFL_GRAPH (default 1)
     std::unique_ptr<Graphs> gg_;
     bool gr_on_ = true;

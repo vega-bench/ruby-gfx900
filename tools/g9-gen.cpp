@@ -79,8 +79,9 @@ static int glimmer_lookup(const std::vector<int32_t> & h, int32_t * out, int nma
     return 0;
 }
 
-// Muse Glimmer: plain decode (sampler), --lookup and / or --dflash-file F (greedy: prompt-lookup drafts, else DFlash-2's,
-// verified by forward_n; the text is plain greedy decoding's), --check-n (forward_n columns vs decode, bit for bit),
+// Muse Glimmer: plain decode (sampler), --lookup and / or --dflash-file F (prompt-lookup drafts, else DFlash-2's, as many as
+// GlDflCtl picks (G9_GL_DFL_ADAPT=0: all), verified by forward_n: a draft is kept while it is the token greedy decoding, or with
+// --temp the sampler's own draw for that place, gives; so the text is plain decoding's of the same --seed), --check-n (forward_n columns vs decode, bit for bit),
 // --check-pf (decode vs batched prefill, KLD), --pp N (prefill bench). Ends at <|eot|> / <|end_of_text|>, never <|eom|>.
 static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const std::vector<int32_t> & toks, const std::string & prompt,
                        const char * path, bool chat, bool pfile, int n_gen, int n_ctx, SamplerParams sp, bool check_n, bool check_pf_, int pp,
@@ -192,8 +193,8 @@ static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const 
         Sampler smp(sp, V);
         const int tkK = smp.topk_needed();
         std::vector<float> lg(tkK > 0 ? 0 : V);
-        std::vector<int32_t> ki(tkK > 0 ? tkK : 0);
-        std::vector<float> kv(tkK > 0 ? tkK : 0);
+        std::vector<int32_t> ki((size_t) Glimmer::NMAX * tkK);   // a row a column of a verify
+        std::vector<float> kv((size_t) Glimmer::NMAX * tkK);
         auto t0 = clk::now();
         const int ntok = (int) toks.size();
         if (dft && ntok > dfl2::CAP) {
@@ -219,42 +220,60 @@ static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const 
         int n = 0;
         long cycles = 0, drafted = 0, accepted = 0, c_lk = 0, c_dfl = 0, a_lk = 0, a_dfl = 0;
         double dfl_ms = 0;
-        if (lookup || dft) {   // greedy: pending token + drafts (lookup first, else DFlash-2) through forward_n; keep the agreed ones
+        GlDflCtl ctl;
+        if (lookup || dft) {   // pending token + drafts (lookup first, else DFlash-2) through forward_n; keep the agreed ones
             std::vector<int32_t> hist(toks.begin(), toks.end());
             int32_t pend = first_tok;
             std::vector<int32_t> in(Glimmer::NMAX), ids(Glimmer::NMAX);
             int32_t dd[dfl2::P];
+            float conf[dfl2::P];
+            smp.accept(pend);
             while (n < n_gen && !is_end(pend)) {
                 printf("%s", tx.piece(pend).c_str()); fflush(stdout); ++n;
                 hist.push_back(pend);
                 const int room = std::min({Glimmer::NMAX - 1, n_gen - n, m.n_ctx() - m.n_past() - 2});
                 in[0] = pend;
                 int nd = room > 0 && lookup ? glimmer_lookup(hist, in.data() + 1, room) : 0, src = nd > 0 ? 1 : 0;
+                double t_draft = 0;
                 if (nd == 0 && dft && room > 0 && dctx.hi == m.n_past()) {
                     const auto ta = clk::now();
-                    nd = std::min(room, dft->draft(dctx, pend, m.n_past(), dd));
-                    dfl_ms += std::chrono::duration<double, std::milli>(clk::now() - ta).count();
+                    nd = dft->draft(dctx, pend, m.n_past(), dd, conf);
+                    t_draft = std::chrono::duration<double, std::milli>(clk::now() - ta).count();
+                    dfl_ms += t_draft;
+                    nd = ctl.pick(conf, std::min(room, nd));
                     std::copy(dd, dd + nd, in.begin() + 1);
                     src = nd > 0 ? 2 : 0;
                 }
                 defer_tap = (dft != nullptr);
+                const auto tv = clk::now();
                 m.forward_n(in.data(), 1 + nd);
-                m.argmax_rows(1 + nd, ids.data());
-                int a = 0;
-                while (a < nd && ids[a] == in[1 + a]) ++a;   // drafts 0 .. a - 1 verified
+                int a = 0;   // drafts 0 .. a - 1 verified; an end token is never one of them, it is `next`
+                int32_t next;
+                if (tkK == 1) {
+                    m.argmax_rows(1 + nd, ids.data());
+                    while (a < nd && ids[a] == in[1 + a] && !is_end(ids[a])) ++a;
+                    next = ids[a];
+                    for (int j = 0; j <= a; ++j) smp.accept(ids[j]);
+                } else {
+                    if (tkK > 1) m.topk_rows(m.logits_n(0), 1 + nd, tkK, ki.data(), kv.data());
+                    for (;; ++a) {
+                        if (tkK > 1) next = smp.sample_topk(&ki[(size_t) a * tkK], &kv[(size_t) a * tkK], tkK);
+                        else { m.row_to_host(m.logits_n(a), lg.data()); next = smp.sample(lg.data()); }
+                        smp.accept(next);
+                        if (a >= nd || next != in[1 + a] || is_end(next)) break;
+                    }
+                }
+                if (src == 2) ctl.observe((float) t_draft, (float) std::chrono::duration<double, std::milli>(clk::now() - tv).count(), nd, a, conf);
                 m.commit(1 + a);
                 defer_tap = false;
                 if (dft) dft->ingest(dctx, m.tap_buffer(), 1 + a, m.tap_pos0());
                 ++cycles; drafted += nd; accepted += a;
                 if (src == 1) { ++c_lk; a_lk += a; } else if (src == 2) { ++c_dfl; a_dfl += a; }
-                bool eog = false;
                 for (int j = 0; j < a; ++j) {
-                    if (is_end(in[1 + j])) { eog = true; break; }
                     printf("%s", tx.piece(in[1 + j]).c_str()); fflush(stdout); ++n;
                     hist.push_back(in[1 + j]);
                 }
-                if (eog) break;
-                pend = ids[a];
+                pend = next;
             }
         } else {
             int32_t t = first_tok;
@@ -277,6 +296,10 @@ static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const 
         if (lookup || dft) fprintf(stderr, "spec: %ld passes, %ld drafts, %ld accepted (%.2f tokens a pass); lookup %ld passes %ld kept, "
                                    "DFlash-2 %ld passes %ld kept (%.2f ms a draft)\n", cycles, drafted, accepted, cycles ? (double) n / cycles : 0.0,
                                    c_lk, a_lk, c_dfl, a_dfl, c_dfl ? dfl_ms / c_dfl : 0.0);
+        if (c_dfl > 0 && ctl.on)
+            fprintf(stderr, "spec: DFlash-2 passes by drafts verified: 3: %ld, 5: %ld, 7: %ld, 11: %ld, 15: %ld; verify %.1f / %.1f / %.1f / %.1f / %.1f ms, "
+                            "draft %.1f ms, confidence x %.2f\n", ctl.picked[0], ctl.picked[1], ctl.picked[2], ctl.picked[3], ctl.picked[4],
+                    ctl.tv(0), ctl.tv(1), ctl.tv(2), ctl.tv(3), ctl.tv(4), ctl.td, ctl.cal);
     } catch (const std::exception & e) { fprintf(stderr, "g9-gen: %s\n", e.what()); return 1; }
     return 0;
 }
@@ -319,7 +342,7 @@ int main(int argc, char ** argv) {
         else if (a == "--kv") kv_q8 = next() == "q8_0";            // KV cache type: f16 (default) or q8_0   // bench: start at KV depth N (zero rows), tg at depth
         else if (a == "--mtp-file") mtp_file = next();       // MTP head from another GGUF; "none": no auto-pickup (mtp_head.h)            // forward_n / commit vs decode(), logits bit for bit
         else if (a == "--dflash") dflash = next();   // Qwen4, greedy: drafts from a DFlash2 GGUF (Muse Glimmer: as --dflash-file)
-        else if (a == "--dflash-file") dflash = next();   // Muse Glimmer, greedy: DFlash-2 drafts (dflash-Muse-Glimmer-1.5-*.gguf)
+        else if (a == "--dflash-file") dflash = next();   // Muse Glimmer: DFlash-2 drafts (dflash-Muse-Glimmer-1.5-*.gguf)
         else if (a == "--dflash-n-max") dfl_n_max = std::stoi(next());   // Muse Glimmer: DFlash-2 drafts a pass at most (1 .. 15)
         else if (a == "--ctx") n_ctx = std::stoi(next());
         else if (a == "--image") image = next();     // with --mmproj: the prompt is a user turn with this image before it
@@ -331,7 +354,7 @@ int main(int argc, char ** argv) {
         else if (a == "--top-p") sp.top_p = std::stof(next());
         else if (a == "--min-p") sp.min_p = std::stof(next());
         else if (a == "--seed") sp.seed = (uint32_t) std::stoul(next());
-        else if (a == "--lookup") lookup = true;   // Glimmer, greedy: prompt-lookup drafts verified by forward_n (up to 24 columns)
+        else if (a == "--lookup") lookup = true;   // Glimmer: prompt-lookup drafts verified by forward_n (up to 24 columns)
         else { fprintf(stderr, "unknown arg %s\n", a.c_str()); return 1; }
     }
     Text tx(argv[1]);

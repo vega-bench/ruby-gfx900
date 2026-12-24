@@ -1,7 +1,7 @@
 // DFlash-2 drafter for Muse Glimmer 1.5 (dflash2.h). The graph follows llama.cpp's llama_model_dflash (MIT): build_inject
 // (the ring), build_layers with build_dflash2_conv, build_logits and build_dflash2_selector; the walk follows
 // common_speculative_impl_draft_dflash2::draft. The window attention, norms and q8_1 packing follow ruby's Qwen4 DFlash2
-// (src/models/qwen4-35b-a3b/dflash2.hip), widened to 16 rows, 32 / 8 heads, a 2304-row ring and no causal mask.
+// (src/models/qwen4-35b-a3b/dflash2.hip), widened to 16 rows, 32 / 8 heads, a 3328-row ring and no causal mask.
 #include "dflash2.h"
 #include <hip/hip_fp16.h>
 #include <algorithm>
@@ -321,7 +321,7 @@ __global__ void __launch_bounds__(RMBS) k_dfl_ts_norm_f4(const float * __restric
         __threadfence_system();
         const volatile int * fo = sl.f_other + row * DFL_TS_FS;
         const unsigned long long t0 = wall_clock64();
-        while (*fo - sl.seq < 0) {
+        while ((int) ((uint32_t) *fo - (uint32_t) sl.seq) < 0) {
             __builtin_amdgcn_s_sleep(2);
             if (wall_clock64() - t0 > sl.limit) { *(volatile int *) sl.err = sl.seq; break; }
         }
@@ -387,7 +387,7 @@ __global__ void __launch_bounds__(RMBS) k_dfl_ts_conv0_h(const float * __restric
         __threadfence_system();
         const volatile int * fo = sl.f_other + row * DFL_TS_FS;
         const unsigned long long t0 = wall_clock64();
-        while (*fo - sl.seq < 0) {
+        while ((int) ((uint32_t) *fo - (uint32_t) sl.seq) < 0) {
             __builtin_amdgcn_s_sleep(2);
             if (wall_clock64() - t0 > sl.limit) { *(volatile int *) sl.err = sl.seq; break; }
         }
@@ -460,13 +460,13 @@ __global__ void __launch_bounds__(RMBS) k_dfl_ts_conv1_h(const float * __restric
         __threadfence_system();
         const unsigned long long t0 = wall_clock64();
         const volatile int * fo0 = sl.f_other + row * DFL_TS_FS;
-        while (*fo0 - sl.seq < 0) {
+        while ((int) ((uint32_t) *fo0 - (uint32_t) sl.seq) < 0) {
             __builtin_amdgcn_s_sleep(2);
             if (wall_clock64() - t0 > sl.limit) { *(volatile int *) sl.err = sl.seq; break; }
         }
         if (row > 0) {
             const volatile int * fo1 = sl.f_other + (row - 1) * DFL_TS_FS;
-            while (*fo1 - sl.seq < 0) {
+            while ((int) ((uint32_t) *fo1 - (uint32_t) sl.seq) < 0) {
                 __builtin_amdgcn_s_sleep(2);
                 if (wall_clock64() - t0 > sl.limit) { *(volatile int *) sl.err = sl.seq; break; }
             }
@@ -1679,6 +1679,14 @@ int DFlash2Drafter::ingest_plan(DFlash2Ctx & c, int & n, int & pos0) {
     return plan_bounds(c.lo, c.hi, n, pos0);
 }
 
+// G9_DFL_ING (16; 1 .. 64): rows a chunk on k_gl_w4. Up to GLW4_NT = 16 the taps go straight into its activation records (fp16
+// by default, as the rows of a verify), so a prompt's rows have the bits they would have one pass at a time; longer chunks
+// are quantised to q8_1 first (64: as before). The other kernels keep ING.
+int DFlash2Drafter::ingest_chunk() const {
+    static const int env = getenv("G9_DFL_ING") ? std::max(1, std::min(ING, atoi(getenv("G9_DFL_ING")))) : GLW4_NT;
+    return w4_ ? env : ING;
+}
+
 void DFlash2Drafter::ingest_rank(int rank, DFlash2Ctx & c, const float * taps, int n, int pos0) {
     if (n <= 0) return;
     if (pos0 < 0) throw std::runtime_error("dflash2: ingest at a negative position");
@@ -1695,7 +1703,8 @@ void DFlash2Drafter::ingest_rank(int rank, DFlash2Ctx & c, const float * taps, i
     if (ring.n < rbytes) { ring.alloc(rbytes); lo = hi = 0; }
     const int skip = plan_bounds(lo, hi, n, pos0);
     taps += (size_t) skip * TW;
-    for (int i = 0; i < n; i += ING) ingest_rows(ring, taps + (size_t) i * TW, std::min(ING, n - i), pos0 + i);
+    const int ch = ingest_chunk();
+    for (int i = 0; i < n; i += ch) ingest_rows(ring, taps + (size_t) i * TW, std::min(ch, n - i), pos0 + i);
 }
 
 void DFlash2Drafter::ingest(DFlash2Ctx & c, const float * taps, int n, int pos0) {

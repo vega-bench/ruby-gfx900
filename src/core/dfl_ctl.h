@@ -42,6 +42,55 @@ struct DflCtl {
     }
 };
 
+// The same choice for Muse Glimmer's DFlash-2 (up to 15 drafts a block, dflash2.h), over a few counts only: 3, 5, 7, 11 or 15
+// drafts, verify passes of 4, 6, 8, 12 or 16 columns. Those are even (k_gl_w4 rounds an odd count up anyway) and few, so
+// each keeps its captured decode graph. Seeded with two MI25s' times (G9_TSPLIT=0,1, UD-Q4_K_XL): a pass of 8 columns costs 2.7 ms
+// more than one of 4, one of 16 costs 21 ms more, so 15 drafts only pay while nearly all of them hold (edits, tool calls).
+// The times follow the measured ones: one factor for all counts (another card, quant or context depth moves them together)
+// and one a count. It only picks drafts: the output does not depend on it. G9_GL_DFL_ADAPT=0: every draft there is.
+struct GlDflCtl {
+    static constexpr int P = 15, NW = 5;
+    static constexpr int W[NW] = {3, 5, 7, 11, 15};                          // drafts; the verify has one column more
+    static constexpr float V0[NW] = {30.7f, 31.0f, 33.4f, 43.5f, 52.1f};     // that verify, ms
+    bool on = !getenv("G9_GL_DFL_ADAPT") || atoi(getenv("G9_GL_DFL_ADAPT")) != 0;
+    float td = 7.9f;                          // the draft, ms
+    float all = 1.0f, one[NW] = {1, 1, 1, 1, 1};   // measured / V0: of every count, of this one besides
+    float cal = 1.0f, sc = 8.0f, sa = 8.0f;   // confidence scale, as DflCtl's
+    long n_t[NW] = {}, picked[NW] = {};       // passes timed; a reply's passes by count
+    float rate = 0;                           // the expected tokens a ms of the last pick
+    void begin() { std::fill(picked, picked + NW, 0L); }   // a new reply: what was learned stays
+    float tv(int i) const { return V0[i] * all * one[i]; }
+    static int index(int n) { for (int i = 0; i < NW; ++i) if (W[i] == n) return i; return -1; }
+    // how many of the n_avail drafts with these confidences to verify: the best of W, or all n_avail when that is 3 or fewer
+    int pick(const float * conf, int n_avail) {
+        n_avail = std::max(0, std::min(n_avail, P));
+        rate = 0;
+        if (!on || n_avail <= W[0]) return n_avail;
+        float p = 1.0f, e = 1.0f; int w = W[0];
+        for (int k = 1, i = 0; k <= n_avail; ++k) {
+            p *= std::min(1.0f, conf[k - 1] * cal); e += p;
+            if (k != W[i]) continue;
+            if (const float r = e / (td + tv(i)); r > rate) { rate = r; w = k; }
+            ++i;
+        }
+        return w;
+    }
+    // after a cycle: its draft and verify times, the n drafts verified, the a of them that held, their confidences
+    void observe(float draft_ms, float verify_ms, int n, int a, const float * conf) {
+        for (int k = 0; k < n && k <= a; ++k) {   // drafts whose predecessors all held
+            sc += conf[k] - sc * 0.01f; sa += (k < a ? 1.0f : 0.0f) - sa * 0.01f;
+        }
+        cal = std::max(0.5f, std::min(1.5f, sa / std::max(1.0f, sc)));
+        if (draft_ms > 0) td += (std::min(draft_ms, 4 * td) - td) * 0.05f;
+        const int i = index(n);
+        if (i < 0) return;
+        ++picked[i];
+        if (verify_ms <= 0 || n_t[i]++ < 2) return;   // the first two passes of a width also build its graph
+        const float r = std::max(0.75f, std::min(1.25f, verify_ms / tv(i))) - 1;   // one stalled pass moves a time by 2.5 % at most
+        all *= 1 + 0.05f * r; one[i] *= 1 + 0.05f * r;
+    }
+};
+
 // MTP head or DFlash2, per cycle of one reply: the one that made more tokens a ms lately. Starts with a few cycles of each, then
 // tries the other for PN cycles now and then (less often while that does not pay, at once when the current one slows down).
 // Both draft for the same verify, so the text does not depend on it. G9_DFLASH_SWITCH=0: DFlash2 only.
