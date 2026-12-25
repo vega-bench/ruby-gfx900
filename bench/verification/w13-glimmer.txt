@@ -86,3 +86,50 @@ Build & verification discipline
 
   4e. DFlash-2 FP16 ingest chunking (G9_DFL_ING: A=64, B=16, 4986-tok prompt with DFlash-2):
     A = 519.2 / 522.4 (mean 520.8 tok/s) | B = 524.7 / 524.8 (mean 524.8 tok/s) -> +0.8 %
+
+5. Track D: Long-Context FA2-style Decode/Verify Attention (k_gl_attn_v2, G9_GL_ATTN_V2=1)
+  Zero spills (MR=1: 58 VGPR/4 waves, MR=2: 77 VGPR/3 waves, MR=4: 111 VGPR/2 waves); shares K/V across all 16 Q heads + MR tokens.
+  Parity & graph gates:
+    g9-gen --check-n (1K & 30K depth): 0 of 24 columns differ (max |diff| 0) -> PASS
+    test_glimmer_state (G9_PCHUNK=256): graphs:2308 0/24 decode, 0/76 verify, 0/18 wrapped verify=decode diffs; draft:2320 0 diffs -> PASS
+    prefill:3060 KLD: mean 0.000524, max 0.007683, top-1 48 / 48 -> PASS
+    dgraph_check (regenerated G9_GRAPH_ARGS): plain 2 keys 1044 launches 20880 args 0 differ; DFlash-2 8 keys 3332 launches 20434 args 0 differ -> PASS
+  ABBA speed (G9_TSPLIT=0,1, A=G9_GL_ATTN_V2=0, B=G9_GL_ATTN_V2=1, order A B B A):
+    1.4K depth: plain 41.25 -> 41.95 tok/s (+1.7 %) | W=16 verify 103.25 -> 106.00 tok/s (+2.7 %)
+    30K  depth: plain 34.80 -> 35.90 tok/s (+3.2 %) | W=16 verify  40.95 ->  43.90 tok/s (+7.2 %, 78.3 -> 73.0 ms/pass)
+    60K  depth: plain 33.15 -> 34.65 tok/s (+4.5 %) | W=16 verify  34.95 ->  42.85 tok/s (+22.6 %, 91.8 -> 78.7 ms/pass)
+
+6. Track E: Dual-Card Window-Split GPU ViT-G/14 Vision (G9_VISION_DUAL=1, --gpu 0,1)
+  ABBA (A=G9_VISION_DUAL=0 [1 card], B=G9_VISION_DUAL=1 [2 cards], no G9_VISION_PROF):
+    image-896x896  (1024 tok): 2811 ms -> 1540-1553 ms (1.82x vs 1-card, 2.10x vs W12, 339x CPU); cosine 0.999652 min 0.973434
+    image-1280x720 (1008 tok): 2745 ms -> 1533-1534 ms (1.79x vs 1-card, 1.91x vs W12, 289x CPU); cosine 0.999524 min 0.922219
+    video-640x480  ( 108 tok): 1187 ms ->  743 ms      (1.60x vs 1-card, 1.72x vs W12,  89x CPU); cosine 0.999320 min 0.965851
+    image-256x256  ( 100 tok):  339 ms ->  341 ms      (stays on card 0);                         cosine 0.999788 min 0.994386
+  G9_VISION_PROF=1 (896x896): P2P KV exchange 24.2 ms across 13 global layers, final row gather 0.9 ms.
+  Fallbacks: G9_RS_P2P=0 (pinned host exchange) 1541 ms, cosine 0.999652; G9_VISION_RESIDENT=0 (streamed: 902+614 MiB) 1620 ms, cosine 0.999652.
+  All 4 cases bit-identical across repeats, 0 failures.
+
+7. Track F: Native ATEM Tool & JSON Schema Grammars + Thinking Budgets
+  CPU tests (clean under ASan + UBSan): test_glimmer_chat 230/230 PASS, test_glimmer_api 79/79 PASS, g9-api-test 107/107 PASS.
+  Live g9-server lossless-speculation parity (G9_TSPLIT=0,1, G9_GL_SPEC=0 vs G9_GL_SPEC=2):
+    response_format + tools -> HTTP 400
+    response_format json_schema (greedy & seeded t=0.7/seed=42): bit-identical valid JSON between spec=0 and spec=2
+    tools + tool_choice=required: bit-identical enforced get_weather tool call between spec=0 and spec=2
+    /v1/messages thinking.budget_tokens=64: closed at 64 tokens ("thinking closed at 64 tokens, 72 left for the answer"), bit-identical spec=0 vs spec=2
+
+8. Track G: Multi-Slot Muse Glimmer 1.5 Serving (--slots 2..8)
+  k_gl_attn_batch: 58 VGPR, 62 SGPR, 10240 B LDS, 0 spills (matches k_gl_attn_v2<1>).
+  g9-loader-test: 67/67 PASS.
+  g9-info --fit gpu --slots 4 --dflash-file DFLASH --mmproj MMPROJ (G9_TSPLIT=0,1):
+    fits 4 slots x --ctx 148480 each (17.13 / 17.15 GB card 0, 13.65 / 17.15 GB card 1; 1.21 GB vision reserve included).
+  test_glimmer_state --only slots (G9_PCHUNK=256, G9_TSPLIT=0,1):
+    V2=1: 0/74 decode_batch diffs (32 past SWA wrap, max |diff| 0), 0/16 post-batch decode() diffs -> PASS
+          1 slot: 24.12 ms (41.5 tok/s) | 2 slots: 26.94 ms (74.2 tok/s, 1.79x) | 3 slots: 31.05 ms (96.6 tok/s, 2.33x) | 4 slots: 30.12 ms (132.8 tok/s, 3.20x)
+    V2=0: 0/74 diffs -> PASS (4 slots: 31.65 ms, 126.4 tok/s, 3.07x; V2=1 is +5.1% faster at 4 slots)
+    dgraph_check --only slots: 12 keys (8 seen again), 6264 launches, 219240 args compared, 0 differ, 0 copies/events -> PASS
+  test_glimmer_slots.py (g9-server --slots 4 vs --slots 1, G9_TSPLIT=0,1):
+    PASSED (0 of 23 replies differ from --slots 1; greedy, seeded, streamed, grammar, thinking budget, interleaved)
+    e2e wall-clock throughput (incl. prefill): 1 slot 45.0 (56.9-276.4 solo decode) | 2 slots 62.8 | 4 slots 97.4 tok/s aggregate (800 tok in 8.21 s)
+    --mode reuse PASSED: all 4 concurrent chats reused per-slot KV on turn 2 (810/826, 819/835, 1153/1168, 2923/2939 reused)
+  Kernel log: 0 amdgpu / fault / reset / AER / IOMMU / timeout lines across all runs.
+
