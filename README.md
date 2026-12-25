@@ -8,7 +8,7 @@
 
 <br/>
 
-[![Release: v0.12-wave12](https://img.shields.io/badge/release-v0.12--wave12-10b981.svg)](https://github.com/vega-bench/ruby-gfx900/releases/latest)
+[![Release: v0.13-wave13](https://img.shields.io/badge/release-v0.13--wave13-10b981.svg)](https://github.com/vega-bench/ruby-gfx900/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![GPU: gfx900](https://img.shields.io/badge/GPU-MI25%20%2F%20WX%209100%20%2F%20Vega%2010-e11d48.svg)](#hardware-tested)
 [![ROCm 6.3.4](https://img.shields.io/badge/ROCm-6.3.4%20GHCR%20Docker-6366f1.svg)](#quickstart-prebuilt-docker--rocm-634)
@@ -42,7 +42,7 @@
 | **179–230 tok/s** greedy *(+3.9% in Wave 10)*<br/>*(189–204 tok/s sampled `t=1`)* | **453–468 tok/s** (`AST+edits PASS`)<br/>*(up to **485 tok/s** on a 28K-token file)* | **111.8 tok/s** edits · **107.5 tok/s** tools<br/>*(**4.4×** `llama.cpp` Vulkan · `11.7 GiB` VRAM/card)* | **~$240–$300** for 2× MI25<br/>*(32 GiB HBM2 · 968 GB/s · 196K ctx)* |
 
 > [!TIP]
-> **New in `v0.12-wave12`:** Prebuilt **GHCR Docker image** (`ghcr.io/vega-bench/ruby-gfx900:latest`) & Linux `x86_64` tarball; **Muse Glimmer 1.5 30B** serving parity (SWA ring buffer, default-on HIP decode & DFlash-2 graphs **+2.5–3.5%**, server checkpoints/chat resume past SWA wrap, and **GPU ViT-G/14 vision 110–160× faster than CPU**); **Qwen3.8-27B** grouped FP16 prefill (**+22–24%** `pp2048` to `324 tok/s`), packed FP16 `v_pk_fma_f16` matvecs (**+32–46% MTP decode** to `41–42 tok/s`), and symmetric P2P; **Qwen4** multi-slot `G9_RSPLIT` up to **239 tok/s** (4 slots, bit-exact); **51-unit `mv.hip` build split** (cold kernel build **66 min → 7m 50s**); multi-card `g9-info --fit gpu`; and `mi25-kit` thermal watchdog + power-cap guardrails.
+> **New in `v0.13-wave13` (Muse Glimmer 1.5):** **Adaptive DFlash-2 verify widths** (`+28–33%` cold code to **`104.7 tok/s`**, `+42–55%` cold chat to **`57–70 tok/s`**, bit-exact); **multi-slot Glimmer serving** (`--slots 2..8`, **`132.8 tok/s`** at 4 slots = `3.20×`, `0/23` server diffs, fits `4×148K` ctx); **long-context packed-FP16 attention** (`k_gl_attn_v2`, **`+22.6%`** `W=16` verify at 60K); **dual-card window-split GPU ViT-G/14 vision** (`896×896` **`3.23 → 1.54 s`**, **339×** vs CPU, default-on fixed); **aligned prefill tails** (`+43%` `pp354`, `pp2402` to **`526.6 tok/s`**); **double-buffered `k_gl_w4_f16`** (`+6.1%` `W=16`); **native ATEM tool & JSON schema grammars + `thinking.budget_tokens`** (lossless under DFlash-2); and fixed truncated tool-call emission & `G9_LOOKUP_STRIP` bypass. *(Built on `v0.12-wave12`'s GHCR Docker image, Qwen3.8-27B/Qwen4 kernels, 51-unit `mv.hip` build split, and `mi25-kit` thermal guardrails.)*
 
 ---
 
