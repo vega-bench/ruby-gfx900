@@ -464,22 +464,27 @@ FitCards fit_glimmer_cards(const GGUFFile & f, const GlimmerConfig & c, int chun
 struct FitHints { std::string model, ctx; };
 static int fit_ctx_hints(const FitPlan & p, int n_ctx, bool ctx_given, int n_slots, const std::string & model_path, const FitHints & hints);
 
-int fit_glimmer_ctx(const GGUFFile & f, const GlimmerConfig & c, int chunk, int n_taps, int n_ctx, bool ctx_given, const std::string & model_path) {
+int fit_glimmer_ctx(const GGUFFile & f, const GlimmerConfig & c, int chunk, int n_taps, int n_ctx, bool ctx_given, int n_slots, const std::string & model_path) {
     int nd = 0;
     G9_CK(hipGetDeviceCount(&nd));
     const FitCards fc = fit_glimmer_cards(f, c, chunk, n_taps, nd, fit_room_gpu);
     if (fc.c.size() == 2)
-        fprintf(stderr, "fit: tensor split: card %d most that fits --ctx %d, card %d --ctx %d\n", fc.c[0].dev, fc.c[0].p.max_ctx(1), fc.c[1].dev,
-                fc.c[1].p.max_ctx(1));
-    // one sequence, f16 KV, no MTP head: what is left to give is the second card, what is loaded beside the model, the chunk
+        fprintf(stderr, "fit: tensor split: card %d most that fits --ctx %d, card %d --ctx %d%s\n", fc.c[0].dev, fc.c[0].p.max_ctx(n_slots), fc.c[1].dev,
+                fc.c[1].p.max_ctx(n_slots), n_slots > 1 ? ", per slot" : "");
+    if (n_slots > 1) {
+        const FitPlan & p = fc.c[fc.tight(n_slots)].p;
+        fprintf(stderr, "fit: %d slots: each %.0f MB of sliding-window rings and %.1f KiB a token of its context, a card\n", n_slots, p.per_slot / 1e6, p.per_token / 1024.0);
+    }
+    // f16 KV, no MTP head: what is left to give is the second card, what is loaded beside the model, the chunk
     std::string what;
     if (fc.c.size() == 1) what += "G9_TSPLIT=0,1 to split it over two cards, ";
-    if (fit_extra && fc.tight(1) == 0) what += "running without --dflash-file, or --mmproj with G9_VISION_GPU=0 (" + std::to_string(fit_extra / MB) + " MB are kept for them), ";
+    if (n_slots > 1) what += "fewer --slots, ";
+    if (fit_extra && fc.tight(n_slots) == 0) what += "running without --dflash-file, or --mmproj with G9_VISION_GPU=0 (" + std::to_string(fit_extra / MB) + " MB are kept for them), ";
     if (chunk > 256) what += "G9_PCHUNK=256 (smaller prefill buffers), ";
     FitHints h;
     h.model = "  Try " + what + "a smaller quant of Muse Glimmer, or close other programs using the GPU.";
     h.ctx = "\n  To make room: " + what + "or close other programs using the GPU.";
-    return fit_ctx_hints(fc.c[fc.tight(1)].p, std::min(n_ctx, c.n_ctx_train), ctx_given, 1, model_path, h);
+    return fit_ctx_hints(fc.c[fc.tight(n_slots)].p, std::min(n_ctx, c.n_ctx_train), ctx_given, n_slots, model_path, h);
 }
 
 int fit_ctx(const FitPlan & p, int n_ctx, bool ctx_given, int n_slots, const std::string & model_path) {

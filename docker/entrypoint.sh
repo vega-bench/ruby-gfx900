@@ -5,7 +5,7 @@
 #   MTP      MTP draft depth, 0 = off. Default auto: the depth a head file recommends (an mtp-*.gguf next to the
 #            model is picked up; ARGS="--mtp-file none" turns that off), else 1; files without an MTP head turn it off
 #   KV       f16 (default) or q8_0
-#   SLOTS    requests decoded at once (default 1; Qwen4 and Inkling up to 8, Qwen3.8-27B up to 4)
+#   SLOTS    requests decoded at once (default 1; Qwen4, Inkling and Muse Glimmer up to 8, Qwen3.8-27B up to 4)
 #   PORT     default 8080
 #   API_KEY  require "Authorization: Bearer <key>" (recommended if the port is reachable from other machines)
 #   ALIAS    model name shown on /v1/models (default: the file name)

@@ -2,13 +2,15 @@
 //
 //   test_glimmer_state MODEL.gguf [DFLASH.gguf] [--n LEN (6500)] [--only PART[:DEPTH,..]] [--widths 1,2,..]     (G9_TSPLIT=0,1 or one card, as g9-gen)
 //
-// --only: one part (graphs, prefill, rewind, ckpt, archive, draft), and of graphs / prefill / ckpt / draft some depths (--widths: the columns of graphs): everything in one run heats two
+// --only: one part (graphs, slots, prefill, rewind, ckpt, archive, draft), and of graphs / slots / prefill / ckpt / draft some depths (--widths: the columns of graphs): everything in one run heats two
 // air-cooled cards past 80 C HBM (a prefill of 3000 tokens alone reaches 76), so on a shared bench machine each part is a run of
 // its own, the deep ones with G9_PCHUNK=256 (a ring of 2303 rows wraps sooner than one of 3071).
 //
 // The CMake target test_glimmer_state (G9_GLIMMER_TESTS); it needs a card and the model. A comparison a run leaves out says SKIP and why:
 // "ok" always has a number of rows behind it.
 //   graphs:   decode() and forward_n() of several widths at depths below, across and past the ring's wrap: graphs on = off
+//   slots:    four sequences at four depths, one of them crossing the ring's wrap, decode_batch of 1 .. 4 of them in changing orders =
+//             each one alone by decode(), and what decode() gives after it; ms a step of 1, 2, 3 and 4 slots
 //   prefill:  tokens read as a chunk = the same tokens decoded, at depths around the wrap (KLD; both paths round differently)
 //   rewind:   min_rewind() / rewind_floor() after a wrap, and a rewind by the ring gives the first pass's logits again
 //   ckpt:     state_regions() saved at n, the state read on past the window, restored: the same logits and drafts as before, and
@@ -81,6 +83,7 @@ int main(int argc, char ** argv) {
     const ModelConfig mc = load_config(f);
     GlimmerOptions go;
     go.n_ctx = LEN + 600;
+    if (part("slots")) go.n_slots = 4;
     Glimmer m(f, mc.glim, go);
     G9_CK(hipSetDevice(m.home_device()));
     const int V = m.n_vocab(), W = m.swa_rows();
@@ -175,6 +178,89 @@ int main(int argc, char ** argv) {
     check(n_depth > 0, std::to_string(n_depth) + " depths run");
     check(getenv("G9_GRAPH") || getenv("G9_GL_GRAPH") || (cap > 0 && rep > 0), std::to_string(cap) + " graphs captured, " + std::to_string(rep) + " replays, " + std::to_string(rows_g) + " rows");
     if (n_depth) check(okr, "min_rewind() and rewind_floor() at " + std::to_string(n_depth) + " depths, " + std::to_string(n_wrap) + " past the wrap");
+    }
+    if (part("slots")) {
+        constexpr int NS = 4;
+        std::vector<int> dep = depths({70, 900, W - 6, W + 700});
+        dep.resize(NS, 70);
+        for (int & d : dep) if (d < 1 || d + 60 > LEN) { skip("slots at " + std::to_string(d) + ": no 60 tokens after it (--n " + std::to_string(LEN) + "), 70 instead"); d = 70; }
+        // the steps: slots in the order of their columns
+        std::vector<std::vector<int>> plan(12, {0, 1, 2, 3});
+        for (const std::vector<int> & x : std::vector<std::vector<int>>{{3, 1}, {2, 0, 3}, {2}, {1, 0, 3, 2}, {0, 2}, {3, 2, 1, 0}, {1}, {2, 3}, {0, 1, 2}, {3, 0, 1, 2}}) plan.push_back(x);
+        int n_of[NS] = {};
+        for (auto & x : plan) for (int s : x) ++n_of[s];
+        constexpr int AFTER = 4;
+        auto tok = [&](int s, int i) { return T[(size_t) (i + 97 * s) % T.size()] + 13 * s; };   // four texts
+        m.set_tap_enabled(false);
+        Rows ref[NS];
+        for (int s = 0; s < NS; ++s) {
+            cool(); m.set_slot(s); m.reset();
+            std::vector<int32_t> x(dep[s]);
+            for (int i = 0; i < dep[s]; ++i) x[i] = tok(s, i);
+            m.prefill(x.data(), dep[s]);
+            for (int i = 0; i < n_of[s] + AFTER; ++i) { m.decode(tok(s, dep[s] + i)); ref[s].emplace_back(V); m.logits_to_host(ref[s].back().data()); }
+            // other tokens over the rows just written: decode_batch must write its own, in the right place
+            m.set_n_past(dep[s]);
+            for (int i = 0; i < n_of[s] + AFTER; ++i) m.decode(500 + 7 * i + s);
+            m.set_n_past(dep[s]);
+        }
+        int bad = 0, n = 0, past = 0, bad_id = 0, bad_after = 0, n_after = 0, at[NS] = {};
+        double worst = 0;
+        std::vector<float> g(V);
+        auto against = [&](const std::vector<float> & want) {
+            if (!memcmp(g.data(), want.data(), (size_t) V * 4)) return 0;
+            for (int v = 0; v < V; ++v) worst = std::max(worst, (double) std::fabs(g[v] - want[v]));
+            return 1;
+        };
+        for (auto & x : plan) {
+            const int nb = (int) x.size();
+            int32_t tk[NS], id[NS];
+            for (int b = 0; b < nb; ++b) tk[b] = tok(x[b], dep[x[b]] + at[x[b]]);
+            m.decode_batch(x.data(), tk, nb);
+            m.argmax_rows(nb, id);
+            for (int b = 0; b < nb; ++b) {
+                const int s = x[b];
+                const std::vector<float> & want = ref[s][at[s]];
+                m.row_to_host(m.logits_n(b), g.data());
+                bad += against(want); ++n; past += dep[s] + at[s] >= W;
+                bad_id += id[b] != (int32_t) (std::max_element(want.begin(), want.end()) - want.begin());
+                ++at[s];
+            }
+        }
+        char ds[64];
+        snprintf(ds, sizeof ds, "max |diff| %g", worst);
+        check(n > 0 && bad == 0, "decode_batch of 1 .. 4 slots = decode() in each: " + std::to_string(bad) + " of " + std::to_string(n) + " rows differ (" + ds + "), " +
+              std::to_string(past) + " of them past the ring's wrap");
+        if (!past) skip("slots past the ring's wrap: no depth reached it");
+        check(bad_id == 0, "argmax_rows of a shared step: each slot's own (" + std::to_string(bad_id) + " differ)");
+        for (int s = 0; s < NS; ++s) {   // the slots' lengths and rows are what a decode() goes on from
+            m.set_slot(s);
+            bad_after += m.n_past() != dep[s] + n_of[s];
+            for (int i = 0; i < AFTER; ++i, ++n_after) { m.decode(tok(s, dep[s] + n_of[s] + i)); m.logits_to_host(g.data()); bad_after += against(ref[s][n_of[s] + i]); }
+        }
+        check(bad_after == 0, "decode() in each slot after the shared steps: " + std::to_string(bad_after) + " of " + std::to_string(n_after) + " rows differ");
+        auto throws = [&](std::vector<int> x) { int32_t tk[8] = {1, 1, 1, 1, 1, 1, 1, 1}; try { m.decode_batch(x.data(), tk, (int) x.size()); } catch (const std::exception &) { return true; } return false; };
+        m.set_slot(0);
+        const int np = m.n_past();
+        check(throws({1, 1}) && throws({0, 4}) && throws({}) && throws({0, 1, 2, 3, 0}) && m.n_past() == np, "decode_batch refuses a slot twice, none, too many, one there is not");
+        check(m.batch_one_pass() || getenv("G9_GL_W4") || getenv("G9_GL_V4") || getenv("G9_GL_VERIFY_GEMM"), "the slots share one pass over the weights");
+        double ms1 = 0;
+        for (int nb = 1; nb <= NS; ++nb) {
+            cool();
+            const std::vector<int> x = {0, 1, 2, 3};
+            int32_t tk[NS] = {1000, 1001, 1002, 1003};
+            auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < 24; ++i) {
+                if (i == 8) t0 = std::chrono::steady_clock::now();
+                m.decode_batch(x.data(), tk, nb); m.argmax_rows(nb, tk);
+            }
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 16;
+            if (nb == 1) ms1 = ms;
+            printf("  %d slot%s: %.2f ms a step, %.1f tok/s together (%.2f x one)\n", nb, nb == 1 ? " " : "s", ms, 1000 * nb / ms, nb * ms1 / ms);
+        }
+        for (int s = NS - 1; s >= 0; --s) { m.set_slot(s); m.reset(); }   // slot 0 for the other parts
+        m.set_tap_enabled(true);
+        dc.reset();
     }
     if (part("prefill")) {
         m.reset(); dc.reset();

@@ -1,5 +1,7 @@
 // Muse Glimmer 1.5 (arch "muse-glimmer") in g9-server, included by g9-server.cpp (after GenEngine, lookup_strip, ImgSpan).
 //
+// --slots 1: GlimmerEngine, described here. --slots 2 .. 8: GlimmerSlots (below it), the same rules for several sequences.
+//
 // GlimmerEngine: one sequence (requests queue on its mutex), the dense 30B on one card or both (G9_TSPLIT=a,b: Glimmer
 // fans every call out to rank 1 itself). A request shares the longest prefix the state still holds (prefix reuse, as
 // InkEngine) and reads the rest in prefill chunks; images enter as embedding rows (prefill_embd). Glimmer's sliding-window
@@ -91,6 +93,72 @@ struct GlLookGate {
     }
 };
 
+// the target's half of DFlash-2: its embeddings and lm head, and the two cards' hooks under the tensor split
+static DFlash2Target gl_dflash_target(Glimmer * g, const GGUFFile & f) {
+    DFlash2Target tg;
+    tg.embed = DFlash2Target::embed_from(f, f.at("token_embd.weight"));
+    tg.lm_head = [g](const float * h, const void * hq8, int rows, float * lg, int64_t ld, hipStream_t st) { g->lm_head_raw(h, hq8, rows, lg, ld, st); };
+    if (g->tsplit() && g->lm_split()) {
+        tg.peer.dev0 = g->home_device();
+        tg.peer.dev1 = g->peer_device();
+        tg.peer.st1 = g->peer_stream();
+        tg.peer.lm_split = true;
+        tg.peer.v_loc0 = g->lm_local_vocab(0);
+        tg.peer.v_loc1 = g->lm_local_vocab(1);
+        tg.peer.v_off1 = g->lm_vocab_off(1);
+        tg.peer.ts_sum = [g](int r, float * x, size_t n, hipStream_t s) { g->ts_sum_rank(r, x, n, s); };
+        tg.peer.ts_next_slot = [g](int r) {
+            GlTsSlot gs = g->ts_next_slot(r);
+            return DflTsSlot{gs.mine, gs.other, gs.f_mine, gs.f_other, gs.err, gs.limit, gs.seq};
+        };
+        tg.peer.ts_exec = [g](const std::function<void()> & f0, const std::function<void()> & f1) { g->ts_exec(f0, f1); };
+        tg.peer.lm_head_local = [g](int r, const float * h, const void * hq8, int rows, float * lg, int64_t ld, hipStream_t st) { g->lm_head_local(r, h, hq8, rows, lg, ld, st); };
+        if (g->lm_w4_ok())
+            tg.peer.lm_head_local_y = [g](int r, const uint32_t * ylg, int rows, float * lg, int64_t ld, hipStream_t st) { g->lm_head_local_y(r, ylg, rows, lg, ld, st); };
+        tg.peer.tap_buffer_rank = [g](int r) { return g->tap_buffer_rank(r); };
+    }
+    return tg;
+}
+// a slot of GET /slots
+static json gl_slot_json(const LiveSlot & ls, int id) {
+    const bool proc = ls.processing.load(std::memory_order_acquire);
+    const int pt = ls.n_prompt_tokens.load(std::memory_order_relaxed);
+    const int pc = ls.n_prompt_cache.load(std::memory_order_relaxed);
+    const int pp = ls.n_prompt_processed.load(std::memory_order_relaxed);
+    const int nd = ls.n_decoded.load(std::memory_order_relaxed);
+    const int mt = ls.max_tokens.load(std::memory_order_relaxed);
+    const int rem = (proc && mt > 0) ? std::max(0, mt - nd) : -1;
+    return json{
+        {"id", id},
+        {"id_task", proc ? ls.id_task.load(std::memory_order_relaxed) : 0},
+        {"n_ctx", ls.n_ctx.load(std::memory_order_relaxed)},
+        {"speculative", ls.speculative.load(std::memory_order_relaxed)},
+        {"is_processing", proc},
+        {"n_prompt_tokens", proc ? pt : 0},
+        {"n_prompt_tokens_cache", pc},
+        {"n_prompt_tokens_processed", proc ? pp : 0},
+        {"params", {{"n_predict", mt}}},
+        {"next_token", json::array({json{{"n_decoded", proc ? nd : 0}, {"n_remain", rem}}})},
+    };
+}
+// --sys-checkpoint: the prompt's first message is the system prompt with the tools (glimmer_chat render): it ends where the second one starts
+static int gl_sys_end(const std::vector<int32_t> & T, int given) {
+    if (given > 0) return given;
+    for (size_t i = 0, k = 0; i < T.size(); ++i) if (T[i] == g9::glimmer::tok::kStart && ++k == 2) return (int) i;
+    return 0;
+}
+static void gl_check_images(const std::vector<int32_t> & T, const GenReq & r, int E) {
+    for (auto & im : r.imgs) {   // image rows at sequential positions, inside the prompt, never its last token
+        if (!im.seq || im.ny != 1 || !im.embd) throw std::runtime_error("internal: Glimmer takes sequential image rows only");
+        if (im.at < 0 || im.at + im.nx >= (int) T.size()) throw std::runtime_error("internal: an image span outside the prompt");
+        if ((int) im.embd->size() != im.nx * E) throw std::runtime_error("internal: image rows are not the decoder width");
+        if (im.id.empty()) throw std::runtime_error("internal: an image span without its identity");
+    }
+}
+// G9_GL_REUSE (1); 0: every prompt is read from its first token (tests/test_glimmer_slots.py: a reused prefix is read in other chunks, whose
+// last bits differ, so replies are compared from the same start)
+static bool gl_reuse() { static const bool on = !getenv("G9_GL_REUSE") || atoi(getenv("G9_GL_REUSE")) != 0; return on; }
+
 class GlimmerEngine : public GenEngine {
 public:
     GlimmerEngine(const std::string & path, int n_ctx, const std::string & dflash, int dfl_n_max) : n_ctx_(n_ctx) {
@@ -105,33 +173,10 @@ public:
         dev_ = m_->home_device();
         G9_CK(hipSetDevice(dev_));
         if (!dflash.empty()) {
-            DFlash2Target tg;
-            tg.embed = DFlash2Target::embed_from(f_, f_.at("token_embd.weight"));
-            Glimmer * g = m_.get();
-            tg.lm_head = [g](const float * h, const void * hq8, int rows, float * lg, int64_t ld, hipStream_t st) { g->lm_head_raw(h, hq8, rows, lg, ld, st); };
-            if (g->tsplit() && g->lm_split()) {
-                tg.peer.dev0 = g->home_device();
-                tg.peer.dev1 = g->peer_device();
-                tg.peer.st1 = g->peer_stream();
-                tg.peer.lm_split = true;
-                tg.peer.v_loc0 = g->lm_local_vocab(0);
-                tg.peer.v_loc1 = g->lm_local_vocab(1);
-                tg.peer.v_off1 = g->lm_vocab_off(1);
-                tg.peer.ts_sum = [g](int r, float * x, size_t n, hipStream_t s) { g->ts_sum_rank(r, x, n, s); };
-                tg.peer.ts_next_slot = [g](int r) {
-                    GlTsSlot gs = g->ts_next_slot(r);
-                    return DflTsSlot{gs.mine, gs.other, gs.f_mine, gs.f_other, gs.err, gs.limit, gs.seq};
-                };
-                tg.peer.ts_exec = [g](const std::function<void()> & f0, const std::function<void()> & f1) { g->ts_exec(f0, f1); };
-                tg.peer.lm_head_local = [g](int r, const float * h, const void * hq8, int rows, float * lg, int64_t ld, hipStream_t st) { g->lm_head_local(r, h, hq8, rows, lg, ld, st); };
-                if (g->lm_w4_ok())
-                    tg.peer.lm_head_local_y = [g](int r, const uint32_t * ylg, int rows, float * lg, int64_t ld, hipStream_t st) { g->lm_head_local_y(r, ylg, rows, lg, ld, st); };
-                tg.peer.tap_buffer_rank = [g](int r) { return g->tap_buffer_rank(r); };
-            }
             DFlash2Drafter::Opts op;
             op.n_max = std::max(1, std::min(dfl2::P, dfl_n_max));
             if (const char * e = getenv("G9_DFL_PMIN")) op.p_min = (float) atof(e);
-            dft_ = std::make_unique<DFlash2Drafter>(dflash, m_->n_vocab(), tg, m_->stream(), op);
+            dft_ = std::make_unique<DFlash2Drafter>(dflash, m_->n_vocab(), gl_dflash_target(m_.get(), f_), m_->stream(), op);
             if (!getenv("G9_DFL_GEMM") || atoi(getenv("G9_DFL_GEMM")) != 0) dft_->set_gemm(m_->gemm_ptr());   // the target's GEMM, same stream
             dctx_.reset();
             if (dft_->tsplit()) m_->set_tap_both(true);
@@ -178,37 +223,14 @@ public:
     int n_embd() const override { return mc_.glim.n_embd; }
     bool has_drafter() const { return dft_ != nullptr; }
     json slots_json(int id_offset = 0) const override {
-        const bool proc = live_.processing.load(std::memory_order_acquire);
-        const int pt = live_.n_prompt_tokens.load(std::memory_order_relaxed);
-        const int pc = live_.n_prompt_cache.load(std::memory_order_relaxed);
-        const int pp = live_.n_prompt_processed.load(std::memory_order_relaxed);
-        const int nd = live_.n_decoded.load(std::memory_order_relaxed);
-        const int mt = live_.max_tokens.load(std::memory_order_relaxed);
-        const int rem = (proc && mt > 0) ? std::max(0, mt - nd) : -1;
-        return json::array({json{
-            {"id", id_offset},
-            {"id_task", proc ? live_.id_task.load(std::memory_order_relaxed) : 0},
-            {"n_ctx", live_.n_ctx.load(std::memory_order_relaxed)},
-            {"speculative", live_.speculative.load(std::memory_order_relaxed)},
-            {"is_processing", proc},
-            {"n_prompt_tokens", proc ? pt : 0},
-            {"n_prompt_tokens_cache", pc},
-            {"n_prompt_tokens_processed", proc ? pp : 0},
-            {"params", {{"n_predict", mt}}},
-            {"next_token", json::array({json{{"n_decoded", proc ? nd : 0}, {"n_remain", rem}}})},
-        }});
+        return json::array({gl_slot_json(live_, id_offset)});
     }
 
     GenOut generate(const std::vector<int32_t> & T, const GenReq & r, const std::function<bool(const std::string &, bool)> & on_text) override {
         if (T.empty()) throw std::runtime_error("empty prompt");
         if ((int) T.size() + 8 > n_ctx_) throw std::runtime_error("prompt longer than the context (" + std::to_string(n_ctx_) + ")");
         const int E = mc_.glim.n_embd;
-        for (auto & im : r.imgs) {   // image rows at sequential positions, inside the prompt, never its last token
-            if (!im.seq || im.ny != 1 || !im.embd) throw std::runtime_error("internal: Glimmer takes sequential image rows only");
-            if (im.at < 0 || im.at + im.nx >= (int) T.size()) throw std::runtime_error("internal: an image span outside the prompt");
-            if ((int) im.embd->size() != im.nx * E) throw std::runtime_error("internal: image rows are not the decoder width");
-            if (im.id.empty()) throw std::runtime_error("internal: an image span without its identity");
-        }
+        gl_check_images(T, r, E);
         // the prompt without its line numbers (lookup drafts), outside the lock
         static const bool lk_on = !getenv("G9_LOOKUP") || atoi(getenv("G9_LOOKUP")) != 0;
         static const int spec_mode = getenv("G9_GL_SPEC") ? atoi(getenv("G9_GL_SPEC")) : 2;
@@ -244,8 +266,9 @@ public:
         L = std::min(L, (size_t) N - 1);
         if (!r.imgs.empty()) L = uncut(L);
         if (m.n_past() != (int) cur_.size()) L = 0;   // the state is not what cur_ says (an error before): start over
+        if (!gl_reuse()) L = 0;
         if (arch_[0] && L < cur_.size()) archive(L);   // the rows past L are about to be rewritten
-        const bool resumed = arch_[0] && r.imgs.empty() && resume(T, L);
+        const bool resumed = arch_[0] && r.imgs.empty() && gl_reuse() && resume(T, L);
         if (!resumed && (L != cur_.size() || m.n_past() != (int) cur_.size())) {
             int f = m.n_past() == (int) cur_.size() ? m.rewind_floor((int) L) : 0;
             if (f < (int) L) {
@@ -331,7 +354,7 @@ public:
                 }
             };
             if (ck_ && N - 1 >= ck_min_ && (int) L < N - 1) {   // the last token on its own, behind the checkpoint
-                const int sys_cut = sys_checkpoint ? sys_end(T, r.sys_end) : 0;
+                const int sys_cut = sys_checkpoint ? gl_sys_end(T, r.sys_end) : 0;
                 ck_->prefill(T, (int) L, m.stream(), feed, [&] { m.set_tap_enabled(true); put_bounds(); },
                              [&](size_t n) { return img_ident(req, n); }, sys_cut >= ck_min_ ? sys_cut : 0, edit_checkpoint);
                 feed(N - 1, N);
@@ -621,12 +644,6 @@ private:
         if (n > 0) got_state((int) n);
         return n;
     }
-    // --sys-checkpoint: the prompt's first message is the system prompt with the tools (glimmer_chat render): it ends where the second one starts
-    static int sys_end(const std::vector<int32_t> & T, int given) {
-        if (given > 0) return given;
-        for (size_t i = 0, k = 0; i < T.size(); ++i) if (T[i] == g9::glimmer::tok::kStart && ++k == 2) return (int) i;
-        return 0;
-    }
 
     // ---- chat resume (as Engine::archive): the conversation the state holds, past `keep` tokens about to be rewritten. Its
     // checkpoints there and the state itself, with the global layers' rows; each card's part in its own archive
@@ -697,6 +714,771 @@ private:
     bool defer_tap_ = false;
     LiveSlot live_;
     std::mutex mu_;
+};
+
+// Muse Glimmer with --slots N (2 .. 8): N sequences on one Glimmer (GlimmerOptions::n_slots), each with its own KV cache of --ctx tokens,
+// checkpoints, DFlash-2 context and lookup index. One engine thread owns the cards:
+// - a waiting request takes the idle slot that has the most of its prompt (live state, else a checkpoint), else the least recently
+//   used one. Every prompt starts with the same few header tokens: under SHARE of them are no reason to take a chat's slot
+// - one slot busy: GlimmerEngine's cycle (lookup or DFlash-2 drafts, the same rules), at its speed
+// - several replies being written: a token each a pass (Glimmer::decode_batch, the weights read once), no drafts. A reply that is alone
+//   again drafts again: its DFlash-2 context has a gap then, so it starts over from there (DFlash2Drafter::ingest)
+// - a prompt is read in the chunks GlimmerEngine reads it in; between two of them the replies being written get G9_DECODE_SHARE (0.5) of
+//   the time, and a waiting prompt with less to read than what is left of this one is read first
+// Every way gives decode()'s logits bit for bit and each token is one draw of its request's sampler, so a reply is what the
+// request gets with --slots 1 from the same reused prefix, whatever the other slots do.
+class GlimmerSlots : public GenEngine {
+public:
+    GlimmerSlots(const std::string & path, int n_ctx, const std::string & dflash, int dfl_n_max, int n_slots) : n_ctx_(n_ctx) {
+        tx = std::make_unique<Text>(path);
+        f_.open(path);
+        mc_ = load_config(f_);
+        if (mc_.arch != Arch::GLIMMER) throw std::runtime_error("internal: GlimmerSlots on another architecture");
+        GlimmerOptions o;
+        o.n_ctx = n_ctx;
+        o.n_slots = n_slots;
+        if (const char * e = getenv("G9_PCHUNK")) o.prefill_chunk = std::max(Glimmer::NMAX + 1, atoi(e));
+        m_ = std::make_unique<Glimmer>(f_, mc_.glim, o);
+        dev_ = m_->home_device();
+        G9_CK(hipSetDevice(dev_));
+        for (int s = 0; s < m_->n_slots(); ++s) S_.emplace_back();
+        if (!dflash.empty()) {
+            DFlash2Drafter::Opts op;
+            op.n_max = std::max(1, std::min(dfl2::P, dfl_n_max));
+            if (const char * e = getenv("G9_DFL_PMIN")) op.p_min = (float) atof(e);
+            dft_ = std::make_unique<DFlash2Drafter>(dflash, m_->n_vocab(), gl_dflash_target(m_.get(), f_), m_->stream(), op);
+            if (!getenv("G9_DFL_GEMM") || atoi(getenv("G9_DFL_GEMM")) != 0) dft_->set_gemm(m_->gemm_ptr());
+            if (dft_->tsplit()) m_->set_tap_both(true);
+            m_->set_tap_layers(std::vector<int>(dft_->taps(), dft_->taps() + dfl2::NTAP));
+            // the taps of a pass are the active slot's (use())
+            if (dft_->tsplit())
+                m_->set_on_tap_rank([this](int r, const float * rows, int n, int pos0) { if (!defer_tap_) dft_->ingest_rank(r, S_[at_].dctx, rows, n, pos0); });
+            else
+                m_->on_tap = [this](const float * rows, int n, int pos0) { if (!defer_tap_) dft_->ingest(S_[at_].dctx, rows, n, pos0); };
+            fprintf(stderr, "g9-server: Muse Glimmer: DFlash-2 drafter %s (%.2f GB on home card, up to %d drafts a cycle%s, while one slot is busy%s)\n",
+                    dflash.c_str(), dft_->weight_bytes() / 1e9, op.n_max, ctl_.on ? " (adaptive)" : "", dft_->tsplit() ? ", tensor-split" : "");
+        }
+        lg_.resize(m_->n_vocab());
+        init_ckpt();
+        for (Slot & S : S_) {
+            S.live.n_ctx.store(n_ctx_, std::memory_order_relaxed);
+            S.live.speculative.store(dft_ != nullptr, std::memory_order_relaxed);
+        }
+        warmup();
+        fprintf(stderr, "g9-server: Muse Glimmer: %d slots of %d tokens%s\n", n_slots_(), n_ctx_,
+                m_->batch_one_pass() ? "" : "; these weights or settings decode them one after the other, not in one pass");
+        th_ = std::thread([this] { G9_CK(hipSetDevice(dev_)); loop(); });
+    }
+    ~GlimmerSlots() {
+        { std::lock_guard<std::mutex> lk(qm_); stop_ = true; }
+        qcv_.notify_all();
+        if (th_.joinable()) th_.join();   // it answers every request it still has
+        (void) hipSetDevice(dev_);
+    }
+    int n_slots() const override { return n_slots_(); }
+    int n_embd() const override { return mc_.glim.n_embd; }
+    json slots_json(int id_offset = 0) const override {
+        json a = json::array();
+        for (size_t s = 0; s < S_.size(); ++s) a.push_back(gl_slot_json(S_[s].live, id_offset + (int) s));
+        return a;
+    }
+
+    GenOut generate(const std::vector<int32_t> & T, const GenReq & r, const std::function<bool(const std::string &, bool)> & on_text) override {
+        if (T.empty()) throw std::runtime_error("empty prompt");
+        if ((int) T.size() + 8 > n_ctx_) throw std::runtime_error("prompt longer than the context (" + std::to_string(n_ctx_) + ")");
+        gl_check_images(T, r, mc_.glim.n_embd);
+        auto j = std::make_shared<Job>();
+        j->T = T; j->r = r;
+        if (spec_mode_ >= 1 && lk_on_) j->alt.extend(lookup_strip(*tx, T));
+        {
+            std::lock_guard<std::mutex> lk(qm_);
+            if (stop_) throw std::runtime_error("the server is shutting down");
+            q_.push_back(j);
+        }
+        qcv_.notify_one();
+        try {
+            for (;;) {
+                std::string t;
+                bool fin;
+                {
+                    std::unique_lock<std::mutex> lk(j->mu);
+                    j->cv.wait(lk, [&] { return j->fresh || j->fin; });
+                    t.swap(j->text); fin = j->fin; j->fresh = false;
+                }
+                if (fin) break;
+                if (!j->cancel && !on_text(t, false)) j->cancel = true;
+            }
+        } catch (...) { j->cancel = true; throw; }   // nobody waits for this reply any more: its slot is freed
+        if (!j->err.empty()) throw std::runtime_error(j->err);
+        const GenOut & o = j->out;
+        fprintf(stderr, "g9-server: prompt %d (%d reused) %.2f s, %d generated (%s), %.1f tok/s\n", o.n_prompt, o.n_reused, o.t_prompt,
+                o.n_gen, o.finish.c_str(), o.t_gen > 0 ? o.n_gen / o.t_gen : 0.0);
+        if (!r.imgs.empty())
+            fprintf(stderr, "g9-server: images %zu, rows %d: encoder cache hits %d, decoder prefix reused %d of %d image rows (%d of %d tokens)\n",
+                    r.imgs.size(), o.img_rows, o.enc_hits, o.img_rows_reused, o.img_rows, o.n_reused, o.n_prompt);
+        on_text(o.text, true);
+        return j->out;
+    }
+
+private:
+    static constexpr size_t SHARE = 256;
+    struct Slot {
+        // ---- what the model's slot holds
+        std::vector<int32_t> cur;            // its tokens
+        std::vector<ImgKey> cur_imgs;        // its image spans by identity
+        LookupIndex ix;                      // cur, for lookup drafts
+        DFlash2Ctx dctx;
+        std::vector<StateRegion> part[2];    // a checkpoint's regions, by card
+        DevBuf bounds;                       // DFlash2Ctx::Bounds, as a region
+        std::unique_ptr<CheckpointStore> ck;
+        uint64_t used = 0;
+        LiveSlot live;
+        // ---- its request
+        std::shared_ptr<Job> job;
+        bool reading = false, ready = false; // its prompt is being read (perhaps behind a shorter one); is read
+        size_t need = 0;                     // prompt tokens to read, as far as admit() can tell
+        int skips = 0;                       // prompts read before it
+        std::unique_ptr<Sampler> smp;
+        bool gr = false, lp = false, use_dfl = false, warned = false;
+        int tkK = 0, spec = 0;               // tkK 1: greedy, 2 .. 64: GPU top-k, 0: full logits
+        g9::glimmer::ThinkBudget tb;
+        std::string said;                    // the tokens drawn as text (a grammar's reply only)
+        int32_t pend = -1;                   // the last token of the reply, not in the state yet
+        int max_new = 0;
+        size_t maxstop = 0;
+        clk::time_point t1;                  // the prompt's end
+        long n_lk = 0, n_dfl = 0, n_plain = 0, n_shared = 0, acc_lk = 0, acc_dfl = 0, dr_lk = 0, dr_dfl = 0;
+        double dfl_ms = 0;
+    };
+
+    int n_slots_() const { return (int) S_.size(); }
+    void use(int s) { m_->set_slot(s); at_ = s; }
+    static bool gone(const Slot & S) { return S.job->cancel || S.job->gone(); }
+    void publish(Job & j, std::string t, bool fin) {
+        { std::lock_guard<std::mutex> lk(j.mu); if (fin) j.fin = true; else { j.text = std::move(t); j.fresh = true; } }
+        j.cv.notify_one();
+    }
+    std::vector<int> writing() const {   // the slots whose reply is being written
+        std::vector<int> v;
+        for (int s = 0; s < n_slots_(); ++s) if (S_[s].job && S_[s].ready) v.push_back(s);
+        return v;
+    }
+
+    // G9_WARMUP (default 1): GlimmerEngine's (a prompt, a verify, a draft) in slot 0, then a shared step of each size
+    void warmup() {
+        if (getenv("G9_WARMUP") && atoi(getenv("G9_WARMUP")) == 0) return;
+        const auto t0 = clk::now();
+        Glimmer & m = *m_;
+        const int n = std::min(m.pchunk() + 40, n_ctx_ - Glimmer::NMAX - 8);
+        if (n < 2) return;
+        std::vector<int32_t> w(n), id(Glimmer::NMAX);
+        for (int i = 0; i < n; ++i) w[i] = 1000 + (int32_t) ((int64_t) i * 7 % 997);
+        use(0);
+        m.reset();
+        m.prefill(w.data(), n);
+        m.argmax_rows(1, id.data());
+        if (dft_) { int32_t d[dfl2::P]; dft_->draft(S_[0].dctx, id[0], m.n_past(), d); }
+        m.forward_n(w.data(), 8);
+        m.argmax_rows(8, id.data());
+        m.commit(0);
+        std::vector<int> sl(n_slots_());
+        for (int s = 0; s < n_slots_(); ++s) sl[s] = s;
+        for (int nb = 2; nb <= n_slots_(); ++nb) { m.decode_batch(sl.data(), w.data(), nb); m.argmax_rows(nb, id.data()); }
+        for (int s = n_slots_() - 1; s >= 0; --s) { use(s); m.reset(); S_[s].dctx.reset(); }
+        fprintf(stderr, "g9-server: warm-up %.2f s (--no-warmup skips)\n", std::chrono::duration<double>(clk::now() - t0).count());
+    }
+
+    // ---- the engine thread
+    void loop() {
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lk(qm_);
+                qcv_.wait(lk, [&] { return stop_ || !q_.empty() || std::any_of(S_.begin(), S_.end(), [](const Slot & S) { return S.job != nullptr; }); });
+            }
+            if (stop_) break;
+            admit();
+            if (const int s = next_prompt((size_t) -1); s >= 0) { mark_ = clk::now(); owed_ = 0; read_prompt(s); continue; }
+            const std::vector<int> act = writing();
+            if (act.size() > 1) step(act);
+            else if (act.size() == 1) {
+                try { cycle(act[0]); }
+                catch (const std::exception & e) { fail(act[0], e.what()); }
+            }
+        }
+        // shutting down: every request that waits gets an answer (generate() takes no more: stop_ is set under qm_)
+        for (int s = 0; s < n_slots_(); ++s) if (S_[s].job) { S_[s].job->err = "the server is shutting down"; finish(s); }
+        std::lock_guard<std::mutex> lk(qm_);
+        for (auto & j : q_) { j->err = "the server is shutting down"; publish(*j, "", true); }
+        q_.clear();
+    }
+
+    // the prompt's tokens slot s would not read again: its live state (as far back as it can go), else its longest checkpoint
+    size_t held(int s, const Job & j) {
+        Slot & S = S_[s];
+        size_t L = 0;
+        while (L < S.cur.size() && L < j.T.size() && S.cur[L] == j.T[L]) ++L;
+        std::vector<ImgKey> req;
+        for (auto & im : j.r.imgs) req.push_back({im.at, im.nx, im.id});
+        L = std::min({L, img_agree(S.cur_imgs, req, L), j.T.size() - 1});
+        if (L == 0 || L == S.cur.size() || !gl_reuse()) return gl_reuse() ? L : 0;
+        use(s);
+        if (m_->rewind_floor((int) L) == (int) L) return L;
+        return S.ck ? S.ck->longest(std::vector<int32_t>(j.T.begin(), j.T.begin() + L)) : 0;
+    }
+    void admit() {   // waiting requests into idle slots
+        std::lock_guard<std::mutex> lk(qm_);
+        while (!q_.empty()) {
+            const std::shared_ptr<Job> j = q_.front();
+            if (j->cancel || j->gone()) {   // its client left while it waited: it takes no slot from a chat
+                j->out.n_prompt = (int) j->T.size();
+                j->out.finish = "cancelled";
+                fprintf(stderr, "g9-server: the client left before its request began (%d prompt tokens)\n", j->out.n_prompt);
+                publish(*j, "", true);
+                q_.pop_front();
+                continue;
+            }
+            int best = -1;
+            size_t bl = 0, bk = 0;
+            for (int s = 0; s < n_slots_(); ++s) {
+                if (S_[s].job) continue;
+                const size_t L = held(s, *j), k = L < SHARE && L < S_[s].cur.size() ? 0 : L;
+                if (best < 0 || k > bk || (k == bk && S_[s].used < S_[best].used)) { best = s; bk = k; bl = L; }
+            }
+            if (best < 0) return;
+            Slot & S = S_[best];
+            S.job = j;
+            S.need = j->T.size() - bl;
+            S.reading = S.ready = false; S.skips = 0;
+            q_.pop_front();
+        }
+    }
+    // the admitted prompt with the least to read, under `limit` tokens (one passed over 8 times goes first); -1: none
+    int next_prompt(size_t limit) {
+        int best = -1;
+        const auto waits = [&](int s) { return S_[s].job && !S_[s].ready && !S_[s].reading; };
+        for (int s = 0; s < n_slots_(); ++s) {
+            if (!waits(s) || S_[s].need >= limit) continue;
+            const bool o = S_[s].skips >= 8, bo = best >= 0 && S_[best].skips >= 8;
+            if (best < 0 || (o && !bo) || (o == bo && S_[s].need < S_[best].need)) best = s;
+        }
+        for (int s = 0; best >= 0 && s < n_slots_(); ++s) if (s != best && waits(s)) ++S_[s].skips;
+        return best;
+    }
+    void read_prompt(int s) {
+        Slot & S = S_[s];
+        S.reading = true;
+        try { start(s); }
+        catch (const std::exception & e) { fail(s, e.what()); }
+        S.reading = false;
+    }
+    // the replies being written get their share of the time since mark_ (reading)
+    void pay() {
+        std::vector<int> act = writing();
+        if (act.empty()) { mark_ = clk::now(); owed_ = 0; return; }
+        G9_CK(hipStreamSynchronize(m_->stream()));
+        const auto ms = [](clk::time_point a) { return std::chrono::duration<double, std::milli>(clk::now() - a).count(); };
+        owed_ += ms(mark_) * share_ / (1 - share_);
+        if (dft_) m_->set_tap_enabled(true);   // off for a long prompt's first chunks; one reply alone keeps its drafter going
+        while (owed_ > 0 && !act.empty() && !stop_) {
+            const auto t0 = clk::now();
+            step(act);
+            owed_ -= ms(t0);
+            act = writing();
+        }
+        mark_ = clk::now();
+    }
+    // between two chunks of slot s's prompt, `left` tokens before its end
+    void breathe(int s, size_t left) {
+        pay();
+        admit();
+        if (const int p = next_prompt(left); p >= 0) { read_prompt(p); pay(); }
+        use(s);
+    }
+
+    void reset_state(int s) {
+        Slot & S = S_[s];
+        try { use(s); m_->reset(); } catch (...) {}
+        S.cur.clear(); S.cur_imgs.clear(); S.ix.clear(); S.dctx.reset();
+        if (S.ck) S.ck->clear();
+    }
+    void fail(int s, const std::string & what) {   // this request only: the other slots' states are their own
+        fprintf(stderr, "g9-server: slot %d: %s\n", s, what.c_str());
+        reset_state(s);
+        if (!S_[s].job) return;
+        S_[s].job->err = what.empty() ? "internal error" : what;
+        finish(s);
+    }
+    void finish(int s) {
+        Slot & S = S_[s];
+        GenOut & out = S.job->out;
+        if (S.ready) out.t_gen = std::chrono::duration<double>(clk::now() - S.t1).count();
+        if (S.n_lk + S.n_dfl + S.n_shared > 0)
+            fprintf(stderr, "g9-server: slot %d: lookup %ld cycles %ld/%ld kept, DFlash-2 %ld cycles %ld/%ld kept (%.2f ms a draft), plain %ld, shared steps %ld\n",
+                    s, S.n_lk, S.acc_lk, S.dr_lk, S.n_dfl, S.acc_dfl, S.dr_dfl, S.n_dfl ? S.dfl_ms / S.n_dfl : 0.0, S.n_plain, S.n_shared);
+        S.live.n_prompt_cache.store((int) S.cur.size(), std::memory_order_relaxed);
+        S.live.processing.store(false, std::memory_order_release);
+        publish(*S.job, "", true);
+        S.job.reset(); S.smp.reset();
+        S.ready = false;
+        S.used = ++tick_;
+    }
+
+    // ---- a request's prompt into slot s, as GlimmerEngine::generate reads it (the same reuse, cuts and chunks), and its first token
+    void start(int s) {
+        Slot & S = S_[s];
+        const std::shared_ptr<Job> job = S.job;
+        const std::vector<int32_t> & T = job->T;
+        const GenReq & r = job->r;
+        GenOut & out = job->out;
+        Glimmer & m = *m_;
+        const int N = (int) T.size(), E = mc_.glim.n_embd;
+        const auto t0 = clk::now();
+        S.gr = S.lp = S.use_dfl = S.warned = false;
+        S.tb = {}; S.said.clear();
+        S.n_lk = S.n_dfl = S.n_plain = S.n_shared = S.acc_lk = S.acc_dfl = S.dr_lk = S.dr_dfl = 0; S.dfl_ms = 0;
+        out.n_prompt = N;
+        out.finish = "length";
+        use(s);
+        std::vector<ImgKey> req;
+        for (auto & im : r.imgs) req.push_back({im.at, im.nx, im.id});
+        size_t L = 0;
+        while (L < S.cur.size() && L < T.size() && S.cur[L] == T[L]) ++L;
+        L = std::min({L, img_agree(S.cur_imgs, req, L), (size_t) N - 1});
+        for (auto & im : r.imgs) if ((size_t) im.at < L && L < (size_t) (im.at + im.nx)) L = im.at;   // a span is reused whole
+        if (m.n_past() != (int) S.cur.size() || !gl_reuse()) L = 0;
+        if (arch_[0] && L < S.cur.size()) archive(S, L);
+        const bool resumed = arch_[0] && r.imgs.empty() && gl_reuse() && resume(S, T, L);
+        if (!resumed && (L != S.cur.size() || m.n_past() != (int) S.cur.size())) {
+            int f = m.n_past() == (int) S.cur.size() ? m.rewind_floor((int) L) : 0;
+            if (f < (int) L) {
+                f = (int) restore(S, T, L, req);
+                fprintf(stderr, "g9-server: Muse Glimmer: slot %d: the shared prefix is %zu tokens, past the sliding window: %s %d\n", s, L,
+                        f ? "back at the checkpoint of" : "no checkpoint is shorter, read again from", f);
+                if (f == 0) m.reset();
+            } else if (f == 0) m.reset();
+            else m.set_n_past(f);
+            L = (size_t) f;
+            S.cur.assign(T.begin(), T.begin() + L);
+        }
+        if (S.ck) S.ck->drop_after(L);   // the rows past L are rewritten
+        if (S.dctx.hi > (int) L) DFlash2Drafter::trim(S.dctx, (int) L);
+        S.cur_imgs.clear();
+        for (auto & k : req) if ((size_t) k.at < L) S.cur_imgs.push_back(k);
+        S.ix.sync(S.cur);
+        out.n_reused = (int) L;
+        out.enc_hits = r.enc_hits;
+        for (auto & im : r.imgs) {
+            out.img_rows += im.nx;
+            out.img_rows_reused += std::max(0, std::min((int) L, im.at + im.nx) - im.at);
+        }
+        S.max_new = std::min(r.max_tokens, n_ctx_ - N - 8);
+        LiveSlot & lv = S.live;
+        lv.id_task.store(g_live_seq_.fetch_add(1, std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+        lv.n_prompt_tokens.store(N, std::memory_order_relaxed);
+        lv.n_prompt_cache.store((int) L, std::memory_order_relaxed);
+        lv.n_prompt_processed.store(0, std::memory_order_relaxed);
+        lv.n_decoded.store(0, std::memory_order_relaxed);
+        lv.max_tokens.store(S.max_new, std::memory_order_relaxed);
+        lv.processing.store(true, std::memory_order_release);
+        g_pf.begin(s, N - (int) L, (int) L);
+        struct Gauge { int s; ~Gauge() { g_pf.end(s); } } gauge{s};
+        struct TapGuard { Glimmer & m; ~TapGuard() { try { m.set_tap_enabled(true); } catch (...) {} } } tap_guard{m};
+        try {
+            std::vector<float> rows;
+            const int from = (int) L;
+            auto feed = [&](int a, int e) {
+                while (a < e) {
+                    if (a > from) {   // between chunks
+                        if (gone(S) || stop_) throw ReadGone();
+                        breathe(s, (size_t) (N - a));
+                    }
+                    const int n = std::min(m.pchunk(), e - a);
+                    defer_tap_ = false;
+                    if (dft_) m.set_tap_enabled(a + n > e - dfl2::CAP);   // not the chunks that leave the drafter's window
+                    bool img = false;
+                    for (auto & im : r.imgs) if (im.at < a + n && a < im.at + im.nx) img = true;
+                    if (img) {
+                        rows.resize((size_t) n * E);
+                        for (int t = a; t < a + n; ++t) {
+                            float * dst = rows.data() + (size_t) (t - a) * E;
+                            const ImgSpan * sp = nullptr;
+                            for (auto & im : r.imgs) if (im.at <= t && t < im.at + im.nx) sp = &im;
+                            if (sp) memcpy(dst, sp->embd->data() + (size_t) (t - sp->at) * E, (size_t) E * 4);
+                            else if (T[t] >= 0) m.embed_host(&T[t], 1, dst);
+                            else throw std::runtime_error("internal: a negative token id outside an image span");
+                        }
+                        m.prefill_embd(rows.data(), n);
+                    } else m.prefill(&T[a], n);
+                    S.cur.insert(S.cur.end(), T.begin() + a, T.begin() + a + n);
+                    a += n;
+                    lv.n_prompt_processed.store(a - from, std::memory_order_relaxed);
+                    g_pf.mark(s, a);
+                }
+            };
+            if (S.ck && N - 1 >= ck_min_ && from < N - 1) {   // the last token on its own, behind the checkpoint
+                const int sys_cut = sys_checkpoint ? gl_sys_end(T, r.sys_end) : 0;
+                S.ck->prefill(T, from, m.stream(), feed, [&] { m.set_tap_enabled(true); put_bounds(S); },
+                              [&](size_t n) { return img_ident(req, n); }, sys_cut >= ck_min_ ? sys_cut : 0, edit_checkpoint);
+                feed(N - 1, N);
+            } else feed(from, N);
+        } catch (const ReadGone &) {   // the client left while its prompt was read: what was read is kept
+            use(s);
+            if (m.n_past() != (int) S.cur.size()) reset_state(s);
+            S.ix.sync(S.cur);
+            out.finish = "cancelled";
+            out.t_prompt = std::chrono::duration<double>(clk::now() - t0).count();
+            fprintf(stderr, "g9-server: slot %d: the client left while its prompt was read: the %zu tokens read so far are kept\n", s, S.cur.size());
+            finish(s);
+            return;
+        }
+        S.cur_imgs = req;
+        S.ix.extend(S.cur);
+
+        const int V = m.n_vocab();
+        S.smp = std::make_unique<Sampler>(r.sp, V);
+        S.lp = r.logprobs >= 0;
+        S.gr = r.grammar && S.smp->set_tool_grammar(*tx, *r.grammar);
+        S.tkK = !S.lp && !S.gr ? S.smp->topk_needed() : 0;
+        S.spec = S.lp ? 0 : spec_mode_;
+        S.use_dfl = S.spec >= 2 && dft_;
+        if (r.think_room && !S.lp && !r.gl_wrap.empty()) S.tb = g9::glimmer::ThinkBudget(g9::glimmer::think_budget(S.max_new, r.think_max), r.gl_recipient);
+        S.maxstop = 0;
+        for (auto & x : r.stop) S.maxstop = std::max(S.maxstop, x.size());
+        rows_in(1, S.tkK, S.tkK == 1);
+        S.pend = draw(S, 0);
+        S.t1 = clk::now();
+        out.t_prompt = std::chrono::duration<double>(S.t1 - t0).count();
+        S.ready = true;
+        after(s, take(S, S.pend));
+    }
+
+    // ---- a token of slot S's reply (GlimmerEngine::generate's rules)
+    // a stop token; with a grammar also the vocabulary's other ones, which it allows where the reply may end
+    bool ends(const Slot & S, int32_t y) const { return glimmer_end(y) || (S.job->r.grammar && tx->is_eog(y)); }
+    void note(Slot & S, int32_t y) {   // the reply goes on with y: the sampler, the grammar and the budget know it
+        S.smp->accept(y);
+        const std::string pc = tx->piece(y, true);
+        if (S.gr) S.said += pc;
+        S.tb.feed(y, pc);
+    }
+    // the last pass's first n rows, as far as the card reads them for all at once: the largest K logits (K > 1: they are sorted,
+    // so a row's first k are its top k, and the first the argmax), else the argmax
+    void rows_in(int n, int K, bool greedy) {
+        k_ = K > 1 ? K : 0;
+        ids_.resize(n);
+        if (k_) {
+            ki_.resize((size_t) n * K); kv_.resize((size_t) n * K);
+            m_->topk_rows(m_->logits_n(0), n, K, ki_.data(), kv_.data());
+        } else if (greedy) m_->argmax_rows(n, ids_.data());
+    }
+    int32_t draw(Slot & S, int i) {   // the token row i of the last pass (rows_in) gives, noted
+        int32_t y;
+        if (S.tkK == 1) y = k_ ? ki_[(size_t) i * k_] : ids_[i];
+        else if (S.tkK > 1) y = S.smp->sample_topk(&ki_[(size_t) i * k_], &kv_[(size_t) i * k_], S.tkK);
+        else {
+            m_->row_to_host(m_->logits_n(i), lg_.data());
+            y = S.smp->sample(lg_.data());
+            if (S.gr && !S.smp->allowed(y)) {
+                if (g9::glimmer::grammar_release(S.said, tx->piece(y, true))) {
+                    S.gr = false;
+                    fprintf(stderr, "g9-server: Muse Glimmer: a parameter value holds the format's own markup: grammar off for this reply\n");
+                } else {
+                    int32_t ai[64]; float av[64];
+                    if (const int n = S.smp->topk_allowed(lg_.data(), 64, ai, av)) y = S.smp->sample_topk(ai, av, n);
+                }
+            }
+            if (S.lp && !ends(S, y)) S.job->out.lps.push_back(token_logprob(lg_.data(), (int) lg_.size(), y, S.job->r.logprobs));
+        }
+        note(S, y);
+        return y;
+    }
+    bool take(Slot & S, int32_t y) {   // into the reply: false when it ends here (a stop token or string, max_tokens)
+        GenOut & out = S.job->out;
+        if (ends(S, y)) { out.finish = "stop"; return false; }
+        out.text += tx->piece(y, true);
+        ++out.n_gen;
+        S.live.n_decoded.store(out.n_gen, std::memory_order_relaxed);
+        for (auto & x : S.job->r.stop) {
+            if (x.empty()) continue;
+            const size_t from = out.text.size() > x.size() + 64 ? out.text.size() - x.size() - 64 : 0;
+            const size_t p = out.text.find(x, from);
+            if (p != std::string::npos) { out.text.resize(p); out.stop_word = x; out.finish = "stop"; return false; }
+        }
+        return out.n_gen < S.max_new;
+    }
+    // after a pass: the text so far to the client (what may begin a stop string waits), or the reply's end
+    void after(int s, bool live) {
+        Slot & S = S_[s];
+        if (!live) { finish(s); return; }
+        const std::string & t = S.job->out.text;
+        publish(*S.job, t.substr(0, utf8_ok(t.substr(0, t.size() - std::min(t.size(), S.maxstop ? S.maxstop - 1 : 0)))), false);
+    }
+    // before a pass: false when the slot takes no part in it (its client has left, or closing its reasoning ended the reply)
+    bool goes_on(int s) {
+        Slot & S = S_[s];
+        if (gone(S)) { S.job->out.finish = "cancelled"; finish(s); return false; }
+        if (!S.tb.due() || close_think(s)) return true;
+        finish(s);
+        return false;
+    }
+    // the reasoning reached its budget at pend: pend, the closing sentence and the next header are read as one prefill
+    bool close_think(int s) {
+        Slot & S = S_[s];
+        const GenReq & r = S.job->r;
+        const int k = (int) r.gl_wrap.size(), left = S.max_new - S.job->out.n_gen - k;
+        S.tb.clear();
+        if (left < 1) return true;   // no room for that: the reply goes on
+        fprintf(stderr, "g9-server: Muse Glimmer: thinking closed at %d tokens, %d left for the answer\n", S.tb.tokens(), left);
+        std::vector<int32_t> v(1, S.pend);
+        v.insert(v.end(), r.gl_wrap.begin(), r.gl_wrap.end());
+        use(s);
+        defer_tap_ = !S.use_dfl;
+        m_->prefill(v.data(), (int) v.size());
+        S.cur.insert(S.cur.end(), v.begin(), v.end());
+        S.ix.extend(S.cur);
+        for (int32_t t : r.gl_wrap) { note(S, t); if (!take(S, t)) return false; }
+        rows_in(1, S.tkK, S.tkK == 1);
+        return take(S, S.pend = draw(S, 0));
+    }
+
+    // ---- several replies: a token each, one pass
+    void step(const std::vector<int> & act) {
+        int sl[Glimmer::MAX_SLOTS], nb = 0;
+        int32_t tk[Glimmer::MAX_SLOTS];
+        for (int s : act) {
+            try { if (!goes_on(s)) continue; }
+            catch (const std::exception & e) { fail(s, e.what()); continue; }
+            sl[nb] = s; tk[nb++] = S_[s].pend;
+        }
+        if (nb == 0) return;
+        try {
+            use(sl[0]);
+            defer_tap_ = nb > 1 || !S_[sl[0]].use_dfl;
+            m_->decode_batch(sl, tk, nb);
+            int K = 0;
+            bool greedy = false;
+            for (int b = 0; b < nb; ++b) { K = std::max(K, S_[sl[b]].tkK); greedy |= S_[sl[b]].tkK == 1; }
+            rows_in(nb, K, greedy);
+        } catch (const std::exception & e) {   // the pass was all of theirs
+            const std::string what = e.what();
+            for (int b = 0; b < nb; ++b) fail(sl[b], what);
+            return;
+        }
+        for (int b = 0; b < nb; ++b) {
+            Slot & S = S_[sl[b]];
+            try {
+                S.cur.push_back(tk[b]);
+                S.ix.extend(S.cur);
+                ++S.job->out.cycles;
+                ++(nb > 1 ? S.n_shared : S.n_plain);
+                const int32_t y = draw(S, b);
+                after(sl[b], take(S, S.pend = y));
+            } catch (const std::exception & e) { fail(sl[b], e.what()); }
+        }
+    }
+
+    // ---- one reply alone: GlimmerEngine's cycle (its drafts, their choice and the verify)
+    void cycle(int s) {
+        Slot & S = S_[s];
+        Glimmer & m = *m_;
+        if (solo_ != S.job->T.data()) { solo_ = S.job->T.data(); gate_.begin(); ctl_.begin(); }   // another reply than the last cycle's
+        use(s);
+        if (!goes_on(s)) return;
+        GenOut & out = S.job->out;
+        const auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+        int32_t d[Glimmer::NMAX], lkd[Glimmer::NMAX], in[Glimmer::NMAX];
+        float conf[dfl2::P];
+        const auto tc = clk::now();
+        const int room = std::min({Glimmer::NMAX - 1, S.max_new - out.n_gen, n_ctx_ - m.n_past() - 2});
+        const bool dfl_ok = S.use_dfl && room > 0 && S.dctx.hi == m.n_past();   // not after shared steps: the next pass's taps start it again
+        int nd = 0, src = 0, lk_len = 0, lk_c = 0;   // src: 1 lookup, 2 DFlash-2; lk_*: the match on offer, its drafts (in lkd) when DFlash-2 goes first
+        double t_draft = 0;
+        if (S.spec >= 1 && room > 0 && lk_on_) {
+            const int nh = (int) S.cur.size() + 1, nmax = std::min(room, gl_lookup_n());
+            auto h = [&](int i) { return i < nh - 1 ? S.cur[i] : S.pend; };
+            int c = 0, at = -1;
+            int len = LookupCtl::find_ix(S.ix, true, h, nh, d, nmax, c, at);
+            if (!S.job->alt.tok.empty()) {   // the lines without their numbers
+                int32_t d2[Glimmer::NMAX];
+                int c2 = 0;
+                const int l2 = LookupCtl::find_ix(S.job->alt, false, h, nh, d2, nmax, c2, at);
+                if (l2 > 0 && l2 >= len) { len = l2; c = c2; std::copy(d2, d2 + c2, d); }
+            }
+            if (len > 0 && c > 0) {
+                lk_len = len;
+                if (!dfl_ok || gate_.take(len)) { nd = c; src = 1; }
+                else { lk_c = c; std::copy(d, d + c, lkd); }
+            }
+        }
+        if (nd == 0 && dfl_ok) {
+            const auto tq = clk::now();
+            dft_->draft_queue(S.dctx, S.pend, m.n_past());
+            nd = dft_->draft_finish(d, conf);
+            t_draft = ms(tq, clk::now());
+            nd = ctl_.pick(conf, std::min(nd, room));
+            src = 2;
+        }
+        if (nd == 0 && lk_c > 0) { nd = lk_c; src = 1; std::copy(lkd, lkd + nd, d); }
+        for (int k = 0; k < nd; ++k) if (d[k] < 0) { nd = k; break; }   // never an image row's placeholder
+        if (nd == 0) src = 0;
+        in[0] = S.pend;
+        std::copy(d, d + nd, in + 1);
+        const auto tv = clk::now();
+        if (nd == 0) {
+            defer_tap_ = !S.use_dfl;
+            m.decode(S.pend);
+        } else {
+            defer_tap_ = true;   // only the 1 + a accepted rows are ingested, after the verify
+            m.forward_n(in, 1 + nd);
+        }
+        rows_in(1 + nd, S.tkK, S.tkK == 1);
+        int32_t next;
+        const int a = g9::glimmer::verify_drafts(in + 1, nd, [&](int i) { return draw(S, i); }, [&](int32_t y) { return ends(S, y) || S.tb.due(); }, next);
+        const auto te = clk::now();
+        if (nd > 0) {
+            m.commit(1 + a);
+            if (S.use_dfl) dft_->ingest(S.dctx, m.tap_buffer(), 1 + a, m.tap_pos0());
+        }
+        S.cur.insert(S.cur.end(), in, in + 1 + a);
+        S.ix.extend(S.cur);
+        if (S.dctx.hi > m.n_past()) DFlash2Drafter::trim(S.dctx, m.n_past());
+        ++out.cycles; out.accepted += a;
+        if (src == 1) { ++S.n_lk; S.dr_lk += nd; S.acc_lk += a; } else if (src == 2) { ++S.n_dfl; S.dr_dfl += nd; S.acc_dfl += a; } else ++S.n_plain;
+        S.dfl_ms += t_draft;
+        if (src == 2) ctl_.observe((float) t_draft, (float) ms(tv, te), nd, a, conf);
+        if (dfl_ok && lk_len > 0 && src) gate_.seen(lk_len, src == 1, nd, a, ms(tc, clk::now()));
+        bool live = true;
+        for (int j = 0; j < a && live; ++j) live = take(S, in[1 + j]);
+        if (live) live = take(S, S.pend = next);
+        after(s, live);
+    }
+
+    // ---- checkpoints (GlimmerEngine's regions and rules), a store a slot; the host RAM shared out over them
+    void init_ckpt() {
+        if (dft_) for (Slot & S : S_) dft_->alloc_ctx(S.dctx);
+        if (getenv("G9_GL_CKPT") && atoi(getenv("G9_GL_CKPT")) == 0) return;
+        if (const char * e = getenv("G9_GL_CKPT_MIN")) ck_min_ = std::max(1, atoi(e));
+        const int nv = getenv("G9_GL_CKPT_VRAM") ? std::max(0, atoi(getenv("G9_GL_CKPT_VRAM"))) / n_slots_() : 0;
+        size_t b[2] = {0, 0};
+        for (int s = 0; s < n_slots_(); ++s) {
+            Slot & S = S_[s];
+            use(s);
+            for (int k = 0; k < 2; ++k) S.part[k] = m_->state_regions(k);
+            if (dft_) {
+                S.part[0].push_back({S.dctx.ring.p, S.dctx.ring.n});
+                if (dft_->tsplit()) S.part[1].push_back({S.dctx.ring1.p, S.dctx.ring1.n, m_->peer_stream()});
+            }
+            G9_CK(hipSetDevice(dev_));
+            S.bounds.alloc(sizeof(DFlash2Ctx::Bounds));
+            S.part[0].push_back({S.bounds.p, sizeof(DFlash2Ctx::Bounds)});
+            std::vector<StateRegion> all = S.part[0];
+            all.insert(all.end(), S.part[1].begin(), S.part[1].end());
+            S.ck = std::make_unique<CheckpointStore>(all, nv, ckpt_host_bytes() / S_.size());
+            for (int k = 0; k < 2; ++k) { b[k] = 0; for (auto & x : S.part[k]) b[k] += x.bytes; }
+        }
+        use(0);
+        fprintf(stderr, "g9-server: Muse Glimmer: %.0f MB a checkpoint, room for %zu a slot (G9_CKPT_HOST_MB)%s%s\n", (b[0] + b[1]) / 1048576.0,
+                ckpt_host_bytes() / S_.size() / std::max<size_t>(1, b[0] + b[1]),
+                sys_checkpoint ? ", one where the system prompt ends" : "", edit_checkpoint ? ", one before the last message's end" : "");
+        part_bytes_ = b[0];
+        if (chat_resume_mb > 0) {   // one archive: any slot goes on with a conversation another one let go
+            const int ranks = S_[0].part[1].empty() ? 1 : 2;
+            for (int k = 0; k < ranks; ++k) arch_[k] = std::make_unique<ConvArchive>((chat_resume_mb << 20) / ranks, b[k]);
+            fprintf(stderr, "g9-server: Muse Glimmer: chat resume: up to %zu MB of host RAM\n", chat_resume_mb);
+        }
+    }
+    hipStream_t part_stream(int k) const { return k ? m_->peer_stream() : m_->stream(); }
+    void put_bounds(Slot & S) {   // before a copy of the state
+        const DFlash2Ctx::Bounds b = S.dctx.bounds();
+        G9_CK(hipMemcpyWithStream(S.bounds.p, &b, sizeof(b), hipMemcpyHostToDevice, m_->stream()));
+    }
+    void got_state(Slot & S, int n) {   // the regions hold the (active) slot's state at n tokens again
+        DFlash2Ctx::Bounds b{};
+        G9_CK(hipMemcpyWithStream(&b, S.bounds.p, sizeof(b), hipMemcpyDeviceToHost, m_->stream()));
+        m_->set_restored(n);
+        if (dft_) S.dctx.set_bounds(b);
+    }
+    size_t restore(Slot & S, const std::vector<int32_t> & T, size_t L, const std::vector<ImgKey> & req) {
+        if (!S.ck || L == 0) return 0;
+        const size_t n = S.ck->restore_longest(std::vector<int32_t>(T.begin(), T.begin() + L), m_->stream(),
+                                               [&](const std::vector<int32_t> & p, const std::string & id) { return id == img_ident(req, p.size()); });
+        if (n > 0) got_state(S, (int) n);
+        return n;
+    }
+    // chat resume, as GlimmerEngine::archive / resume; the slot is the active one
+    void archive(Slot & S, size_t keep) {
+        const size_t lim = S.cur.size(), least = keep + (size_t) std::max(1, chat_resume_min);
+        if (m_->n_past() != (int) lim || lim < least) return;
+        std::vector<ConvArchive::Point> pts[2];
+        size_t n = 0;
+        S.ck->each_prefix_of(S.cur, least - 1, lim, [&](size_t k, const void * p, bool host) {
+            pts[0].push_back({k, p, host});
+            pts[1].push_back({k, (const uint8_t *) p + part_bytes_, host});
+            n = std::max(n, k);
+        });
+        if (n < lim) { put_bounds(S); for (auto & p : pts) p.push_back({lim, nullptr, false}); n = lim; }
+        if (std::any_of(S.cur.begin(), S.cur.begin() + n, [](int32_t t) { return t < 0; })) return;   // image rows
+        const auto ta = clk::now();
+        bool ok = true;
+        for (int k = 0; k < 2 && ok; ++k)
+            if (arch_[k]) ok = arch_[k]->put(S.cur, m_->seq_regions(k, (int) n), pts[k], part_stream(k), S.part[k]);
+        fprintf(stderr, "g9-server: Muse Glimmer: chat resume: %s %zu tokens (%zu states) in %.1f ms; %zu kept, %.0f MB\n", ok ? "kept" : "could not keep", n,
+                pts[0].size(), std::chrono::duration<double, std::milli>(clk::now() - ta).count(), arch_[0]->entries(),
+                (arch_[0]->bytes_used() + (arch_[1] ? arch_[1]->bytes_used() : 0)) / 1048576.0);
+    }
+    bool resume(Slot & S, const std::vector<int32_t> & T, size_t & L) {
+        const bool here = m_->n_past() == (int) S.cur.size() && (L == S.cur.size() || m_->rewind_floor((int) L) == (int) L);
+        const size_t have = here ? L : S.ck->longest(std::vector<int32_t>(T.begin(), T.begin() + L));
+        ConvArchive::Ref ref[2];
+        size_t n = arch_[0]->find(T, T.size() - 1, ref[0]);
+        while (n > 0 && arch_[1]) {   // the longest both cards have
+            const size_t n1 = arch_[1]->find(T, n, ref[1]);
+            if (n1 == n) break;
+            n = n1 > 0 ? arch_[0]->find(T, n1, ref[0]) : 0;
+        }
+        if (n <= have) return false;
+        const auto ta = clk::now();
+        for (int k = 0; k < 2; ++k)
+            if (arch_[k]) arch_[k]->load(ref[k], m_->seq_regions(k, (int) n), S.part[k], part_stream(k));
+        got_state(S, (int) n);
+        S.cur.assign(T.begin(), T.begin() + n);
+        S.cur_imgs.clear();
+        S.ck->clear();   // taken over the rows just replaced
+        S.ck->save(S.cur, m_->stream());
+        L = n;
+        fprintf(stderr, "g9-server: Muse Glimmer: chat resume: %zu tokens restored from host RAM in %.1f ms\n", n,
+                std::chrono::duration<double, std::milli>(clk::now() - ta).count());
+        return true;
+    }
+
+    GGUFFile f_;
+    ModelConfig mc_;
+    std::unique_ptr<Glimmer> m_;
+    std::unique_ptr<DFlash2Drafter> dft_;    // its weights and buffers serve every slot (S.dctx: a context each)
+    std::deque<Slot> S_;
+    std::unique_ptr<ConvArchive> arch_[2];
+    size_t part_bytes_ = 0;                  // a checkpoint's bytes on card 0
+    int ck_min_ = 512;                       // G9_GL_CKPT_MIN
+    int n_ctx_, dev_ = 0;
+    int at_ = 0;                             // the active slot (use())
+    bool defer_tap_ = false;                 // a pass's taps are not ingested by the pass
+    const bool lk_on_ = !getenv("G9_LOOKUP") || atoi(getenv("G9_LOOKUP")) != 0;
+    const int spec_mode_ = getenv("G9_GL_SPEC") ? atoi(getenv("G9_GL_SPEC")) : 2;
+    const double share_ = std::min(0.95, std::max(0.0, getenv("G9_DECODE_SHARE") ? atof(getenv("G9_DECODE_SHARE")) : 0.5));
+    double owed_ = 0;                        // decode time owed for reading time spent, ms
+    clk::time_point mark_;
+    GlLookGate gate_;                        // cycle()'s: lookup vs DFlash-2; how many drafts to verify
+    GlDflCtl ctl_;
+    const void * solo_ = nullptr;            // the reply they last began
+    int k_ = 0;                              // rows_in: logits a row in ki_ / kv_ (0: argmax in ids_)
+    std::vector<int32_t> ids_, ki_;
+    std::vector<float> kv_, lg_;
+    uint64_t tick_ = 0;
+    std::mutex qm_;
+    std::condition_variable qcv_;
+    std::deque<std::shared_ptr<Job>> q_;
+    std::atomic<bool> stop_{false};
+    std::thread th_;                         // last: it uses all of the above
 };
 
 // --mmproj with a Muse Glimmer projector (clip.vision.projector_type muse-glimmer-1.5): GlimmerVisionEncoder, its tower on the home

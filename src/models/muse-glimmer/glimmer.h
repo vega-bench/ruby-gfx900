@@ -11,6 +11,10 @@
 // possible down to min_rewind(): W - n_swa + 1 tokens (the prefill chunk) below the furthest position once it has wrapped.
 // Further back: state_regions() / set_restored(), a copy of the rings taken at that length (g9-server's checkpoints).
 //
+// Slots (GlimmerOptions::n_slots, 1 .. 8): as many sequences, each with its own KV rows, rings and length. set_slot picks the one every
+// call works on (slot 0 at the start: with one slot nothing changes); decode_batch gives several slots a token each in one
+// pass, the weights read once, each slot's logits decode()'s bit for bit.
+//
 // Decode graphs (glimmer_graph.inc, G9_GL_GRAPH, default 1; G9_GRAPH=0 turns every engine's off): decode() and forward_n()
 // past position 64 replay their layers and lm head as one hipGraph a card.
 //
@@ -71,9 +75,13 @@ struct GlTsSlot {
     int seq = 0;
 };
 
+// decode_batch's columns, a kernel argument (by value): column b's position, its ring's wrap (gl_row's base) and its slot
+struct GlBatchMeta { int n, pos[8], ring[8], slot[8]; };
+
 struct GlimmerOptions {
-    int n_ctx = 4096;
+    int n_ctx = 4096;          // a slot
     int prefill_chunk = 1024;  // tokens a prefill chunk (GEMM); G9_PCHUNK overrides
+    int n_slots = 1;           // sequences (1 .. 8), each with its own KV cache
 };
 
 bool glimmer_is_mat(const TensorInfo & t);   // the tensors Glimmer uploads as matrices (Weights::load is_mat)
@@ -83,6 +91,7 @@ public:
     static constexpr int NMAX = 24;   // columns a forward_n (wide verify)
     static constexpr int CMAX = 8;    // columns a matvec launch
     static constexpr int MAX_TAPS = 8;
+    static constexpr int MAX_SLOTS = 8;
 
     Glimmer(const GGUFFile & f, const GlimmerConfig & c, const GlimmerOptions & o);
     ~Glimmer();
@@ -112,6 +121,15 @@ public:
     void set_tap_both(bool on);                       // capture taps on rank 1 too (for tensor-split DFlash-2)
     void set_on_tap_rank(std::function<void(int rank, const float * rows, int n, int pos0)> fn);
     Gemm * gemm_ptr() { return gemm_.get(); }         // rank 0's prefill GEMM (on stream()); a drafter on this card may share it
+
+    // ---- slots. What follows (state, checkpoints, decode, verify, prefill) is the active slot's
+    int n_slots() const { return o_.n_slots; }
+    int slot() const { return slot_; }
+    void set_slot(int s);             // an uncommitted forward_n is dropped
+    // one token for each of nb (1 .. n_slots) different slots, committed: slots[b]'s logits are row b (logits_n, argmax_rows,
+    // topk_rows), the bits decode(toks[b]) in that slot gives. Taps only with nb 1. The active slot stays the active one.
+    void decode_batch(const int * slots, const int32_t * toks, int nb);
+    bool batch_one_pass() const { return batch1_; }   // false: these settings or weights make it a decode() a slot (the same logits)
 
     void reset();                     // empty sequence
     void set_n_past(int n);           // rewind (or confirm) to n tokens; throws below min_rewind()
@@ -198,6 +216,7 @@ private:
     bool use_w4(const DevMat & W, int nt) const { return w4min_ > 0 && nt >= w4min_ && gl_w4_ok(W); }
     void tap(int il, int nt);
     void swa_ring(int p0, int nt);            // before a pass: its window is held; where the ring wraps (ring_), what it still holds after
+    int swa_ring(int p0, int nt, int & sbase) const;
     int dec_nch(int nt, int p0, int swa) const;   // key chunks of k_gl_attn / k_gl_attn_v2 for these columns
     // glimmer_graph.inc
     bool graph_begin(int nt, int lm, const float * host, bool gemm, bool w4y_direct);
@@ -225,8 +244,15 @@ private:
     bool lm_split_ = false;
     int64_t v_loc_ = 0, v_off_ = 0;           // this rank's lm_head rows (n_vocab / 2 under lm_split_) and vocab offset
 
-    // KV: per layer K, V; SWA layers a ring of W_ rows
+    // KV: per layer K, V, the slots' one after the other; SWA layers a ring of W_ rows
     std::vector<DevBuf> kc_, vc_;
+    int64_t kv_slot(int il) const { return (int64_t) (c_.is_swa[il] ? W_ : o_.n_ctx) * kvrow_; }   // halves a slot
+    void * Kc(int il) const { return kc_[il].as<char>() + slot_ * kv_slot(il) * 2; }                     // the active slot's
+    void * Vc(int il) const { return vc_[il].as<char>() + slot_ * kv_slot(il) * 2; }
+    struct SlotState { int n_past = 0, sbase = 0; };
+    std::vector<SlotState> ss_;               // the slots' (the active one's are n_past_, sbase_)
+    int slot_ = 0;
+    GlBatchMeta bat_ = {};                    // n > 0: decode_batch's pass is being launched
     int W_ = 0, sbase_ = 0;                   // sbase_: the oldest position the rings hold
     int ring_ = 0;                            // this pass's wrap (gl_row's base)
     std::unique_ptr<GlGraphs> gg_;
@@ -252,6 +278,7 @@ private:
     DevBuf w4y_, lmw4y_;                      // k_gl_w4 activations: the passes', lm_head_raw's (its own stream)
     DevBuf rope_inv_;                         // precomputed RoPE inv_freq [2][HD/2] (0: global, 1: swa)
     int w4min_ = 1, vgemm_ = 0;               // G9_GL_W4, G9_GL_VERIFY_GEMM
+    bool batch1_ = false;                     // decode_batch in one pass (both ranks alike)
     bool all_w4_ = false;                     // every layer matrix (and lm_head on rank 0) supports k_gl_w4
     DevBuf amax_, amax_val_, tkv_, tki_;      // argmax / top-k scratch
     int * amax_h_ = nullptr;                  // pinned

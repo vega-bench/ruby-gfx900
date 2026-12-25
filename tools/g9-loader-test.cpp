@@ -468,6 +468,10 @@ int main(int argc, char ** argv) {
                   t.c[0].p.weights < one.c[0].p.weights &&
                   t.c[0].p.per_token * 2 == one.c[0].p.per_token && t.max_ctx(1) == std::min(t.c[0].p.max_ctx(1), t.c[1].p.max_ctx(1)),
                   "fit cards: Glimmer, G9_TSPLIT=0,1: half the KV heads a card, the tighter rank decides");
+            const FitPlan & g = t.c[0].p;   // --slots: each slot its own rows of the global layers and its own rings
+            const size_t row = (size_t) 1 * 64 * 2 * 2, ring = (size_t) (c.n_swa - 1 + 1024) * row;   // a rank's K + V of a position, f16; a slot's ring
+            check(g.per_token == row && g.per_slot >= ring && g.need(4096, 4) - g.need(4096, 1) == 3 * (g.per_slot + 4096 * g.per_token) && t.max_ctx(4) < t.max_ctx(1),
+                  "fit cards: Glimmer, 4 slots: four times the KV rows and the sliding-window rings, nothing else");
         } catch (const std::exception & e) { check(false, std::string("fit cards, Glimmer: ") + e.what()); }
         clear();
         for (auto & [k, v] : was) setenv(k.c_str(), v.c_str(), 1);

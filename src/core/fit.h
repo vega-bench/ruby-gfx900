@@ -83,12 +83,13 @@ FitPlan fit_ink(const GGUFFile & f, const InklingConfig & c, int n_ubatch, int c
 
 // Muse Glimmer (glimmer.hip). chunk: the prefill chunk (GlimmerOptions::prefill_chunk), n_taps: DFlash2 feature taps (0: none).
 // rank -1: one card; 0 / 1: that rank of the tensor split G9_TSPLIT=a,b (half of each tensor glimmer_ts_slice cuts, rank 1
-// without the lm head). No card needed (free / total 0).
+// without the lm head). No card needed (free / total 0). The plan's per_token (the global layers' rows) and per_slot (the
+// sliding-window layers' rings) are one slot's: need() and max_ctx() take the slots.
 FitPlan fit_glimmer_est(const GGUFFile & f, const GlimmerConfig & c, int chunk, int n_taps, int rank);
 // the cards of a Glimmer run: one, or both ranks of G9_TSPLIT=a,b (as fit_qwen_cards)
 FitCards fit_glimmer_cards(const GGUFFile & f, const GlimmerConfig & c, int chunk, int n_taps, int n_dev, const FitRoom & room);
-// fit_ctx over fit_glimmer_cards (the card with the least room decides)
-int fit_glimmer_ctx(const GGUFFile & f, const GlimmerConfig & c, int chunk, int n_taps, int n_ctx, bool ctx_given, const std::string & model_path);
+// fit_ctx over fit_glimmer_cards (the card with the least room decides); n_ctx: a slot's
+int fit_glimmer_ctx(const GGUFFile & f, const GlimmerConfig & c, int chunk, int n_taps, int n_ctx, bool ctx_given, int n_slots, const std::string & model_path);
 
 // Flint: n_ubatch the prefill chunk, swa_keep the extra ring rows (FlintOptions), ckpt the checkpoints kept in VRAM (g9-server). Sets G9_LAYOUT=v4
 // (unless set) as Flint's constructor does, so the sizes are the ones it loads.

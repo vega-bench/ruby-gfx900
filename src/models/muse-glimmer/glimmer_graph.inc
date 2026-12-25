@@ -5,9 +5,9 @@
 // g_gl_step: first position, ring wrap, all-reduce count), the upload of the input rows and the first norm, which reads them
 // (a copy right before a replayed graph is not ordered before it: rule 3). After it: the drafter's ingest, argmax / top-k.
 //
-// The key: columns, one row's logits or all, taps, the buffers, and the key chunks of k_gl_attn(_v2)'s grids (dec_nch, rounded up:
+// The key: columns, one row's logits or all, taps, the buffers, the active slot (its KV pointers), and the key chunks of k_gl_attn(_v2)'s grids (dec_nch, rounded up:
 // blocks past a column's keys write an empty partial, which k_gl_comb skips, so the sums are the plain pass's bit for bit).
-// Left plain: prefill chunks, G9_GL_VERIFY_GEMM's verify, and passes below position 64 (one chunk: k_gl_attn writes the
+// Left plain: prefill chunks, decode_batch of two or more slots, G9_GL_VERIFY_GEMM's verify, and passes below position 64 (one chunk: k_gl_attn writes the
 // output projection's activations itself; k_gl_attn_v2 always goes through k_gl_comb).
 
 struct GlGraphs {
@@ -68,7 +68,7 @@ bool Glimmer::graph_begin(int nt, int lm, const float * host, bool gemm, bool w4
     uint64_t h = 1469598103934665603ull;
     auto mix = [&](uint64_t x) { h = (h ^ x) * 1099511628211ull; h ^= h >> 29; };
     mix((uint64_t) nt | (uint64_t) lm << 8 | (uint64_t) cur_ << 12 | (uint64_t) w4y_direct << 13 | (uint64_t) tap_on_ << 14 | (uint64_t) tap_both_ << 15 |
-        (uint64_t) G.nch[0] << 16 | (uint64_t) G.nch[1] << 32);
+        (uint64_t) G.nch[0] << 16 | (uint64_t) G.nch[1] << 32 | (uint64_t) slot_ << 48);   // the slot: its K and V are among the arguments
     for (const DevBuf * b : {&w4y_, &tapb_, &logits_}) mix((uintptr_t) b->p);
     for (int il : taps_) mix((uint64_t) il);
     G.key = h;

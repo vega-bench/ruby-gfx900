@@ -179,7 +179,8 @@ static void fit_report(const char * path, const GGUFFile & f, const QwenConfig &
 // the 5 of a DFlash-2 drafter (its own memory not counted). Neither set: what a G9_TSPLIT=0,1 would fit, too
 static void fit_report_glimmer(const GGUFFile & f, const GlimmerConfig & c, const FitArgs & a) {
     const int chunk = getenv("G9_PCHUNK") ? std::max(Glimmer::NMAX + 1, atoi(getenv("G9_PCHUNK"))) : GlimmerOptions().prefill_chunk;
-    fit_extra = a.dflash.empty() ? 0 : a.dflash_size() + DFlash2Drafter::scratch_bytes(c.n_vocab) + DFlash2Ctx::bytes() + ((size_t) 64 << 20);
+    const int slots = std::min(a.slots, Glimmer::MAX_SLOTS);   // as g9-server; a drafter context each
+    fit_extra = a.dflash.empty() ? 0 : a.dflash_size() + DFlash2Drafter::scratch_bytes(c.n_vocab) + slots * DFlash2Ctx::bytes() + ((size_t) 64 << 20);
     std::string vis;
     if (!a.mmproj.empty()) {   // as g9-server
         const size_t v = glimmer_vision_gpu_need_bytes(a.mmproj, glimmer_image_max_tokens());   // throws when it is no Glimmer projector
@@ -190,7 +191,8 @@ static void fit_report_glimmer(const GGUFFile & f, const GlimmerConfig & c, cons
         } else snprintf(b, sizeof b, ", vision on the CPU (G9_VISION_GPU=1: %.2f GB of the home card)", v / 1e9);
         vis = b;
     }
-    printf("  fit (estimate: the engine's own formula, one sequence, %s, prefill chunk %d%s)%s%s%s:\n", a.what().c_str(), chunk, split_env().c_str(),
+    printf("  fit (estimate: the engine's own formula, g9-server with %s, %s, prefill chunk %d%s)%s%s%s:\n",
+           slots == 1 ? "one slot" : (std::to_string(slots) + " slots").c_str(), a.what().c_str(), chunk, split_env().c_str(),
            a.dflash.empty() ? "" : ": drafter ", a.dflash.c_str(), vis.c_str());
     const char * ts = getenv("G9_TSPLIT");
     const bool both = !(ts && *ts);
@@ -202,7 +204,7 @@ static void fit_report_glimmer(const GGUFFile & f, const GlimmerConfig & c, cons
         for (int taps : {0, dfl2::NTAP}) {
             if (!taps && !a.dflash.empty()) continue;
             const std::string what = std::string(!both ? "" : split ? "with G9_TSPLIT=0,1, " : "one card, ") + std::to_string(taps) + " taps";
-            fit_line(what.c_str(), fit_glimmer_cards(f, c, chunk, taps, a.n_dev(), a.room()), 1, c.n_ctx_train);
+            fit_line(what.c_str(), fit_glimmer_cards(f, c, chunk, taps, a.n_dev(), a.room()), slots, c.n_ctx_train);
         }
     }
     if (both) unsetenv("G9_TSPLIT");

@@ -25,7 +25,7 @@
 // get alone. --mtp is refused. --mmproj (still images, any --slots): the rows
 // enter at ordinary sequential positions after the input norm (Inkling::forward_rows); a span is reused whole (its
 // image SHA-256 and row count) or recomputed.
-// Muse Glimmer 1.5 files (arch muse-glimmer) run on GlimmerEngine (g9-server-glimmer.inc): one sequence, one card or both
+// Muse Glimmer 1.5 files (arch muse-glimmer) run on GlimmerEngine, or with --slots N (2 .. 8) on GlimmerSlots (g9-server-glimmer.inc), one card or both
 // (G9_TSPLIT=a,b), prompts rendered by src/text/glimmer_chat (no Jinja; tool calls in ATEM XML, reasoning_effort / Claude
 // Code's output_config.effort, defer_loading tools left out of the system prompt), lossless speculative decoding from prompt
 // lookups (G9_LOOKUP_STRIP) and the DFlash-2 drafter (--dflash-file F, or an --mtp-file of architecture dflash; --dflash-n-max
@@ -2825,7 +2825,7 @@ private:
     std::thread th_;
 };
 
-#include "g9-server-glimmer.inc"   // Muse Glimmer 1.5: GlimmerEngine (DFlash-2 + lookup drafts), GlimmerImages (--mmproj)
+#include "g9-server-glimmer.inc"   // Muse Glimmer 1.5: GlimmerEngine (DFlash-2 + lookup drafts), GlimmerSlots (--slots N), GlimmerImages (--mmproj)
 
 // GET /metrics (Prometheus text). llama.cpp's metric names where one exists, so dashboards made for llama-server
 // work; ruby_* otherwise. Token and time counters grow when a request finishes.
@@ -3048,8 +3048,7 @@ int main(int argc, char ** argv) {
         small_schema_room = arch == Arch::QWEN35 && !mc.qwen.moe && mc.qwen.n_embd == 2560 && mc.qwen.n_layer == 32;
         if (arch != Arch::QWEN35 && arch != Arch::INKLING && arch != Arch::GLIMMER && arch != Arch::FLINT) throw std::runtime_error("unsupported architecture");
         if (arch == Arch::GLIMMER) {
-            if (n_slots > 1) fprintf(stderr, "g9-server: Muse Glimmer runs one sequence: --slots %d is not used (requests queue)\n", n_slots);
-            n_slots = 1;
+            if (n_slots > Glimmer::MAX_SLOTS) { fprintf(stderr, "g9-server: Muse Glimmer: --slots %d at most\n", Glimmer::MAX_SLOTS); n_slots = Glimmer::MAX_SLOTS; }
             if (!cards_arg.empty()) fprintf(stderr, "g9-server: Muse Glimmer: --cards is not used (G9_TSPLIT=a,b splits it over two cards)\n");
             // the drafter: --dflash-file / --dflash / G9_DFLASH, else an --mtp-file whose general.architecture is dflash
             if (dflash_path.empty() && !mtp_file.empty() && mtp_file != "none") {
@@ -3064,10 +3063,10 @@ int main(int argc, char ** argv) {
             struct stat sd;
             if (!dflash_path.empty()) {
                 if (stat(dflash_path.c_str(), &sd) != 0) throw std::runtime_error("cannot read the DFlash-2 drafter " + dflash_path);
-                fit_extra = (size_t) sd.st_size + DFlash2Drafter::scratch_bytes(mc.glim.n_vocab) + DFlash2Ctx::bytes() + ((size_t) 64 << 20);
+                fit_extra = (size_t) sd.st_size + DFlash2Drafter::scratch_bytes(mc.glim.n_vocab) + n_slots * DFlash2Ctx::bytes() + ((size_t) 64 << 20);   // a context a slot
             }
             const int chunk = getenv("G9_PCHUNK") ? std::max(Glimmer::NMAX + 1, atoi(getenv("G9_PCHUNK"))) : GlimmerOptions().prefill_chunk;
-            const auto fit = [&] { return fit_glimmer_ctx(ff, mc.glim, chunk, dflash_path.empty() ? 0 : dfl2::NTAP, n_ctx, ctx_given, argv[1]); };
+            const auto fit = [&] { return fit_glimmer_ctx(ff, mc.glim, chunk, dflash_path.empty() ? 0 : dfl2::NTAP, n_ctx, ctx_given, n_slots, argv[1]); };
             // --mmproj: room for the vision tower on the home card, which is made after the engine (GlimmerImages). It encodes on
             // the CPU when the card has none, so where a --ctx (or the model) fits only without that room, it goes without
             const char * ts = getenv("G9_TSPLIT");
@@ -3160,7 +3159,8 @@ int main(int argc, char ** argv) {
     try {
         if (arch == Arch::QWEN35 && cards.size() > 1) engp = std::make_unique<Cards>(argv[1], n_ctx, mtp_d, mtp_file, kv_q8, n_slots, bmax, cards);
         else
-        if (arch == Arch::GLIMMER) engp = std::make_unique<GlimmerEngine>(argv[1], n_ctx, dflash_path, dfl_n_max);
+        if (arch == Arch::GLIMMER && n_slots > 1) engp = std::make_unique<GlimmerSlots>(argv[1], n_ctx, dflash_path, dfl_n_max, n_slots);
+        else if (arch == Arch::GLIMMER) engp = std::make_unique<GlimmerEngine>(argv[1], n_ctx, dflash_path, dfl_n_max);
         else if (arch == Arch::INKLING && n_slots > 1) engp = std::make_unique<InkSlots>(argv[1], n_ctx, kv_q8, n_slots, ink_dev);
         else if (arch == Arch::INKLING) engp = std::make_unique<InkEngine>(argv[1], n_ctx, kv_q8, ink_dev);
         else if (arch == Arch::FLINT) engp = std::make_unique<FlintEngine>(argv[1], n_ctx, ink_dev);
