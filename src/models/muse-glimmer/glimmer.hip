@@ -850,6 +850,228 @@ k_gl_flash_attn(const __half * __restrict__ Q, const __half * __restrict__ K, co
     }
 }
 
+// ---- split-K attention of decode / forward_n, v2 (G9_GL_ATTN_V2, G = 16 q heads a kv head) ----
+// One load of a K / V tile serves the 16 q heads of MR tokens (k_gl_attn: of one token, a column at a time).
+//
+// verify == decode, bit for bit: what a token computes depends on its own position only.
+//  - Chunks and key tiles sit at absolute positions: chunk j of a token is keys [j * CH, (j + 1) * CH), CH = gl_ch2(the token's own
+//    key range), a multiple of the BK-key tile, cut to the token's range by masking.
+//  - A row (token, head) is worked the same way whatever MR is (MR is only the rows a lane holds): dot products along d in fp16, 32
+//    dims at a time into fp32; the tile's exps in one fixed tree; PV along the keys in fp16, a tile at a time into fp32.
+//  - A tile that holds none of a token's keys (its neighbours' only) leaves the token's sums as they are: corr 1, weight 0.
+//  - Tokens of one block whose CH differ (a verify across a step of gl_ch2) are done in two sweeps, one a CH.
+// Which grid row (blockIdx.y) a chunk is in does not matter: k_gl_comb adds the chunks that have keys, in order.
+__host__ __device__ __forceinline__ int gl_ch2(int R, int cap) { return ((R + cap - 1) / cap + 63) & ~63; }
+__host__ __device__ __forceinline__ int gl_lo(int p, int swa) { return swa > 0 && p >= swa ? p - swa + 1 : 0; }
+// chunks a token's keys are cut in at most. A window that slides over absolute chunks touches one more, a pass's later columns another
+__host__ __device__ __forceinline__ int gl_cap2(int nchmax, int swa) { return swa > 0 ? nchmax - 2 : nchmax; }
+
+// acc + (fp16 low / high half of h) * w
+static __device__ __forceinline__ float gl_mix_lo(uint32_t h, float w, float acc) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx900__)
+    asm("v_mad_mix_f32 %0, %1, %2, %0 op_sel:[0,0,0] op_sel_hi:[1,0,0]" : "+v"(acc) : "v"(h), "v"(w));
+    return acc;
+#else
+    return acc + __half22float2(__builtin_bit_cast(__half2, h)).x * w;
+#endif
+}
+static __device__ __forceinline__ float gl_mix_hi(uint32_t h, float w, float acc) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx900__)
+    asm("v_mad_mix_f32 %0, %1, %2, %0 op_sel:[1,0,0] op_sel_hi:[1,0,0]" : "+v"(acc) : "v"(h), "v"(w));
+    return acc;
+#else
+    return acc + __half22float2(__builtin_bit_cast(__half2, h)).y * w;
+#endif
+}
+
+// block (MR tokens, chunk, kv head), 256 threads: lane (a, h) = (tid % 16, tid / 16) has q head h of each token; in QK it takes
+// keys 4a .. 4a + 3 of the tile, in PV dims 8a .. 8a + 7. Writes k_gl_attn's part_ layout. LDS 6 MR + 4 KB.
+template <int MR>
+__global__ void __launch_bounds__(256)
+#ifdef __HIP_DEVICE_COMPILE__
+__attribute__((amdgpu_waves_per_eu(2)))
+#endif
+k_gl_attn_v2(const float * __restrict__ q, const __half * __restrict__ K, const __half * __restrict__ V, float * __restrict__ part,
+        DInt p0_, DInt base_, int W, int swa, int64_t kvrow, int Hq, int nt, int nch, int cap, float scale) {
+    const int p0 = p0_.get(dint_base(g_gl_step.p0)), base = base_.get(dint_base(g_gl_step.sb));
+    constexpr int G = 16, BK = 64;
+    constexpr int UK = 8, UV = 4;   // iterations of the QK / PV loops unrolled together: 16 / 8 have more loads in flight than 128 VGPRs hold (spills)
+    typedef uint32_t rowv __attribute__((ext_vector_type(MR)));
+    alignas(16) __shared__ uint32_t qs[HD / 2][G][MR];   // q * scale, dims (2i, 2i + 1)
+    alignas(16) __shared__ uint32_t ps[BK / 2][G][MR];   // the tile's exps, keys (2i, 2i + 1)
+    __shared__ uint4 kv[256];                            // K [32 dims][64 keys], then V [16 keys][128 dims]
+    const int tid = threadIdx.x, a = tid & 15, h = tid >> 4;
+    const int t0 = blockIdx.x * MR, c = blockIdx.y, kvh = blockIdx.z;
+    const int t1 = min(nt, t0 + MR) - 1;                 // the block's last token
+    const int kb = gl_lo(p0 + t0, swa), ke = p0 + t1 + 1;   // the keys of all its tokens
+    const auto ch_of = [&](int tk) { return gl_ch2(p0 + tk + 1 - gl_lo(p0 + tk, swa), cap); };
+    const int lo0 = gl_lo(p0, swa);                      // grid row 0 has the first chunk of the pass's first token
+    const int chs[2] = {ch_of(t0), ch_of(t1)};
+    const int nsw = chs[0] == chs[1] ? 1 : 2;
+    int sa[2], sb[2];                                    // the sweeps' keys, from a tile's start
+#pragma unroll
+    for (int u = 0; u < 2; ++u) {
+        const int s = (lo0 / chs[u] + c) * chs[u];
+        sa[u] = max(s, kb & ~(BK - 1));
+        sb[u] = min(s + chs[u], ke);
+    }
+    const int64_t row0 = (int64_t) t0 * Hq + kvh * G + h;   // of token t0; the next token's: + Hq
+    float2 * pm = (float2 *) (part + (int64_t) nt * Hq * nch * HD);
+    if (sa[0] >= sb[0] && (nsw == 1 || sa[1] >= sb[1])) {   // no keys (a graph's grid is made for its largest position)
+        if (a == 0)
+            for (int m = 0; m <= t1 - t0; ++m) pm[(row0 + m * Hq) * nch + c] = make_float2(-INFINITY, 0.0f);
+        return;
+    }
+#pragma unroll
+    for (int m = 0; m < MR; ++m)
+#pragma unroll
+        for (int u = 0; u < 2; ++u) {
+            const int i4 = tid + 256 * u, hq = i4 >> 5, d2 = 2 * (i4 & 31);
+            const bool on = t0 + m <= t1;
+            const float4 v = on ? ((const float4 *) (q + ((int64_t) (t0 + m) * Hq + kvh * G) * HD))[i4] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            qs[d2][hq][m]     = __builtin_bit_cast(uint32_t, __floats2half2_rn(v.x * scale, v.y * scale));
+            qs[d2 + 1][hq][m] = __builtin_bit_cast(uint32_t, __floats2half2_rn(v.z * scale, v.w * scale));
+        }
+
+    constexpr float LOG2E = 1.4426950408889634f, NONE = -3e30f, ISNONE = -1e29f;
+    const __half * Kh = K + (int64_t) kvh * HD, * Vh = V + (int64_t) kvh * HD;
+    // zeros outside the block's keys: those rows may never have been written (a weight of 0 does not hide a NaN)
+    const auto fetch_k = [&](int k0, int d0) -> uint4 {      // key tid / 4 of the tile, dims d0 + 8 (tid % 4) ..
+        const int k = k0 + (tid >> 2);
+        return k >= kb && k < ke ? *(const uint4 *) (Kh + (int64_t) gl_row(k, base, W) * kvrow + d0 + (tid & 3) * 8) : make_uint4(0, 0, 0, 0);
+    };
+    const auto fetch_v = [&](int k0) -> uint4 {              // key k0 + tid / 16, dims 8 (tid % 16) ..
+        const int k = k0 + (tid >> 4);
+        return k >= kb && k < ke ? ((const uint4 *) (Vh + (int64_t) gl_row(k, base, W) * kvrow))[a] : make_uint4(0, 0, 0, 0);
+    };
+    float O[MR][8], mx[MR], l[MR];
+#pragma unroll
+    for (int m = 0; m < MR; ++m) {
+        mx[m] = NONE; l[m] = 0.0f;
+#pragma unroll
+        for (int d = 0; d < 8; ++d) O[m][d] = 0.0f;
+    }
+    __syncthreads();
+
+#pragma clang loop unroll(disable)
+    for (int u = 0; u < nsw; ++u) {
+        const int ch = chs[u], k1 = sb[u];
+        if (sa[u] >= k1) continue;
+        uint4 cur = fetch_k(sa[u], 0);   // the next LDS fill, always loaded while the one before it is worked on
+#pragma clang loop unroll(disable)
+        for (int k0 = sa[u]; k0 < k1; k0 += BK) {
+            // ---- s = K q
+            float s[MR][4];
+#pragma unroll
+            for (int m = 0; m < MR; ++m) s[m][0] = s[m][1] = s[m][2] = s[m][3] = 0.0f;
+#pragma clang loop unroll(disable)
+            for (int d0 = 0; d0 < HD; d0 += 32) {
+                {
+                    uint16_t * ks = (uint16_t *) kv + (tid & 3) * 8 * BK + (tid >> 2);
+                    const uint32_t w[4] = {cur.x, cur.y, cur.z, cur.w};
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) { ks[2 * i * BK] = (uint16_t) w[i]; ks[(2 * i + 1) * BK] = (uint16_t) (w[i] >> 16); }
+                }
+                __syncthreads();
+                cur = d0 + 32 < HD ? fetch_k(k0, d0 + 32) : fetch_v(k0);
+                const uint2 * ks2 = (const uint2 *) kv;
+                uint32_t acc[2][MR] = {};
+#pragma clang loop unroll(disable)
+                for (int i0 = 0; i0 < 16; i0 += UK) {
+#pragma unroll
+                    for (int i = i0; i < i0 + UK; ++i) {
+                        const uint2 e = ks2[2 * i * 16 + a], o = ks2[(2 * i + 1) * 16 + a];
+                        const rowv qv = *(const rowv *) qs[(d0 >> 1) + i][h];
+#pragma unroll
+                        for (int m = 0; m < MR; ++m) {
+                            acc[0][m] = gl_fa_fma_hi(o.x, qv[m], gl_fa_fma_lo(e.x, qv[m], acc[0][m]));
+                            acc[1][m] = gl_fa_fma_hi(o.y, qv[m], gl_fa_fma_lo(e.y, qv[m], acc[1][m]));
+                        }
+                    }
+                }
+#pragma unroll
+                for (int m = 0; m < MR; ++m) {
+                    s[m][0] = gl_mix_lo(acc[0][m], 1.0f, s[m][0]); s[m][1] = gl_mix_hi(acc[0][m], 1.0f, s[m][1]);
+                    s[m][2] = gl_mix_lo(acc[1][m], 1.0f, s[m][2]); s[m][3] = gl_mix_hi(acc[1][m], 1.0f, s[m][3]);
+                }
+                __syncthreads();
+            }
+            // ---- online softmax. The tile's exps are relative to its own maximum: fp16 keeps their 11 bits however far the tile is
+            // below the chunk's maximum (a long context's tail)
+            const bool all = nsw == 1 && t1 - t0 == MR - 1 && k0 >= gl_lo(p0 + t1, swa) && k0 + BK <= p0 + t0 + 1;   // nothing to mask
+            float wt[MR];
+#pragma unroll
+            for (int m = 0; m < MR; ++m) {
+                if (!all) {
+                    const int p = p0 + t0 + m, lo = gl_lo(p, swa);
+                    const bool on = t0 + m <= t1 && ch_of(t0 + m) == ch;
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) { const int k = k0 + 4 * a + i; if (!on || k < lo || k > p) s[m][i] = NONE; }
+                }
+                float mt = fmaxf(fmaxf(s[m][0], s[m][1]), fmaxf(s[m][2], s[m][3]));
+#pragma unroll
+                for (int o = 8; o > 0; o >>= 1) mt = fmaxf(mt, __shfl_xor(mt, o, 16));
+                const bool none = mt < ISNONE;
+                const float mo = mx[m], mn = fmaxf(mo, mt), m0 = none ? 0.0f : mt;
+                const float corr = mo < ISNONE ? 0.0f : exp2f((mo - mn) * LOG2E);
+                wt[m] = none ? 0.0f : exp2f((mt - mn) * LOG2E);
+                const float e0 = exp2f((s[m][0] - m0) * LOG2E), e1 = exp2f((s[m][1] - m0) * LOG2E);
+                const float e2 = exp2f((s[m][2] - m0) * LOG2E), e3 = exp2f((s[m][3] - m0) * LOG2E);
+                float ls = (e0 + e1) + (e2 + e3);
+#pragma unroll
+                for (int o = 8; o > 0; o >>= 1) ls += __shfl_xor(ls, o, 16);
+                l[m] = l[m] * corr + ls * wt[m];
+                mx[m] = mn;
+#pragma unroll
+                for (int d = 0; d < 8; ++d) O[m][d] *= corr;
+                ps[2 * a][h][m]     = __builtin_bit_cast(uint32_t, __floats2half2_rn(e0, e1));
+                ps[2 * a + 1][h][m] = __builtin_bit_cast(uint32_t, __floats2half2_rn(e2, e3));
+            }
+            // ---- o += p V
+            uint32_t acc[4][MR] = {};
+#pragma clang loop unroll(disable)
+            for (int ks0 = 0; ks0 < BK; ks0 += 16) {
+                kv[tid] = cur;
+                __syncthreads();
+                if (ks0 + 16 < BK) cur = fetch_v(k0 + ks0 + 16);
+                else if (k0 + BK < k1) cur = fetch_k(k0 + BK, 0);
+#pragma clang loop unroll(disable)
+                for (int i0 = 0; i0 < 8; i0 += UV) {
+#pragma unroll
+                    for (int i = i0; i < i0 + UV; ++i) {
+                        const uint4 e = kv[2 * i * 16 + a], o = kv[(2 * i + 1) * 16 + a];
+                        const rowv pv = *(const rowv *) ps[(ks0 >> 1) + i][h];
+                        const uint32_t ea[4] = {e.x, e.y, e.z, e.w}, oa[4] = {o.x, o.y, o.z, o.w};
+#pragma unroll
+                        for (int n = 0; n < 4; ++n)
+#pragma unroll
+                            for (int m = 0; m < MR; ++m) acc[n][m] = gl_fa_fma_hi(oa[n], pv[m], gl_fa_fma_lo(ea[n], pv[m], acc[n][m]));
+                    }
+                }
+                __syncthreads();
+            }
+#pragma unroll
+            for (int m = 0; m < MR; ++m)
+#pragma unroll
+                for (int n = 0; n < 4; ++n) {
+                    O[m][2 * n]     = gl_mix_lo(acc[n][m], wt[m], O[m][2 * n]);
+                    O[m][2 * n + 1] = gl_mix_hi(acc[n][m], wt[m], O[m][2 * n + 1]);
+                }
+        }
+    }
+#pragma unroll
+    for (int m = 0; m < MR; ++m) {
+        if (t0 + m > t1) continue;
+        const int64_t r = (row0 + m * Hq) * nch + c;
+        const bool none = mx[m] < ISNONE;
+        if (a == 0) pm[r] = make_float2(none ? -INFINITY : mx[m], l[m]);
+        if (none) continue;   // no keys of this token: k_gl_comb does not read its part
+        float4 * pr = (float4 *) (part + r * HD) + 2 * a;
+        pr[0] = make_float4(O[m][0], O[m][1], O[m][2], O[m][3]);
+        pr[1] = make_float4(O[m][4], O[m][5], O[m][6], O[m][7]);
+    }
+}
+
 // ---- prefill attention (K-tiled online softmax + rocBLAS fp16/fp32) ----
 __global__ void k_gl_q2h_scale(const float * __restrict__ q, __half * __restrict__ qh, int t0, int rows, int G, int g, int Hq, float scale) {
     const int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x;
@@ -1272,6 +1494,10 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
     if (has_lm) logits_.alloc((size_t) NMAX * v_loc_ * 4);
     nchmax_ = env_int("G9_GL_NCH", comm_ ? 256 : 128);
     part_.alloc((size_t) NMAX * Hq * nchmax_ * (HD + 2) * 4);
+    // k_gl_attn_v2: fp16 QK, 16 q heads a kv head, a grid with room for a sliding window's extra chunks. 128 chunks unless G9_GL_NCH
+    // says otherwise: 512 waves a decode (2 a SIMD), and the partials k_gl_comb reads stay below the K / V they come from
+    attn_v2_ = env_int("G9_GL_ATTN_V2", 1) != 0 && attn_dec_f16_ && Hq == 16 * Hkv && nchmax_ >= 4;
+    nch2_ = getenv("G9_GL_NCH") ? nchmax_ : std::min(nchmax_, 128);
     att_budget_ = (size_t) env_int("G9_GL_ATTN_MB", 256) << 20;
     G9_CK(hipHostMalloc((void **) &pin_, T * E * 4, hipHostMallocDefault));
     G9_CK(hipEventCreateWithFlags(&pin_ev_, hipEventDisableTiming));
@@ -1575,6 +1801,13 @@ void Glimmer::mv(const DevMat & W, const float * x, const void * xq, float * out
 
 int Glimmer::dec_nch(int nt, int p0, int swa) const {
     int nch = 1;
+    if (attn_v2_) {   // absolute chunks, counted from the first one of column 0 (<= nch2_: gl_cap2)
+        for (int t = 0; t < nt; ++t) {
+            const int p = p0 + t, CH = gl_ch2(p + 1 - gl_lo(p, swa), gl_cap2(nch2_, swa));
+            nch = std::max(nch, p / CH - gl_lo(p0, swa) / CH + 1);
+        }
+        return nch;
+    }
     for (int t = 0; t < nt; ++t) {
         const int p = p0 + t, lo = swa ? std::max(0, p - swa + 1) : 0, R = p + 1 - lo;
         nch = std::max(nch, (R + gl_ch(R, nchmax_) - 1) / gl_ch(R, nchmax_));
@@ -1594,7 +1827,7 @@ void Glimmer::attn_dec(int il, int nt, int p0, bool w4y_direct) {
     uint32_t * ylg = w4y_.as<uint32_t>();
     const int ntl = w4y_direct ? gl_w4_ntl(nt) : 0;
     const bool f16_w4 = gl_w4_use_f16();
-    const bool fused_w4y = w4y_direct && nch == 1 && G >= 4;
+    const bool fused_w4y = !attn_v2_ && w4y_direct && nch == 1 && G >= 4;
     auto launch_dec = [&](auto f16_tag, auto fw_tag) {
         constexpr bool F16 = decltype(f16_tag)::value;
         constexpr int FW   = decltype(fw_tag)::value;
@@ -1616,8 +1849,16 @@ void Glimmer::attn_dec(int il, int nt, int p0, bool w4y_direct) {
         }
         return;
     }
-    if (attn_dec_f16_) launch_dec(std::true_type{},  std::integral_constant<int, 0>{});
-    else               launch_dec(std::false_type{}, std::integral_constant<int, 0>{});
+    if (attn_v2_) {
+        const int MR = nt >= 3 ? 4 : nt, cap = gl_cap2(nch2_, swa);   // tokens a block; any split gives the same bits
+        const dim3 g2((nt + MR - 1) / MR, nch, c.n_head_kv);
+        switch (MR) {
+            case 1:  k_gl_attn_v2<1><<<g2, 256, 0, st_>>>(q_.as<float>(), K, Vv, part, dp0, base, W_, swa, kvrow_, c.n_head, nt, nch, cap, c.attn_scale); break;
+            case 2:  k_gl_attn_v2<2><<<g2, 256, 0, st_>>>(q_.as<float>(), K, Vv, part, dp0, base, W_, swa, kvrow_, c.n_head, nt, nch, cap, c.attn_scale); break;
+            default: k_gl_attn_v2<4><<<g2, 256, 0, st_>>>(q_.as<float>(), K, Vv, part, dp0, base, W_, swa, kvrow_, c.n_head, nt, nch, cap, c.attn_scale); break;
+        }
+    } else if (attn_dec_f16_) launch_dec(std::true_type{},  std::integral_constant<int, 0>{});
+    else                      launch_dec(std::false_type{}, std::integral_constant<int, 0>{});
     if (w4y_direct) {
         if (f16_w4) k_gl_comb<2><<<dim3(c.n_head, nt), HD, 0, st_>>>(part, gate, ao_.as<float>(), nch, c.n_head, nt, ntl, nullptr, ylg);
         else        k_gl_comb<1><<<dim3(c.n_head, nt), HD, 0, st_>>>(part, gate, ao_.as<float>(), nch, c.n_head, nt, ntl, nullptr, ylg);

@@ -5,10 +5,10 @@
 // g_gl_step: first position, ring wrap, all-reduce count), the upload of the input rows and the first norm, which reads them
 // (a copy right before a replayed graph is not ordered before it: rule 3). After it: the drafter's ingest, argmax / top-k.
 //
-// The key: columns, one row's logits or all, taps, the buffers, and the key chunks of k_gl_attn's grids (dec_nch, rounded up:
+// The key: columns, one row's logits or all, taps, the buffers, and the key chunks of k_gl_attn(_v2)'s grids (dec_nch, rounded up:
 // blocks past a column's keys write an empty partial, which k_gl_comb skips, so the sums are the plain pass's bit for bit).
-// Left plain: prefill chunks, G9_GL_VERIFY_GEMM's verify, and passes below position 64 (one chunk: the attention writes the
-// output projection's activations itself).
+// Left plain: prefill chunks, G9_GL_VERIFY_GEMM's verify, and passes below position 64 (one chunk: k_gl_attn writes the
+// output projection's activations itself; k_gl_attn_v2 always goes through k_gl_comb).
 
 struct GlGraphs {
     // what a graph leaves behind on the host: how far the all-reduce count went
@@ -18,7 +18,7 @@ struct GlGraphs {
     std::map<uint64_t, Seg> segs;
     bool on = false;        // a pass with a graph form runs
     uint64_t key = 0;
-    int nch[2] = {0, 0};    // k_gl_attn's key chunks, global / sliding-window layers
+    int nch[2] = {0, 0};    // k_gl_attn(_v2)'s key chunks, global / sliding-window layers
     long passes = 0, plain = 0, cap_us = 0;
     static GlGraphs * own[16];
     ~GlGraphs() {

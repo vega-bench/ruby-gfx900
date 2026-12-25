@@ -37,6 +37,9 @@
 //   G9_GL_GEMM_F16 (1)        set G9_GEMM_F16=1 (unless already set): fp16 products for every K (Glimmer's 6656 / 9984 are
 //                             past gemm.hip's 4096 default, which ran them at half rate in fp32).
 //   G9_GL_GEMM_OWNQ (1)       the prefill GEMM's dequantising stream on a hardware queue of its own (overlaps rocBLAS).
+//   G9_GL_ATTN_V2 (1)         decode / verify attention through k_gl_attn_v2: a K / V load serves 16 q heads of up to 4 columns, QK and
+//                             PV in packed fp16; at most 128 chunks a column unless G9_GL_NCH is set. 0: k_gl_attn (a column a block).
+//                             Either way forward_n == decode() bit for bit; the two kernels' logits differ in the last bits.
 //   G9_RS_P2P (2)             tensor split all-reduce buffers in the reading card's VRAM, written over P2P (tsplit.inc).
 #pragma once
 #include <functional>
@@ -195,7 +198,7 @@ private:
     bool use_w4(const DevMat & W, int nt) const { return w4min_ > 0 && nt >= w4min_ && gl_w4_ok(W); }
     void tap(int il, int nt);
     void swa_ring(int p0, int nt);            // before a pass: its window is held; where the ring wraps (ring_), what it still holds after
-    int dec_nch(int nt, int p0, int swa) const;   // key chunks of k_gl_attn for these columns
+    int dec_nch(int nt, int p0, int swa) const;   // key chunks of k_gl_attn / k_gl_attn_v2 for these columns
     // glimmer_graph.inc
     bool graph_begin(int nt, int lm, const float * host, bool gemm, bool w4y_direct);
     void graph_run(const std::function<void()> & body);
@@ -233,7 +236,9 @@ private:
     // pass buffers, T_ rows
     int T_ = 0;
     DevBuf xres_[2], xn_, t_, q8_, q_, k_, v_, g_, ao_, fg_, fu_, logits_, part_;
-    int nchmax_ = 128;                        // split-K attention: chunks a token at most (G9_GL_NCH)
+    int nchmax_ = 128;                        // split-K attention: chunks a token at most (G9_GL_NCH); part_ has room for these
+    int nch2_ = 128;                          // k_gl_attn_v2's (<= nchmax_)
+    bool attn_v2_ = false;                    // G9_GL_ATTN_V2: decode / verify attention through k_gl_attn_v2
     int cur_ = 0;
     float * pin_ = nullptr;                   // pinned input rows (T_ x n_embd)
     hipEvent_t pin_ev_ = nullptr;
