@@ -98,7 +98,7 @@ template <> struct Mmq<GGML_TYPE_Q8_0> {
 // items[blockIdx.y] = (e | nr << 16, r0); out row r0 + t (os floats apart), weight row blockIdx.x * 64 + lane
 template <ggml_type T, int NC>
 __global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(G9_MMQ_WPE))) k_mmq_items(const uint8_t * __restrict__ W0,
-        size_t mat_bytes, const int2 * __restrict__ items, const block_q8_1 * __restrict__ y, int64_t ys, float * __restrict__ out, int64_t os,
+        const uint8_t * const * __restrict__ exps, size_t mat_bytes, const int2 * __restrict__ items, const block_q8_1 * __restrict__ y, int64_t ys, float * __restrict__ out, int64_t os,
         int N, int nsb, size_t rg_bytes) {
     constexpr int BS = QT<T>::bs, G = g_of(BS), W = G * BS / 4, BPQ = QT<T>::qk / QK8_1, SBQ = G * BPQ;
     static_assert(SBQ == 2 && W * 4 == G * BS, "MMQ: a superblock is 64 weights, whole words");
@@ -106,7 +106,7 @@ __global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(G9_MMQ_
     const int e = it.x & 0xFFFF, nr = it.x >> 16, r0 = it.y;
     if (nr == 0) return;   // a (0, 0) filler item: item lists built on the device, launched with an upper-bound count
     const int lane = threadIdx.x;
-    const uint8_t * base = W0 + (size_t) e * mat_bytes + (size_t) blockIdx.x * rg_bytes;
+    const uint8_t * base = (exps ? exps[e] : W0 + (size_t) e * mat_bytes) + (size_t) blockIdx.x * rg_bytes;
     const CAS int * y0 = (const CAS int *) (y + (int64_t) r0 * ys);
     const int64_t yc = ys * 9;   // ints between columns
     float acc[NC];
@@ -438,7 +438,7 @@ static __device__ __forceinline__ void mmqk_block(const uint8_t * sb, int lane, 
 // items[blockIdx.y] = (e | nr << 16, r0); out row r0 + t (os floats apart), weight row blockIdx.x * 64 + lane
 template <ggml_type T, int NC, int TB = 1, bool R11 = false>
 __global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(G9_MMQK_WPE))) k_mmqk_items(const uint8_t * __restrict__ W0,
-        size_t mat_bytes, const int2 * __restrict__ items, const block_q8_1 * __restrict__ y, int64_t ys, float * __restrict__ out, int64_t os,
+        const uint8_t * const * __restrict__ exps, size_t mat_bytes, const int2 * __restrict__ items, const block_q8_1 * __restrict__ y, int64_t ys, float * __restrict__ out, int64_t os,
         int N, int nsb, size_t rg_bytes, int tail) {
     constexpr int BS = QT<T>::bs, G = g_of(BS), W = G * BS / 4;
     static_assert(QT<T>::qk == 256, "K-quant MMQ: 256-weight blocks");
@@ -446,7 +446,7 @@ __global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(G9_MMQK
     const int e = it.x & 0xFFFF, nr = it.x >> 16, r0 = it.y;
     if (nr == 0) return;
     const int lane = threadIdx.x;
-    const uint8_t * base = W0 + (size_t) e * mat_bytes + (size_t) blockIdx.x * rg_bytes;
+    const uint8_t * base = (exps ? exps[e] : W0 + (size_t) e * mat_bytes) + (size_t) blockIdx.x * rg_bytes;
     const CAS int * y0 = (const CAS int *) (y + (int64_t) r0 * ys);
     const int64_t yc = ys * 9;
     constexpr int LW = mmqk_lds<T>;
@@ -486,7 +486,7 @@ void mvk_mmqk(const DevMat & W, int nc, const int2 * it, int n, const block_q8_1
     if ((tk >= 0 ? tk : kq_env) == 1 && L.rem == 0) {   // k_mmq_kq: 128-row tiles, 256 threads (no partial superblock)
         for (int i0 = 0; i0 < n; i0 += 65535) {
             const dim3 grid((unsigned) (L.n_rg + 1) / 2, (unsigned) std::min(65535, n - i0)), blk(64, KQ_NW);
-#define G9_KA W.d, L.mat_bytes, it + i0, y, ys, out, os, (int) L.N, (int) L.n_rg, (int) L.nsb_full, L.rg_bytes
+#define G9_KA W.d, W.exps, L.mat_bytes, it + i0, y, ys, out, os, (int) L.N, (int) L.n_rg, (int) L.nsb_full, L.rg_bytes
             if (nc == 8) k_mmq_kq<T, 8><<<grid, blk, 0, s>>>(G9_KA);
             else if (nc == 16) k_mmq_kq<T, 16><<<grid, blk, 0, s>>>(G9_KA);
             else if (nc == 64) k_mmq_kq<T, 64><<<grid, blk, 0, s>>>(G9_KA);
@@ -497,7 +497,7 @@ void mvk_mmqk(const DevMat & W, int nc, const int2 * it, int n, const block_q8_1
     }
     for (int i0 = 0; i0 < n; i0 += 65535) {   // grid y <= 65535
         const dim3 grid((unsigned) L.n_rg, (unsigned) std::min(65535, n - i0));
-#define G9_MA W.d, L.mat_bytes, it + i0, y, ys, out, os, (int) L.N, (int) L.nsb_full, L.rg_bytes, L.rem
+#define G9_MA W.d, W.exps, L.mat_bytes, it + i0, y, ys, out, os, (int) L.N, (int) L.nsb_full, L.rg_bytes, L.rem
         // G9_MMQK_TB (K-quants, NC 8 / 16): the activation words of TB tokens loaded behind one wait (default 4; 1: one
         // a token). Qwen4 35B pp ABBA vs 1: 512 +4.4 %, 1024 +3.5 %, 4K +2.8 %, 16K +1.2 %, 32K +1.6 %; bit-identical
         static const int tb = getenv("G9_MMQK_TB") ? atoi(getenv("G9_MMQK_TB")) : 4;
@@ -519,7 +519,7 @@ void mvk_mmq(const DevMat & W, int nc, const int2 * it, int n, const block_q8_1 
     const V4Layout & L = W.L;
     for (int i0 = 0; i0 < n; i0 += 65535) {   // grid y <= 65535
         const dim3 grid((unsigned) L.n_rg, (unsigned) std::min(65535, n - i0));
-#define G9_MA W.d, L.mat_bytes, it + i0, y, ys, out, os, (int) L.N, (int) L.nsb_full, L.rg_bytes
+#define G9_MA W.d, W.exps, L.mat_bytes, it + i0, y, ys, out, os, (int) L.N, (int) L.nsb_full, L.rg_bytes
         if (nc == 8) k_mmq_items<T, 8><<<grid, 64, 0, s>>>(G9_MA);
         else if (nc == 16) k_mmq_items<T, 16><<<grid, 64, 0, s>>>(G9_MA);
         else if (nc == 64) k_mmq_items<T, 64><<<grid, 64, 0, s>>>(G9_MA);

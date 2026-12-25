@@ -953,8 +953,10 @@ bool Qwen35::q4_moe(int il, int nt) {
         run(nt, Wg, Wu, Wd, Sg, Su, Sd, ids, wts, sg, y8, hq, shq, out, st_);
         return true;
     }
-#define Q4_GU(TG_, TS_) k_q4_gu<TG_, TS_><<<dim3(F / 64, nz + nt), 512, 0, st_>>>(Wg.d, Wu.d, Wg.L.mat_bytes, Wg.L.rg_bytes, ids, nz, K,         y8, Sg.mat(0), Su.mat(0), Sg.L.rg_bytes, F, hq, shq)
-#define Q4_DN(TD_, TS_) k_q4_down<TD_, TS_><<<dim3(E / 64, nt), 64 * (K + 1), 0, st_>>>(Wd.d, Wd.L.mat_bytes, Wd.L.rg_bytes, ids, wts, sg,         K, F, hq, Sd.mat(0), Sd.L.rg_bytes, shq, out)
+    uint32_t * ehits = exp_cache_.hits_ptr(il);
+    const bool cached = Wg.exps != nullptr || Wu.exps != nullptr || Wd.exps != nullptr;
+#define Q4_GU(TG_, TS_) k_q4_gu<TG_, TS_><<<dim3(F / 64, nz + nt), 512, 0, st_>>>(Wg.d, Wu.d, Wg.L.mat_bytes, Wg.L.rg_bytes, ids, nz, K,         y8, Sg.mat(0), Su.mat(0), Sg.L.rg_bytes, F, hq, shq, Wg.exps, Wu.exps)
+#define Q4_DN(TD_, TS_) k_q4_down<TD_, TS_><<<dim3(E / 64, nt), 64 * (K + 1), 0, st_>>>(Wd.d, Wd.L.mat_bytes, Wd.L.rg_bytes, ids, wts, sg,         K, F, hq, Sd.mat(0), Sd.L.rg_bytes, shq, out, Wd.exps, ehits)
     const bool s8 = ts == GGML_TYPE_Q8_0;
     // q4-slotsmax: decode_batch B > 1 reads each expert's gate / up rows once for all its tokens (k_q4_gu_g, qwen4_slots.inc);
     // G9_GU_G = shared-expert tokens a block (default 2), 0: k_q4_gu
@@ -963,7 +965,7 @@ bool Qwen35::q4_moe(int il, int nt) {
     // G9_R3_MOE: 1 both, 2 paired GU only, 3 tiled down only. Keep explicit
     // grouped GU choices. The Q8_0 draft layer is excluded.
     static const int r3 = getenv("G9_R3_MOE") ? atoi(getenv("G9_R3_MOE")) : 0;
-    const bool small = r3 >= 1 && r3 <= 3 && nt >= 2 && nt <= 5 && il < c.n_layer && s8 && !e8 &&
+    const bool small = !cached && r3 >= 1 && r3 <= 3 && nt >= 2 && nt <= 5 && il < c.n_layer && s8 && !e8 &&
                        !split_ && !comm_ && !o_.reader && !g_q4_slots && q4_cols();
     const bool pair_gu = small && r3 != 3 && (tg == GGML_TYPE_Q4_K || tg == GGML_TYPE_Q5_K) &&
                          !(gug > 0 && nt >= std::max(2, gmin));
@@ -974,10 +976,10 @@ bool Qwen35::q4_moe(int il, int nt) {
         (void) logged;
     }
     static const bool r9 = getenv("G9_R9_VER") && atoi(getenv("G9_R9_VER")) == 1;
-    if (r9 && nt >= 2 && nt <= 5 && il < c.n_layer && s8 && !e8 && !split_ && !comm_ && !rs_ &&
+    if (!cached && r9 && nt >= 2 && nt <= 5 && il < c.n_layer && s8 && !e8 && !split_ && !comm_ && !rs_ &&
             !o_.reader && !g_q4_slots && q4_cols() && !pair_gu && !(gug > 0 && nt >= std::max(2, gmin)))
         q4_r9_gu(nt, Wg, Wu, ids, y8, Sg, Su, hq, shq, st_);
-    else if (gug > 0 && q4_cols() && nt >= std::max(2, gmin) && nt <= 8 && !e8)
+    else if (!cached && gug > 0 && q4_cols() && nt >= std::max(2, gmin) && nt <= 8 && !e8)
         q4_gu_g(tg, s8, Wg.d, Wu.d, Wg.L.mat_bytes, Wg.L.rg_bytes, ids, nz, K, y8, Sg.mat(0), Su.mat(0), Sg.L.rg_bytes, F, hq, shq, nt, std::min(gug, 8), st_);
     else if (pair_gu) {
         const dim3 grid(F / 64, nz + (nt + 1) / 2);

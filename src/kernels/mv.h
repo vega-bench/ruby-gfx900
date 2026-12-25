@@ -10,6 +10,7 @@ namespace g9 {
 struct DevMat {
     V4Layout L;
     const uint8_t * d = nullptr;
+    const uint8_t * const * exps = nullptr;   // ExpCache: optional device array [L.n_mat] of per-expert base pointers
     bool quant() const;            // activations go in as q8_1 (else fp32)
     const uint8_t * mat(int64_t m) const { return d + (size_t) m * L.mat_bytes; }
 };

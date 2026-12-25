@@ -16,6 +16,7 @@
 #include "gguf_file.h"
 #include "model.h"
 #include "ckpt.h"
+#include "exp_cache.h"
 #include "mv_gfx900.h"
 #include "dgraph.h"
 
@@ -202,7 +203,7 @@ public:
 
 private:
     // ---- tensor split. ts_ (rank 0 only) holds the other rank; comm_ is set on both
-    struct TsRankArg { TsComm * comm; int rank, dev; bool rs; };
+    struct TsRankArg { TsComm * comm; int rank, dev; bool rs; const std::vector<int> * exp_hbm = nullptr; };
     Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o, const TsRankArg * peer_of);
     std::unique_ptr<TsGroup> ts_;
     TsGroup * ts_home_ = nullptr;          // rank 1: rank 0's group (its worker thread runs rank 1's calls; pf_yield)
@@ -520,6 +521,8 @@ private:
     int kstep_ = 0, hc_ = 0;                                     // host KV: step counter; rows [0, hc_) are in host RAM
     // gfx900 (mv_gfx900.hip; empty on other targets)
     Mv9Buf m9_, m9_alt_;                                         // scratch (m9_alt_: the other card's, layer split; swap_side)
+    ExpCache exp_cache_;                                         // optional HBM2 + GTT MoE expert cache (G9_EXP_CACHE_*)
+    void exp_cache_step(int n_tokens);
     bool lm9_ = false;                                           // the lm head's rows are in lm9_pack's layout (row split)
     int m9_att_ = 0;                                             // the attention layer's matvecs already done: 1 q k v and the indexer's k, 2 its q
     void lm9_load(const Qwen35 * share);

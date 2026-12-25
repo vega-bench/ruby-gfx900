@@ -690,21 +690,24 @@ static __device__ __forceinline__ void mv_fast_body(const uint8_t * __restrict__
 }
 
 template <ggml_type T>
-__global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(G9_FAST_WPE))) k_mv_fast_ids(const uint8_t * __restrict__ W0, size_t mat_bytes,
+__global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(G9_FAST_WPE))) k_mv_fast_ids(const uint8_t * __restrict__ W0, const uint8_t * const * __restrict__ exps, size_t mat_bytes,
         const int * __restrict__ ids, const block_q8_1 * __restrict__ y, int64_t yz, float * __restrict__ out, int64_t oz, int N, int nsb_full, int rem,
         int W_tail, size_t rg_bytes) {
     const int z = blockIdx.z;
-    mv_fast_body<T, 1, 0>(W0 + (size_t) ids[z] * mat_bytes, y + z * yz, 0, out + z * oz, 0, N, nsb_full, rem, W_tail, rg_bytes, 0);
+    const int e = ids[z];
+    mv_fast_body<T, 1, 0>(exps ? exps[e] : W0 + (size_t) e * mat_bytes, y + z * yz, 0, out + z * oz, 0, N, nsb_full, rem, W_tail, rg_bytes, 0);
 }
 
 // two expert matrices of one type and layout (MoE gate and up) in one launch: blockIdx.z < nz the first, else the second
 template <ggml_type T>
 __global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(G9_FAST_WPE))) k_mv_fast_ids2(const uint8_t * __restrict__ Wa,
-        const uint8_t * __restrict__ Wb, size_t mat_bytes, const int * __restrict__ ids, int nz, const block_q8_1 * __restrict__ y, int64_t yz,
+        const uint8_t * __restrict__ Wb, const uint8_t * const * __restrict__ expsa, const uint8_t * const * __restrict__ expsb, size_t mat_bytes, const int * __restrict__ ids, int nz, const block_q8_1 * __restrict__ y, int64_t yz,
         float * __restrict__ oa, float * __restrict__ ob, int64_t oz, int N, int nsb_full, int rem, int W_tail, size_t rg_bytes) {
     const bool b = (int) blockIdx.z >= nz;
     const int z = b ? blockIdx.z - nz : blockIdx.z;
-    mv_fast_body<T, 1, 0>((b ? Wb : Wa) + (size_t) ids[z] * mat_bytes, y + z * yz, 0, (b ? ob : oa) + z * oz, 0, N, nsb_full, rem, W_tail, rg_bytes, 0);
+    const int e = ids[z];
+    const uint8_t * const * ex = b ? expsb : expsa;
+    mv_fast_body<T, 1, 0>(ex ? ex[e] : (b ? Wb : Wa) + (size_t) e * mat_bytes, y + z * yz, 0, (b ? ob : oa) + z * oz, 0, N, nsb_full, rem, W_tail, rg_bytes, 0);
 }
 template <ggml_type T>
 __global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(G9_FAST_WPE))) k_mv_fast_pair(const uint8_t * __restrict__ W0,
@@ -761,18 +764,19 @@ __global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(G9_FAS
 // MoE prefill: items (expert, first row) of NT rows each, blockIdx.z = the item
 template <ggml_type T, int NT>
 __global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(G9_FASTN_WPE))) k_mv_fastn_items(const uint8_t * __restrict__ W0,
-        size_t mat_bytes, const int2 * __restrict__ items, const block_q8_1 * __restrict__ y, int64_t ys, float * __restrict__ out, int64_t os, int N,
+        const uint8_t * const * __restrict__ exps, size_t mat_bytes, const int2 * __restrict__ items, const block_q8_1 * __restrict__ y, int64_t ys, float * __restrict__ out, int64_t os, int N,
         int nsb_full, int rem, int W_tail, size_t rg_bytes) {
     const int2 it = items[blockIdx.z];
-    mv_fast_body<T, NT, 0>(W0 + (size_t) it.x * mat_bytes, y + (int64_t) it.y * ys, ys, out + (int64_t) it.y * os, os, N, nsb_full, rem, W_tail, rg_bytes, 0);
+    mv_fast_body<T, NT, 0>(exps ? exps[it.x] : W0 + (size_t) it.x * mat_bytes, y + (int64_t) it.y * ys, ys, out + (int64_t) it.y * os, os, N, nsb_full, rem, W_tail, rg_bytes, 0);
 }
 
 template <ggml_type T>
-__global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(G9_FAST_WPE))) k_mv_gate8(const uint8_t * __restrict__ W0, size_t mat_bytes,
+__global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(G9_FAST_WPE))) k_mv_gate8(const uint8_t * __restrict__ W0, const uint8_t * const * __restrict__ exps, size_t mat_bytes,
         const int * __restrict__ ids, const block_q8_1 * __restrict__ y, int64_t yz, float * __restrict__ out, int64_t oz, int N, int nsb_full, int rem,
         int W_tail, size_t rg_bytes) {
     const int z = blockIdx.z;
-    mv_fast_body<T, 1, 0>(W0 + (size_t) ids[z] * mat_bytes, y + (z / 8) * yz, 0, out + z * oz, 0, N, nsb_full, rem, W_tail, rg_bytes, 0);
+    const int e = ids[z];
+    mv_fast_body<T, 1, 0>(exps ? exps[e] : W0 + (size_t) e * mat_bytes, y + (z / 8) * yz, 0, out + z * oz, 0, N, nsb_full, rem, W_tail, rg_bytes, 0);
 }
 
 // ---- launches
@@ -807,7 +811,7 @@ void mvk_fast_ids(const DevMat & W, const int * ids, int nz, const block_q8_1 * 
     const V4Layout & L = W.L;
     const int S = ids_waves(L);
     const dim3 grid((unsigned) L.n_rg, 1, (unsigned) nz);
-    k_mv_fast_ids<T><<<grid, 64 * S, S * 64 * sizeof(float), s>>>(W.d, L.mat_bytes, ids, y, yz, out, oz, (int) L.N, (int) L.nsb_full, L.rem, L.W_tail,
+    k_mv_fast_ids<T><<<grid, 64 * S, S * 64 * sizeof(float), s>>>(W.d, W.exps, L.mat_bytes, ids, y, yz, out, oz, (int) L.N, (int) L.nsb_full, L.rem, L.W_tail,
         L.rg_bytes);
 }
 template <ggml_type T>
@@ -816,7 +820,7 @@ void mvk_fast_ids2(const DevMat & A, const DevMat & B, const int * ids, int nz, 
     const V4Layout & L = A.L;
     const int S = ids_waves(L);
     const dim3 grid((unsigned) L.n_rg, 1, (unsigned) (2 * nz));
-    k_mv_fast_ids2<T><<<grid, 64 * S, S * 64 * sizeof(float), s>>>(A.d, B.d, L.mat_bytes, ids, nz, y, yz, oa, ob, oz, (int) L.N, (int) L.nsb_full,
+    k_mv_fast_ids2<T><<<grid, 64 * S, S * 64 * sizeof(float), s>>>(A.d, B.d, A.exps, B.exps, L.mat_bytes, ids, nz, y, yz, oa, ob, oz, (int) L.N, (int) L.nsb_full,
         L.rem, L.W_tail, L.rg_bytes);
 }
 template <ggml_type T>
@@ -824,7 +828,7 @@ void mvk_fast_gate8(const DevMat & W, const int * ids, int rows, const block_q8_
     const V4Layout & L = W.L;
     const int S = ids_waves(L);
     const dim3 grid((unsigned) L.n_rg, 1, (unsigned) (8 * rows));
-    k_mv_gate8<T><<<grid, 64 * S, S * 64 * sizeof(float), s>>>(W.d, L.mat_bytes, ids, y, L.K / QK8, out, L.N, (int) L.N, (int) L.nsb_full, L.rem,
+    k_mv_gate8<T><<<grid, 64 * S, S * 64 * sizeof(float), s>>>(W.d, W.exps, L.mat_bytes, ids, y, L.K / QK8, out, L.N, (int) L.N, (int) L.nsb_full, L.rem,
         L.W_tail, L.rg_bytes);
 }
 template <ggml_type T>
@@ -832,7 +836,7 @@ void mvk_fast_items(const DevMat & W, const int2 * it, int n, const block_q8_1 *
     const V4Layout & L = W.L;
     const int S = waves_for(L);
     const dim3 grid((unsigned) L.n_rg, 1, (unsigned) n);
-    k_mv_fastn_items<T, 8><<<grid, 64 * S, 8 * S * 64 * sizeof(float), s>>>(W.d, L.mat_bytes, it, y, ys, out, os, (int) L.N, (int) L.nsb_full, L.rem,
+    k_mv_fastn_items<T, 8><<<grid, 64 * S, 8 * S * 64 * sizeof(float), s>>>(W.d, W.exps, L.mat_bytes, it, y, ys, out, os, (int) L.N, (int) L.nsb_full, L.rem,
         L.W_tail, L.rg_bytes);
 }
 template <ggml_type T>

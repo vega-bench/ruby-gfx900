@@ -21,16 +21,18 @@ Text::Text(const std::string & path) {
     // the vendored llama.cpp knows inkling2 but not its looped variant; the vocabulary and template are the same
     // (tokenizer.* keys, no arch prefix), and a vocab-only load reads nothing arch-specific, so load it as inkling2
     std::vector<llama_model_kv_override> ov;
+    bool is_nemochonk = false;
     {
         gguf_init_params gp = {true, nullptr};
         if (gguf_context * g = gguf_init_from_file(path.c_str(), gp)) {
             const int64_t k = gguf_find_key(g, "general.architecture");
             const std::string arch = k < 0 ? "" : gguf_get_val_str(g, k);
-            if (arch == "inkling2_loop" || arch == "clef2") {
+            is_nemochonk = (arch == "nemochonk");
+            if (arch == "inkling2_loop" || arch == "clef2" || is_nemochonk) {
                 llama_model_kv_override o{};
                 o.tag = LLAMA_KV_OVERRIDE_TYPE_STR;
                 snprintf(o.key, sizeof(o.key), "general.architecture");
-                snprintf(o.val_str, sizeof(o.val_str), "%s", arch == "clef2" ? "qwen35" : "inkling2");
+                snprintf(o.val_str, sizeof(o.val_str), "%s", arch == "clef2" ? "qwen35" : is_nemochonk ? "llama" : "inkling2");
                 ov.push_back(o);
                 ov.push_back(llama_model_kv_override{});   // terminator: empty key
             }
@@ -41,7 +43,48 @@ Text::Text(const std::string & path) {
     model_ = llama_model_load_from_file(path.c_str(), mp);
     if (!model_) throw std::runtime_error("Text: could not load vocab from " + path);
     vocab_ = llama_model_get_vocab(model_);
-    tmpl_ = common_chat_templates_init(model_, "").release();
+    // Minja-compatible Mistral v15 (InstructTokenizerV15) template matching NemoChonk's exact control tokens.
+    static const char * const k_nemochonk_tmpl =
+        "{{- bos_token -}}"
+        "{%- set ns = namespace(first_user=true) -%}"
+        "{%- for message in messages -%}"
+        "{%- if message.role == 'system' -%}"
+            "{{- '[SYSTEM_PROMPT]' + (message.content or '') + '[/SYSTEM_PROMPT]' -}}"
+        "{%- elif message.role == 'user' -%}"
+            "{%- if ns.first_user -%}"
+                "{%- set ns.first_user = false -%}"
+                "{%- if tools -%}"
+                    "{{- '[AVAILABLE_TOOLS][' -}}"
+                    "{%- for tool in tools -%}"
+                        "{%- set fn = tool.function -%}"
+                        "{{- {'type': 'function', 'function': {'name': fn.name, 'description': fn.description or '', 'parameters': fn.parameters or {}}} | tojson -}}"
+                        "{%- if not loop.last %}{{ ', ' }}{% endif -%}"
+                    "{%- endfor -%}"
+                    "{{- '][/AVAILABLE_TOOLS]' -}}"
+                "{%- endif -%}"
+                "{%- set effort = reasoning_effort | default('high', true) -%}"
+                "{{- '[MODEL_SETTINGS]' + ({'reasoning_effort': effort} | tojson) + '[/MODEL_SETTINGS]' -}}"
+            "{%- endif -%}"
+            "{{- '[INST]' + (message.content or '') + '[/INST]' -}}"
+        "{%- elif message.role == 'assistant' -%}"
+            "{%- set r = message.reasoning_content or message.reasoning -%}"
+            "{%- if r %}{{- '[THINK]' + r + '[/THINK]' -}}{% endif -%}"
+            "{%- if message.content %}{{- message.content -}}{% endif -%}"
+            "{%- for call in (message.tool_calls or []) -%}"
+                "{%- set args = call.function.arguments or {} -%}"
+                "{{- '[TOOL_CALLS]' + call.function.name + '[ARGS]' + (args if args is string else (args | tojson)) -}}"
+            "{%- endfor -%}"
+            "{%- if not message.prefix %}{{ eos_token }}{% endif -%}"
+        "{%- elif message.role == 'tool' -%}"
+            "{{- '[TOOL_RESULTS]' + (message.content or '') + '[/TOOL_RESULTS]' -}}"
+        "{%- endif -%}"
+        "{%- endfor -%}";
+    try {
+        tmpl_ = common_chat_templates_init(model_, is_nemochonk ? k_nemochonk_tmpl : "").release();
+    } catch (const std::exception & e) {
+        fprintf(stderr, "Text: chat template init failed (%s); falling back to chatml\n", e.what());
+        tmpl_ = common_chat_templates_init(model_, "chatml").release();
+    }
 }
 
 Text::~Text() {
@@ -76,6 +119,8 @@ common_chat_params Text::chat_params(const std::vector<ChatMsg> & msgs, bool add
     in.use_jinja = true;
     in.enable_thinking = thinking;
     if (!thinking && inkling_chat()) in.chat_template_kwargs["reasoning_effort"] = "0";   // the template ignores enable_thinking
+    else if (!thinking && tmpl_ && common_chat_templates_source(tmpl_).find("[MODEL_SETTINGS]") != std::string::npos)
+        in.chat_template_kwargs["reasoning_effort"] = "\"low\"";
     return common_chat_templates_apply(tmpl_, in);
 }
 

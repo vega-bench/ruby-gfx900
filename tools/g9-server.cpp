@@ -42,6 +42,7 @@
 #include "inkling.h"
 #include "flint.h"
 #include "flint_spec.h"
+#include "nemochonk.h"
 #include "text.h"
 #include "ckpt.h"
 #include "img_ident.h"
@@ -2466,6 +2467,124 @@ private:
     std::mutex mu_;
 };
 
+// NemoChonk-Nano-95B (arch "nemochonk"): single-slot engine with dual-MI25 trunk tensor-split, bundled MXFP4 HBM2/GTT
+// ExpCache + dynamic LFU promotion, batched prefill (Gemm + grouped B=8 pk_vperm), and HIP-graphed decode.
+class NemoEngine : public GenEngine {
+public:
+    NemoEngine(const std::string & path, int n_ctx) : n_ctx_(n_ctx) {
+        tx = std::make_unique<Text>(path);
+        f_.open(path);
+        mc_ = load_config(f_);
+        NemoOptions o;
+        o.n_ctx = n_ctx;
+        if (getenv("G9_NEMO_UB")) o.n_ubatch = std::max(1, atoi(getenv("G9_NEMO_UB")));
+        m_ = std::make_unique<NemoChonk>(f_, mc_.nemo, o);
+    }
+    int n_slots() const override { return 1; }
+    int n_embd() const override { return mc_.nemo.n_embd; }
+    GenOut generate(const std::vector<int32_t> & T, const GenReq & r, const std::function<bool(const std::string &, bool)> & on_text) override {
+        if (T.empty()) throw std::runtime_error("empty prompt");
+        if ((int) T.size() + 8 > n_ctx_) throw std::runtime_error("prompt longer than the context (" + std::to_string(n_ctx_) + ")");
+        if (!r.imgs.empty()) throw std::runtime_error("NemoChonk takes text only");
+        std::lock_guard<std::mutex> lk(mu_);
+        NemoChonk & m = *m_;
+        GenOut out;
+        const int N = (int) T.size();
+        out.n_prompt = N;
+        auto t0 = clk::now();
+        // Exact prefix reuse when the request extends the current state cleanly
+        size_t L = 0;
+        while (L < cur_.size() && L < T.size() && cur_[L] == T[L]) ++L;
+        L = std::min<size_t>(L, (size_t) (N - 1));
+        if (L < cur_.size() || m.n_past() != (int) cur_.size()) {
+            m.reset();
+            cur_.clear();
+            L = 0;
+        }
+        out.n_reused = (int) L;
+        try {
+            // Prefill new prompt tokens in chunks (batched)
+            for (int a = (int) L; a < N;) {
+                const int n = std::min(m.n_ubatch(), N - a);
+                const bool last = (a + n == N);
+                m.forward(&T[a], n, last);
+                cur_.insert(cur_.end(), T.begin() + a, T.begin() + a + n);
+                a += n;
+                if (a < N && r.gone && r.gone->load(std::memory_order_relaxed)) throw ReadGone();
+            }
+            Sampler smp(r.sp, m.n_vocab());
+            if (r.grammar) smp.set_tool_grammar(*tx, *r.grammar);
+            for (int32_t t : T) smp.accept(t);
+            smp.begin_reply();
+
+            const int tkK = (r.logprobs < 0 && !r.grammar) ? smp.topk_needed() : 0;
+            std::vector<float> lg(tkK > 0 ? 0 : m.n_vocab());
+            std::vector<int32_t> ki(std::max(1, tkK));
+            std::vector<float> kv(std::max(1, tkK));
+            auto sample_next = [&]() -> int32_t {
+                if (tkK == 1) { m.topk_to_host(1, ki.data(), kv.data()); return ki[0]; }
+                if (tkK > 1) { m.topk_to_host(tkK, ki.data(), kv.data()); return smp.sample_topk(ki.data(), kv.data(), tkK); }
+                m.logits_to_host(lg.data());
+                int32_t y = smp.sample(lg.data());
+                if (!smp.allowed(y)) {
+                    int32_t ai[64]; float av[64];
+                    const int cnt = smp.topk_allowed(lg.data(), 64, ai, av);
+                    if (cnt) y = smp.sample_topk(ai, av, cnt);
+                }
+                return y;
+            };
+
+            const int max_new = std::min(r.max_tokens, n_ctx_ - N - 8);
+            int32_t y = max_new > 0 ? sample_next() : 0;
+            auto t1 = clk::now();
+            out.t_prompt = std::chrono::duration<double>(t1 - t0).count();
+            size_t maxstop = 0;
+            for (auto & s : r.stop) maxstop = std::max(maxstop, s.size());
+            out.finish = "length";
+
+            for (int step = 0; step < max_new; ++step) {
+                smp.accept(y);
+                if (tx->is_eog(y)) { out.finish = "stop"; break; }
+                if (r.logprobs >= 0) out.lps.push_back(token_logprob(lg.data(), (int) lg.size(), y, r.logprobs));
+                out.text += tx->piece(y, std::binary_search(r.keep.begin(), r.keep.end(), y));
+                ++out.n_gen;
+                bool stopped = false;
+                for (auto & s : r.stop) {
+                    const size_t from = out.text.size() > s.size() + 64 ? out.text.size() - s.size() - 64 : 0;
+                    const size_t p = s.empty() ? std::string::npos : out.text.find(s, from);
+                    if (p != std::string::npos) { out.text.resize(p); out.stop_word = s; out.finish = "stop"; stopped = true; break; }
+                }
+                if (stopped) break;
+                const size_t safe = utf8_ok(out.text.substr(0, out.text.size() - std::min(out.text.size(), maxstop ? maxstop - 1 : 0)));
+                if (!on_text(out.text.substr(0, safe), false)) { out.finish = "cancelled"; break; }
+                if (step + 1 >= max_new) break;
+                m.decode(y);
+                cur_.push_back(y);
+                y = sample_next();
+            }
+            out.t_gen = std::chrono::duration<double>(clk::now() - t1).count();
+        } catch (const ReadGone &) {
+            m.reset(); cur_.clear();
+            out.finish = "cancelled";
+            out.t_prompt = std::chrono::duration<double>(clk::now() - t0).count();
+        } catch (...) {
+            m.reset(); cur_.clear();
+            throw;
+        }
+        fprintf(stderr, "g9-server: prompt %d (%d reused) %.2f s, %d generated (%s), %.1f tok/s\n", out.n_prompt, out.n_reused, out.t_prompt,
+                out.n_gen, out.finish.c_str(), out.t_gen > 0 ? out.n_gen / out.t_gen : 0.0);
+        on_text(out.text, true);
+        return out;
+    }
+private:
+    GGUFFile f_;
+    ModelConfig mc_;
+    std::unique_ptr<NemoChonk> m_;
+    std::vector<int32_t> cur_;
+    int n_ctx_;
+    std::mutex mu_;
+};
+
 // Inkling 2 Mini with --slots N > 1: Engine's scheduler for Inkling. One engine thread owns the GPU: a new request takes
 // the idle slot sharing the longest prefix with its prompt (else the least recently used), restores that slot's longest
 // checkpoint if needed and prefills the rest (the other slots wait for it); then every step the active slots decode
@@ -3057,7 +3176,7 @@ int main(int argc, char ** argv) {
         vision_prefix = !mmproj.empty() && !sys_checkpoint && !getenv("G9_SYS_CHECKPOINT") && !edit_checkpoint &&
                         n_slots == 1 && dflash_path.empty() && arch == Arch::QWEN35 && !mc.qwen.moe && !mc.qwen.qwen4 &&
                         mc.qwen.n_layer == 32 && (mc.qwen.n_embd == 2560 || mc.qwen.n_embd == 4096);
-        if (arch != Arch::QWEN35 && arch != Arch::INKLING && arch != Arch::GLIMMER && arch != Arch::FLINT) throw std::runtime_error("unsupported architecture");
+        if (arch != Arch::QWEN35 && arch != Arch::INKLING && arch != Arch::GLIMMER && arch != Arch::FLINT && arch != Arch::NEMOCHONK) throw std::runtime_error("unsupported architecture");
         if (arch == Arch::GLIMMER) {
             if (n_slots > Glimmer::MAX_SLOTS) { fprintf(stderr, "g9-server: Muse Glimmer: --slots %d at most\n", Glimmer::MAX_SLOTS); n_slots = Glimmer::MAX_SLOTS; }
             if (!cards_arg.empty()) fprintf(stderr, "g9-server: Muse Glimmer: --cards is not used (G9_TSPLIT=a,b splits it over two cards)\n");
@@ -3107,6 +3226,15 @@ int main(int argc, char ** argv) {
             kv_q8 = false;
             n_ctx = fit_ctx(fit_flint(ff, mc.flint, getenv("G9_FLINT_UB") ? atoi(getenv("G9_FLINT_UB")) : FlintOptions().n_ubatch,
                                       FlintEngine::flint_ckpt_vram(), FlintEngine::flint_swa_keep()), n_ctx, ctx_given, 1, argv[1]);
+        }
+        if (arch == Arch::NEMOCHONK) {
+            if (n_slots > 1) fprintf(stderr, "g9-server: NemoChonk: one slot\n");
+            n_slots = 1;
+            if (mtp_d > 0) fprintf(stderr, "g9-server: no MTP head: --mtp off\n");
+            mtp_d = 0;
+            if (kv_q8) fprintf(stderr, "g9-server: NemoChonk: f16 KV cache only (--kv q8_0 ignored)\n");
+            kv_q8 = false;
+            if (!ctx_given) n_ctx = 16384;
         }
         if (arch == Arch::INKLING) {
             ink_dev = ink_card(cards_arg);
@@ -3175,6 +3303,7 @@ int main(int argc, char ** argv) {
         else if (arch == Arch::INKLING && n_slots > 1) engp = std::make_unique<InkSlots>(argv[1], n_ctx, kv_q8, n_slots, ink_dev);
         else if (arch == Arch::INKLING) engp = std::make_unique<InkEngine>(argv[1], n_ctx, kv_q8, ink_dev);
         else if (arch == Arch::FLINT) engp = std::make_unique<FlintEngine>(argv[1], n_ctx, ink_dev);
+        else if (arch == Arch::NEMOCHONK) engp = std::make_unique<NemoEngine>(argv[1], n_ctx);
         else engp = std::make_unique<Engine>(argv[1], n_ctx, mtp_d, mtp_file, kv_q8, n_slots, bmax, cards.empty() ? 0 : cards[0]);
     } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
     GenEngine & eng = *engp;
@@ -3204,7 +3333,7 @@ int main(int argc, char ** argv) {
         strftime(b, sizeof b, "%Y-%m-%d", &lt);
         glim_date = getenv("G9_GL_DATE") ? getenv("G9_GL_DATE") : b;
     }
-    const std::string arch_name = arch == Arch::INKLING ? "inkling" : glim ? "muse-glimmer" : arch == Arch::FLINT ? "flint" : "qwen35";
+    const std::string arch_name = arch == Arch::INKLING ? "inkling" : glim ? "muse-glimmer" : arch == Arch::FLINT ? "flint" : arch == Arch::NEMOCHONK ? "nemochonk" : "qwen35";
     g9diag::Diag diag({argv[1], alias, arch_name, kv_q8 ? "q8_0" : "f16", mmproj, n_ctx, eng.n_slots(), mtp_d,
                        eng.kv_host(), think_default});
     diag.start([] { return g_met.inflight.load() > 0; });

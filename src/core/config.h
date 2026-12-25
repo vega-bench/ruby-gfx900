@@ -7,7 +7,7 @@
 
 namespace g9 {
 
-enum class Arch { QWEN35, INKLING, GLIMMER, FLINT };
+enum class Arch { QWEN35, INKLING, GLIMMER, FLINT, NEMOCHONK };
 
 // Qwen3.8 dense hybrid (arch "qwen35"): gated-delta-net layers + full attention every N, optional MTP (nextn) blocks.
 // Its MoE variant (arch "qwen35moe", Qwen3.6-35B-A3B): the same blocks, every FFN a routed MoE plus a shared expert.
@@ -126,12 +126,40 @@ struct FlintConfig {
     int n_full() const { int n = 0; for (bool b : is_swa) n += !b; return n; }
 };
 
+// Mistral 5 / NemoChonk (arch "nemochonk"; llama.cpp src/models/nemochonk.cpp):
+//   3-stream wide residual (hc_mult = 3), interleaved Gated DeltaProduct (GDP, P = 3 Householder steps) and NoPE
+//   Sparse-MQA + 4-head Lightning Indexer (top 2048), dense Clamped ReLU^2 FFNs (clamp 16.0) and Latent Shortcut MoE
+//   (512 MXFP4 routed experts, top 10 sigmoid + bias, latent dim 768, 1 shared expert).
+struct NemoChonkConfig {
+    int n_layer = 0, n_layer_all = 0, n_nextn = 0;
+    int n_embd = 0, n_vocab = 0, n_ctx_train = 0;
+    int n_head = 0, head_dim = 0;
+    int idx_heads = 0, idx_dim = 0, idx_topk = 0;
+    int ssm_conv = 4, ssm_inner = 0, ssm_state = 128, ssm_groups = 0, ssm_householder = 3;
+    float ssm_decay_min = 0.0f;
+    int hc_mult = 3;
+    int moe_latent = 0, n_expert = 0, n_expert_used = 0, n_expert_shared = 1;
+    float expert_weights_scale = 1.0f, relu_clamp = 16.0f;
+    bool expert_weights_norm = true, router_bias_on_logits = false;
+    float eps_rms = 1e-5f, eps_ln = 1e-6f;
+    std::vector<int> head_count_kv;    // per layer: 0 = GDP, 1 = Sparse-MQA
+    std::vector<int> ffn_dense;        // per layer: >0 = dense FFN hidden dim
+    std::vector<int> ffn_exp;          // per layer: >0 = MoE expert hidden dim
+
+    bool is_recr(int il) const { return head_count_kv[il] == 0; }
+    int ssm_v_dim() const { return ssm_inner / ssm_groups; }
+    int gdp_conv_dim() const { return ssm_groups * (ssm_state + ssm_householder * (ssm_state + ssm_v_dim())); }
+    int n_attn_layers() const { int n = 0; for (int i = 0; i < n_layer; ++i) n += !is_recr(i); return n; }
+    int n_moe_layers() const { int n = 0; for (int i = 0; i < n_layer; ++i) n += ffn_exp[i] > 0; return n; }
+};
+
 struct ModelConfig {
     Arch arch;
     QwenConfig qwen;
     InklingConfig ink;
     GlimmerConfig glim;
     FlintConfig flint;
+    NemoChonkConfig nemo;
     std::string summary() const;
 };
 

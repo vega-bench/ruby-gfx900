@@ -23,6 +23,8 @@ struct FfnArgs {
     float * shx; unsigned * shf;            // one column: the shared expert's down rows, computed by idle blocks, and their flags
     int oc0, oc1;                           // G9_HC_OWN: this card's columns, the only ones whose output it needs (0, 0: all of them)
     const uint4 * Wb;                       // Wr's rows, then ws, as BF16 (k_bf16_pack; the published weights are BF16), null: they are not
+    const uint8_t * const * Wg_p, * const * Wu_p, * const * Wd_p;   // ExpCache: per-expert base pointers (null: contiguous Wg/Wu/Wd)
+    uint32_t * exp_hits;                    // ExpCache: [NE] atomic hit counters (null: off)
 };
 // phase timers, through LDS (a global load here would wait behind the weights in flight): tsl[15] is the last stamp
 #define RS_TS(ph) if (A.ts) { const uint32_t n_ = (uint32_t) wall_clock64(); if (threadIdx.x == 0) { tsl[ph] += n_ - tsl[15]; tsl[15] = n_; } }
@@ -249,7 +251,7 @@ static __device__ __forceinline__ void ffn_route(const FfnArgs & A, int C) {
                 if (e == k) { myid = bi; myw = m; }
                 s += m;
             }
-            if (e < KX) { A.ids[t * KX + e] = myid; A.wts[t * KX + e] = myw / fmaxf(s, 6.103515625e-5f) * A.scale; }
+            if (e < KX) { A.ids[t * KX + e] = myid; A.wts[t * KX + e] = myw / fmaxf(s, 6.103515625e-5f) * A.scale; if (A.exp_hits) atomicAdd(A.exp_hits + myid, 1u); }
         }
     }
 }
@@ -304,8 +306,9 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, QInt<&Q4Step::gen>
             float ag = 0.0f, au = 0.0f;
             if (wave < 8) {
                 if (TG == GGML_TYPE_Q8_0 || shx) {
-                    const uint8_t * wg = shx ? A.Sg + (size_t) r * A.sgr : A.Wg + (size_t) A.ids[z] * A.gm + (size_t) r * A.gr;
-                    const uint8_t * wu = shx ? A.Su + (size_t) r * A.sgr : A.Wu + (size_t) A.ids[z] * A.gm + (size_t) r * A.gr;
+                    const int eid = shx ? 0 : A.ids[z];
+                    const uint8_t * wg = shx ? A.Sg + (size_t) r * A.sgr : (A.Wg_p ? A.Wg_p[eid] + (size_t) (r - r0) * A.gr : A.Wg + (size_t) eid * A.gm + (size_t) r * A.gr);
+                    const uint8_t * wu = shx ? A.Su + (size_t) r * A.sgr : (A.Wu_p ? A.Wu_p[eid] + (size_t) (r - r0) * A.gr : A.Wu + (size_t) eid * A.gm + (size_t) r * A.gr);
 #pragma unroll 1   // rolled: straight-line code that runs once a launch is bound by instruction fetch on gfx900
                     for (int q = 0; q < Q4_E / 512; ++q) {
                         const int sb = wave + 8 * q;
@@ -315,12 +318,14 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, QInt<&Q4Step::gen>
                     }
                 } else if constexpr (TG != GGML_TYPE_Q8_0) {
                     constexpr int W = Q4K<TG>::W, GG = Q4K<TG>::G;
-                    const size_t off = (size_t) A.ids[z] * A.gm + (size_t) r * A.gr;
+                    const int eid = A.ids[z];
+                    const uint8_t * wg_b = A.Wg_p ? A.Wg_p[eid] + (size_t) (r - r0) * A.gr : A.Wg + (size_t) eid * A.gm + (size_t) r * A.gr;
+                    const uint8_t * wu_b = A.Wu_p ? A.Wu_p[eid] + (size_t) (r - r0) * A.gr : A.Wu + (size_t) eid * A.gm + (size_t) r * A.gr;
                     for (int sb = wave; sb < Q4_E / (256 * GG); sb += 8) {
 #pragma unroll 1   // gate then up through the same code (instruction fetch, see above); each sum as before
                         for (int m2 = 0; m2 < 2; ++m2) {
                             float a = m2 ? au : ag;
-                            kq_sb_r<TG>((m2 ? A.Wu : A.Wg) + off + (size_t) sb * W * 256, lane, yi + sb * 8 * GG * 9, ysum + sb * 8 * GG, a, tl);
+                            kq_sb_r<TG>((m2 ? wu_b : wg_b) + (size_t) sb * W * 256, lane, yi + sb * 8 * GG * 9, ysum + sb * 8 * GG, a, tl);
                             if (m2) au = a; else ag = a;
                         }
                     }
@@ -412,7 +417,8 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, QInt<&Q4Step::gen>
             float a = 0.0f;
             const int * yb = yi + k * nbl * 9;
             if (TD == GGML_TYPE_Q8_0) {
-                const uint8_t * base = A.Wd + (size_t) A.ids[t * KX + k] * A.dm + (size_t) r * A.dr;
+                const int eid = A.ids[t * KX + k];
+                const uint8_t * base = A.Wd_p ? A.Wd_p[eid] + (size_t) (dc ? r : r - g0) * A.dr : A.Wd + (size_t) eid * A.dm + (size_t) r * A.dr;
 #pragma unroll 1
                 for (int sb = 0; sb < nbl / 2; sb += 2) {
                     uint32_t wv[17], wx[17];
@@ -421,7 +427,8 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, QInt<&Q4Step::gen>
                 }
             } else if constexpr (TD != GGML_TYPE_Q8_0) {
                 constexpr int W = Q4K<TD>::W, GG = Q4K<TD>::G;
-                const uint8_t * base = A.Wd + (size_t) A.ids[t * KX + k] * A.dm + (size_t) r * A.dr;
+                const int eid = A.ids[t * KX + k];
+                const uint8_t * base = A.Wd_p ? A.Wd_p[eid] + (size_t) (dc ? r : r - g0) * A.dr : A.Wd + (size_t) eid * A.dm + (size_t) r * A.dr;
                 if constexpr (TD == GGML_TYPE_Q6_K) {
                     // dc: one ggml block a row, v4's tail layout (a word every 256 bytes). Else the row's one v4 superblock
                     // (FF = 512: 2 blocks, 105 words, the second from byte 210), a block a trip: quads 13 bk .. + 12 and
@@ -849,7 +856,7 @@ __global__ void __launch_bounds__(BT) k_ffm(FfnArgs A, FfmBuf B, int C, QInt<&Q4
             if (lane == k) { myid = bi; myw = m; }
             s += m;
         }
-        if (lane < KX) { lid[t * KX + lane] = myid; lwt[t * KX + lane] = myw / fmaxf(s, 6.103515625e-5f) * A.scale; }
+        if (lane < KX) { lid[t * KX + lane] = myid; lwt[t * KX + lane] = myw / fmaxf(s, 6.103515625e-5f) * A.scale; if (A.exp_hits && b == 0) atomicAdd(A.exp_hits + myid, 1u); }
         if (lane == 0) lsg[t] = sgv;
     }
     RS_TS(2)
@@ -911,7 +918,8 @@ __global__ void __launch_bounds__(BT) k_ffm(FfnArgs A, FfmBuf B, int C, QInt<&Q4
     // chunk ci, this block's output row group; this card's 256 hidden channels. ldr: not a shared one (those are a wave's first
     // only; with their branch in the down loop LLVM keeps their 34 address registers through it, and spills)
     auto ldr = [&](int ci) {
-        const uint8_t * base = A.Wd + (size_t) __builtin_amdgcn_readfirstlane(ce[ci - NS]) * A.dm + (size_t) rd * A.dr;
+        const int e = __builtin_amdgcn_readfirstlane(ce[ci - NS]);
+        const uint8_t * base = (A.Wd_p ? A.Wd_p[e] : A.Wd + (size_t) e * A.dm) + (size_t) rd * A.dr;
         if constexpr (TD == GGML_TYPE_Q6_K) {   // v4's tail layout
 #pragma unroll
             for (int q = 0; q < 53; ++q) wd[q] = ((const Q4G uint32_t *) (base + q * 256))[lane];
@@ -940,9 +948,12 @@ __global__ void __launch_bounds__(BT) k_ffm(FfnArgs A, FfmBuf B, int C, QInt<&Q4
         __shared__ int lh[FM * 18];
         uint32_t wa[WG], wb[two ? WG : 1];
         auto ldg = [&](int i) {
-            const size_t o = (size_t) __builtin_amdgcn_readfirstlane(ce[i / 4 - NS]) * A.gm + (size_t) (r0 + i % 4) * A.gr + (size_t) sw * WG * 256;
-            v4_words_tl<WG>(A.Wg + o, lane, wa, tl);
-            if constexpr (two) v4_words_tl<WG>(A.Wu + o, lane, wb, tl);
+            const int e = __builtin_amdgcn_readfirstlane(ce[i / 4 - NS]);
+            const int rq = i % 4;
+            const uint8_t * wg_b = (A.Wg_p ? A.Wg_p[e] + (size_t) rq * A.gr : A.Wg + (size_t) e * A.gm + (size_t) (r0 + rq) * A.gr) + (size_t) sw * WG * 256;
+            const uint8_t * wu_b = (A.Wu_p ? A.Wu_p[e] + (size_t) rq * A.gr : A.Wu + (size_t) e * A.gm + (size_t) (r0 + rq) * A.gr) + (size_t) sw * WG * 256;
+            v4_words_tl<WG>(wg_b, lane, wa, tl);
+            if constexpr (two) v4_words_tl<WG>(wu_b, lane, wb, tl);
         };
         if (!sh0 && b < N) ldg(b);
 #pragma unroll 1
@@ -968,8 +979,9 @@ __global__ void __launch_bounds__(BT) k_ffm(FfnArgs A, FfmBuf B, int C, QInt<&Q4
 #pragma unroll
                             for (int k = 0; k < WG; ++k) wa[k] = wb[k];
                         } else {
-                            const size_t o = (size_t) __builtin_amdgcn_readfirstlane(ce[ci - NS]) * A.gm + (size_t) (r0 + rq) * A.gr + (size_t) sw * WG * 256;
-                            v4_words_tl<WG>(A.Wu + o, lane, wa, tl);
+                            const int e = __builtin_amdgcn_readfirstlane(ce[ci - NS]);
+                            const uint8_t * wu_b = (A.Wu_p ? A.Wu_p[e] + (size_t) rq * A.gr : A.Wu + (size_t) e * A.gm + (size_t) (r0 + rq) * A.gr) + (size_t) sw * WG * 256;
+                            v4_words_tl<WG>(wu_b, lane, wa, tl);
                         }
                     }
                 }
@@ -1213,6 +1225,8 @@ bool Qwen35::q4_moe_rs(int il, int nt) {
     // the kernel counts row groups over the whole matrix; the routed experts hold this rank's half only
     A.Wg = Wg.d - (size_t) r * (F / 128) * A.gr; A.Wu = Wu.d - (size_t) r * (F / 128) * A.gr;
     A.Wd = fcol ? Wd.d : Wd.d - (size_t) r * (E / 128) * A.dr; A.dcol = fcol;
+    A.Wg_p = Wg.exps; A.Wu_p = Wu.exps; A.Wd_p = Wd.exps;
+    A.exp_hits = exp_cache_.hits_ptr(il);
     static const int ord = getenv("G9_RS_ORD") ? atoi(getenv("G9_RS_ORD")) : 1;
     A.ord = ord;
     A.Sg = Sg.mat(0); A.Su = Su.mat(0); A.Sd = Sd.mat(0);

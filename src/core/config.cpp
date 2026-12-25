@@ -413,6 +413,57 @@ static FlintConfig load_flint(const GGUFFile & f) {
     return c;
 }
 
+static NemoChonkConfig load_nemochonk(const GGUFFile & f) {
+    NemoChonkConfig c;
+    c.n_layer_all = (int) f.get_int(".block_count");
+    c.n_nextn = (int) f.get_int(".nextn_predict_layers", 0);
+    c.n_layer = c.n_layer_all - c.n_nextn;
+    c.n_embd = (int) f.get_int(".embedding_length");
+    c.n_ctx_train = (int) f.get_int(".context_length");
+    c.n_head = (int) f.get_int(".attention.head_count");
+    c.head_dim = (int) f.get_int(".attention.key_length");
+    need((int) f.get_int(".attention.value_length", c.head_dim) == c.head_dim, "nemochonk: value_length != key_length");
+    c.eps_rms = (float) f.get_f(".attention.layer_norm_rms_epsilon", 1e-5);
+    c.eps_ln = (float) f.get_f(".attention.layer_norm_epsilon", 1e-6);
+    c.idx_heads = (int) f.get_int(".attention.indexer.head_count");
+    c.idx_dim = (int) f.get_int(".attention.indexer.key_length");
+    c.idx_topk = (int) f.get_int(".attention.indexer.top_k");
+    c.ssm_conv = (int) f.get_int(".ssm.conv_kernel", 4);
+    c.ssm_inner = (int) f.get_int(".ssm.inner_size");
+    c.ssm_state = (int) f.get_int(".ssm.state_size", 128);
+    c.ssm_groups = (int) f.get_int(".ssm.group_count");
+    c.ssm_decay_min = (float) f.get_f(".ssm.decay_min", 0.0);
+    c.ssm_householder = 3;
+    c.hc_mult = (int) f.get_int(".hyper_connection.count", 3);
+    c.moe_latent = (int) f.get_int(".moe_latent_size");
+    c.n_expert = (int) f.get_int(".expert_count");
+    c.n_expert_used = (int) f.get_int(".expert_used_count");
+    c.n_expert_shared = (int) f.get_int(".expert_shared_count", 1);
+    c.expert_weights_scale = (float) f.get_f(".expert_weights_scale", 1.0);
+    c.expert_weights_norm = f.get_int(".expert_weights_norm", 1) != 0;
+    c.relu_clamp = (float) f.get_f(".activation.relu_sqr_clamp", 16.0);
+    const std::string bias_sp = f.get_str(".router_bias_space", "score");
+    need(bias_sp == "score" || bias_sp == "logit", "nemochonk: router_bias_space " + bias_sp);
+    c.router_bias_on_logits = (bias_sp == "logit");
+    need(c.n_layer > 0 && c.hc_mult == 3 && c.ssm_conv == 4 && c.ssm_state == 128, "nemochonk: unsupported shape");
+    need(c.ssm_groups > 0 && c.ssm_inner == 64 * c.ssm_groups, "nemochonk: ssm_inner != 64 * ssm_groups");
+    need(c.n_expert_shared == 1 && (int) f.get_int(".expert_gating_func", 2) == 2, "nemochonk: gating/shared");
+    const auto hkv = f.get_int_arr(".attention.head_count_kv", c.n_layer_all);
+    const auto ffd = f.get_int_arr(".feed_forward_length", c.n_layer_all);
+    const auto ffe = f.get_int_arr(".expert_feed_forward_length", c.n_layer_all);
+    need((int) hkv.size() == c.n_layer_all && (int) ffd.size() == c.n_layer_all && (int) ffe.size() == c.n_layer_all, "nemochonk: per-layer arrays");
+    for (int i = 0; i < c.n_layer_all; ++i) {
+        c.head_count_kv.push_back((int) hkv[i]);
+        c.ffn_dense.push_back((int) ffd[i]);
+        c.ffn_exp.push_back((int) ffe[i]);
+    }
+    const TensorInfo & emb = f.at("token_embd.weight");
+    c.n_vocab = (int) emb.ne[1];
+    need(emb.ne[0] == c.n_embd, "nemochonk: token_embd shape");
+    need(f.at("output.weight").ne[0] == c.n_embd && f.at("output.weight").ne[1] == c.n_vocab, "nemochonk: output.weight shape");
+    return c;
+}
+
 // Clef-2 is decision-only. Keep normal chat and generation entry points closed to it.
 ModelConfig load_clef_config(const GGUFFile & f) {
     if (f.arch() != "clef2") throw std::runtime_error("expected Clef-2 GGUF");
@@ -439,6 +490,9 @@ ModelConfig load_config(const GGUFFile & f) {
     } else if (f.arch() == "flint") {
         m.arch = Arch::FLINT;
         m.flint = load_flint(f);
+    } else if (f.arch() == "nemochonk") {
+        m.arch = Arch::NEMOCHONK;
+        m.nemo = load_nemochonk(f);
     } else {
         throw std::runtime_error("config: unsupported architecture " + f.arch() +
                                  (f.arch() == "qwen3" ? " for chat (an embedding or reranker model? give it to --embed / --rerank)" : ""));
@@ -482,6 +536,17 @@ std::string ModelConfig::summary() const {
           << " layers, RoPE base " << c.rope_base << "), " << c.n_full() << " full layers without RoPE, sinks"
           << "\n  moe: " << c.n_expert << " experts, top " << c.n_expert_used << " (sigmoid" << (c.weights_norm ? ", renormalised" : "") << ", scale "
           << c.weights_scale << "), expert ff " << c.expert_ff << ", shared ff " << c.shexp_ff << ", dense ff " << c.n_ff << ", eps " << c.eps;
+    } else if (arch == Arch::NEMOCHONK) {
+        const auto & c = nemo;
+        o << "nemochonk: " << c.n_layer << " layers (" << c.n_attn_layers() << " Sparse-MQA, " << (c.n_layer - c.n_attn_layers())
+          << " GDP, " << c.n_moe_layers() << " MoE), embd " << c.n_embd << ", vocab " << c.n_vocab << ", ctx " << c.n_ctx_train << "\n"
+          << "  wide residual: " << c.hc_mult << " streams; attention: " << c.n_head << " q / 1 kv x " << c.head_dim
+          << " (NoPE), indexer " << c.idx_heads << " x " << c.idx_dim << " top " << c.idx_topk << "\n"
+          << "  gdp: " << c.ssm_groups << " heads x (" << c.ssm_state << " k, " << c.ssm_v_dim() << " v), P=" << c.ssm_householder
+          << ", conv " << c.ssm_conv << " x " << c.gdp_conv_dim() << "\n"
+          << "  moe: " << c.n_expert << " experts, top " << c.n_expert_used << " (sigmoid, scale " << c.expert_weights_scale
+          << ", bias " << (c.router_bias_on_logits ? "logit" : "score") << "), latent " << c.moe_latent
+          << ", clamped relu^2 (" << c.relu_clamp << "), eps " << c.eps_rms << " / " << c.eps_ln;
     } else {
         const auto & c = ink;
         o << c.arch_key << ": " << c.n_block << " blocks, " << c.n_eval << " evaluations (blocks " << c.loop_start << "-" << c.loop_end - 1

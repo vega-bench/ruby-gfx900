@@ -225,7 +225,7 @@ static __device__ __forceinline__ void kq_vec_dot(const int * __restrict__ x, co
 
 // items[blockIdx.y] = (e | nr << 16, r0), nr <= J; weight rows blockIdx.x * 128 ..; out row r0 + j, os floats apart
 template <ggml_type T, int J>
-__global__ void __launch_bounds__(256, 2) k_mmq_kq(const uint8_t * __restrict__ W0, size_t mat_bytes, const int2 * __restrict__ items,
+__global__ void __launch_bounds__(256, 2) k_mmq_kq(const uint8_t * __restrict__ W0, const uint8_t * const * __restrict__ exps, size_t mat_bytes, const int2 * __restrict__ items,
         const block_q8_1 * __restrict__ y, int64_t ys, float * __restrict__ out, int64_t os, int N, int n_rg, int nsb, size_t rg_bytes) {
     constexpr int BS = QT<T>::bs, G = g_of(BS), W = G * BS / 4;
     static_assert(QT<T>::qk == 256, "K-quant MMQ: 256-weight blocks");
@@ -237,7 +237,7 @@ __global__ void __launch_bounds__(256, 2) k_mmq_kq(const uint8_t * __restrict__ 
     if (nr == 0) return;
     const int lane = threadIdx.x, wv = threadIdx.y;
     const int rg = min(2 * (int) blockIdx.x + (wv & 1), n_rg - 1);
-    const uint8_t * base = W0 + (size_t) e * mat_bytes + (size_t) rg * rg_bytes;
+    const uint8_t * base = (exps ? exps[e] : W0 + (size_t) e * mat_bytes) + (size_t) rg * rg_bytes;
     const int il = 64 * (wv & 1) + lane, half = wv >> 1;
     const int * y0 = (const int *) (y + (int64_t) r0 * ys);
     const int64_t yc = ys * 9;

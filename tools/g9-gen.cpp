@@ -10,6 +10,7 @@
 #include "../src/models/muse-glimmer/dflash2.h"
 #include "flint.h"
 #include "flint_spec.h"
+#include "nemochonk.h"
 #include "text.h"
 #include "fit.h"
 #include "mtp_head.h"
@@ -375,6 +376,80 @@ int main(int argc, char ** argv) {
     GGUFFile f;
     f.open(argv[1]);
     ModelConfig mc = load_config(f);
+    if (mc.arch == Arch::NEMOCHONK) {
+        if (mtp_d < 0) mtp_d = 0;
+        if (mtp_d || check_n || batch || depth || !image.empty()) {
+            fprintf(stderr, "g9-gen: NemoChonk runs plain decode, batched prefill, --check-pf and --pp only\n");
+            return 1;
+        }
+        NemoOptions no;
+        no.n_ctx = std::max(n_ctx, (int) toks.size() + n_gen + 16);
+        if (pp > 0) no.n_ctx = std::max(no.n_ctx, pp + 64);
+        if (getenv("G9_NEMO_UB")) no.n_ubatch = std::max(1, atoi(getenv("G9_NEMO_UB")));
+        try {
+            NemoChonk m(f, mc.nemo, no);
+            print_vram_use("g9-gen");
+            const int V = m.n_vocab();
+            if (check_pf_) {
+                std::vector<std::vector<float>> la;
+                std::vector<float> row(V), all((size_t) toks.size() * V);
+                for (int32_t t : toks) { m.decode(t); m.logits_to_host(row.data()); la.push_back(row); }
+                m.reset();
+                m.forward(toks.data(), (int) toks.size(), true, all.data());
+                return check_pf(la, all, V);
+            }
+            if (pp > 0) {
+                std::vector<int32_t> r(pp);
+                uint32_t s = 12345;
+                for (auto & t : r) { s = s * 1664525u + 1013904223u; t = (int32_t) (s % 100000u) + 1000; }
+                for (int it = 0; it < 2; ++it) {
+                    m.reset();
+                    auto ta = clk::now();
+                    m.forward(r.data(), pp, true);
+                    int32_t id = 0; float val = 0;
+                    m.topk_to_host(1, &id, &val);
+                    const double dt = std::chrono::duration<double>(clk::now() - ta).count();
+                    fprintf(stderr, "pp %d run %d: %.2f s (%.1f tok/s)\n", pp, it, dt, pp / dt);
+                }
+                return 0;
+            }
+            Sampler smp(sp, V);
+            const int tkK = smp.topk_needed();
+            std::vector<float> lg(tkK > 0 ? 0 : V);
+            std::vector<int32_t> ki(std::max(1, tkK));
+            std::vector<float> kv(std::max(1, tkK));
+            auto sample_next = [&]() -> int32_t {
+                if (tkK == 1) { m.topk_to_host(1, ki.data(), kv.data()); return ki[0]; }
+                if (tkK > 1) { m.topk_to_host(tkK, ki.data(), kv.data()); return smp.sample_topk(ki.data(), kv.data(), tkK); }
+                m.logits_to_host(lg.data());
+                return smp.sample(lg.data());
+            };
+            auto t0 = clk::now();
+            m.forward(toks.data(), (int) toks.size(), true);
+            for (int32_t t : toks) smp.accept(t);
+            smp.begin_reply();
+            int32_t tok = sample_next();
+            auto t1 = clk::now();
+            if (!chat && !pfile) printf("%s", prompt.c_str());
+            fflush(stdout);
+            int n = 0;
+            for (; n < n_gen; ++n) {
+                smp.accept(tok);
+                if (tx.is_eog(tok)) break;
+                printf("%s", tx.piece(tok).c_str());
+                fflush(stdout);
+                if (n + 1 >= n_gen) { ++n; break; }
+                m.decode(tok);
+                tok = sample_next();
+            }
+            auto t2 = clk::now();
+            const double tp = std::chrono::duration<double>(t1 - t0).count();
+            const double tg = std::chrono::duration<double>(t2 - t1).count();
+            fprintf(stderr, "\n\nprefill %zu tokens %.2f s (%.1f tok/s)   decode %d tokens %.2f s (%.1f tok/s)\n",
+                    toks.size(), tp, toks.size() / tp, n, tg, n / tg);
+        } catch (const std::exception & e) { fprintf(stderr, "g9-gen: %s\n", e.what()); return 1; }
+        return 0;
+    }
     if (mc.arch == Arch::FLINT) {   // Flint: plain decode, the prompt in chunks of G9_FLINT_UB tokens
         if (mtp_d < 0) mtp_d = 0;
         if (mtp_d || check_n || batch || !image.empty()) { fprintf(stderr, "g9-gen: Flint runs plain decode, --pp, --depth and --check-pf only\n"); return 1; }

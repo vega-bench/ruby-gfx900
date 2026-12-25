@@ -106,14 +106,14 @@ static __device__ __forceinline__ void pk_store(float * out, int64_t os, int r0,
 // k_mmqk_items. Q4_K / Q5_K, a real loop over the 64-weight chunks: a chunk's 8 words (2 quads) are loaded while the one before is multiplied,
 // the block's header once
 template <ggml_type T, int NC, int TB>
-__global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(2))) k_mmqk_lp(const uint8_t * __restrict__ W0, size_t mat_bytes, const int2 * __restrict__ items,
+__global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(2))) k_mmqk_lp(const uint8_t * __restrict__ W0, const uint8_t * const * __restrict__ exps, size_t mat_bytes, const int2 * __restrict__ items,
         const void * __restrict__ y, int64_t yr, float * __restrict__ out, int64_t os, int N, int nsb, size_t rg_bytes) {
     constexpr bool q5 = T == GGML_TYPE_Q5_K;
     constexpr int W = q5 ? 44 : 36, HQ = q5 ? 3 : 1;   // words a block; quads of its header
     const int2 it = items[blockIdx.y];
     const int e = it.x & 0xFFFF, nr = it.x >> 16, r0 = it.y, lane = threadIdx.x;
     if (nr == 0) return;
-    const PK_GAS uint8_t * wp = (const PK_GAS uint8_t *) (W0 + (size_t) e * mat_bytes + (size_t) blockIdx.x * rg_bytes);
+    const PK_GAS uint8_t * wp = (const PK_GAS uint8_t *) ((exps ? exps[e] : W0 + (size_t) e * mat_bytes) + (size_t) blockIdx.x * rg_bytes);
     const PK_CAS int * yp = (const PK_CAS int *) ((const int *) y + (int64_t) r0 * yr);
     float acc[NC];
 #pragma unroll
@@ -169,12 +169,12 @@ __global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(2))) k_
 }
 // Q6_K rows of one block (K 256: the column-cut down): v4's tail layout, a word every 256 bytes; a loop over the 4 chunks
 template <int NC, int TB>
-__global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(2))) k_mmqk_lp6(const uint8_t * __restrict__ W0, size_t mat_bytes, const int2 * __restrict__ items,
+__global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(2))) k_mmqk_lp6(const uint8_t * __restrict__ W0, const uint8_t * const * __restrict__ exps, size_t mat_bytes, const int2 * __restrict__ items,
         const void * __restrict__ y, int64_t yr, float * __restrict__ out, int64_t os, int N, size_t rg_bytes) {
     const int2 it = items[blockIdx.y];
     const int e = it.x & 0xFFFF, nr = it.x >> 16, r0 = it.y, lane = threadIdx.x;
     if (nr == 0) return;
-    const PK_GAS uint8_t * wp = (const PK_GAS uint8_t *) (W0 + (size_t) e * mat_bytes + (size_t) blockIdx.x * rg_bytes);
+    const PK_GAS uint8_t * wp = (const PK_GAS uint8_t *) ((exps ? exps[e] : W0 + (size_t) e * mat_bytes) + (size_t) blockIdx.x * rg_bytes);
     const PK_CAS int * yp = (const PK_CAS int *) ((const int *) y + (int64_t) r0 * yr);
     auto word = [&](int w) { return ((const PK_GAS uint32_t *) (wp + w * 256))[lane]; };
     float acc[NC];
@@ -242,8 +242,8 @@ void mmqk_pk_items(const DevMat & W, const int * items, int n, const void * y, i
         const int2 * it = (const int2 *) items + i0;
         const int64_t yr = ys * 9;
         const int N = (int) L.N, nsb = (int) L.nsb_full;
-        if (L.type == GGML_TYPE_Q4_K) pkm::k_mmqk_lp<GGML_TYPE_Q4_K, 16, 4><<<grid, 64, 0, s>>>(W.d, L.mat_bytes, it, y, yr, out, os, N, nsb, L.rg_bytes);
-        else if (L.type == GGML_TYPE_Q5_K) pkm::k_mmqk_lp<GGML_TYPE_Q5_K, 16, 4><<<grid, 64, 0, s>>>(W.d, L.mat_bytes, it, y, yr, out, os, N, nsb, L.rg_bytes);
-        else pkm::k_mmqk_lp6<16, 4><<<grid, 64, 0, s>>>(W.d, L.mat_bytes, it, y, yr, out, os, N, L.rg_bytes);
+        if (L.type == GGML_TYPE_Q4_K) pkm::k_mmqk_lp<GGML_TYPE_Q4_K, 16, 4><<<grid, 64, 0, s>>>(W.d, W.exps, L.mat_bytes, it, y, yr, out, os, N, nsb, L.rg_bytes);
+        else if (L.type == GGML_TYPE_Q5_K) pkm::k_mmqk_lp<GGML_TYPE_Q5_K, 16, 4><<<grid, 64, 0, s>>>(W.d, W.exps, L.mat_bytes, it, y, yr, out, os, N, nsb, L.rg_bytes);
+        else pkm::k_mmqk_lp6<16, 4><<<grid, 64, 0, s>>>(W.d, W.exps, L.mat_bytes, it, y, yr, out, os, N, L.rg_bytes);
     }
 }

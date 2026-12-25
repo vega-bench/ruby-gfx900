@@ -2568,6 +2568,15 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
         const int b = t.name.rfind("blk.", 0) == 0 ? slice_index(blk_index(t.name)) : -1;
         return !(t.name.rfind("blk.", 0) == 0 && (b < 0 || ((!o.load_mtp || ext_head) && b >= n_trunk)));
     });
+    const bool use_exp_cache = c.qwen4 && !o.share && !split_ && (!comm_ || rs_) && exp_cache_cfg().enabled();
+    auto is_ec_tensor = [&](const TensorInfo & t) {
+        if (!use_exp_cache || t.name.rfind("blk.", 0) != 0) return false;
+        const int b = slice_index(blk_index(t.name));
+        if (b < 0 || b >= n_trunk) return false;
+        return t.name.find(".ffn_gate_exps.weight") != std::string::npos ||
+               t.name.find(".ffn_up_exps.weight") != std::string::npos ||
+               t.name.find(".ffn_down_exps.weight") != std::string::npos;
+    };
     if (o.share) w_.share(o.share->w_);
     else w_.load(f, is_mat,
         [&](const TensorInfo & t) {
@@ -2575,12 +2584,13 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
             if (t.name == "token_embd.weight") return !tied;
             if (clef_head(t)) return true;
             if (t.name == "per_layer_token_embd.weight") return true;   // qwen4exp n-gram table: host mmap (a split model's file 2)
+            if (is_ec_tensor(t)) return true;   // loaded into ExpCache after KV / scratch sizing
             if (t.name.rfind("blk.", 0) == 0) {   // G9_LAYERS: a block outside the slice is not loaded
                 const int b = slice_index(std::stoi(t.name.substr(4)));
                 if (b < 0 || ((!o.load_mtp || ext_head) && b >= n_trunk)) return true;   // ext_head: --mtp-file replaces the built-in head
             }
             return far_layer(t);
-        }, true, cut, ts_rank_, split_ || comm_ ? std::set<std::string>{} : q4_r11_names(f, c));
+        }, true, cut, ts_rank_, (split_ || comm_ || use_exp_cache) ? std::set<std::string>{} : q4_r11_names(f, c));
     if (split_) { DevScope d(dev_far_); wf_.load(f, is_mat, [&](const TensorInfo & t) { return !far_layer(t); }); }
     lm9_load(o.share);
     if (!o.share && !c.moe && !c.qwen4 && !rs_) {   // G9_MV_PK16 (a shared instance copies the layouts, the matrices are the same)
@@ -2827,8 +2837,18 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
     if (kvh_ && !o.reader) kvh_report();
     if (!o.dflash_path.empty()) dfl_init(o.share ? o.share->dfl_.get() : nullptr);
     if (comm_) ts_hin_.alloc((size_t) std::max<int>(NMAX, pm_) * h_width() * 4);
+    std::vector<int> ec_hbm_counts;
+    if (use_exp_cache) {
+        std::vector<ExpLayerSpec> specs;
+        specs.reserve((size_t) c.n_layer);
+        for (int il = 0; il < c.n_layer; ++il) {
+            specs.push_back(ExpLayerSpec{il, {L(il, "ffn_gate_exps.weight"), L(il, "ffn_up_exps.weight"), L(il, "ffn_down_exps.weight")}});
+        }
+        exp_cache_.load(f, w_, specs, cut, ts_rank_, 768ULL << 20, true, peer_of ? peer_of->exp_hbm : nullptr);
+        ec_hbm_counts = exp_cache_.hbm_counts();
+    }
     if (ts_) {
-        const TsRankArg arg{comm_, 1, ts_->comm.dev[1], rs_};
+        const TsRankArg arg{comm_, 1, ts_->comm.dev[1], rs_, ec_hbm_counts.empty() ? nullptr : &ec_hbm_counts};
         ts_->peer.reset(new Qwen35(f, c0, o, &arg));
         Qwen35 & p = *ts_->peer;
         pm_ = p.pm_ = std::min(pm_, p.pm_);   // both ranks must cut a prompt into the same chunks
@@ -4224,9 +4244,24 @@ const float * Qwen35::prefill_embd(const float * embd, int nx, int ny, bool mtp_
     return logits_.as<float>();
 }
 
+void Qwen35::exp_cache_step(int n_tokens) {
+    if (!exp_cache_.active()) return;
+    ExpCache * peer_ec = ts_ && ts_->peer ? &ts_->peer->exp_cache_ : nullptr;
+    hipStream_t peer_st = ts_ && ts_->peer ? ts_->peer->st_ : nullptr;
+    exp_cache_.step(n_tokens, st_, peer_ec, peer_st);
+}
+
 const float * Qwen35::decode(int token, const float * embd, const int * pos4in) {
-    if (ts_fan()) return ts_run([=](Qwen35 & r) { return r.decode(token, embd, pos4in); });
-    if (c_.qwen4) return q4_decode(token, embd, pos4in);
+    if (ts_fan()) {
+        const float * r = ts_run([=](Qwen35 & q) { return q.decode(token, embd, pos4in); });
+        exp_cache_step(1);
+        return r;
+    }
+    if (c_.qwen4) {
+        const float * r = q4_decode(token, embd, pos4in);
+        if (!comm_) exp_cache_step(1);
+        return r;
+    }
     // Refuse before GDN layers advance recurrent state.
     if (n_past_ >= o_.n_ctx) throw std::runtime_error("qwen35: context full");
     const QwenConfig & c = c_;
@@ -4476,7 +4511,11 @@ void Qwen35::commit_col(int s, int col, int a) {
 }
 
 void Qwen35::commit(int a) {
-    if (ts_fan()) { ts_run([=](Qwen35 & r) { r.commit(a); }); return; }
+    if (ts_fan()) {
+        ts_run([=](Qwen35 & r) { r.commit(a); });
+        exp_cache_step(a);
+        return;
+    }
     const QwenConfig & c = c_;
     if (a < 1 || a > last_n_) throw std::runtime_error("qwen35: commit count");
     const int64_t half = (int64_t) c.conv_dim() * (c.ssm_conv - 1);
@@ -4492,6 +4531,7 @@ void Qwen35::commit(int a) {
     n_past_ += a;
     last_n_ = 0;
     kvh_flush();
+    if (!comm_) exp_cache_step(a);
 }
 
 const float * Qwen35::mtp(const float * h, const int32_t * toks, int n, int pos0, bool want_logits, const float * embd) {

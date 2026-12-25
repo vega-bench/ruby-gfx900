@@ -745,7 +745,8 @@ static __device__ __forceinline__ void q4_yload(const block_q8_1 * __restrict__ 
 template <ggml_type TG, ggml_type TS>
 __global__ void __launch_bounds__(512) k_q4_gu(const uint8_t * __restrict__ Wg, const uint8_t * __restrict__ Wu, size_t mat_bytes, size_t rg_bytes,
         const int * __restrict__ ids, int nz, int K, const block_q8_1 * __restrict__ y, const uint8_t * __restrict__ Sg, const uint8_t * __restrict__ Su,
-        size_t srg_bytes, int F, block_q8_1 * __restrict__ hq, block_q8_1 * __restrict__ shq) {
+        size_t srg_bytes, int F, block_q8_1 * __restrict__ hq, block_q8_1 * __restrict__ shq,
+        const uint8_t * const * __restrict__ Wg_p = nullptr, const uint8_t * const * __restrict__ Wu_p = nullptr) {
     __shared__ int yi[Q4_E / 32 * 9], ysum[Q4_E / 32], ys16[Q4_E / 16];
     __shared__ float rg[8][64], ru[8][64];
     const int z = blockIdx.y, tid = threadIdx.x, wave = tid / 64, lane = tid % 64;
@@ -754,20 +755,23 @@ __global__ void __launch_bounds__(512) k_q4_gu(const uint8_t * __restrict__ Wg, 
     q4_yload(y + (int64_t) t * (Q4_E / 32), Q4_E / 32, yi, ysum, ys16);
     float ag = 0.0f, au = 0.0f;
     if (!shx) {
-        const size_t off = (size_t) ids[z] * mat_bytes + (size_t) blockIdx.x * rg_bytes;
+        const int eid = ids[z];
+        const size_t roff = (size_t) blockIdx.x * rg_bytes;
+        const uint8_t * pg = (Wg_p ? Wg_p[eid] : Wg + (size_t) eid * mat_bytes) + roff;
+        const uint8_t * pu = (Wu_p ? Wu_p[eid] : Wu + (size_t) eid * mat_bytes) + roff;
         if constexpr (TG == GGML_TYPE_Q8_0) {   // Q8_0 experts (an MTP head file): v4 Q8_0, as the shared expert
             for (int sb = wave; sb < Q4_E / 64; sb += 8) {
                 uint32_t wv[17];
-                q8v4_load(Wg + off + (size_t) sb * 17 * 256, lane, wv);
+                q8v4_load(pg + (size_t) sb * 17 * 256, lane, wv);
                 q8v4_dot(wv, yi + sb * 2 * 9, ag);
-                q8v4_load(Wu + off + (size_t) sb * 17 * 256, lane, wv);
+                q8v4_load(pu + (size_t) sb * 17 * 256, lane, wv);
                 q8v4_dot(wv, yi + sb * 2 * 9, au);
             }
         } else {
         constexpr int G = Q4K<TG>::G, W = Q4K<TG>::W, NSB = Q4_E / (256 * G);
         for (int sb = wave; sb < NSB; sb += 8) {
-            kq_sb<TG>(Wg + off + (size_t) sb * W * 256, lane, yi + sb * 8 * G * 9, ysum + sb * 8 * G, ys16 + sb * 16 * G, ag);
-            kq_sb<TG>(Wu + off + (size_t) sb * W * 256, lane, yi + sb * 8 * G * 9, ysum + sb * 8 * G, ys16 + sb * 16 * G, au);
+            kq_sb<TG>(pg + (size_t) sb * W * 256, lane, yi + sb * 8 * G * 9, ysum + sb * 8 * G, ys16 + sb * 16 * G, ag);
+            kq_sb<TG>(pu + (size_t) sb * W * 256, lane, yi + sb * 8 * G * 9, ysum + sb * 8 * G, ys16 + sb * 16 * G, au);
         }
         }
     } else if constexpr (TS != GGML_TYPE_Q8_0) {
@@ -802,7 +806,8 @@ __global__ void __launch_bounds__(512) k_q4_gu(const uint8_t * __restrict__ Wg, 
 template <ggml_type TD, ggml_type TS>
 __global__ void __launch_bounds__(576) k_q4_down(const uint8_t * __restrict__ Wd, size_t mat_bytes, size_t rg_bytes, const int * __restrict__ ids,
         const float * __restrict__ wts, const float * __restrict__ sg, int K, int F, const block_q8_1 * __restrict__ hq, const uint8_t * __restrict__ Sd,
-        size_t srg_bytes, const block_q8_1 * __restrict__ shq, float * __restrict__ out) {
+        size_t srg_bytes, const block_q8_1 * __restrict__ shq, float * __restrict__ out,
+        const uint8_t * const * __restrict__ Wd_p = nullptr, uint32_t * __restrict__ exp_hits = nullptr) {
     constexpr int NB = 512 / 32;   // q8_1 blocks of one F = 512 row
     __shared__ int yi[9 * NB * 9], ysum[9 * NB], ys16[9 * NB * 2];
     __shared__ float dn[9][64];
@@ -825,7 +830,9 @@ __global__ void __launch_bounds__(576) k_q4_down(const uint8_t * __restrict__ Wd
     float a = 0.0f;
     const int * yb = yi + k * NB * 9;
     if (k < K) {
-        const uint8_t * base = Wd + (size_t) ids[t * K + k] * mat_bytes + (size_t) blockIdx.x * rg_bytes;
+        const int eid = ids[t * K + k];
+        if (exp_hits && blockIdx.x == 0 && lane == 0) atomicAdd(exp_hits + eid, 1u);
+        const uint8_t * base = (Wd_p ? Wd_p[eid] : Wd + (size_t) eid * mat_bytes) + (size_t) blockIdx.x * rg_bytes;
         if constexpr (TD == GGML_TYPE_Q8_0) {   // Q8_0 experts: v4 Q8_0, as the shared expert
 #pragma unroll
             for (int sb = 0; sb < 512 / 64; ++sb) {

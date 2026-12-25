@@ -1,6 +1,7 @@
 #include "fit.h"
 #include "flint.h"
 #include "device.h"
+#include "exp_cache.h"
 #include "mv.h"
 #include "tsplit_cut.h"
 #include <algorithm>
@@ -81,6 +82,9 @@ static FitPlan fit_est(const GGUFFile & f, const QwenConfig & c0, bool load_mtp,
     // weights: the same tensors and layouts as Weights::load in the Qwen35 constructor (layer split: blk.<lo..hi-1> here,
     // everything else, the MTP block included, with the head)
     const bool tied = f.find("output.weight") == nullptr;
+    const ExpCacheCfg ecfg = exp_cache_cfg();
+    const bool use_ec = c0.qwen4 && lo == 0 && hi == c0.n_layer && ts_rank < 0 && ecfg.enabled();
+    size_t ec_exp_bytes = 0;
     for (auto & t : f.tensors()) {
         if (t.name == "token_embd.weight" && !tied) continue;
         if (t.name == "per_layer_token_embd.weight") continue;   // host mmap
@@ -93,7 +97,18 @@ static FitPlan fit_est(const GGUFFile & f, const QwenConfig & c0, bool load_mtp,
             if (s.dim >= 0) { TensorInfo h = t; h.ne[s.dim] /= 2; p.weights += mat_bytes(h); continue; }
         }
         const size_t mb = mat_bytes(t);
-        p.weights += (rs && rs_cut(t)) ? mb / 2 : mb;
+        const size_t card_mb = (rs && rs_cut(t)) ? mb / 2 : mb;
+        const bool is_routed_exp = use_ec && il >= 0 && il < c0.n_layer &&
+            (t.name.find(".ffn_gate_exps.weight") != std::string::npos ||
+             t.name.find(".ffn_up_exps.weight") != std::string::npos ||
+             t.name.find(".ffn_down_exps.weight") != std::string::npos);
+        if (is_routed_exp) ec_exp_bytes += card_mb;
+        else p.weights += card_mb;
+    }
+    if (ec_exp_bytes > 0) {
+        // Explicit pct/GB counts exact HBM2 expert slab; auto_fit reserves room for trunk/KV/scratch first.
+        const double frac = (ecfg.pct >= 0.0 || ecfg.hbm_gb >= 0.0) ? exp_cache_fit_fraction(ec_exp_bytes, 0) : 0.0;
+        p.weights += (size_t) ((double) ec_exp_bytes * frac) + (8ULL << 20);   // +8 MiB ptr/hit tables & bundle alignment
     }
     // KV: the attention layers of the trunk here, plus the MTP block when loaded (from this file or --mtp-file)
     int n_attn = 0, n_recr = 0;

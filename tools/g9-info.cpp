@@ -25,6 +25,7 @@
 #include "qwen35.h"
 #include "inkling.h"
 #include "glimmer.h"
+#include "nemochonk.h"
 #include "fit.h"
 #include "mtp_head.h"
 #include "../src/models/qwen4-35b-a3b/dflash2.h"
@@ -50,6 +51,7 @@ static int block_of(const std::string & n) {   // blk.<i>. -> i, else -1
 static bool engine_mat(const ModelConfig & mc, const TensorInfo & t) {
     if (mc.arch == Arch::QWEN35) return qwen35_is_mat(t, mc.qwen.qwen4);
     if (mc.arch == Arch::GLIMMER) return glimmer_is_mat(t);
+    if (mc.arch == Arch::NEMOCHONK) return nemochonk_is_mat(t);
     return inkling_is_mat(t);
 }
 
