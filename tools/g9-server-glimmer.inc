@@ -29,6 +29,11 @@
 // G9_GL_LK_MIN (8) tokens or more, not inside a back-off after weak lookups, and faster by its measured rate. DFlash-2 alone
 // keeps 5 - 15 tokens a pass on code and tool calls, so a weak 6-token coincidence that verifies 15 drafts to keep 1 costs
 // more than it gains (an edit task, 23 drafts then: lookup 42 of 1012 drafts kept over 44 passes, DFlash-2 660 of 660).
+// Grammar (GenReq::grammar: glimmer_chat's tool_grammar / json_grammar, from the reply's first token): each token is drawn from the
+// full logits of its row, and one the grammar refuses is drawn again among those it allows. The grammar advances only by tokens
+// drawn, never by drafts, so nothing is rolled back and the reply is the same with and without drafts.
+// Thinking budget (GenReq::think_room): at that many reasoning tokens a verify takes no more drafts, and the pending token, the
+// closing sentence and the next message's header are read as one prefill, the same one whatever the drafts.
 // Stops on <|eot|> (200008) and <|end_of_text|> (200001), never on <|eom|> (200007): the turn goes on after a message.
 
 #include "glimmer.h"
@@ -340,7 +345,8 @@ public:
             const int V = m.n_vocab();
             Sampler smp(r.sp, V);
             const bool lp = r.logprobs >= 0;
-            const int tkK = !lp ? smp.topk_needed() : 0;   // 1: greedy, 2..64: GPU top-k, 0: full logits
+            bool gr = r.grammar && smp.set_tool_grammar(*tx, *r.grammar);
+            const int tkK = !lp && !gr ? smp.topk_needed() : 0;   // 1: greedy, 2..64: GPU top-k, 0: full logits
             const bool greedy = tkK == 1;
             const int spec = lp ? 0 : spec_mode;
             // whether this reply drafts with DFlash-2; if not, its tokens' taps are not ingested: the drafter's context ends where
@@ -353,19 +359,48 @@ public:
             int32_t d[Glimmer::NMAX], lkd[Glimmer::NMAX];
             float conf[dfl2::P];
             const int lk_n = gl_lookup_n();
-            // the token row i of the last pass gives: full-logit fallback when tkK == 0
+            namespace gl = g9::glimmer;
+            gl::ThinkBudget tb;   // counts by the tokens drawn, so ahead of take() inside a pass
+            if (r.think_room && !lp && !r.gl_wrap.empty()) tb = gl::ThinkBudget(gl::think_budget(max_new, r.think_max), r.gl_recipient);
+            std::string said;     // the tokens drawn so far as text (a grammar's reply only)
+            // a stop token; with a grammar also the vocabulary's other ones, which it allows where the reply may end
+            auto ends = [&](int32_t y) { return glimmer_end(y) || (r.grammar && tx->is_eog(y)); };
+            // the reply goes on with y: the sampler, the grammar and the budget know it
+            auto note = [&](int32_t y) {
+                smp.accept(y);
+                const std::string pc = tx->piece(y, true);
+                if (gr) said += pc;
+                tb.feed(y, pc);
+            };
+            // the last pass's first n rows, as far as the card reads them for all at once
+            auto rows_in = [&](int n) {
+                if (greedy) m.argmax_rows(n, ids.data());
+                else if (tkK > 1) m.topk_rows(m.logits_n(0), n, tkK, ki.data(), kv.data());
+            };
+            // the token row i of the last pass (rows_in) gives, noted: full logits when tkK == 0
             auto draw = [&](int i) {
-                if ((int) lg.size() < V) lg.resize(V);
-                m.row_to_host(m.logits_n(i), lg.data());
-                const int32_t y = smp.sample(lg.data());
-                if (lp && !glimmer_end(y)) out.lps.push_back(token_logprob(lg.data(), V, y, r.logprobs));
+                int32_t y;
+                if (greedy) y = ids[i];
+                else if (tkK > 1) y = smp.sample_topk(&ki[(size_t) i * tkK], &kv[(size_t) i * tkK], tkK);
+                else {
+                    m.row_to_host(m.logits_n(i), lg.data());
+                    y = smp.sample(lg.data());
+                    if (gr && !smp.allowed(y)) {
+                        if (gl::grammar_release(said, tx->piece(y, true))) {
+                            gr = false;
+                            fprintf(stderr, "g9-server: Muse Glimmer: a parameter value holds the format's own markup: grammar off for this reply\n");
+                        } else {
+                            int32_t ai[64]; float av[64];
+                            if (const int n = smp.topk_allowed(lg.data(), 64, ai, av)) y = smp.sample_topk(ai, av, n);
+                        }
+                    }
+                    if (lp && !ends(y)) out.lps.push_back(token_logprob(lg.data(), V, y, r.logprobs));
+                }
+                note(y);
                 return y;
             };
-            int32_t pend;
-            if (greedy) m.argmax_rows(1, &pend);
-            else if (tkK > 1) { m.topk_rows(m.logits_n(0), 1, tkK, ki.data(), kv.data()); pend = smp.sample_topk(ki.data(), kv.data(), tkK); }
-            else pend = draw(0);
-            smp.accept(pend);
+            rows_in(1);
+            int32_t pend = draw(0);
             const auto t1 = clk::now();
             out.t_prompt = std::chrono::duration<double>(t1 - t0).count();
             size_t maxstop = 0;
@@ -373,7 +408,7 @@ public:
             out.finish = "length";
             // one token into the reply: false when it ends here (a stop token or string, max_tokens)
             auto take = [&](int32_t y) {
-                if (glimmer_end(y)) { out.finish = "stop"; return false; }
+                if (ends(y)) { out.finish = "stop"; return false; }
                 out.text += tx->piece(y, true);   // <|start|>, <|message|>, <|eom|> are the parser's delimiters
                 ++out.n_gen;
                 live_.n_decoded.store(out.n_gen, std::memory_order_relaxed);
@@ -434,11 +469,30 @@ public:
                     fprintf(stderr, "g9-server: Muse Glimmer: the drafter holds positions to %d, the state %d: no DFlash-2 drafts this reply\n", dctx_.hi, m.n_past());
                 }
             };
+            bool live = take(pend);
+            // the reasoning reached its budget at pend: pend, the closing sentence and the next header go into the state together
+            // (their taps to DFlash-2, as a prompt's), and the next token is drawn behind them. No room for that: the reply goes on
+            auto close_think = [&] {
+                const int k = (int) r.gl_wrap.size(), left = max_new - out.n_gen - k;
+                tb.clear();
+                if (left < 1) return;
+                fprintf(stderr, "g9-server: Muse Glimmer: thinking closed at %d tokens, %d left for the answer\n", tb.tokens(), left);
+                std::vector<int32_t> v(1, pend);
+                v.insert(v.end(), r.gl_wrap.begin(), r.gl_wrap.end());
+                defer_tap_ = !use_dfl;
+                m.prefill(v.data(), (int) v.size());
+                cur_.insert(cur_.end(), v.begin(), v.end());
+                ix_.extend(cur_);
+                if (dft_ && dctx_.hi > m.n_past()) DFlash2Drafter::trim(dctx_, m.n_past());
+                for (int32_t t : r.gl_wrap) { note(t); if (!(live = take(t))) return; }
+                rows_in(1);
+                live = take(pend = draw(0));
+            };
             gate_.begin();
             ctl_.begin();
-            bool live = take(pend);
             while (live) {
                 if (gone()) { out.finish = "cancelled"; break; }   // before the next draft is queued
+                if (tb.due()) { close_think(); if (!live) break; }
                 plan();
                 const bool sent = flush();
                 int nd = cy.nd, src = cy.src;
@@ -464,23 +518,10 @@ public:
                     m.forward_n(in.data(), 1 + nd);
                 }
                 // verify: drafts 0 .. a - 1 equal the tokens drawn from the rows before them. A stop token is never one of them: it
-                // is `next`, which ends the reply outside the state, as in a plain decode
-                int a = 0;
+                // is `next`, which ends the reply outside the state, as in a plain decode; so is the token that reaches the budget
+                rows_in(1 + nd);
                 int32_t next;
-                if (greedy) {
-                    m.argmax_rows(1 + nd, ids.data());
-                    while (a < nd && ids[a] == in[1 + a] && !glimmer_end(ids[a])) ++a;
-                    next = ids[a];
-                    for (int j = 0; j < a; ++j) smp.accept(in[1 + j]);
-                    smp.accept(next);
-                } else {
-                    if (tkK > 1) m.topk_rows(m.logits_n(0), 1 + nd, tkK, ki.data(), kv.data());
-                    for (;; ++a) {
-                        next = tkK > 1 ? smp.sample_topk(&ki[(size_t) a * tkK], &kv[(size_t) a * tkK], tkK) : draw(a);
-                        smp.accept(next);
-                        if (a >= nd || next != in[1 + a] || glimmer_end(next)) break;
-                    }
-                }
+                const int a = gl::verify_drafts(in.data() + 1, nd, draw, [&](int32_t y) { return ends(y) || tb.due(); }, next);
                 const auto te = clk::now();
                 if (nd > 0) {
                     m.commit(1 + a);

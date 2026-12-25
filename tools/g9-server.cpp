@@ -104,6 +104,10 @@ struct GenReq {
     int think_max = 0;           // the client's own thinking budget (0: none)
     std::string think_msg;       // the sentence that closes the thinking (reasoning_budget_message, else G9_THINK_WRAP)
     int32_t think_start = -1, think_end = -1;
+    // Muse Glimmer: the message the prompt left open (Rendered::prefilled_recipient), and what closes the reasoning at its
+    // budget (with think_room, think_max): the sentence and the delimiters after it
+    std::string gl_recipient;
+    std::vector<int32_t> gl_wrap;
     int sys_end = 0;             // --sys-checkpoint: prompt tokens of the system prompt and tools (0: none found)
     std::shared_ptr<std::atomic<bool>> gone;   // streaming: set once the client has left (KeepAlive)
 };
@@ -3374,6 +3378,14 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "g9-server: the client left while its images were encoded: request dropped (the finished ones are kept)\n");
         res.status = 499;
     };
+    // the client's thinking budget and closing sentence (else G9_THINK_WRAP's), for a request whose thinking may be closed early
+    auto budget_from = [](const json & body, GenReq & g) {
+        g.think_room = true;
+        static const std::string msg = getenv("G9_THINK_WRAP") && *getenv("G9_THINK_WRAP") ? getenv("G9_THINK_WRAP") : "I have thought about this long enough; time to give my answer.";
+        g.think_msg = body.contains("reasoning_budget_message") && body["reasoning_budget_message"].is_string() && body["reasoning_budget_message"].get<std::string>().size() <= 2000 ? body["reasoning_budget_message"].get<std::string>() : msg;
+        for (const char * k : {"reasoning_budget_tokens", "thinking_token_budget", "thinking_budget", "thinking_budget_tokens"})
+            if (body.contains(k) && body[k].is_number_integer() && body[k].get<int64_t>() > 0) { g.think_max = (int) std::min<int64_t>(body[k].get<int64_t>(), 1 << 30); break; }
+    };
     auto prepare = [&](json body, const Gone & gone = nullptr) {
         Prep p;
         GenReq & g = p.g;
@@ -3399,9 +3411,11 @@ int main(int argc, char ** argv) {
             json tools = body.contains("tools") && body["tools"].is_array() ? body["tools"] : json::array();
             const std::string tchoice = body.contains("tool_choice") && body["tool_choice"].is_string() ? body["tool_choice"].get<std::string>() : "auto";
             if (tchoice == "none") tools = json::array();
-            else if (tchoice == "required" && !tools.empty()) {
+            // G9_TOOL_GRAMMAR=0: sample tool calls unconstrained
+            const bool tool_gmr = !(getenv("G9_TOOL_GRAMMAR") && atoi(getenv("G9_TOOL_GRAMMAR")) == 0);
+            if (tchoice == "required" && !tools.empty() && !tool_gmr) {
                 static std::once_flag once;
-                std::call_once(once, [] { fprintf(stderr, "g9-server: Muse Glimmer: tool_choice required is not enforced (no grammar): the model may answer in text\n"); });
+                std::call_once(once, [] { fprintf(stderr, "g9-server: Muse Glimmer: tool_choice required is not enforced (G9_TOOL_GRAMMAR=0): the model may answer in text\n"); });
             }
             gl::RenderOptions ro;
             ro.current_date = glim_date;
@@ -3428,6 +3442,29 @@ int main(int argc, char ** argv) {
             } else if (!think) { ro.effort = gl::Effort::Low; ro.no_think = true; }
             const gl::Rendered rd = gl::render(msgs, tools, ro);
             p.toks = tx.tokenize(rd.prompt, false, true);   // the prompt carries <|begin_of_text|> itself
+            g.gl_recipient = rd.prefilled_recipient;
+            // the reply's grammar, from its first token on (its reasoning is free text in it): not lazy
+            gl::GrammarOptions go;
+            go.prefilled_recipient = rd.prefilled_recipient;
+            go.required = tchoice == "required";
+            go.parallel_tool_calls = body.value("parallel_tool_calls", true);
+            const std::string gmr = gl::reply_grammar(schema, tools, go, tool_gmr, [](const json & s) { return json_schema_to_grammar(common_json::parse(s.dump())); });
+            if (!gmr.empty()) {
+                auto gp = std::make_shared<common_chat_params>();
+                gp->grammar = gmr;
+                gp->grammar_lazy = false;
+                g.grammar = gp;
+            }
+            // The client's thinking budget holds by default; G9_THINK_ROOM=1 also keeps room for the answer in every reply, 0 ignores both
+            static const char * const room_env = getenv("G9_THINK_ROOM");
+            if (!room_env || atoi(room_env) != 0) {
+                budget_from(body, g);
+                g.think_room = room_env || g.think_max > 0;
+                if (g.think_room) {
+                    g.gl_wrap = tx.tokenize(gl::think_wrap_text(g.think_msg), false, false);
+                    for (int32_t t : tx.tokenize(gl::think_wrap_close(!tools.empty()), false, true)) g.gl_wrap.push_back(t);
+                }
+            }
             // images: each <|patch|> becomes <|image_start|>, the image's rows (negative ids from its SHA-256), <|image_end|>
             size_t npatch = 0;
             for (int32_t t : p.toks) npatch += t == gl::tok::kPatch;
@@ -3692,14 +3729,10 @@ int main(int argc, char ** argv) {
         const bool reserve_json = small_schema_room && !getenv("G9_THINK_ROOM") && !schema.is_null() && in.enable_thinking;
         if ((think_room || reserve_json) && !ink_chat) {
             auto one = [&](const char * t) { const auto v = tx.tokenize(t, false, true); return v.size() == 1 ? v[0] : -1; };
-            g.think_room = true;
-            static const std::string msg = getenv("G9_THINK_WRAP") && *getenv("G9_THINK_WRAP") ? getenv("G9_THINK_WRAP") : "I have thought about this long enough; time to give my answer.";
-            g.think_msg = body.contains("reasoning_budget_message") && body["reasoning_budget_message"].is_string() && body["reasoning_budget_message"].get<std::string>().size() <= 2000 ? body["reasoning_budget_message"].get<std::string>() : msg;
+            budget_from(body, g);
             g.think_start = one("<think>"); g.think_end = one("</think>");
             const size_t a = cp.generation_prompt.rfind("<think>"), b = cp.generation_prompt.rfind("</think>");
             g.think_open = a != std::string::npos && (b == std::string::npos || b < a);
-            for (const char * k : {"reasoning_budget_tokens", "thinking_token_budget", "thinking_budget", "thinking_budget_tokens"})
-                if (body.contains(k) && body[k].is_number_integer() && body[k].get<int64_t>() > 0) { g.think_max = (int) std::min<int64_t>(body[k].get<int64_t>(), 1 << 30); break; }
         }
         p.stream = body.value("stream", false);
         sampler_from(body, g);

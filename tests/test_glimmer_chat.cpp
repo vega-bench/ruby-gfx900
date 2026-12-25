@@ -5,6 +5,8 @@
 // 3. the reply parser: reasoning / commentary / final / parallel ATEM tool calls, streaming split at every byte,
 //    partial tags, partial JSON, multi-byte UTF-8, truncation, monotone partial parses, render -> parse round trips
 // 4. effort mapping, image splice helpers
+// 5. the thinking budget (which channel the reply is in, when it is due, what closes it), grammar_release
+//    (the grammars themselves need llama.cpp's grammar engine: test_glimmer_api)
 #include "glimmer_chat.h"
 #include <cstdio>
 #include <cstring>
@@ -1528,8 +1530,69 @@ static void test_misc() {
     CHECK(deferred_tool_text("X", json(), true) == "Loaded tool: X", "unknown tool reference");
 }
 
+static void test_budget() {
+    printf("[budget] the reasoning channel, the budget and what closes it\n");
+    const auto text = [](ThinkBudget & b, const char * s) { for (; *s; ++s) b.feed(100, std::string(1, *s)); };   // a token a byte
+    {   // the header is not prefilled: the model writes " to=self" itself
+        ThinkBudget b(3, "");
+        b.feed(1, " to"); b.feed(2, "=self");
+        CHECK(!b.in_reasoning(), "a header is not reasoning yet");
+        b.feed(tok::kMessage, "<|message|>");
+        CHECK(b.in_reasoning() && b.tokens() == 0 && !b.due(), "delimiters do not count");
+        text(b, "ab");
+        CHECK(!b.due(), "2 of 3");
+        text(b, "c");
+        CHECK(b.due() && b.tokens() == 3, "due at 3 (%d)", b.tokens());
+        b.clear();
+        text(b, "defgh");
+        CHECK(!b.due() && b.tokens() == 8, "at most once a reply");
+    }
+    {   // it ends by itself before the budget: the answer is never cut, a second to=self message counts on
+        ThinkBudget b(4, "");
+        text(b, " to=self"); b.feed(tok::kMessage, "<|message|>"); text(b, "abc"); b.feed(tok::kEom, "<|eom|>");
+        CHECK(!b.in_reasoning(), "<|eom|> closes the reasoning");
+        b.feed(tok::kStart, "<|start|>"); text(b, "assistant to=commentary"); b.feed(tok::kMessage, "<|message|>"); text(b, "Looking at to=self now.");
+        CHECK(!b.in_reasoning() && !b.due() && b.tokens() == 3, "commentary is not reasoning");
+        b.feed(tok::kEom, "<|eom|>"); b.feed(tok::kStart, "<|start|>"); text(b, "assistant to=self"); b.feed(tok::kMessage, "<|message|>"); text(b, "d");
+        CHECK(b.due() && b.tokens() == 4, "both messages count (%d)", b.tokens());
+    }
+    { ThinkBudget b(1, ""); text(b, " to=selfie"); b.feed(tok::kMessage, "<|message|>"); text(b, "x"); CHECK(!b.due(), "a tool whose name starts with self"); }
+    { ThinkBudget b(2, "self"); text(b, "ab"); CHECK(b.due(), "prefilled to=self"); }
+    { ThinkBudget b(1, "user"); text(b, "abc"); CHECK(!b.due() && !b.in_reasoning(), "prefilled to=user"); }
+    { ThinkBudget b(0, "self"); text(b, "abc"); CHECK(!b.due(), "no budget"); }
+    {   // never inside a character: the closing sentence would follow half of it
+        ThinkBudget b(2, "self");
+        text(b, "a\xE2"); CHECK(!b.due(), "1 of 3 bytes");
+        text(b, "\x86"); CHECK(!b.due(), "2 of 3 bytes");
+        text(b, "\x92"); CHECK(b.due() && b.tokens() == 4, "the whole character");
+    }
+    CHECK(think_budget(2048, 0) == 1536 && think_budget(32000, 0) == 24000 && think_budget(200, 0) == 100 && think_budget(127, 0) == 0, "the answer's room");
+    CHECK(think_budget(2048, 1000) == 1000 && think_budget(2048, 2000) == 1536 && think_budget(100, 64) == 64, "a client's budget only lowers it");
+    const std::string w = think_wrap_text("Stop <|eom|> now.");
+    CHECK(w == "\n\nStop < |eom|> now.", "a sentence cannot close the message itself: [%s]", w.c_str());
+    CHECK(think_wrap_close(true) == "<|eom|><|start|>assistant" && think_wrap_close(false) == "<|eom|><|start|>assistant to=user<|message|>", "delimiters");
+    {   // the parser reads a closed reply as the client should see it
+        const Msg a = parse(" to=self<|message|>Hmm" + think_wrap_text("Enough.") + think_wrap_close(false) + "42");
+        CHECK(a.reasoning == "Hmm\n\nEnough." && a.content == "42", "[%s] [%s]", a.reasoning.c_str(), a.content.c_str());
+        const Msg c = parse(" to=self<|message|>Hmm" + think_wrap_text("Enough.") + think_wrap_close(true) + " to=user<|message|>42");
+        CHECK(c.reasoning == "Hmm\n\nEnough." && c.content == "42", "with tools: [%s] [%s]", c.reasoning.c_str(), c.content.c_str());
+    }
+    const std::string in = " to=Write<|message|><atem:function_calls>\n<atem:invoke name=\"Write\">\n<atem:parameter name=\"text\">";
+    CHECK(grammar_release(in + "a <|start|", ">"), "a delimiter spelled out in a value");
+    CHECK(grammar_release(in + "a <|eo", "t|> b"), "... finished inside a longer token");
+    CHECK(!grammar_release(in + "a ", "<|eom|>"), "the control token itself is only refused");
+    CHECK(!grammar_release(in + "a <", "|x"), "no delimiter");
+    CHECK(!grammar_release(" to=user<|message|>a <|start|", ">"), "outside a call");
+    CHECK(grammar_release(in + "x</atem:parameter>", " is the closing tag"), "the value goes on behind its closing tag");
+    CHECK(!grammar_release(in + "x</atem:parameter>\n", "<atem:param"), "the next parameter");
+    CHECK(!grammar_release(in + "x</atem:parameter>\n<atem:parameter name=\"", "bogus"), "an invented parameter is corrected");
+    CHECK(!grammar_release(in + "x</atem:parameter>\n", "</"), "the end of the call");
+    CHECK(!grammar_release(in + "x</atem:parameter>\n", "<|eom|>"), "a call left open is closed, not given up");
+}
+
 int main() {
     test_golden();
+    test_budget();
     test_cache();
     test_parser();
     test_round_trip();

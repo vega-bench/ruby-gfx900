@@ -2,6 +2,7 @@
 // statement; the comments name the template's macros.
 #include "glimmer_chat.h"
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstring>
 #include <ctime>
@@ -973,5 +974,258 @@ Msg parse(const std::string & text, const ParseOptions & opt, bool partial, size
     if (end_at) *end_at = sp.consumed();
     return sp.msg();
 }
+
+// ---------------------------------------------------------------- grammars
+
+namespace {
+
+const char * const kInvokeOpen = "<atem:function_calls>";
+const char * const kInvokeClose = "</atem:function_calls>";
+constexpr int kArgsSet = 6;   // parameters whose use a grammar tracks (2^n rules)
+
+std::string lit(const std::string & s) {   // a GBNF literal
+    std::string r = "\"";
+    for (char c : s) {
+        if (c == '\n') r += "\\n";
+        else if (c == '\r') r += "\\r";
+        else if (c == '"' || c == '\\') { r += '\\'; r += c; }
+        else r += c;
+    }
+    return r + "\"";
+}
+
+struct Gbnf {
+    const SchemaGbnf & to_gbnf;
+    std::string out;
+    std::map<std::string, std::string> schemas;   // a schema's text -> its root rule
+    explicit Gbnf(const SchemaGbnf & f) : to_gbnf(f) {}
+
+    void rule(const std::string & name, const std::string & body) { out += name + " ::= " + body + "\n"; }
+
+    // a schema's grammar under rule names of its own: two tools' "#/$defs/Item" are not the same rule
+    std::string schema(const json & sch) {
+        const std::string key = sch.dump(-1, ' ', false, json::error_handler_t::replace);
+        const auto it = schemas.find(key);
+        if (it != schemas.end()) return it->second;
+        const std::string g = to_gbnf(sch), pre = "j" + std::to_string(schemas.size()) + "-";
+        const auto word = [](char c) { return isalnum((unsigned char) c) || c == '-'; };
+        std::string r;
+        for (size_t i = 0; i < g.size();) {
+            const char c = g[i];
+            if (c == '"' || c == '[' || c == '{') {   // a literal, a character class, a repetition: as they are
+                const char e = c == '"' ? '"' : c == '[' ? ']' : '}';
+                size_t k = i + 1;
+                while (k < g.size() && g[k] != e) k += g[k] == '\\' ? 2 : 1;
+                k = std::min(k + 1, g.size());
+                r.append(g, i, k - i);
+                i = k;
+            } else if (word(c)) {
+                size_t k = i;
+                while (k < g.size() && word(g[k])) ++k;
+                r += pre;
+                r.append(g, i, k - i);
+                i = k;
+            } else { r += c; ++i; }
+        }
+        out += r;
+        if (!r.empty() && r.back() != '\n') out += '\n';
+        return schemas[key] = pre + "root";
+    }
+
+    // any text that does not hold one of pats (an Aho-Corasick automaton: one rule a state, each may end the text). The
+    // patterns are the format's own markup: none has a character that needs an escape in a [class]
+    void text_without(const std::string & name, const std::vector<std::string> & pats) {
+        std::set<std::string> prefixes = {""};
+        std::set<char> chars;
+        for (auto & p : pats) for (size_t i = 0; i < p.size(); ++i) { prefixes.insert(p.substr(0, i)); chars.insert(p[i]); }
+        std::map<std::string, std::string> id;
+        for (auto & p : prefixes) id[p] = id.empty() ? name : name + "-" + std::to_string(id.size());   // "" sorts first
+        std::string other = "[^";
+        other.append(chars.begin(), chars.end());
+        other += "]";
+        for (auto & p : prefixes) {
+            std::string body = "| " + other + " " + name;
+            std::string home;   // the characters that lead back to the start
+            for (char c : chars) {
+                std::string s = p + c;
+                bool whole = false;
+                for (auto & x : pats) whole = whole || (s.size() >= x.size() && s.compare(s.size() - x.size(), x.size(), x) == 0);
+                if (whole) continue;
+                while (!prefixes.count(s)) s.erase(0, 1);
+                if (s.empty()) home += c;
+                else body += " | " + lit(std::string(1, c)) + " " + id[s];
+            }
+            if (!home.empty()) body += " | [" + home + "] " + name;
+            rule(id[p], body);
+        }
+    }
+    void text_rule() { text_without("text", std::vector<std::string>(std::begin(kTerms), std::end(kTerms))); }
+
+    // one parameter of a call; sch null: a parameter the schema does not name
+    std::string value(const json & sch, const json & params) {
+        if (may_be_string(sch) == 1) return "value " + lit(kParamEnd);
+        json s = sch;
+        for (const char * k : {"$defs", "definitions"}) if (has(params, k) && !s.contains(k)) s[k] = params.at(k);   // what its $refs name
+        std::string r;
+        try { r = schema(s); } catch (const std::exception &) { r = schema(json::object()); }
+        return r + " " + lit(kParamEnd);
+    }
+
+    // tool k: NAME"> and what follows to </atem:function_calls>, as rule "inv<k>"
+    void tool(int k, const std::string & name, const json & fn) {
+        const std::string t = "inv" + std::to_string(k);
+        const json & params = get(fn, "parameters");
+        const json & props = get(params, "properties");
+        const json & req = get(params, "required");
+        struct Param { std::string rule; bool required; };
+        std::vector<Param> ps;
+        if (props.is_object())
+            for (auto it = props.begin(); it != props.end(); ++it) {
+                bool rq = false;
+                if (req.is_array()) for (auto & x : req) rq = rq || (x.is_string() && x.get<std::string>() == it.key());
+                const std::string v = value(it.value(), params), r = t + "-p" + std::to_string(ps.size());
+                rule(r, lit(kParam + esc_attr(it.key()) + "\">") + " " + v + " ws");
+                ps.push_back({r, rq});
+            }
+        std::vector<std::string> loose;   // may come at any time, any number of times
+        std::vector<Param> set;           // tracked
+        const int nr = (int) std::count_if(ps.begin(), ps.end(), [](const Param & p) { return p.required; });
+        for (auto & p : ps) {
+            if ((int) ps.size() <= kArgsSet || (p.required && nr <= kArgsSet)) set.push_back(p);
+            else loose.push_back(p.rule);
+        }
+        const json & more = get(params, "additionalProperties");   // the prompt says false where the schema says nothing
+        if (more.is_object() || (more.is_boolean() && more.get<bool>())) {
+            rule(t + "-px", lit(kParam) + " [^\"<>]+ " + lit("\">") + " value " + lit(kParamEnd) + " ws");
+            loose.push_back(t + "-px");
+        }
+        unsigned need = 0;
+        for (size_t i = 0; i < set.size(); ++i) need |= set[i].required ? 1u << i : 0;
+        const auto state = [&](unsigned m) { return t + "-a" + std::to_string(m); };
+        rule(t, lit(esc_attr(name) + "\">") + " ws " + state(0));
+        for (unsigned m = 0; m < 1u << set.size(); ++m) {
+            std::string b;
+            const auto alt = [&](const std::string & x) { b += (b.empty() ? "" : " | ") + x; };
+            if ((m & need) == need) alt("close");
+            for (size_t i = 0; i < set.size(); ++i) if (!(m >> i & 1)) alt(set[i].rule + " " + state(m | 1u << i));
+            for (auto & x : loose) alt(x + " " + state(m));
+            rule(state(m), b);
+        }
+    }
+};
+
+}  // namespace
+
+std::string json_grammar(const json & schema, const std::string & prefilled, const SchemaGbnf & to_gbnf) {
+    Gbnf g(to_gbnf);
+    const std::string root = g.schema(schema);
+    if (prefilled == "user") { g.rule("root", root); return g.out; }
+    g.rule("root", prefilled == "self" ? "text next turn" : "turn");
+    g.rule("turn", lit(" to=") + " ( " + lit("self<|message|>") + " text next turn | " + lit("user<|message|>") + " " + root + " )");
+    g.rule("next", lit("<|eom|><|start|>assistant"));
+    g.text_rule();
+    return g.out;
+}
+
+std::string tool_grammar(const json & tools, const GrammarOptions & opt, const SchemaGbnf & to_gbnf) {
+    Gbnf g(to_gbnf);
+    std::vector<std::string> names;
+    const auto add = [&](const std::string & name, const json & fn) {
+        if (name.empty()) return;
+        g.tool((int) names.size(), name, fn);
+        names.push_back(name);
+    };
+    if (tools.is_array())
+        for (auto & t : tools) {
+            if (is_namespace(t)) {
+                const json & mem = get(t, "tools");
+                if (mem.is_array()) for (auto & m : mem) if (!str_or(get(fn_of(m), "name")).empty()) add(str_or(get(t, "name")) + "." + str_or(get(fn_of(m), "name")), fn_of(m));
+            } else add(str_or(get(fn_of(t), "name")), fn_of(t));
+        }
+    if (names.empty()) return "";
+    std::string call = lit("tool<|message|>") + " open any", any;
+    for (size_t k = 0; k < names.size(); ++k) {
+        const std::string inv = "inv" + std::to_string(k);
+        call += " | " + lit(esc_header(names[k]) + "<|message|>") + " open " + inv;
+        any += (k ? " | " : "") + inv;
+    }
+    g.rule("call", call);
+    g.rule("any", any);
+    g.rule("open", lit(kInvokeOpen) + " ws " + lit(kInvoke));
+    g.rule("close", lit(kInvokeEnd) + " ws " + lit(kInvokeClose));
+    g.rule("ws", "[ \\t\\n]{0,4}");
+    g.rule("next", lit("<|eom|><|start|>assistant"));
+    const std::string self = lit("self<|message|>") + " text next turn";
+    if (opt.required) {
+        g.rule("turn", lit(" to=") + " ( " + self + " | call" + (opt.parallel_tool_calls ? " more" : "") + " )");
+        if (opt.parallel_tool_calls) g.rule("more", "( next " + lit(" to=") + " call more )?");
+    } else {
+        g.rule("turn", lit(" to=") + " ( " + self + " | ( " + lit("user") + " | " + lit("commentary") + " ) " + lit("<|message|>") + " text more | call" +
+                       (opt.parallel_tool_calls ? " more" : "") + " )");
+        g.rule("more", "( next turn )?");
+    }
+    if (opt.prefilled_recipient.empty()) g.rule("root", "turn");
+    else g.rule("root", opt.required || opt.prefilled_recipient == "self" ? "text next turn" : "text more");
+    g.text_rule();
+    std::vector<std::string> stop(std::begin(kTerms), std::end(kTerms));   // the parser ends a message there, in a value too
+    stop.push_back(kParamEnd);
+    g.text_without("value", stop);
+    return g.out;
+}
+
+std::string reply_grammar(const json & schema, const json & tools, const GrammarOptions & opt, bool with_tools, const SchemaGbnf & to_gbnf) {
+    const bool have_tools = tools.is_array() && !tools.empty();
+    if (schema.is_null()) return have_tools && with_tools ? tool_grammar(tools, opt, to_gbnf) : std::string();
+    if (have_tools) throw std::invalid_argument("response_format json_object / json_schema cannot be combined with tools");
+    return json_grammar(schema, opt.prefilled_recipient, to_gbnf);
+}
+
+bool grammar_release(const std::string & reply, const std::string & piece) {
+    if (piece.size() > 4 && piece.compare(0, 2, "<|") == 0 && piece.compare(piece.size() - 2, 2, "|>") == 0) return false;   // a control token
+    const size_t v = reply.rfind(kParam), m = reply.rfind(kMessage), c = reply.rfind(kParamEnd);
+    if (v == std::string::npos || (m != std::string::npos && m > v)) return false;
+    if (c == std::string::npos || c < v) {   // inside a value: does the piece finish a delimiter spelled out?
+        for (auto t : kTerms) {
+            const size_t keep = std::min(reply.size() - v, strlen(t) - 1);
+            if ((reply.substr(reply.size() - keep) + piece).find(t) != std::string::npos) return true;
+        }
+        return false;
+    }
+    const size_t end = c + strlen(kParamEnd);
+    if (reply.size() - end > 24) return false;
+    std::string t = reply.substr(end) + piece;
+    t.erase(0, std::min(t.size(), t.find_first_not_of(" \t\r\n")));
+    if (t.empty()) return false;
+    for (const char * next : {kParam, kInvokeEnd}) if (t.compare(0, strlen(next), next, std::min(t.size(), strlen(next))) == 0) return false;
+    return true;
+}
+
+// ---------------------------------------------------------------- thinking budget
+
+void ThinkBudget::feed(int32_t token, const std::string & piece) {
+    if (token == tok::kStart || token == tok::kEom) { in_body_ = self_ = false; head_.clear(); return; }
+    if (token == tok::kMessage && !in_body_) {
+        const size_t at = head_.find("to=");
+        self_ = at != std::string::npos && trim(head_.substr(at + 3)) == "self";
+        in_body_ = true;
+        tail_.clear();
+        return;
+    }
+    if (!in_body_) { head_ += piece; return; }
+    if (!self_) return;
+    ++n_;
+    tail_ += piece;
+    if (tail_.size() > 4) tail_.erase(0, tail_.size() - 4);
+    std::string whole;
+    if (budget_ > 0 && n_ >= budget_ && utf8_take(tail_, 0, tail_.size(), false, whole) == tail_.size()) due_ = true;
+}
+
+int think_budget(int max_new, int client) {
+    const int b = max_new >= 128 ? max_new - std::min(std::max(512, max_new / 4), max_new / 2) : 0;
+    return client > 0 ? (b ? std::min(b, client) : client) : b;
+}
+
+std::string think_wrap_text(const std::string & msg) { return "\n\n" + esc(msg); }
+std::string think_wrap_close(bool tools) { return std::string(kEom) + kGenPrompt + (tools ? "" : " to=user<|message|>"); }
 
 }  // namespace g9::glimmer

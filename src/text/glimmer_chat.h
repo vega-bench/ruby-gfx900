@@ -21,6 +21,7 @@
 // embedding rows + <|image_end|> (llama.cpp mtmd, PROJECTOR_TYPE_MUSE_GLIMMER_1_5).
 #pragma once
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -201,5 +202,73 @@ private:
 // The whole reply (or, partial = true, a streaming prefix: the result then only grows as the text does). end_at: as
 // StreamParser::consumed after reading it.
 Msg parse(const std::string & text, const ParseOptions & opt = {}, bool partial = false, size_t * end_at = nullptr);
+
+// ---------------------------------------------------------------- grammars (GBNF, root "root")
+// They hold from the first token after Rendered::prompt to the end of the reply, so they are never lazy: a grammar literal
+// matches a control token's text, and an end-of-generation token (<|eot|>) is allowed where the grammar may end. Reasoning
+// (to=self) is free text in all of them.
+// A JSON schema as a GBNF grammar with a "root" rule (llama.cpp's json_schema_to_grammar); throws on one it cannot convert.
+using SchemaGbnf = std::function<std::string(const json & schema)>;
+
+struct GrammarOptions {
+    std::string prefilled_recipient;   // Rendered::prefilled_recipient: the reply starts inside that message's body
+    bool required = false;             // tool_choice required: reasoning, then a call; no to=user / to=commentary text
+    bool parallel_tool_calls = true;   // false: the reply ends after its first call
+};
+// response_format: any reasoning, then one to=user message that is JSON of this schema. Throws what to_gbnf throws.
+std::string json_grammar(const json & schema, const std::string & prefilled_recipient, const SchemaGbnf & to_gbnf);
+// Tools: messages to self, commentary and user, and calls " to=NAME<|message|><atem:function_calls>.." ("tool" is a recipient
+// too) of the request's tools only, deferred ones included. A call's parameters come in any order, each at most once and the
+// required ones always (a tool of more than 6 parameters: only the required are counted, of more than 6 required: none). A
+// parameter that may be a string is free text to </atem:parameter>, any other JSON of its schema (any JSON when to_gbnf
+// throws). "": no tool has a name.
+std::string tool_grammar(const json & tools, const GrammarOptions & opt, const SchemaGbnf & to_gbnf);
+// The grammar of a request: json_grammar when it has a schema (null: none), tool_grammar when it has tools and with_tools
+// (G9_TOOL_GRAMMAR), else "" (unconstrained). Throws std::invalid_argument (a 400) for a schema together with tools.
+std::string reply_grammar(const json & schema, const json & tools, const GrammarOptions & opt, bool with_tools, const SchemaGbnf & to_gbnf);
+// The tool grammar refuses the text `piece` after `reply` (all of it so far). True: a parameter's value itself holds the
+// markup (</atem:parameter> with more of the value behind it, or <|eom|> and the like spelled out as plain text), which the
+// format cannot carry. Going on with another token would run a silently altered call: give the grammar up for the reply,
+// and the call comes out cut off instead (as g9::Sampler::release_if_cut for Qwen).
+bool grammar_release(const std::string & reply, const std::string & piece);
+
+// ---------------------------------------------------------------- thinking budget
+// Which message the reply is in, token by token from the generation prompt on, and how many tokens it reasoned (to=self
+// bodies, all of them together). At `budget` tokens, still inside the reasoning and at the end of a character, due() is set.
+class ThinkBudget {
+public:
+    ThinkBudget() = default;
+    ThinkBudget(int budget, const std::string & prefilled_recipient)
+        : budget_(budget), in_body_(!prefilled_recipient.empty()), self_(prefilled_recipient == "self") {}
+    void feed(int32_t token, const std::string & piece);
+    bool in_reasoning() const { return in_body_ && self_; }
+    int tokens() const { return n_; }
+    bool due() const { return due_; }
+    void clear() { budget_ = 0; due_ = false; }   // at most one closing a reply
+private:
+    int budget_ = 0, n_ = 0;   // budget 0: none
+    bool in_body_ = false, self_ = false, due_ = false;
+    std::string head_, tail_;  // the open header's text; the last bytes
+};
+// Reasoning tokens a reply of at most max_new may spend, as the Qwen slots: a quarter of max_new (512 at least, half of it at
+// most) is left for the answer, a cap under 128 is left as it is; a client's own budget (> 0) only lowers it. 0: no limit.
+int think_budget(int max_new, int client_budget);
+// What closes the reasoning at the budget: the sentence, as plain text (tokenize with parse_special = false) ...
+std::string think_wrap_text(const std::string & msg);
+// ... then the delimiters (parse_special = true): <|eom|><|start|>assistant, and the answer's to=user header unless the
+// request has tools, where the model picks its recipient itself.
+std::string think_wrap_close(bool tools);
+
+// The verify step of a speculative pass. draw(i): the token row i of the pass gives, taken into the sampler, the grammar and
+// the budget; drafts 0 .. a - 1 equal the tokens drawn from the rows before them, and row a's token is `next`. ends(t): t is
+// the last to be drawn from this pass (a stop token, the budget reached), so it is `next` even where it equals its draft:
+// exactly the state one token a pass leaves. Returns a.
+template <class Draw, class Ends>
+int verify_drafts(const int32_t * drafts, int nd, Draw && draw, Ends && ends, int32_t & next) {
+    for (int a = 0;; ++a) {
+        next = draw(a);
+        if (a >= nd || next != drafts[a] || ends(next)) return a;
+    }
+}
 
 }  // namespace g9::glimmer
