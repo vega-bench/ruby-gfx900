@@ -203,6 +203,11 @@ add_executable(g9-flint-tools-test EXCLUDE_FROM_ALL tools/g9-flint-tools-test.cp
 target_link_libraries(g9-flint-tools-test PRIVATE llama-common)
 target_include_directories(g9-flint-tools-test PRIVATE src/text)
 set_target_properties(g9-flint-tools-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+# CPU only, no model file (it writes a small vocabulary): NemoChonk's prompts, thinking tags, required tool calls, stream
+add_executable(g9-nemochonk-chat-test EXCLUDE_FROM_ALL tools/g9-nemochonk-chat-test.cpp src/text/text.cpp)
+target_link_libraries(g9-nemochonk-chat-test PRIVATE llama-common)
+target_include_directories(g9-nemochonk-chat-test PRIVATE src/text)
+set_target_properties(g9-nemochonk-chat-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 # Muse Glimmer 1.5 unit tests (optional: G9_GLIMMER_TESTS, default ON; built with the default target)
 #   test_glimmer_chat                  CPU only, no model file: the chat template, defer_loading cache, the reply parser
 #   test_dflash2 DRAFTER.gguf          CPU only (no HIP calls): the DFlash-2 drafter's manifest, TQ1 repack, shared kernel math

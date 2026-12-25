@@ -18,7 +18,7 @@ namespace g9 {
 struct ExpCacheCfg {
     double pct = -1.0;        // G9_EXP_CACHE_PCT (0..100): explicit % of experts/layer kept in HBM2
     double hbm_gb = -1.0;     // G9_EXP_CACHE_GB: explicit per-card GiB budget for HBM2 expert slab
-    bool auto_fit = false;    // G9_EXP_CACHE=1|auto: activate automatically when experts exceed free HBM2
+    bool auto_fit = false;    // G9_EXP_CACHE=1|auto: fill the free HBM2 with experts; G9_EXP_CACHE=0|off: no cache, whatever _PCT / _GB say
     int promote_every = 16;   // G9_EXP_PROMOTE: decode tokens between LFU promotion checks (0 = static)
     int max_swaps = 16;       // G9_EXP_MAX_SWAPS: max expert swaps per promotion cycle across all layers
     bool stats = false;       // G9_EXP_STATS=1: log hit rate and swap stats on destruction
@@ -48,10 +48,13 @@ public:
 
     // Load and bundle all experts for `specs`, placing the hot subset in HBM2 and the rest in mapped pinned GTT.
     // Registers each matrix into `w` with `DevMat::exps` pointing to its fixed HBM2 pointer table.
-    // `reserve_hbm`: bytes to leave free in HBM2 for KV cache, states, prefill scratch, and safety margin (auto_fit).
+    // `reserve_hbm`: bytes to leave free in HBM2 for what is allocated later: VRAM checkpoints, prefill scratch, margin (auto_fit).
+    // Row split: rank 0 passes `peer_dev`, the other card, so that the HBM2 count fits both cards and the pinned pool both
+    // GTT slabs; rank 1 then takes rank 0's per-layer counts as `force_n_hbm`. Both cards must hold all else by then.
+    // Throws std::runtime_error when the pool of pinned memory has no room for the GTT slab.
     void load(const GGUFFile & f, Weights & w, const std::vector<ExpLayerSpec> & specs,
               const std::function<TensorSlice(const TensorInfo &)> & slice, int part,
-              size_t reserve_hbm, bool verbose = true, const std::vector<int> * force_n_hbm = nullptr);
+              size_t reserve_hbm, bool verbose = true, const std::vector<int> * force_n_hbm = nullptr, int peer_dev = -1);
 
     bool active() const { return !layers_.empty(); }
     int device() const { return dev_; }
@@ -102,6 +105,7 @@ private:
 
     ExpCacheCfg cfg_{};
     int dev_ = -1;
+    bool peer_ = false;                    // rank 1 of a row split: rank 0 counts the hits and picks the swaps
     std::vector<Layer> layers_;
     std::vector<int> layer_map_;           // layer_idx -> index in layers_ (-1 if absent)
     DevBuf hbm_slab_;
@@ -110,7 +114,6 @@ private:
     uint8_t * gtt_host_ = nullptr;         // host pointer to pinned mapped GTT slab
     uint8_t * gtt_dev_ = nullptr;          // GPU device pointer to the same GTT slab
     size_t gtt_bytes_ = 0;
-    size_t spare_gtt_off_ = 0;             // byte offset of the 1-slot spare swap area inside gtt_slab_
     int tot_hbm_exps_ = 0;
     int tot_exps_ = 0;
     int tok_acc_ = 0;

@@ -60,11 +60,13 @@ private:
     int * h_flag_[2] = {nullptr, nullptr};
     int * h_xchg_err_ = nullptr;
     float * h_emb_pin_ = nullptr;
-    float * h_pf_xchg_[2] = {nullptr, nullptr};   // [n_ubatch * n_embd] pinned for batched cross-card sum
+    float * h_pf_xchg_[2] = {nullptr, nullptr};   // [PF_SLOTS][n_ubatch * n_embd] pinned for batched cross-card sums
     mutable bool emb_busy_ = false;
     // Dynamic LFU ExpCache host state (shared across symmetric cards)
     struct ExpState;
     std::unique_ptr<ExpState> exp_;
+    struct PfScratch;                             // reusable host buffers of forward_chunk
+    std::unique_ptr<PfScratch> pf_;
     void maybe_promote(bool force_stats = false);
     void sync_all() const;
     void forward_chunk(const int32_t * tokens, int T, bool need_logits, float * all_logits);

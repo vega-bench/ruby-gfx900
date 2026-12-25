@@ -3,7 +3,11 @@
 #include "device.h"
 #include "exp_cache.h"
 #include "mv.h"
+#include "nemochonk.h"
 #include "tsplit_cut.h"
+#ifdef G9_GFX900
+#include "mv_gfx900.h"
+#endif
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -83,7 +87,9 @@ static FitPlan fit_est(const GGUFFile & f, const QwenConfig & c0, bool load_mtp,
     // everything else, the MTP block included, with the head)
     const bool tied = f.find("output.weight") == nullptr;
     const ExpCacheCfg ecfg = exp_cache_cfg();
-    const bool use_ec = c0.qwen4 && lo == 0 && hi == c0.n_layer && ts_rank < 0 && ecfg.enabled();
+    bool has_merged_exps = false;
+    for (auto & t : f.tensors()) if (t.name.find(".ffn_gate_up_exps.weight") != std::string::npos) { has_merged_exps = true; break; }
+    const bool use_ec = c0.qwen4 && !has_merged_exps && lo == 0 && hi == c0.n_layer && ts_rank < 0 && ecfg.enabled();
     size_t ec_exp_bytes = 0;
     for (auto & t : f.tensors()) {
         if (t.name == "token_embd.weight" && !tied) continue;
@@ -502,6 +508,201 @@ int fit_glimmer_ctx(const GGUFFile & f, const GlimmerConfig & c, int chunk, int 
     return fit_ctx_hints(fc.c[fc.tight(n_slots)].p, std::min(n_ctx, c.n_ctx_train), ctx_given, n_slots, model_path, h);
 }
 
+// ---- NemoChonk: the sizes below follow the NemoChonk constructor (nemochonk.hip) line by line
+
+static constexpr size_t NEMO_MARGIN = 640 * MB;   // env_bytes_pct: what the expert pool leaves free (prefill GEMM, runtime)
+
+static int nemo_expert_ff(const NemoChonkConfig & c) {
+    for (int i = 0; i < c.n_layer; ++i) if (c.ffn_exp[i] > 0) return c.ffn_exp[i];
+    return 4096;
+}
+
+// a card's part of one expert: its up and down matrices in the MX4 layout (mx4_mat_bytes: 64 rows x 128 weights in 17 * 256 bytes)
+static size_t nemo_expert_bytes(const NemoChonkConfig & c, int n_cards) {
+    auto mx4 = [](int K, int N) { return (size_t) (N / 64) * (size_t) (K / 128) * 17 * 256; };
+    const int ff = nemo_expert_ff(c) / n_cards;
+    return mx4(c.moe_latent, ff) + mx4(ff, c.moe_latent);
+}
+
+static bool nemo_pool_set() { return env_set("G9_EXP_CACHE_PCT") || env_set("G9_EXP_CACHE_GB"); }
+
+// experts a layer in HBM2 when `left` bytes are free after everything else is allocated (env_bytes_pct)
+static int nemo_experts_hbm(const NemoChonkConfig & c, int n_cards, size_t left) {
+    const size_t layer = (size_t) c.n_moe_layers() * nemo_expert_bytes(c, n_cards);   // one expert of every MoE layer
+    if (!layer) return 0;
+    size_t budget = left > NEMO_MARGIN ? left - NEMO_MARGIN : 0;
+    if (const char * e = env_set("G9_EXP_CACHE_PCT"))
+        budget = (size_t) ((double) (layer * c.n_expert) * (std::max(0.0, std::min(100.0, atof(e))) / 100.0));
+    else if (const char * g = env_set("G9_EXP_CACHE_GB"))
+        budget = (size_t) (std::max(0.0, atof(g)) * (double) (1ULL << 30));
+    return (int) std::min<size_t>(c.n_expert, budget / layer);
+}
+
+// the dimension the two-card split halves (the constructor's `slice`), -1: the tensor is whole on both cards
+static int nemo_cut(const NemoChonkConfig & c, const TensorInfo & t) {
+    auto has = [&](const char * n) { return t.name.find(n) != std::string::npos; };
+    if (t.name == "output.weight") return 1;
+    const int b = blk_index(t.name);
+    if (b < 0 || b >= c.n_layer) return -1;
+    if (c.is_recr(b)) {
+        for (const char * n : {"attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_gate.weight", "ssm_alpha.weight", "ssm_beta.weight"})
+            if (has(n)) return 1;
+    } else if (has("attn_q.weight")) return 1;
+    if (has("attn_output.weight")) return 0;
+    if (c.ffn_dense[b] > 0) {
+        if (has("ffn_up.weight")) return 1;
+        if (has("ffn_down.weight")) return 0;
+    }
+    if (c.ffn_exp[b] > 0) {
+        if (has("ffn_up_shexp.weight")) return 1;
+        if (has("ffn_down_shexp.weight")) return 0;
+    }
+    return -1;
+}
+
+int fit_nemo_ubatch() {
+    const char * e = getenv("G9_NEMO_UB");
+    return e ? std::max(1, atoi(e)) : NemoOptions().n_ubatch;
+}
+
+FitPlan fit_nemo_est(const GGUFFile & f, const NemoChonkConfig & c, int n_ubatch, int rank, int n_cards) {
+    FitPlan p;
+    const int ff_full = nemo_expert_ff(c);
+    if (ff_full % (n_cards * 128) != 0) throw std::runtime_error("nemochonk: expert ff not divisible by 128 * n_cards");
+    // weights: Weights::load with v4_layout for every matrix; the sliced ssm_conv1d of two cards has a buffer of its own
+    for (auto & t0 : f.tensors()) {
+        if (t0.name == "token_embd.weight") continue;   // embedded on the host
+        const int b = blk_index(t0.name);
+        if (b >= c.n_layer) continue;                   // MTP blocks are not loaded
+        if (t0.name.find("ffn_up_exps") != std::string::npos || t0.name.find("ffn_down_exps") != std::string::npos) {
+            if (b >= 0 && c.ffn_exp[b] > 0 && t0.type != GGML_TYPE_MXFP4)   // refused here, not after minutes of loading
+                throw std::runtime_error("nemochonk: expected MXFP4 experts, " + t0.name + " is " + type_name(t0.type));
+            continue;
+        }
+        if (n_cards == 2 && t0.name.find("ssm_conv1d") != std::string::npos) continue;
+        TensorInfo t = t0;
+        if (const int d = n_cards == 2 ? nemo_cut(c, t0) : -1; d >= 0) {
+            if (t.ne[d] % 2) throw std::runtime_error("weights: cannot halve " + t.name);
+            t.ne[d] /= 2;
+        }
+        const size_t n = nemochonk_is_mat(t) ? v4_layout(t.type, t.ne[0], t.ne[1], t.ne[2] * t.ne[3]).bytes
+                                             : (size_t) t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3] * 4;
+        p.weights += ((n + 255) & ~(size_t) 255) + 256;
+    }
+    const size_t D = c.n_embd, hd = c.head_dim, KU = c.n_expert_used, NE = c.n_expert, LAT = c.moe_latent, P = c.ssm_householder;
+    const size_t ff = ff_full / n_cards, gh = c.ssm_groups / n_cards, gi = c.ssm_inner / n_cards, conv = c.gdp_conv_dim() / n_cards;
+    const size_t aq = (size_t) (c.n_head / n_cards) * hd, iq = (size_t) c.idx_heads * c.idx_dim;
+    const size_t n_attn = c.n_attn_layers(), n_gdp = c.n_layer - n_attn, n_moe = c.n_moe_layers();
+    if (n_cards == 2) p.weights += n_gdp * conv * 4 * 4;
+
+    // K, V and indexer keys (fp16) a token; the decode step's indexer scores (fp32)
+    p.per_token = n_attn * (2 * hd + c.idx_dim) * 2;
+    p.per_token_all = 4;
+    // recurrent state: 3 rows of the convolution, the delta product's v x k a head
+    p.per_slot = n_gdp * 3 * conv * 4 + n_gdp * gh * c.ssm_v_dim() * c.ssm_state * 4;
+
+    size_t max_k = std::max(D, ff);
+    for (int ffd : c.ffn_dense) max_k = std::max(max_k, (size_t) (ffd / n_cards));
+    size_t w = 0;   // fp32 / int32 values of one decoded token
+    w += 3 * D + 3 * D;                                    // streams; cur, shortcut, tmp_embd
+    w += 2 * conv + gi + gh + gh * P + gi;                 // qkv, mixed, gdp_gate, gdp_alpha, gdp_beta, gdp_out
+    w += 2 * aq + 2 * hd;                                  // attn_q, attn_out, attn_k, attn_v
+    w += c.idx_dim + D + iq + c.idx_heads + c.idx_topk;    // idx_ik, idx_qn, idx_iq, idx_iw, idx_topk
+    w += max_k + NE + 2 * KU;                              // dense_h, router_logits, exp_ids, exp_wts
+    w += 2 * LAT + KU * ff + KU * LAT + ff + 2 * D;        // lat_in, lat_norm, moe_h, moe_part, sh_h, sh_out, lat_up_out
+    w += c.n_vocab / n_cards + 2 * 64;                     // logits, argmax_v, argmax_i
+    p.fixed = w * 4 + q8_bytes((int64_t) max_k) + 2 * sizeof(int);   // q8_buf; d_pos, d_xchg_seq
+#ifdef G9_GFX900
+    p.fixed += (size_t) (MV9_K / 32 + 16) * mv9_lpb(MV9_COLS) * 64 + MB + 64 * 64 * 18;   // Mv9Buf::alloc
+#endif
+    size_t u = 0;   // values a token of the prefill chunk
+    u += D + 3 * D + 3 * D;                                // pf_emb, pf_streams, pf_cur, pf_shortcut, pf_tmp
+    u += gh * c.ssm_state * (1 + P) + gi * P + conv;       // pf_q, pf_k, pf_v, pf_mixed
+    u += gi + gh + gh * P + gi;                            // pf_gate, pf_alpha, pf_beta, pf_gdp_out
+    u += 2 * aq + 2 * hd;                                  // pf_aq, pf_aout, pf_ak, pf_av
+    u += c.idx_dim + D + iq + c.idx_heads + c.idx_topk;    // pf_ik, pf_qn, pf_iq, pf_iw, pf_topk_all
+    u += max_k + NE + 2 * KU;                              // pf_dense_h, pf_rlogits, pf_ids, pf_wts
+    u += KU * ff + KU * LAT + 3 * LAT;                     // pf_moe_h, pf_moe_part, pf_lat_in, pf_lat_sum, pf_lat_norm
+    u += ff + 2 * D;                                       // pf_sh_h, pf_sh_out, pf_lat_up
+    const size_t U = std::max(1, n_ubatch);
+    p.fixed += U * u * 4 + (U * KU + NE) * 18 * sizeof(int) + 4 * MB;   // pf_grps (18 ints), pf_scores (capped at 4 MiB)
+    p.fixed += n_moe * NE * (2 * sizeof(uint8_t *) + (rank == 0 ? sizeof(uint32_t) : 0));   // d_up_ptrs, d_dn_ptrs, d_hits
+    p.fixed += NEMO_MARGIN;
+    if (nemo_pool_set()) p.weights += n_moe * (size_t) nemo_experts_hbm(c, n_cards, 0) * nemo_expert_bytes(c, n_cards);
+    return p;
+}
+
+std::vector<int> fit_nemo_devs(int n_dev) {   // as choose_devs()
+    const char * rs = env_set("G9_RSPLIT");
+    if (!rs) return n_dev >= 2 ? std::vector<int>{0, 1} : std::vector<int>{0};
+    std::vector<int> r;
+    for (const char * p = rs; p && *p && r.size() < 2;) {
+        r.push_back(atoi(p));
+        p = strchr(p, ',');
+        if (p) ++p;
+    }
+    for (int d : r)
+        if (d < 0 || (n_dev > 0 && d >= n_dev))
+            throw std::runtime_error(std::string("G9_RSPLIT=") + rs + ": no card " + std::to_string(d) + (n_dev > 0 ? " (" + std::to_string(n_dev) + " visible)" : ""));
+    if (r.size() == 2 && r[0] == r[1]) throw std::runtime_error(std::string("G9_RSPLIT=") + rs + ": want two different cards");
+    return r;
+}
+
+FitCards fit_nemo_cards(const GGUFFile & f, const NemoChonkConfig & c, int n_ubatch, int n_dev, const FitRoom & room) {
+    const std::vector<int> devs = fit_nemo_devs(n_dev);
+    FitCards r;
+    if (devs.size() == 2) {
+        r.kind = "tensor split";
+        r.c = {{devs[0], "rank 0", fit_nemo_est(f, c, n_ubatch, 0, 2)}, {devs[1], "rank 1", fit_nemo_est(f, c, n_ubatch, 1, 2)}};
+    } else {
+        r.c = {{devs[0], "one card", fit_nemo_est(f, c, n_ubatch, 0, 1)}};
+    }
+    for (FitCard & x : r.c) room(x.dev, x.p);
+    return r;
+}
+
+FitNemoExperts fit_nemo_experts(const NemoChonkConfig & c, const FitCards & fc, int n_ctx) {
+    FitNemoExperts e;
+    e.n_moe = c.n_moe_layers(); e.n_expert = c.n_expert; e.set = nemo_pool_set();
+    const int n_cards = std::max<int>(1, (int) fc.c.size());
+    size_t left = SIZE_MAX;   // the least a card has free once all but the experts is allocated
+    for (const FitCard & x : fc.c) {
+        const size_t used = x.p.need(n_ctx, 1) - NEMO_MARGIN;
+        left = std::min(left, x.p.free > used ? x.p.free - used : 0);
+    }
+    e.hbm = nemo_experts_hbm(c, n_cards, left);
+    const size_t layer = (size_t) e.n_moe * nemo_expert_bytes(c, n_cards);
+    e.hbm_bytes = (size_t) e.hbm * layer;
+    e.gtt_bytes = e.hbm < e.n_expert ? (size_t) (e.n_expert - e.hbm + 1) * layer : 0;   // and a spare slot a layer for the swaps
+    return e;
+}
+
+int fit_nemo_ctx(const GGUFFile & f, const NemoChonkConfig & c, int n_ubatch, int n_ctx, bool ctx_given, const std::string & model_path) {
+    int nd = 0;
+    G9_CK(hipGetDeviceCount(&nd));
+    const FitCards fc = fit_nemo_cards(f, c, n_ubatch, nd, fit_room_gpu);
+    const int cap = c.n_ctx_train > 0 ? c.n_ctx_train : n_ctx;
+    if (n_ctx > cap) fprintf(stderr, "fit: --ctx %d is more than the model was trained for: using %d\n", n_ctx, cap);
+    if (fc.c.size() == 2)
+        for (const FitCard & x : fc.c)
+            fprintf(stderr, "fit: %s: card %d (%s): weights %.1f GB, KV %.1f KiB a token, %.1f GB free (most that fits: --ctx %d)\n", fc.kind, x.dev, x.role,
+                    gb(x.p.weights), (x.p.per_token + x.p.per_token_all) / 1024.0, gb(x.p.free), std::min(cap, x.p.max_ctx(1)));
+    const bool pool = nemo_pool_set();
+    std::string what;
+    if (pool) what += "a smaller G9_EXP_CACHE_PCT / G9_EXP_CACHE_GB (unset: the experts take only what is left), ";
+    if (fc.c.size() == 1 && nd >= 2) what += "G9_RSPLIT=0,1 to split it over two cards, ";
+    if (n_ubatch > 32) what += "G9_NEMO_UB=32 (smaller prefill buffers), ";
+    FitHints h;
+    h.model = "  Try " + what + (what.empty() ? "to close" : "or close") + " other programs using the GPU.";
+    h.ctx = "\n  To make room: " + what + (what.empty() ? "" : "or ") + "close other programs using the GPU.";
+    const int ctx = fit_ctx_hints(fc.c[fc.tight(1)].p, std::min(n_ctx, cap), ctx_given, 1, model_path, h);
+    const FitNemoExperts e = fit_nemo_experts(c, fc, ctx);
+    const double G = (double) (1ULL << 30);
+    fprintf(stderr, "fit: experts at --ctx %d: about %d of %d a layer in HBM2 (%.1f%%%s), %.2f GiB HBM2 + %.2f GiB pinned host memory (GTT) a card\n", ctx,
+            e.hbm, e.n_expert, e.pct(), pool ? ", set by G9_EXP_CACHE_*" : "", e.hbm_bytes / G, e.gtt_bytes / G);
+    return ctx;
+}
+
 int fit_ctx(const FitPlan & p, int n_ctx, bool ctx_given, int n_slots, const std::string & model_path) {
     FitHints h;
     h.model = p.ink ? "  Try a smaller quant (an IQ3_S file of Inkling 2 Mini needs about 13 GB), or close other programs using the GPU."
@@ -583,6 +784,16 @@ void print_vram_use(const char * tool) {
     const size_t lim2 = e && *e ? std::min<size_t>((size_t) (atof(e) * 1073741824.0), tot2) : tot2;
     fprintf(stderr, "%s: VRAM on card %d (layer split, far): %.1f of %.1f GB in use\n", tool, a, gb(lim2 > fr2 ? lim2 - fr2 : 0), gb(lim2));
     G9_CK(hipSetDevice(cur));
+}
+
+void print_vram_use(const char * tool, const std::vector<int> & devs) {
+    const char * e = getenv("G9_VRAM_LIMIT_GB");
+    for (int d : devs) {
+        FitPlan p;
+        fit_room_gpu(d, p);
+        const size_t lim = e && *e ? std::min<size_t>((size_t) (atof(e) * 1073741824.0), p.total) : p.total;
+        fprintf(stderr, "%s: VRAM on card %d: %.1f of %.1f GB in use\n", tool, d, gb(lim > p.free ? lim - p.free : 0), gb(lim));
+    }
 }
 
 } // namespace g9

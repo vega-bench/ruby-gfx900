@@ -515,10 +515,13 @@ inline json response_schema(const json & rf) {
 
 // tool_choice required: the template's tool-call grammar (tool_choice auto, as llama.cpp's PEG generator writes it)
 // with its calls made mandatory: "tool-call-root ::= tool-call?" -> "tool-call", "... tool-call*" -> "tool-call+".
+// Mistral's grammar (llama.cpp's ministral3 parser: NemoChonk) has no tool-call-root; its tool-call rule holds the repeat:
+// 'tool-call ::= ("[TOOL_CALLS]" (tool-0 | tool-1))*' -> '(...)+', '(...)?' (one call a turn) -> '(...)'.
 // Empty when the grammar has no such rule.
 inline std::string grammar_calls_required(const std::string & g) {
-    static const std::string K = "tool-call-root ::= ";
-    size_t a = g.compare(0, K.size(), K) == 0 ? 0 : g.find("\n" + K);
+    auto rule = [&](const std::string & k) { return g.compare(0, k.size(), k) == 0 ? 0 : g.find("\n" + k); };
+    size_t a = rule("tool-call-root ::= ");
+    if (a == std::string::npos) a = rule("tool-call ::= (\"[TOOL_CALLS]\" ");
     if (a == std::string::npos) return "";
     if (a) ++a;
     size_t e = g.find('\n', a);

@@ -383,12 +383,16 @@ int main(int argc, char ** argv) {
             return 1;
         }
         NemoOptions no;
-        no.n_ctx = std::max(n_ctx, (int) toks.size() + n_gen + 16);
-        if (pp > 0) no.n_ctx = std::max(no.n_ctx, pp + 64);
-        if (getenv("G9_NEMO_UB")) no.n_ubatch = std::max(1, atoi(getenv("G9_NEMO_UB")));
+        const int need = std::max((int) toks.size() + n_gen + 16, pp > 0 ? pp + 64 : 0);
+        no.n_ubatch = fit_nemo_ubatch();   // G9_NEMO_UB
         try {
+            vram_limit_from_env();
+            no.n_ctx = fit_nemo_ctx(f, mc.nemo, no.n_ubatch, std::max(n_ctx, need), true, argv[1]);
+            if (no.n_ctx < need) throw std::runtime_error("prompt + n (" + std::to_string(need) + " tokens) exceeds the model's context " + std::to_string(no.n_ctx));
             NemoChonk m(f, mc.nemo, no);
-            print_vram_use("g9-gen");
+            int nd = 0;
+            G9_CK(hipGetDeviceCount(&nd));
+            print_vram_use("g9-gen", fit_nemo_devs(nd));
             const int V = m.n_vocab();
             if (check_pf_) {
                 std::vector<std::vector<float>> la;

@@ -106,7 +106,8 @@ public:
     // The template's lazy tool-call grammar (as llama-server): idle until <tool_call> outside the thinking, then only
     // well-formed calls of the request's tools. A picked token is checked with allowed(); a rejected one is picked again
     // over the allowed tokens (topk_allowed on the full logits, then sample_topk). accept() advances the grammar.
-    // A grammar that is not lazy (response_format) holds from the first token after any thinking.
+    // A grammar that is not lazy (response_format) holds from the first token after any thinking. The thinking's tags are
+    // the template's (thinking_start_tag, thinking_end_tags), <think> </think> when it names none.
     bool set_tool_grammar(const Text & tx, const common_chat_params & p);   // false: no grammar, or it did not parse
     bool constrained() const { return gmr_ && !in_think_; }
     bool allowed(int32_t tok) const;
@@ -121,7 +122,9 @@ private:
     llama_sampler * gmr_ = nullptr;
     bool in_think_ = false;
     bool think_first_ = false;   // a grammar that is not lazy: <think> is allowed until the first constrained token
-    int32_t think_start_ = -1, think_end_ = -1;
+    int32_t think_start_ = -1;
+    std::vector<int32_t> think_end_;    // tokens that end the thinking (</think>, [/THINK])
+    std::vector<int32_t> think_call_;   // ... and are the first token of a call as well (Mistral's [TOOL_CALLS])
     llama_sampler * chain_ = nullptr;
     std::vector<uint8_t> cand_;              // llama_token_data[n_vocab]
     int n_vocab_;

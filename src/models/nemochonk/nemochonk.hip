@@ -83,8 +83,8 @@ static void repack_mxfp4_slice(const uint8_t * raw_mat, int full_K, int row0, in
 
 // ---- Device helpers ----
 static __device__ __forceinline__ float e8m0_to_f32(uint8_t x) {
-    const uint32_t bits = (x == 0) ? 0x00400000u : ((uint32_t) x << 23);
-    return __uint_as_float(bits);
+    const uint32_t bits = (uint32_t) x << 23;   // x = 0: 2^-127, the denormal 0x00400000 (below every other x's bits)
+    return __uint_as_float(bits > 0x00400000u ? bits : 0x00400000u);
 }
 
 static __device__ __forceinline__ __half2 pk_fma_f16(__half2 a, __half2 b, __half2 c) {
@@ -563,7 +563,67 @@ k_nemo_router512(const float * __restrict__ logits, const float * __restrict__ b
     }
 }
 
-// ---- Zero-LDS pk_vperm MXFP4 MoE up + fused clamped ReLU^2 ----
+// ---- MXFP4 decode helpers (pk_vperm: v_perm_b32 as a 16-entry e2m1 -> fp16 table, then v_pk_fma_f16) ----
+// Every value the decoders keep is a named scalar or an array with compile-time indices only, so all of it is promoted to
+// registers: a run-time index into a private array would put the array (and the wave's hot loop) into scratch memory.
+
+struct Mx4W { __half2 a, b, c, d; };   // 8 weights: pairs (0, 1), (2, 3) of the low nibbles, the same of the high ones
+
+// a x b + 0 (the constant inline: no register for it)
+static __device__ __forceinline__ __half2 pk_fma0_f16(__half2 a, __half2 b) {
+    __half2 r;
+    asm("v_pk_fma_f16 %0, %1, %2, 0" : "=v"(r) : "v"(a), "v"(b));
+    return r;
+}
+// v_perm_b32(0, hi, sel), the selector kept in an SGPR
+static __device__ __forceinline__ __half2 mx4_pair(uint32_t hi, uint32_t sel) {
+    __half2 r;
+    asm("v_perm_b32 %0, 0, %1, %2" : "=v"(r) : "v"(hi), "s"(sel));
+    return r;
+}
+
+// No LDS read behind this moves in front of it, and it needs h0 and h1: the 16 activation pairs of a block come 8 at a time. The
+// scheduler would read all 16 at once, 8 registers more at the point of the highest pressure.
+static __device__ __forceinline__ void mx4_split(__half2 & h0, __half2 & h1) { asm volatile("" : "+v"(h0), "+v"(h1)); }
+
+static __device__ __forceinline__ Mx4W mx4_word(uint32_t u) {
+    const uint32_t hlo = e2m1_hi4(u & 0x0F0F0F0Fu);
+    const uint32_t hhi = e2m1_hi4((u >> 4) & 0x0F0F0F0Fu);
+    return {mx4_pair(hlo, 0x01040004u), mx4_pair(hlo, 0x03040204u), mx4_pair(hhi, 0x01040004u), mx4_pair(hhi, 0x03040204u)};
+}
+
+// 32 weights . 32 activations (xc: 16 half2), before the block's scale
+static __device__ __forceinline__ float mx4_dot32(uint4 q, const __half2 * xc) {
+    __half2 h0, h1;
+#pragma unroll
+    for (int iw = 0; iw < 4; ++iw) {
+        const Mx4W w = mx4_word(iw == 0 ? q.x : iw == 1 ? q.y : iw == 2 ? q.z : q.w);
+        h0 = iw == 0 ? pk_fma0_f16(w.a, xc[0]) : pk_fma_f16(w.a, xc[2 * iw + 0], h0);
+        h0 = pk_fma_f16(w.b, xc[2 * iw + 1], h0);
+        h1 = iw == 0 ? pk_fma0_f16(w.c, xc[8]) : pk_fma_f16(w.c, xc[8 + 2 * iw + 0], h1);
+        h1 = pk_fma_f16(w.d, xc[8 + 2 * iw + 1], h1);
+        if (iw == 1) mx4_split(h0, h1);
+    }
+    const __half2 hs = __hadd2(h0, h1);
+    return __low2float(hs) + __high2float(hs);
+}
+
+// Block b (32 weights a lane) of superblock sb of row group rg_p, its e8m0 scale, and the scales of all 4 blocks. rg_p is the same
+// for the whole wave and the lane's part is an unsigned 32-bit offset: global_load with an SGPR base, one address VGPR.
+static __device__ __forceinline__ uint4 mx4_q(const uint8_t * rg_p, int sb, int b, int lane) {
+    return *(const uint4 *) (rg_p + b * 1024 + (size_t) ((uint32_t) sb * (uint32_t) MX4_SB_BYTES + (uint32_t) lane * 16u));
+}
+static __device__ __forceinline__ float mx4_scale(const uint8_t * rg_p, int sb, int b, int lane) {
+    return e8m0_to_f32(*(rg_p + 4 * 1024 + (size_t) ((uint32_t) sb * (uint32_t) MX4_SB_BYTES + (uint32_t) (lane * 4 + b))));
+}
+static __device__ __forceinline__ uint32_t mx4_e4(const uint8_t * rg_p, int sb, int lane) {
+    return *(const uint32_t *) (rg_p + 4 * 1024 + (size_t) ((uint32_t) sb * (uint32_t) MX4_SB_BYTES + (uint32_t) lane * 4u));
+}
+
+// ---- MXFP4 MoE up + fused clamped ReLU^2 ----
+// The nsb * 4 blocks are dealt to the 4 waves round robin (nsb = 6: 6 blocks each; whole superblocks would be 2 / 2 / 1 / 1), so
+// wave w takes block w of every superblock. In all four kernels a wave has its next block's load in flight while it computes: one
+// block ahead (5 registers) keeps the memory busy with this many waves resident, more would cost occupancy.
 __global__ void __launch_bounds__(256)
 k_nemo_mxfp4_up_act(const uint8_t * const * __restrict__ exps, const int * __restrict__ ids,
                     const float * __restrict__ lat, float * __restrict__ out_h,
@@ -579,39 +639,15 @@ k_nemo_mxfp4_up_act(const uint8_t * const * __restrict__ exps, const int * __res
     const uint8_t * rg_p = exps[ids[z]] + (size_t) blockIdx.x * rg_bytes;
     float acc = 0.0f;
 
-    for (int sb = wave; sb < nsb; sb += 4) {
-        const uint8_t * sbp = rg_p + (size_t) sb * MX4_SB_BYTES;
-        const uint4 qb[4] = {
-            ((const uint4 *) (sbp + 0 * 1024))[lane],
-            ((const uint4 *) (sbp + 1 * 1024))[lane],
-            ((const uint4 *) (sbp + 2 * 1024))[lane],
-            ((const uint4 *) (sbp + 3 * 1024))[lane]
-        };
-        const uint32_t e4 = ((const uint32_t *) (sbp + 4 * 1024))[lane];
+    uint4 q = mx4_q(rg_p, 0, wave, lane);
+    float sc = mx4_scale(rg_p, 0, wave, lane);
 #pragma unroll 1
-        for (int b = 0; b < 4; ++b) {
-            const float sc = e8m0_to_f32((uint8_t) (e4 >> (8 * b)));
-            const uint32_t w[4] = {qb[b].x, qb[b].y, qb[b].z, qb[b].w};
-            const __half2 * xc = &xs[(sb * 4 + b) * 16];
-            __half2 h0 = __halves2half2(__float2half(0.0f), __float2half(0.0f));
-            __half2 h1 = h0;
-#pragma unroll
-            for (int iw = 0; iw < 4; ++iw) {
-                const uint32_t u = w[iw];
-                const uint32_t hlo = e2m1_hi4(u & 0x0F0F0F0Fu);
-                const uint32_t hhi = e2m1_hi4((u >> 4) & 0x0F0F0F0Fu);
-                const __half2 w0 = __builtin_bit_cast(__half2, __builtin_amdgcn_perm(0u, hlo, 0x01040004u));
-                const __half2 w1 = __builtin_bit_cast(__half2, __builtin_amdgcn_perm(0u, hlo, 0x03040204u));
-                const __half2 w2 = __builtin_bit_cast(__half2, __builtin_amdgcn_perm(0u, hhi, 0x01040004u));
-                const __half2 w3 = __builtin_bit_cast(__half2, __builtin_amdgcn_perm(0u, hhi, 0x03040204u));
-                h0 = pk_fma_f16(w0, xc[2 * iw + 0], h0);
-                h0 = pk_fma_f16(w1, xc[2 * iw + 1], h0);
-                h1 = pk_fma_f16(w2, xc[8 + 2 * iw + 0], h1);
-                h1 = pk_fma_f16(w3, xc[8 + 2 * iw + 1], h1);
-            }
-            const __half2 hs = __hadd2(h0, h1);
-            acc = fmaf(sc, __low2float(hs) + __high2float(hs), acc);
-        }
+    for (int sb = 0; sb < nsb; ++sb) {
+        uint4 qn = q;
+        float scn = sc;
+        if (sb + 1 < nsb) { qn = mx4_q(rg_p, sb + 1, wave, lane); scn = mx4_scale(rg_p, sb + 1, wave, lane); }
+        acc = fmaf(sc, mx4_dot32(q, &xs[(sb * 4 + wave) * 16]), acc);
+        q = qn; sc = scn;
     }
 
     red[wave][lane] = acc;
@@ -623,55 +659,38 @@ k_nemo_mxfp4_up_act(const uint8_t * const * __restrict__ exps, const int * __res
     }
 }
 
-// ---- Zero-LDS pk_vperm MXFP4 MoE down * routing weight ----
-__global__ void __launch_bounds__(256)
+// ---- MXFP4 MoE down * routing weight ----
+// WAVES 8 (nsb >= 8) or 4 a block: the grid is only N / 64 * top-k = 120 blocks for 64 CUs
+template <int WAVES>
+__global__ void __launch_bounds__(WAVES * 64) __attribute__((amdgpu_num_vgpr(40)))   // 6 waves a SIMD, no spill
 k_nemo_mxfp4_down_w(const uint8_t * const * __restrict__ exps, const int * __restrict__ ids,
                     const float * __restrict__ wts, const float * __restrict__ h,
                     float * __restrict__ out_part, int K, int N, int nsb, size_t rg_bytes) {
     __shared__ __half2 xs[4096 / 2];
-    __shared__ float red[4][64];
+    __shared__ float red[WAVES][64];
     const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
     const int z = blockIdx.y;
     const float * hz = h + (size_t) z * K;
     const int pairs = K >> 1;
-    for (int i = tid; i < pairs; i += 256) xs[i] = __halves2half2(__float2half(hz[2 * i]), __float2half(hz[2 * i + 1]));
+    for (int i = tid; i < pairs; i += WAVES * 64) xs[i] = __halves2half2(__float2half(hz[2 * i]), __float2half(hz[2 * i + 1]));
     __syncthreads();
 
     const uint8_t * rg_p = exps[ids[z]] + (size_t) blockIdx.x * rg_bytes;
     float acc = 0.0f;
 
-    for (int sb = wave; sb < nsb; sb += 4) {
-        const uint8_t * sbp = rg_p + (size_t) sb * MX4_SB_BYTES;
-        const uint4 qb[4] = {
-            ((const uint4 *) (sbp + 0 * 1024))[lane],
-            ((const uint4 *) (sbp + 1 * 1024))[lane],
-            ((const uint4 *) (sbp + 2 * 1024))[lane],
-            ((const uint4 *) (sbp + 3 * 1024))[lane]
-        };
-        const uint32_t e4 = ((const uint32_t *) (sbp + 4 * 1024))[lane];
+    uint4 q;
+    uint32_t e4;
+    if (wave < nsb) { q = mx4_q(rg_p, wave, 0, lane); e4 = mx4_e4(rg_p, wave, lane); }
 #pragma unroll 1
-        for (int b = 0; b < 4; ++b) {
-            const float sc = e8m0_to_f32((uint8_t) (e4 >> (8 * b)));
-            const uint32_t w[4] = {qb[b].x, qb[b].y, qb[b].z, qb[b].w};
-            const __half2 * xc = &xs[(sb * 4 + b) * 16];
-            __half2 h0 = __halves2half2(__float2half(0.0f), __float2half(0.0f));
-            __half2 h1 = h0;
+    for (int sb = wave; sb < nsb; sb += WAVES) {
 #pragma unroll
-            for (int iw = 0; iw < 4; ++iw) {
-                const uint32_t u = w[iw];
-                const uint32_t hlo = e2m1_hi4(u & 0x0F0F0F0Fu);
-                const uint32_t hhi = e2m1_hi4((u >> 4) & 0x0F0F0F0Fu);
-                const __half2 w0 = __builtin_bit_cast(__half2, __builtin_amdgcn_perm(0u, hlo, 0x01040004u));
-                const __half2 w1 = __builtin_bit_cast(__half2, __builtin_amdgcn_perm(0u, hlo, 0x03040204u));
-                const __half2 w2 = __builtin_bit_cast(__half2, __builtin_amdgcn_perm(0u, hhi, 0x01040004u));
-                const __half2 w3 = __builtin_bit_cast(__half2, __builtin_amdgcn_perm(0u, hhi, 0x03040204u));
-                h0 = pk_fma_f16(w0, xc[2 * iw + 0], h0);
-                h0 = pk_fma_f16(w1, xc[2 * iw + 1], h0);
-                h1 = pk_fma_f16(w2, xc[8 + 2 * iw + 0], h1);
-                h1 = pk_fma_f16(w3, xc[8 + 2 * iw + 1], h1);
-            }
-            const __half2 hs = __hadd2(h0, h1);
-            acc = fmaf(sc, __low2float(hs) + __high2float(hs), acc);
+        for (int b = 0; b < 4; ++b) {
+            uint4 qn = q;
+            uint32_t en = e4;
+            if (b < 3) qn = mx4_q(rg_p, sb, b + 1, lane);
+            else if (sb + WAVES < nsb) { qn = mx4_q(rg_p, sb + WAVES, 0, lane); en = mx4_e4(rg_p, sb + WAVES, lane); }
+            acc = fmaf(e8m0_to_f32((uint8_t) (e4 >> (8 * b))), mx4_dot32(q, &xs[(sb * 4 + b) * 16]), acc);
+            q = qn; e4 = en;
         }
     }
 
@@ -679,7 +698,8 @@ k_nemo_mxfp4_down_w(const uint8_t * const * __restrict__ exps, const int * __res
     __syncthreads();
     if (wave == 0) {
         const int row = blockIdx.x * 64 + lane;
-        const float s = (red[0][lane] + red[1][lane]) + (red[2][lane] + red[3][lane]);
+        float s = (red[0][lane] + red[1][lane]) + (red[2][lane] + red[3][lane]);
+        if constexpr (WAVES == 8) s += (red[4][lane] + red[5][lane]) + (red[6][lane] + red[7][lane]);
         out_part[(size_t) z * N + row] = s * wts[z];
     }
 }
@@ -829,24 +849,22 @@ k_nemo_hc_read_n(const float * __restrict__ streams, const float * __restrict__ 
     for (int i = threadIdx.x; i < D; i += 256) ot[i] = ot[i] * inv * norm_w[i];
 }
 
-// Batched hc_write: updates streams[T][3][D] with upd[T][D] (+ optional extra[T][D])
+// Batched hc_write: updates streams[T][3][D] with upd[T][D] (+ optional other[T][D], the other card's half, mapped host memory:
+// a + b == b + a, so both cards get the same bits) (+ optional extra[T][D])
 __global__ void k_nemo_hc_write_n(float * __restrict__ streams, const float * __restrict__ mix,
                                   const float * __restrict__ w3, const float * __restrict__ upd,
-                                  const float * __restrict__ extra, int D, int T) {
+                                  const float * __restrict__ other, const float * __restrict__ extra, int D, int T) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= T * D) return;
     const int t = idx / D, i = idx % D;
     float * st = streams + (size_t) t * 3 * D;
     const float x0 = st[i], x1 = st[D + i], x2 = st[2 * D + i];
-    const float u = extra ? (upd[idx] + extra[idx]) : upd[idx];
+    float u = upd[idx];
+    if (other) u += other[idx];
+    if (extra) u += extra[idx];
     st[i]         = mix[0] * x0 + mix[1] * x1 + mix[2] * x2 + w3[0] * u;
     st[D + i]     = mix[3] * x0 + mix[4] * x1 + mix[5] * x2 + w3[1] * u;
     st[2 * D + i] = mix[6] * x0 + mix[7] * x1 + mix[8] * x2 + w3[2] * u;
-}
-
-__global__ void k_nemo_add_f(const float * __restrict__ a, const float * __restrict__ b, float * __restrict__ dst, int N) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < N) dst[i] = a[i] + b[i];
 }
 
 // Batched causal depthwise conv1d + SiLU reading directly from separate q[T][dq], k[T][dk], v[T][dv]
@@ -1006,11 +1024,17 @@ k_nemo_idx_proj_n(const float * __restrict__ proj, const float * __restrict__ x,
     if (threadIdx.x == 0) iw[(size_t) t * 4 + h] = tot * inv_scale;
 }
 
+// Batched Indexer scores: Grid=(up to 256, rows), Block=256. Row r is token t0 + r of the chunk: its keys 0 .. pos0 + t0 + r,
+// scores[r][stride]
 __global__ void __launch_bounds__(256)
-k_nemo_idx_score_t(const float * __restrict__ iq, const float * __restrict__ iw,
-                   const __half * __restrict__ ik_cache, float * __restrict__ scores, int n_kv) {
+k_nemo_idx_score_n(const float * __restrict__ iq_all, const float * __restrict__ iw_all,
+                   const __half * __restrict__ ik_cache, float * __restrict__ scores_all, int pos0, int t0, int row_stride) {
     __shared__ float sh_q[4][128];
     __shared__ float sh_w[4];
+    const int row = blockIdx.y, tq = t0 + row, n_kv = pos0 + tq + 1;
+    const float * iq = iq_all + (size_t) tq * 512;
+    const float * iw = iw_all + (size_t) tq * 4;
+    float * scores = scores_all + (size_t) row * row_stride;
     const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
     for (int i = tid; i < 512; i += 256) sh_q[i >> 7][i & 127] = iq[i];
     if (tid < 4) sh_w[tid] = iw[tid];
@@ -1029,10 +1053,14 @@ k_nemo_idx_score_t(const float * __restrict__ iq, const float * __restrict__ iw,
     }
 }
 
+// Batched exact top-K of k_nemo_idx_score_n's rows: Grid=rows, Block=256
 __global__ void __launch_bounds__(256)
-k_nemo_idx_topk_t(const float * __restrict__ scores, int n_kv, int topk, int * __restrict__ out_idx) {
+k_nemo_idx_topk_n(const float * __restrict__ scores_all, int pos0, int t0, int row_stride, int topk, int * __restrict__ out_all) {
     __shared__ uint32_t sh_cnt[4];
     __shared__ uint32_t sh_pos;
+    const int row = blockIdx.x, tq = t0 + row, n_kv = pos0 + tq + 1;
+    const float * scores = scores_all + (size_t) row * row_stride;
+    int * out_idx = out_all + (size_t) tq * topk;
     const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
     uint64_t lo = 0ULL, hi = 0xFFFFFFFFULL;
     for (int bit = 0; bit < 32; ++bit) {
@@ -1186,143 +1214,131 @@ struct NemoExpGrp {
     int item[8];
 };
 
-// Grid: (N / 64, n_grp), Block: 256. Reads expert MX4 weights ONCE for up to 8 tokens!
+constexpr int NEMO_GRP = 8;   // columns a group
+
+// acc[c] += sc * (32 weights . column c) for C <= c < cnt, the weights decoded once; x: column C's 16 half2, xstride to the next one's.
+// Recursion over C, not a loop: the index of acc is then a constant whatever the optimiser does, and acc stays in registers. cnt is
+// the same for the whole block, so the tests are scalar branches.
+struct Mx4Q { Mx4W x, y, z, w; };
+
+template <int C>
+static __device__ __forceinline__ void mx4_dot32_cols(const Mx4Q & w, float sc, const __half2 * x, int xstride, int cnt, float * acc) {
+    if (C < cnt) {
+        __half2 h0 = pk_fma0_f16(w.x.a, x[0]),  h1 = pk_fma0_f16(w.x.c, x[8]);
+        h0 = pk_fma_f16(w.x.b, x[1], h0);       h1 = pk_fma_f16(w.x.d, x[9], h1);
+        h0 = pk_fma_f16(w.y.a, x[2], h0);       h1 = pk_fma_f16(w.y.c, x[10], h1);
+        h0 = pk_fma_f16(w.y.b, x[3], h0);       h1 = pk_fma_f16(w.y.d, x[11], h1);
+        mx4_split(h0, h1);
+        h0 = pk_fma_f16(w.z.a, x[4], h0);       h1 = pk_fma_f16(w.z.c, x[12], h1);
+        h0 = pk_fma_f16(w.z.b, x[5], h0);       h1 = pk_fma_f16(w.z.d, x[13], h1);
+        h0 = pk_fma_f16(w.w.a, x[6], h0);       h1 = pk_fma_f16(w.w.c, x[14], h1);
+        h0 = pk_fma_f16(w.w.b, x[7], h0);       h1 = pk_fma_f16(w.w.d, x[15], h1);
+        const __half2 hs = __hadd2(h0, h1);
+        float a = fmaf(sc, __low2float(hs) + __high2float(hs), acc[C]);
+        asm volatile("" : "+v"(a));   // added here: LLVM sinks the sums below the last column and keeps h0, h1 of every column until then
+        acc[C] = a;
+        if constexpr (C + 1 < NEMO_GRP) mx4_dot32_cols<C + 1>(w, sc, x + xstride, xstride, cnt, acc);
+    }
+}
+static __device__ __forceinline__ Mx4Q mx4_decode(uint4 q) { return {mx4_word(q.x), mx4_word(q.y), mx4_word(q.z), mx4_word(q.w)}; }
+
+// red[c * stride] = acc[c] for C <= c < cnt
+template <int C>
+static __device__ __forceinline__ void mx4_put_cols(float * red, int stride, int cnt, const float * acc) {
+    if (C < cnt) {
+        red[C * stride] = acc[C];
+        if constexpr (C + 1 < NEMO_GRP) mx4_put_cols<C + 1>(red, stride, cnt, acc);
+    }
+}
+
+// Grid: (N / 64, n_grp), Block: 256. Reads expert MX4 weights ONCE for up to 8 tokens! The blocks are dealt to the waves as in
+// k_nemo_mxfp4_up_act (and summed in its order). The waves' sums reuse the activations' LDS: 12 KiB in all, 5 blocks a CU.
 __global__ void __launch_bounds__(256)
 k_nemo_mxfp4_up_grp(const uint8_t * const * __restrict__ exps, const NemoExpGrp * __restrict__ grps,
                     const float * __restrict__ lat, float * __restrict__ out_h,
                     int K, int N, int nsb, size_t rg_bytes, float clamp_c, float inv_clamp) {
-    __shared__ __half2 xs[8][768 / 2];   // 12 KiB
-    __shared__ float red[8][4][64];      // 8 KiB -> 20 KiB total LDS
+    __shared__ __half2 xs[NEMO_GRP][768 / 2];
+    float (* const red)[4][64] = (float (*)[4][64]) xs;   // [c][wave][lane]
+    static_assert(sizeof(float[NEMO_GRP][4][64]) <= sizeof(__half2[NEMO_GRP][768 / 2]), "red does not fit in xs");
     const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
-    const NemoExpGrp g = grps[blockIdx.y];
-    const int cnt = g.cnt;
+    const NemoExpGrp * g = grps + blockIdx.y;
+    const int cnt = g->cnt;
+    const uint8_t * rg_p = exps[g->eid] + (size_t) blockIdx.x * rg_bytes;
     const int pairs = K >> 1;
     for (int c = 0; c < cnt; ++c) {
-        const float * lt = lat + (size_t) g.tok[c] * K;
+        const float * lt = lat + (size_t) g->tok[c] * K;
         for (int i = tid; i < pairs; i += 256) xs[c][i] = __halves2half2(__float2half(lt[2 * i]), __float2half(lt[2 * i + 1]));
     }
     __syncthreads();
 
-    const uint8_t * rg_p = exps[g.eid] + (size_t) blockIdx.x * rg_bytes;
-    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-
-    for (int sb = wave; sb < nsb; sb += 4) {
-        const uint8_t * sbp = rg_p + (size_t) sb * MX4_SB_BYTES;
-        const uint4 qb[4] = {
-            ((const uint4 *) (sbp + 0 * 1024))[lane],
-            ((const uint4 *) (sbp + 1 * 1024))[lane],
-            ((const uint4 *) (sbp + 2 * 1024))[lane],
-            ((const uint4 *) (sbp + 3 * 1024))[lane]
-        };
-        const uint32_t e4 = ((const uint32_t *) (sbp + 4 * 1024))[lane];
+    float acc[NEMO_GRP] = {};
+    uint4 q = mx4_q(rg_p, 0, wave, lane);
+    float sc = mx4_scale(rg_p, 0, wave, lane);
 #pragma unroll 1
-        for (int b = 0; b < 4; ++b) {
-            const float sc = e8m0_to_f32((uint8_t) (e4 >> (8 * b)));
-            const uint32_t w[4] = {qb[b].x, qb[b].y, qb[b].z, qb[b].w};
-            __half2 hw_lo[8], hw_hi[8];
-#pragma unroll
-            for (int iw = 0; iw < 4; ++iw) {
-                const uint32_t u = w[iw];
-                const uint32_t hlo = e2m1_hi4(u & 0x0F0F0F0Fu);
-                const uint32_t hhi = e2m1_hi4((u >> 4) & 0x0F0F0F0Fu);
-                hw_lo[2 * iw + 0] = __builtin_bit_cast(__half2, __builtin_amdgcn_perm(0u, hlo, 0x01040004u));
-                hw_lo[2 * iw + 1] = __builtin_bit_cast(__half2, __builtin_amdgcn_perm(0u, hlo, 0x03040204u));
-                hw_hi[2 * iw + 0] = __builtin_bit_cast(__half2, __builtin_amdgcn_perm(0u, hhi, 0x01040004u));
-                hw_hi[2 * iw + 1] = __builtin_bit_cast(__half2, __builtin_amdgcn_perm(0u, hhi, 0x03040204u));
-            }
-            const int xoff = (sb * 4 + b) * 16;
-            for (int c = 0; c < cnt; ++c) {
-                __half2 h0 = __halves2half2(__float2half(0.0f), __float2half(0.0f));
-                __half2 h1 = h0;
-                const __half2 * xc = &xs[c][xoff];
-#pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    h0 = pk_fma_f16(hw_lo[j], xc[j], h0);
-                    h1 = pk_fma_f16(hw_hi[j], xc[8 + j], h1);
-                }
-                const __half2 hs = __hadd2(h0, h1);
-                acc[c] = fmaf(sc, __low2float(hs) + __high2float(hs), acc[c]);
-            }
-        }
+    for (int sb = 0; sb < nsb; ++sb) {
+        uint4 qn = q;
+        float scn = sc;
+        if (sb + 1 < nsb) { qn = mx4_q(rg_p, sb + 1, wave, lane); scn = mx4_scale(rg_p, sb + 1, wave, lane); }
+        mx4_dot32_cols<0>(mx4_decode(q), sc, &xs[0][(sb * 4 + wave) * 16], 768 / 2, cnt, acc);
+        q = qn; sc = scn;
     }
 
-    for (int c = 0; c < cnt; ++c) red[c][wave][lane] = acc[c];
+    __syncthreads();   // every wave is done with xs
+    mx4_put_cols<0>(&red[0][wave][lane], 4 * 64, cnt, acc);
     __syncthreads();
     if (wave == 0) {
         const int row = blockIdx.x * 64 + lane;
         for (int c = 0; c < cnt; ++c) {
             const float s = (red[c][0][lane] + red[c][1][lane]) + (red[c][2][lane] + red[c][3][lane]);
-            out_h[(size_t) g.item[c] * N + row] = clamp_relu_sqr(s, clamp_c, inv_clamp);
+            out_h[(size_t) g->item[c] * N + row] = clamp_relu_sqr(s, clamp_c, inv_clamp);
         }
     }
 }
 
-// Grid: (768 / 64 = 12, n_grp), Block: 256. Uses per-wave superblock LDS (16 KiB total) -> supports B=8 for any K!
+// Grid: (768 / 64 = 12, n_grp), Block: 256. Uses per-wave superblock LDS -> supports 8 columns for any K! A wave's sums go into its
+// own part of xs once it is done with it: 8 KiB in all, 8 blocks a CU.
 __global__ void __launch_bounds__(256)
 k_nemo_mxfp4_down_grp(const uint8_t * const * __restrict__ exps, const NemoExpGrp * __restrict__ grps,
                       const float * __restrict__ wts, const float * __restrict__ h,
                       float * __restrict__ out_part, int K, int N, int nsb, size_t rg_bytes) {
-    __shared__ __half2 xs[4][8][64];     // 8 KiB (per-wave 128-elem superblock)
-    __shared__ float red[8][4][64];      // 8 KiB -> 16 KiB total LDS
+    __shared__ __half2 xs[4][NEMO_GRP][64];   // [wave][c][pair] (per-wave 128-elem superblock)
+    float (* const red)[NEMO_GRP][64] = (float (*)[NEMO_GRP][64]) xs;   // [wave][c][lane]
     const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
-    const NemoExpGrp g = grps[blockIdx.y];
-    const int cnt = g.cnt;
-    const uint8_t * rg_p = exps[g.eid] + (size_t) blockIdx.x * rg_bytes;
-    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    const NemoExpGrp * g = grps + blockIdx.y;
+    const int cnt = g->cnt;
+    const uint8_t * rg_p = exps[g->eid] + (size_t) blockIdx.x * rg_bytes;
+    float acc[NEMO_GRP] = {};
 
+    uint4 q;
+    uint32_t e4;
+    if (wave < nsb) { q = mx4_q(rg_p, wave, 0, lane); e4 = mx4_e4(rg_p, wave, lane); }
+#pragma unroll 1
     for (int sb = wave; sb < nsb; sb += 4) {
         // Cooperatively load 128 activations (64 half2) per column for this wave's superblock (no __syncthreads needed!)
-        const int kbase = sb * 128 + 2 * lane;
+        const uint32_t kbase = (uint32_t) (sb * 128 + 2 * lane) * 4u;   // bytes
         for (int c = 0; c < cnt; ++c) {
-            const float * hz = h + (size_t) g.item[c] * K + kbase;
-            xs[wave][c][lane] = __halves2half2(__float2half(hz[0]), __float2half(hz[1]));
+            const float2 v = *(const float2 *) ((const uint8_t *) (h + (size_t) g->item[c] * K) + (size_t) kbase);
+            xs[wave][c][lane] = __halves2half2(__float2half(v.x), __float2half(v.y));
         }
-        const uint8_t * sbp = rg_p + (size_t) sb * MX4_SB_BYTES;
-        const uint4 qb[4] = {
-            ((const uint4 *) (sbp + 0 * 1024))[lane],
-            ((const uint4 *) (sbp + 1 * 1024))[lane],
-            ((const uint4 *) (sbp + 2 * 1024))[lane],
-            ((const uint4 *) (sbp + 3 * 1024))[lane]
-        };
-        const uint32_t e4 = ((const uint32_t *) (sbp + 4 * 1024))[lane];
-#pragma unroll 1
+#pragma unroll
         for (int b = 0; b < 4; ++b) {
-            const float sc = e8m0_to_f32((uint8_t) (e4 >> (8 * b)));
-            const uint32_t w[4] = {qb[b].x, qb[b].y, qb[b].z, qb[b].w};
-            __half2 hw_lo[8], hw_hi[8];
-#pragma unroll
-            for (int iw = 0; iw < 4; ++iw) {
-                const uint32_t u = w[iw];
-                const uint32_t hlo = e2m1_hi4(u & 0x0F0F0F0Fu);
-                const uint32_t hhi = e2m1_hi4((u >> 4) & 0x0F0F0F0Fu);
-                hw_lo[2 * iw + 0] = __builtin_bit_cast(__half2, __builtin_amdgcn_perm(0u, hlo, 0x01040004u));
-                hw_lo[2 * iw + 1] = __builtin_bit_cast(__half2, __builtin_amdgcn_perm(0u, hlo, 0x03040204u));
-                hw_hi[2 * iw + 0] = __builtin_bit_cast(__half2, __builtin_amdgcn_perm(0u, hhi, 0x01040004u));
-                hw_hi[2 * iw + 1] = __builtin_bit_cast(__half2, __builtin_amdgcn_perm(0u, hhi, 0x03040204u));
-            }
-            const int boff = b * 16;
-            for (int c = 0; c < cnt; ++c) {
-                __half2 h0 = __halves2half2(__float2half(0.0f), __float2half(0.0f));
-                __half2 h1 = h0;
-                const __half2 * xc = &xs[wave][c][boff];
-#pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    h0 = pk_fma_f16(hw_lo[j], xc[j], h0);
-                    h1 = pk_fma_f16(hw_hi[j], xc[8 + j], h1);
-                }
-                const __half2 hs = __hadd2(h0, h1);
-                acc[c] = fmaf(sc, __low2float(hs) + __high2float(hs), acc[c]);
-            }
+            uint4 qn = q;
+            uint32_t en = e4;
+            if (b < 3) qn = mx4_q(rg_p, sb, b + 1, lane);
+            else if (sb + 4 < nsb) { qn = mx4_q(rg_p, sb + 4, 0, lane); en = mx4_e4(rg_p, sb + 4, lane); }
+            mx4_dot32_cols<0>(mx4_decode(q), e8m0_to_f32((uint8_t) (e4 >> (8 * b))), &xs[wave][0][b * 16], 64, cnt, acc);
+            q = qn; e4 = en;
         }
     }
 
-    for (int c = 0; c < cnt; ++c) red[c][wave][lane] = acc[c];
+    mx4_put_cols<0>(&red[wave][0][lane], 64, cnt, acc);
     __syncthreads();
     if (wave == 0) {
         const int row = blockIdx.x * 64 + lane;
         for (int c = 0; c < cnt; ++c) {
-            const float s = (red[c][0][lane] + red[c][1][lane]) + (red[c][2][lane] + red[c][3][lane]);
-            out_part[(size_t) g.item[c] * N + row] = s * wts[g.item[c]];
+            const int item = g->item[c];
+            const float s = (red[0][c][lane] + red[1][c][lane]) + (red[2][c][lane] + red[3][c][lane]);
+            out_part[(size_t) item * N + row] = s * wts[item];
         }
     }
 }
@@ -1340,17 +1356,23 @@ k_nemo_sum_top10_n(const float * __restrict__ part, float * __restrict__ out, in
     }
 }
 
-// Batched RMSNorm: Grid=T, Block=256
+// Batched RMSNorm of x[T][D] (+ optional other[T][D], the other card's half, mapped host memory: read once): Grid=T, Block=256
 __global__ void __launch_bounds__(256)
-k_nemo_rmsnorm_n(const float * __restrict__ x, const float * __restrict__ w, float * __restrict__ out, int D, float eps) {
+k_nemo_rmsnorm_n(const float * __restrict__ x, const float * __restrict__ other, const float * __restrict__ w,
+                 float * __restrict__ out, int D, float eps) {
     __shared__ float sh[4];
     const int t = blockIdx.x;
     const float * xt = x + (size_t) t * D;
+    const float * yt = other ? other + (size_t) t * D : nullptr;
     float * ot = out + (size_t) t * D;
     float ss = 0.0f;
-    for (int i = threadIdx.x; i < D; i += 256) { const float v = xt[i]; ss = fmaf(v, v, ss); }
+    for (int i = threadIdx.x; i < D; i += 256) {
+        const float v = yt ? xt[i] + yt[i] : xt[i];
+        ot[i] = v;
+        ss = fmaf(v, v, ss);
+    }
     const float inv = rsqrtf(block_sum256(ss, sh) / (float) D + eps);
-    for (int i = threadIdx.x; i < D; i += 256) ot[i] = xt[i] * inv * w[i];
+    for (int i = threadIdx.x; i < D; i += 256) ot[i] = ot[i] * inv * w[i];
 }
 
 } // namespace
@@ -1364,6 +1386,14 @@ bool nemochonk_is_mat(const TensorInfo & t) {
     if (t.name.find("ffn_up_exps") != std::string::npos || t.name.find("ffn_down_exps") != std::string::npos) return false;
     return true;
 }
+
+// Buffers of the prefill's cross-card exchange, used in turn. A slot is read by the other card's kernels after the sync that ends
+// its exchange, so it may be written again only when one more sync is past them. Per MoE layer: mixer (sync), shared expert (no sync
+// of its own), latent (sync): three slots.
+constexpr int PF_SLOTS = 3;
+// all_logits: rows of output.weight a GEMM. The GEMM dequantises its matrix to fp16 in VRAM (HEAD_ROWS x 3072 x 2 = 48 MiB, about
+// the GDP q/k/v/gate group's slot); the whole matrix would take hundreds of MiB that the ExpCache has already filled.
+constexpr int64_t HEAD_ROWS = 8192;
 
 // ---- Per-card state ----
 struct NemoCard {
@@ -1450,7 +1480,12 @@ struct NemoCard {
     DevBuf pf_ik, pf_qn, pf_iq, pf_iw, pf_topk_all;
     DevBuf pf_dense_h, pf_rlogits, pf_ids, pf_wts, pf_grps;
     DevBuf pf_lat_in, pf_moe_h, pf_moe_part, pf_lat_sum, pf_lat_norm, pf_sh_h, pf_sh_out, pf_lat_up;
-    const float * d_pf_other = nullptr;
+    const float * d_pf_other = nullptr;          // [PF_SLOTS][n_ubatch * n_embd], the other card's halves
+    DevBuf pf_scores;                            // [pf_score_rows][n_ctx] indexer scores
+    int pf_score_rows = 0;
+    std::vector<DevMat> head_part;               // output_w in pieces of HEAD_ROWS rows (all_logits)
+    DevBuf pf_logits;                            // [n_ubatch][HEAD_ROWS], allocated by the first all_logits call
+    hipEvent_t ev_ids = nullptr;                 // card 0: the routed expert ids of a prefill layer are on the host
 
     // MXFP4 Bundled HBM2 + Mapped Non-Coherent GTT ExpCache
     size_t up_bytes = 0, dn_bytes = 0, slab_bytes = 0;
@@ -1474,9 +1509,10 @@ struct NemoCard {
         ScopedDev sd(dev);
         graphs.invalidate();
         gemm.reset();
-        if (st) hipStreamDestroy(st);
-        if (hbm_pool) hipFree(hbm_pool);
-        if (gtt_host) hipHostFree(gtt_host);
+        if (ev_ids) (void) hipEventDestroy(ev_ids);
+        if (st) (void) hipStreamDestroy(st);
+        if (hbm_pool) (void) hipFree(hbm_pool);
+        if (gtt_host) (void) hipHostFree(gtt_host);
     }
 
     uint8_t * hbm_slot_ptr(int m, int slot) const {
@@ -1523,6 +1559,17 @@ static void nemo_mv_q8_one(NemoCard & C, const DevMat & W, const void * y, int64
     nemo_mv_q8_multi(C, m, o, s, 1, y, ys, nt, reuse_y);
 }
 
+// Host scratch of the batched prefill, reused by every chunk and layer
+struct NemoChonk::PfScratch {
+    int * ids = nullptr;                             // pinned [n_ubatch * n_expert_used]
+    std::vector<float> emb;                          // [T * n_embd]
+    std::vector<NemoExpGrp> grps;
+    std::vector<std::vector<int>> b_tok, b_item;     // per expert
+    std::vector<float> logits[2];                    // all_logits: [T][HEAD_ROWS] blocks per card
+    int slot = 0;                                    // next exchange slot
+    ~PfScratch() { if (ids) (void) hipHostFree(ids); }
+};
+
 // Shared dynamic LFU ExpCache bookkeeping
 struct NemoChonk::ExpState {
     int n_moe = 0, n_exp = 0, h_per = 0, c_per = 0;
@@ -1553,6 +1600,14 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
         return 4096;
     }();
     if (ff_full % (n_cards_ * 128) != 0) throw std::runtime_error("nemochonk: expert ff not divisible by 128 * n_cards");
+    // The kernels' LDS arrays have fixed sizes: a model past them would overwrite LDS silently
+    auto fits = [](bool ok, const char * what) { if (!ok) throw std::runtime_error(std::string("nemochonk: unsupported shape: ") + what); };
+    fits(c_.moe_latent > 0 && c_.moe_latent <= 768 && c_.moe_latent % 128 == 0, "moe_latent must be a multiple of 128, at most 768");
+    fits(c_.n_expert > 0 && c_.n_expert <= 512, "more than 512 experts");
+    fits(c_.n_expert_used > 0 && c_.n_expert_used <= c_.n_expert, "expert_used_count");
+    fits(ff_full / n_cards_ <= 4096, "expert ff per card over 4096");
+    for (int i = 0; i < c_.n_layer; ++i) fits(c_.ffn_exp[i] <= 0 || c_.ffn_exp[i] == ff_full, "expert ff differs between layers");
+    fits(c_.head_dim == 256 && c_.idx_heads == 4 && c_.idx_dim == 128, "attention head 256, indexer 4 x 128 expected");
 
     fprintf(stderr, "nemochonk: %d card%s (", n_cards_, n_cards_ > 1 ? "s" : "");
     for (int r = 0; r < n_cards_; ++r) fprintf(stderr, "%sdev %d", r ? ", " : "", devs_[r]);
@@ -1567,13 +1622,21 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
             for (int r = 0; r < 2; ++r) {
                 G9_CK(hipHostMalloc(&h_xchg_[r], (size_t) 2 * c_.n_embd * sizeof(float), hipHostMallocMapped | hipHostMallocPortable));
                 G9_CK(hipHostMalloc(&h_flag_[r], (size_t) 2 * 16 * sizeof(int), hipHostMallocMapped | hipHostMallocPortable));
-                G9_CK(hipHostMalloc(&h_pf_xchg_[r], (size_t) o_.n_ubatch * c_.n_embd * sizeof(float), hipHostMallocMapped | hipHostMallocPortable));
+                G9_CK(hipHostMalloc(&h_pf_xchg_[r], (size_t) PF_SLOTS * o_.n_ubatch * c_.n_embd * sizeof(float), hipHostMallocMapped | hipHostMallocPortable));
                 memset(h_xchg_[r], 0, (size_t) 2 * c_.n_embd * sizeof(float));
                 memset(h_flag_[r], 0, (size_t) 2 * 16 * sizeof(int));
             }
             G9_CK(hipHostMalloc(&h_xchg_err_, sizeof(int), hipHostMallocMapped | hipHostMallocPortable));
             *h_xchg_err_ = 0;
         }
+    }
+
+    pf_ = std::make_unique<PfScratch>();
+    pf_->b_tok.resize(c_.n_expert);
+    pf_->b_item.resize(c_.n_expert);
+    {
+        ScopedDev sd(devs_[0]);
+        G9_CK(hipHostMalloc(&pf_->ids, (size_t) o_.n_ubatch * c_.n_expert_used * sizeof(int), hipHostMallocMapped | hipHostMallocPortable));
     }
 
     const bool use_mv9_env = !(getenv("G9_NEMO_MV9") && atoi(getenv("G9_NEMO_MV9")) == 0);
@@ -1754,6 +1817,14 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
         C.hc_head_read = C.W.vec("hc_head_read.weight");
         C.output_norm  = C.W.vec("output_norm.weight");
         C.output_w     = &C.W.mat("output.weight");
+        for (int64_t row = 0; row < C.output_w->L.N; row += HEAD_ROWS) {   // v4 layout: whole 64-row groups, one after the other
+            DevMat W = *C.output_w;
+            W.d += (size_t) (row / 64) * W.L.rg_bytes;
+            W.L.N = std::min<int64_t>(HEAD_ROWS, C.output_w->L.N - row);
+            W.L.n_rg = (W.L.N + 63) / 64;
+            W.L.mat_bytes = W.L.bytes = (size_t) W.L.n_rg * W.L.rg_bytes;
+            C.head_part.push_back(W);
+        }
 
         // Allocate state & scratch buffers
         C.conv_state.alloc((size_t) C.n_gdp * 3 * C.conv_dim_loc * sizeof(float));
@@ -1827,6 +1898,10 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
         C.pf_iq.alloc((size_t) U * c_.idx_heads * c_.idx_dim * sizeof(float));
         C.pf_iw.alloc((size_t) U * c_.idx_heads * sizeof(float));
         C.pf_topk_all.alloc((size_t) U * c_.idx_topk * sizeof(int));
+        if (o_.n_ctx > c_.idx_topk) {   // up to 16 tokens' scores at once, within 4 MiB (always one row)
+            C.pf_score_rows = std::max(1, (int) std::min<size_t>(std::min(16, U), ((size_t) 4 << 20) / ((size_t) o_.n_ctx * sizeof(float))));
+            C.pf_scores.alloc((size_t) C.pf_score_rows * o_.n_ctx * sizeof(float));
+        }
         C.pf_dense_h.alloc((size_t) U * max_k * sizeof(float));
         C.pf_rlogits.alloc((size_t) U * c_.n_expert * sizeof(float));
         C.pf_ids.alloc((size_t) U * c_.n_expert_used * sizeof(int));
@@ -1844,6 +1919,7 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
         C.d_up_ptrs.alloc((size_t) C.n_moe * c_.n_expert * sizeof(uint8_t *));
         C.d_dn_ptrs.alloc((size_t) C.n_moe * c_.n_expert * sizeof(uint8_t *));
         if (r == 0) {
+            G9_CK(hipEventCreateWithFlags(&C.ev_ids, hipEventDisableTiming));
             C.d_hits.alloc((size_t) C.n_moe * c_.n_expert * sizeof(uint32_t));
             G9_CK(hipMemset(C.d_hits.p, 0, C.d_hits.n));
         }
@@ -1883,7 +1959,7 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
     exp_->h_per = h_per;
     exp_->c_per = c_per;
     if (const char * e = getenv("G9_EXP_PROMOTE"); e && *e) exp_->promote_every = std::max(0, atoi(e));
-    if (const char * e = getenv("G9_EXP_MAX_SWAPS"); e && *e) exp_->max_swaps = std::max(1, std::min(16, atoi(e)));
+    if (const char * e = getenv("G9_EXP_MAX_SWAPS"); e && *e) exp_->max_swaps = std::max(1, std::min(64, atoi(e)));
     exp_->print_stats_env = (getenv("G9_EXP_STATS") && atoi(getenv("G9_EXP_STATS")) != 0);
     exp_->in_hbm.assign((size_t) n_moe * c_.n_expert, 0);
     exp_->slot_of.assign((size_t) n_moe * c_.n_expert, 0);
@@ -2007,7 +2083,19 @@ void NemoChonk::sync_all() const {
 }
 
 void NemoChonk::reset() {
-    sync_all();
+    for (int r = 0; r < n_cards_; ++r) {
+        ScopedDev sd(devs_[r]);
+        G9_CK(hipStreamSynchronize(card_[r]->st));
+    }
+    emb_busy_ = false;
+    if (h_xchg_err_ && *h_xchg_err_) {
+        *h_xchg_err_ = 0;
+        for (int r = 0; r < n_cards_; ++r) {
+            memset(h_flag_[r], 0, (size_t) 2 * 16 * sizeof(int));
+            ScopedDev sd(devs_[r]);
+            G9_CK(hipMemset(card_[r]->d_xchg_seq.p, 0, sizeof(int)));
+        }
+    }
     n_past_ = 0;
     for (int r = 0; r < n_cards_; ++r) {
         ScopedDev sd(devs_[r]);
@@ -2046,40 +2134,49 @@ void NemoChonk::maybe_promote(bool force_stats) {
     }
     if (force_stats || exp_->promote_every == 0 || exp_->h_per == 0) return;
 
+    // Per layer: the coldest residents against the hottest GTT experts, pair by pair while the gain passes the hysteresis. An expert
+    // is in one pair at most, so every pointer is patched at most once a cycle.
     struct Cand { float gain; int m, cold_e, hot_e; };
     std::vector<Cand> cands;
-    cands.reserve(n_moe);
+    std::vector<int> hots, colds;
+    auto worth = [](float sc_c, float sc_h) { return sc_c > sc_h * 1.15f + 0.5f; };
     for (int m = 0; m < n_moe; ++m) {
-        int best_c = -1, worst_h = -1;
-        float sc_c = -1.0f, sc_h = 1e30f;
-        for (int e = 0; e < n_exp; ++e) {
-            const size_t id = (size_t) m * n_exp + e;
-            const float s = exp_->score[id];
-            if (exp_->in_hbm[id]) {
-                if (s < sc_h) { sc_h = s; worst_h = e; }
-            } else if (exp_->seen[id] >= 2u && s > sc_c) {
-                sc_c = s; best_c = e;
-            }
-        }
-        if (best_c >= 0 && worst_h >= 0 && sc_c > sc_h * 1.15f + 0.5f) {
-            cands.push_back({sc_c - sc_h, m, best_c, worst_h});
-        }
+        const float * sc = exp_->score.data() + (size_t) m * n_exp;
+        const int8_t * hot = exp_->in_hbm.data() + (size_t) m * n_exp;
+        const uint32_t * seen = exp_->seen.data() + (size_t) m * n_exp;
+        hots.clear(); colds.clear();
+        float lo = 1e30f;
+        for (int e = 0; e < n_exp; ++e) if (hot[e]) { hots.push_back(e); lo = std::min(lo, sc[e]); }
+        for (int e = 0; e < n_exp; ++e) if (!hot[e] && seen[e] >= 2u && worth(sc[e], lo)) colds.push_back(e);
+        const int lim = std::min({(int) hots.size(), (int) colds.size(), exp_->max_swaps});
+        if (lim == 0) continue;
+        std::partial_sort(hots.begin(), hots.begin() + lim, hots.end(), [&](int a, int b) { return sc[a] != sc[b] ? sc[a] < sc[b] : a < b; });
+        std::partial_sort(colds.begin(), colds.begin() + lim, colds.end(), [&](int a, int b) { return sc[a] != sc[b] ? sc[a] > sc[b] : a < b; });
+        for (int i = 0; i < lim && worth(sc[colds[i]], sc[hots[i]]); ++i)
+            cands.push_back({sc[colds[i]] - sc[hots[i]], m, colds[i], hots[i]});
     }
     if (cands.empty()) return;
-    std::sort(cands.begin(), cands.end(), [](const Cand & a, const Cand & b) { return a.gain > b.gain; });
+    std::stable_sort(cands.begin(), cands.end(), [](const Cand & a, const Cand & b) { return a.gain > b.gain; });
     const int n_sw = std::min((int) cands.size(), exp_->max_swaps);
 
     auto t0 = std::chrono::steady_clock::now();
     PatchBatch pb[2];
+    auto flush = [&](int r) {   // behind the copies on the card's stream; the batch is a kernel argument, so it can be filled again
+        if (pb[r].n == 0) return;
+        ScopedDev sd(devs_[r]);
+        k_nemo_patch_ptrs<<<1, 64, 0, card_[r]->st>>>(pb[r]);
+        pb[r].n = 0;
+    };
     for (int i = 0; i < n_sw; ++i) {
         const auto & ca = cands[i];
         const size_t ic = (size_t) ca.m * n_exp + ca.cold_e;
         const size_t ih = (size_t) ca.m * n_exp + ca.hot_e;
         const int h_slot = exp_->slot_of[ih];
         const int c_slot = exp_->slot_of[ic];
-        const int sp_slot = exp_->spare_slot[ca.m];
+        const int sp_slot = exp_->spare_slot[ca.m];   // a second swap of the layer: the GTT slot the first one emptied
 
         for (int r = 0; r < n_cards_; ++r) {
+            if (pb[r].n + 4 > 64) flush(r);
             ScopedDev sd(devs_[r]);
             NemoCard & C = *card_[r];
             uint8_t * hbm_p = C.hbm_slot_ptr(ca.m, h_slot);
@@ -2100,10 +2197,7 @@ void NemoChonk::maybe_promote(bool force_stats) {
         exp_->spare_slot[ca.m] = c_slot;
         ++exp_->total_swaps;
     }
-    for (int r = 0; r < n_cards_; ++r) {
-        ScopedDev sd(devs_[r]);
-        k_nemo_patch_ptrs<<<1, 64, 0, card_[r]->st>>>(pb[r]);
-    }
+    for (int r = 0; r < n_cards_; ++r) flush(r);
     sync_all();
     exp_->swap_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
@@ -2248,9 +2342,16 @@ const float * NemoChonk::decode(int token) {
                     k_nemo_mxfp4_up_act<<<dim3(C.ff_loc / 64, c_.n_expert_used), 256, 0, st>>>(
                         up_tbl, C.exp_ids.as<int>(), C.lat_in.as<float>(), C.moe_h.as<float>(),
                         c_.moe_latent, C.ff_loc, C.up_nsb, C.up_rg_bytes, clamp_c, inv_clamp);
-                    k_nemo_mxfp4_down_w<<<dim3(c_.moe_latent / 64, c_.n_expert_used), 256, 0, st>>>(
-                        dn_tbl, C.exp_ids.as<int>(), C.exp_wts.as<float>(), C.moe_h.as<float>(), C.moe_part.as<float>(),
-                        C.ff_loc, c_.moe_latent, C.dn_nsb, C.dn_rg_bytes);
+                    const dim3 dn_grid(c_.moe_latent / 64, c_.n_expert_used);
+                    if (C.dn_nsb >= 8) {
+                        k_nemo_mxfp4_down_w<8><<<dn_grid, 512, 0, st>>>(
+                            dn_tbl, C.exp_ids.as<int>(), C.exp_wts.as<float>(), C.moe_h.as<float>(), C.moe_part.as<float>(),
+                            C.ff_loc, c_.moe_latent, C.dn_nsb, C.dn_rg_bytes);
+                    } else {
+                        k_nemo_mxfp4_down_w<4><<<dn_grid, 256, 0, st>>>(
+                            dn_tbl, C.exp_ids.as<int>(), C.exp_wts.as<float>(), C.moe_h.as<float>(), C.moe_part.as<float>(),
+                            C.ff_loc, c_.moe_latent, C.dn_nsb, C.dn_rg_bytes);
+                    }
 
                     // Sum top-10 + Cross-card 768-float exchange + RMSNorm (ffn_routed_norm)
                     k_nemo_xchg_rmsnorm<<<1, 256, 0, st>>>(
@@ -2352,7 +2453,8 @@ void NemoChonk::forward_chunk(const int32_t * tokens, int T, bool need_logits, f
     const float idx_scale = 1.0f / sqrtf((float) (c_.idx_heads * c_.idx_dim));
 
     // 1. CPU embedding lookup for T tokens -> upload to both cards
-    std::vector<float> h_eb((size_t) T * D);
+    std::vector<float> & h_eb = pf_->emb;
+    h_eb.resize((size_t) T * D);
 #pragma omp parallel for schedule(static)
     for (int t = 0; t < T; ++t) embed_row(f_, *emb_, tokens[t], h_eb.data() + (size_t) t * D);
 
@@ -2364,20 +2466,27 @@ void NemoChonk::forward_chunk(const int32_t * tokens, int T, bool need_logits, f
         k_nemo_init_streams_n<<<(T * D + 255) / 256, 256, 0, C.st>>>(C.pf_emb.as<float>(), C.pf_streams.as<float>(), D, T);
     }
 
-    auto xchg_sum = [&](float * buf0, float * buf1, int n_floats) {
-        if (n_cards_ != 2) return;
-        const size_t bytes = (size_t) n_floats * sizeof(float);
-        { ScopedDev sd(devs_[0]); G9_CK(hipMemcpyAsync(h_pf_xchg_[0], buf0, bytes, hipMemcpyDeviceToHost, card_[0]->st)); }
-        { ScopedDev sd(devs_[1]); G9_CK(hipMemcpyAsync(h_pf_xchg_[1], buf1, bytes, hipMemcpyDeviceToHost, card_[1]->st)); }
-        sync_all();
-        const int blocks = (n_floats + 255) / 256;
-        { ScopedDev sd(devs_[0]); k_nemo_add_f<<<blocks, 256, 0, card_[0]->st>>>(buf0, card_[0]->d_pf_other, buf0, n_floats); }
-        { ScopedDev sd(devs_[1]); k_nemo_add_f<<<blocks, 256, 0, card_[1]->st>>>(buf1, card_[1]->d_pf_other, buf1, n_floats); }
+    // Cross-card sum of n_floats: each card's half goes to pinned host memory (slot of h_pf_xchg_), and once a sync_all() is past,
+    // the kernel that needs the sum reads the other card's half from there (PF_SLOTS).
+    auto xchg_start = [&](float * buf0, float * buf1, int n_floats) {
+        if (n_cards_ != 2) return 0;
+        const int slot = pf_->slot;
+        pf_->slot = (slot + 1) % PF_SLOTS;
+        float * const buf[2] = {buf0, buf1};
+        for (int r = 0; r < 2; ++r) {
+            ScopedDev sd(devs_[r]);
+            G9_CK(hipMemcpyAsync(h_pf_xchg_[r] + (size_t) slot * o_.n_ubatch * D, buf[r], (size_t) n_floats * sizeof(float), hipMemcpyDeviceToHost, card_[r]->st));
+        }
+        return slot;
+    };
+    auto xchg_other = [&](const NemoCard & C, int slot) -> const float * {
+        return C.d_pf_other ? C.d_pf_other + (size_t) slot * o_.n_ubatch * D : nullptr;
     };
 
-    std::vector<int> h_ids((size_t) T * c_.n_expert_used);
-    std::vector<NemoExpGrp> h_grps;
-    std::vector<int> b_tok[512], b_item[512];
+    int * const h_ids = pf_->ids;
+    std::vector<NemoExpGrp> & h_grps = pf_->grps;
+    auto & b_tok = pf_->b_tok;
+    auto & b_item = pf_->b_item;
 
     for (int il = 0; il < c_.n_layer; ++il) {
         // ---- Mixer on both cards ----
@@ -2436,15 +2545,13 @@ void NemoChonk::forward_chunk(const int32_t * tokens, int T, bool need_logits, f
                                                           C.pf_qn.as<float>(), nullptr, 0, D, c_.eps_ln);
                     C.gemm->run(*lr.idx_q_b, C.pf_qn.as<float>(), D, C.pf_iq.as<float>(), c_.idx_heads * c_.idx_dim, T);
                     k_nemo_idx_proj_n<<<dim3(c_.idx_heads, T), 256, 0, st>>>(lr.idx_proj, C.pf_cur.as<float>(), C.pf_iw.as<float>(), D, idx_scale);
-                    for (int t = 0; t < T; ++t) {
-                        const int n_kv = pos0 + t + 1;
-                        if (n_kv <= c_.idx_topk) continue;
-                        k_nemo_idx_score_t<<<std::min(256, (n_kv + 3) / 4), 256, 0, st>>>(
-                            C.pf_iq.as<float>() + (size_t) t * c_.idx_heads * c_.idx_dim,
-                            C.pf_iw.as<float>() + (size_t) t * c_.idx_heads,
-                            ikc, C.idx_scores.as<float>(), n_kv);
-                        k_nemo_idx_topk_t<<<1, 256, 0, st>>>(C.idx_scores.as<float>(), n_kv, c_.idx_topk,
-                                                             C.pf_topk_all.as<int>() + (size_t) t * c_.idx_topk);
+                    // tokens with more than top-K keys (k_nemo_mqa_n reads no index list for the others)
+                    for (int t0 = std::max(0, c_.idx_topk - pos0); t0 < T; t0 += C.pf_score_rows) {
+                        const int rows = std::min(C.pf_score_rows, T - t0);
+                        const int n_kv = pos0 + t0 + rows;   // of the last row
+                        k_nemo_idx_score_n<<<dim3(std::min(256, (n_kv + 3) / 4), rows), 256, 0, st>>>(
+                            C.pf_iq.as<float>(), C.pf_iw.as<float>(), ikc, C.pf_scores.as<float>(), pos0, t0, o_.n_ctx);
+                        k_nemo_idx_topk_n<<<rows, 256, 0, st>>>(C.pf_scores.as<float>(), pos0, t0, o_.n_ctx, c_.idx_topk, C.pf_topk_all.as<int>());
                     }
                     idx_all = C.pf_topk_all.as<int>();
                 }
@@ -2455,13 +2562,14 @@ void NemoChonk::forward_chunk(const int32_t * tokens, int T, bool need_logits, f
         }
 
         // Cross-card sum mixer output & update streams
-        if (n_cards_ == 2) xchg_sum(card_[0]->pf_tmp.as<float>(), card_[1]->pf_tmp.as<float>(), T * D);
+        const int sl_mix = xchg_start(card_[0]->pf_tmp.as<float>(), n_cards_ == 2 ? card_[1]->pf_tmp.as<float>() : nullptr, T * D);
+        if (n_cards_ == 2) sync_all();
         for (int r = 0; r < n_cards_; ++r) {
             ScopedDev sd(devs_[r]);
             NemoCard & C = *card_[r];
             const auto & lr = C.L[il];
             k_nemo_hc_write_n<<<(T * D + 255) / 256, 256, 0, C.st>>>(
-                C.pf_streams.as<float>(), lr.hc_attn_mix, lr.hc_attn_write, C.pf_tmp.as<float>(), nullptr, D, T);
+                C.pf_streams.as<float>(), lr.hc_attn_mix, lr.hc_attn_write, C.pf_tmp.as<float>(), xchg_other(C, sl_mix), nullptr, D, T);
         }
 
         // ---- FFN (Dense or Latent Shortcut MoE) ----
@@ -2478,13 +2586,14 @@ void NemoChonk::forward_chunk(const int32_t * tokens, int T, bool need_logits, f
                 k_nemo_relu_sqr_clamp<<<(T * ff_loc + 255) / 256, 256, 0, C.st>>>(C.pf_dense_h.as<float>(), T * ff_loc, clamp_c, inv_clamp);
                 C.gemm->run(*lr.ffn_down, C.pf_dense_h.as<float>(), ff_loc, C.pf_tmp.as<float>(), D, T);
             }
-            if (n_cards_ == 2) xchg_sum(card_[0]->pf_tmp.as<float>(), card_[1]->pf_tmp.as<float>(), T * D);
+            const int sl_ffn = xchg_start(card_[0]->pf_tmp.as<float>(), n_cards_ == 2 ? card_[1]->pf_tmp.as<float>() : nullptr, T * D);
+            if (n_cards_ == 2) sync_all();
             for (int r = 0; r < n_cards_; ++r) {
                 ScopedDev sd(devs_[r]);
                 NemoCard & C = *card_[r];
                 const auto & lr = C.L[il];
                 k_nemo_hc_write_n<<<(T * D + 255) / 256, 256, 0, C.st>>>(
-                    C.pf_streams.as<float>(), lr.hc_ffn_mix, lr.hc_ffn_write, C.pf_tmp.as<float>(), nullptr, D, T);
+                    C.pf_streams.as<float>(), lr.hc_ffn_mix, lr.hc_ffn_write, C.pf_tmp.as<float>(), xchg_other(C, sl_ffn), nullptr, D, T);
             }
         } else {
             const int m = card_[0]->L[il].m_idx;
@@ -2501,6 +2610,10 @@ void NemoChonk::forward_chunk(const int32_t * tokens, int T, bool need_logits, f
                 k_nemo_router512_n<<<T, 512, 0, st>>>(
                     C.pf_rlogits.as<float>(), lr.exp_probs_b, C.pf_ids.as<int>(), C.pf_wts.as<float>(), hits_m,
                     c_.n_expert, c_.n_expert_used, c_.router_bias_on_logits, c_.expert_weights_norm, c_.expert_weights_scale);
+                if (r == 0) {   // the ids start for the host now: it groups them while the cards run the matmuls below
+                    G9_CK(hipMemcpyAsync(h_ids, C.pf_ids.p, (size_t) T * c_.n_expert_used * sizeof(int), hipMemcpyDeviceToHost, st));
+                    G9_CK(hipEventRecord(C.ev_ids, st));
+                }
 
                 C.gemm->run(*lr.ffn_lat_down, C.pf_shortcut.as<float>(), D, C.pf_lat_in.as<float>(), c_.moe_latent, T);
                 C.gemm->run(*lr.ffn_up_sh, C.pf_cur.as<float>(), D, C.pf_sh_h.as<float>(), C.ff_loc, T);
@@ -2508,11 +2621,13 @@ void NemoChonk::forward_chunk(const int32_t * tokens, int T, bool need_logits, f
                 C.gemm->run(*lr.ffn_down_sh, C.pf_sh_h.as<float>(), C.ff_loc, C.pf_sh_out.as<float>(), D, T);
             }
 
+            // Shared expert halves: on their way during the routed experts, complete at the sync of the latent exchange (4.)
+            const int sl_sh = xchg_start(card_[0]->pf_sh_out.as<float>(), n_cards_ == 2 ? card_[1]->pf_sh_out.as<float>() : nullptr, T * D);
+
             // 2. Group active (token, slot) items by expert id (up to 8 tokens/group) so each expert is read ONCE!
             {
                 ScopedDev sd(devs_[0]);
-                G9_CK(hipMemcpyAsync(h_ids.data(), card_[0]->pf_ids.p, (size_t) T * c_.n_expert_used * sizeof(int), hipMemcpyDeviceToHost, card_[0]->st));
-                G9_CK(hipStreamSynchronize(card_[0]->st));
+                G9_CK(hipEventSynchronize(card_[0]->ev_ids));
             }
             for (int e = 0; e < c_.n_expert; ++e) { b_tok[e].clear(); b_item[e].clear(); }
             for (int t = 0; t < T; ++t) {
@@ -2554,38 +2669,67 @@ void NemoChonk::forward_chunk(const int32_t * tokens, int T, bool need_logits, f
             }
 
             // 4. Cross-card sum latent (T * 768) + RMSNorm + Latent Up
-            if (n_cards_ == 2) xchg_sum(card_[0]->pf_lat_sum.as<float>(), card_[1]->pf_lat_sum.as<float>(), T * c_.moe_latent);
+            const int sl_lat = xchg_start(card_[0]->pf_lat_sum.as<float>(), n_cards_ == 2 ? card_[1]->pf_lat_sum.as<float>() : nullptr, T * c_.moe_latent);
+            if (n_cards_ == 2) sync_all();
             for (int r = 0; r < n_cards_; ++r) {
                 ScopedDev sd(devs_[r]);
                 NemoCard & C = *card_[r];
                 const auto & lr = C.L[il];
-                k_nemo_rmsnorm_n<<<T, 256, 0, C.st>>>(C.pf_lat_sum.as<float>(), lr.ffn_routed_norm, C.pf_lat_norm.as<float>(), c_.moe_latent, c_.eps_rms);
+                k_nemo_rmsnorm_n<<<T, 256, 0, C.st>>>(C.pf_lat_sum.as<float>(), xchg_other(C, sl_lat), lr.ffn_routed_norm, C.pf_lat_norm.as<float>(), c_.moe_latent, c_.eps_rms);
                 C.gemm->run(*lr.ffn_lat_up, C.pf_lat_norm.as<float>(), c_.moe_latent, C.pf_lat_up.as<float>(), D, T);
             }
 
-            // 5. Cross-card sum shared expert (T * 3072) + add lat_up + update streams
-            if (n_cards_ == 2) xchg_sum(card_[0]->pf_sh_out.as<float>(), card_[1]->pf_sh_out.as<float>(), T * D);
+            // 5. Cross-card sum shared expert (T * 3072, on the host since 4.) + add lat_up + update streams
             for (int r = 0; r < n_cards_; ++r) {
                 ScopedDev sd(devs_[r]);
                 NemoCard & C = *card_[r];
                 const auto & lr = C.L[il];
                 k_nemo_hc_write_n<<<(T * D + 255) / 256, 256, 0, C.st>>>(
-                    C.pf_streams.as<float>(), lr.hc_ffn_mix, lr.hc_ffn_write, C.pf_sh_out.as<float>(), C.pf_lat_up.as<float>(), D, T);
+                    C.pf_streams.as<float>(), lr.hc_ffn_mix, lr.hc_ffn_write, C.pf_sh_out.as<float>(), xchg_other(C, sl_sh), C.pf_lat_up.as<float>(), D, T);
             }
         }
     }
 
     // Final head logits (all tokens if all_logits != nullptr, else only last token T-1 if need_logits)
     if (all_logits) {
-        for (int t = 0; t < T; ++t) {
+        size_t n_part = 0;
+        for (int r = 0; r < n_cards_; ++r) {
+            ScopedDev sd(devs_[r]);
+            NemoCard & C = *card_[r];
+            const size_t need = (size_t) o_.n_ubatch * (size_t) std::min<int64_t>(HEAD_ROWS, C.v_loc) * sizeof(float);
+            if (C.pf_logits.n < need) C.pf_logits.alloc(need);
+            pf_->logits[r].resize((size_t) T * C.v_loc);
+            n_part = std::max(n_part, C.head_part.size());
+            k_nemo_hc_read_n<<<T, 256, 0, C.st>>>(C.pf_streams.as<float>(), C.hc_head_read, C.output_norm, C.pf_cur.as<float>(), D, c_.eps_rms);
+        }
+        for (size_t p = 0; p < n_part; ++p) {
+            const size_t row = p * (size_t) HEAD_ROWS;
+            for (int r = 0; r < n_cards_; ++r) {   // both cards' GEMMs are queued before a copy that may block
+                ScopedDev sd(devs_[r]);
+                NemoCard & C = *card_[r];
+                if (p >= C.head_part.size()) continue;
+                const int64_t n = C.head_part[p].L.N;
+                C.gemm->run(C.head_part[p], C.pf_cur.as<float>(), D, C.pf_logits.as<float>(), n, T);
+                // the last token's row stays on the card for logits_to_host() / topk_to_host()
+                G9_CK(hipMemcpyAsync(C.logits.as<float>() + row, C.pf_logits.as<float>() + (size_t) (T - 1) * n, (size_t) n * sizeof(float), hipMemcpyDeviceToDevice, C.st));
+            }
             for (int r = 0; r < n_cards_; ++r) {
                 ScopedDev sd(devs_[r]);
                 NemoCard & C = *card_[r];
-                k_nemo_hc_read<<<1, 256, 0, C.st>>>(C.pf_streams.as<float>() + (size_t) t * 3 * D, C.hc_head_read, C.output_norm, C.cur.as<float>(), D, c_.eps_rms);
-                quantize_q8_1(C.cur.as<float>(), C.q8_buf.p, D, 1, C.st);
-                nemo_mv_q8_one(C, *C.output_w, C.q8_buf.p, D / QK8, C.logits.as<float>(), C.v_loc, 1);
+                if (p >= C.head_part.size()) continue;
+                G9_CK(hipMemcpyAsync(pf_->logits[r].data() + (size_t) T * row, C.pf_logits.p, (size_t) T * C.head_part[p].L.N * sizeof(float), hipMemcpyDeviceToHost, C.st));
             }
-            logits_to_host(all_logits + (size_t) t * c_.n_vocab);
+        }
+        sync_all();
+#pragma omp parallel for schedule(static)
+        for (int t = 0; t < T; ++t) {
+            for (int r = 0; r < n_cards_; ++r) {
+                const NemoCard & C = *card_[r];
+                for (size_t p = 0; p < C.head_part.size(); ++p) {
+                    const size_t row = p * (size_t) HEAD_ROWS, n = (size_t) C.head_part[p].L.N;
+                    memcpy(all_logits + (size_t) t * c_.n_vocab + C.v_off + row, pf_->logits[r].data() + (size_t) T * row + (size_t) t * n, n * sizeof(float));
+                }
+            }
         }
     } else if (need_logits) {
         for (int r = 0; r < n_cards_; ++r) {

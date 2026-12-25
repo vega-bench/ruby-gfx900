@@ -22,6 +22,9 @@ ExpCacheCfg exp_cache_cfg() {
     }
     if (const char * e = getenv("G9_EXP_CACHE"); e && *e) {
         c.auto_fit = (strcmp(e, "auto") == 0 || strcmp(e, "AUTO") == 0 || atoi(e) != 0);
+        char * end = nullptr;
+        const bool zero = strtol(e, &end, 10) == 0 && end != e && !*end;
+        if (zero || strcmp(e, "off") == 0 || strcmp(e, "OFF") == 0) c.pct = c.hbm_gb = -1.0;   // an explicit off wins over _PCT / _GB
     }
     if (const char * e = getenv("G9_EXP_PROMOTE"); e && *e) {
         c.promote_every = std::max(0, atoi(e));
@@ -65,8 +68,33 @@ struct ScopedDev {
     ~ScopedDev() { if (prev >= 0) (void) hipSetDevice(prev); }
 };
 
+static size_t hbm_free(int dev) {
+    ScopedDev ds(dev);
+    size_t fr = 0, tot = 0;
+    G9_CK(hipMemGetInfo(&fr, &tot));
+    return fr;
+}
+
+static double gib(double b) { return b / (double) (1ULL << 30); }
+
+// The GTT slabs of `cards` cards against the driver's pool of pinned memory, before hipHostMalloc (as ckpt.cpp and the host KV)
+static void check_pinned(size_t slab, int cards) {
+    const long long room = g9_pinned_room();   // -1: unknown
+    const double need = (double) slab * cards;
+    if (room < 0 || (double) room >= need + (double) G9_PINNED_SPARE) return;
+    char msg[768];
+    snprintf(msg, sizeof msg,
+             "exp_cache: the experts kept outside VRAM need %.2f GiB of pinned host memory%s, but only %.2f GiB is available "
+             "(%.2f GiB free in the driver's GTT pool, by default half of the RAM for all cards and programs, less %.2f GiB kept for "
+             "the runtime). Keep more experts in VRAM if the card has room (a higher G9_EXP_CACHE_PCT or G9_EXP_CACHE_GB, a smaller "
+             "context), close other GPU programs, or enlarge the pool (kernel parameters amdgpu.gttsize, ttm.pages_limit)",
+             gib(need), cards > 1 ? " (both cards)" : "", gib((double) std::max(0ll, room - G9_PINNED_SPARE)), gib((double) room),
+             gib((double) G9_PINNED_SPARE));
+    throw std::runtime_error(msg);
+}
+
 ExpCache::~ExpCache() {
-    if (cfg_.stats && active()) print_stats();
+    if (cfg_.stats && active() && ptrs_buf_.p) print_stats();   // not after a load that threw
     if (gtt_host_) {
         if (dev_ >= 0) { ScopedDev ds(dev_); (void) hipHostFree(gtt_host_); }
         else (void) hipHostFree(gtt_host_);
@@ -76,13 +104,15 @@ ExpCache::~ExpCache() {
 }
 
 void ExpCache::print_stats() const {
-    const double hr = stat_lookups_ ? 100.0 * (double) stat_hits_ / (double) stat_lookups_ : 0.0;
-    fprintf(stderr,
-            "exp_cache(dev %d): hbm=%d/%d experts (%.1f%%, %.2f GiB HBM + %.2f GiB GTT) | lookups=%llu hits=%llu (%.2f%%) | swaps=%llu (%.1f ms)\n",
+    fprintf(stderr, "exp_cache(dev %d): hbm=%d/%d experts (%.1f%%, %.2f GiB HBM + %.2f GiB GTT) | ",
             dev_, tot_hbm_exps_, tot_exps_, tot_exps_ ? 100.0 * tot_hbm_exps_ / tot_exps_ : 0.0,
-            hbm_bytes() / (double) (1ULL << 30), gtt_bytes_ / (double) (1ULL << 30),
-            (unsigned long long) stat_lookups_, (unsigned long long) stat_hits_, hr,
-            (unsigned long long) stat_swaps_, stat_promote_ms_);
+            gib((double) hbm_bytes()), gib((double) gtt_bytes_));
+    if (peer_) { fprintf(stderr, "peer: hits and swaps are rank 0's\n"); return; }
+    if (stat_lookups_)
+        fprintf(stderr, "lookups=%llu hits=%llu (%.2f%%)", (unsigned long long) stat_lookups_, (unsigned long long) stat_hits_,
+                100.0 * (double) stat_hits_ / (double) stat_lookups_);
+    else fprintf(stderr, "no lookups read");
+    fprintf(stderr, " | swaps=%llu (%.1f ms)\n", (unsigned long long) stat_swaps_, stat_promote_ms_);
 }
 
 uint32_t * ExpCache::hits_ptr(int layer_idx) const {
@@ -93,8 +123,9 @@ uint32_t * ExpCache::hits_ptr(int layer_idx) const {
 
 void ExpCache::load(const GGUFFile & f, Weights & w, const std::vector<ExpLayerSpec> & specs,
                     const std::function<TensorSlice(const TensorInfo &)> & slice, int part,
-                    size_t reserve_hbm, bool verbose, const std::vector<int> * force_n_hbm) {
+                    size_t reserve_hbm, bool verbose, const std::vector<int> * force_n_hbm, int peer_dev) {
     cfg_ = exp_cache_cfg();
+    peer_ = force_n_hbm != nullptr;
     if (specs.empty()) return;
     auto t0 = std::chrono::steady_clock::now();
     G9_CK(hipGetDevice(&dev_));
@@ -165,17 +196,24 @@ void ExpCache::load(const GGUFFile & f, Weights & w, const std::vector<ExpLayerS
         preps.push_back(std::move(lp));
     }
 
-    // Decide HBM2 budget across all layers.
+    // Decide HBM2 budget across all layers, for the card with less free memory: auto_fit takes what is left beside reserve_hbm,
+    // an explicit _PCT / _GB what it asks for, or auto_fit's size when the card cannot hold that at all.
     size_t hbm_budget = total_all_bytes;
-    if (cfg_.pct >= 0.0) {
-        hbm_budget = (size_t) ((double) total_all_bytes * (cfg_.pct / 100.0));
-    } else if (cfg_.hbm_gb >= 0.0) {
-        hbm_budget = (size_t) (cfg_.hbm_gb * (double) (1ULL << 30));
-    } else if (cfg_.auto_fit) {
-        size_t free_b = 0, tot_b = 0;
-        G9_CK(hipMemGetInfo(&free_b, &tot_b));
-        const size_t overhead = total_ptrs * sizeof(uint8_t *) + total_hits * sizeof(uint32_t) + (16ULL << 20);
-        hbm_budget = free_b > reserve_hbm + overhead ? free_b - reserve_hbm - overhead : 0;
+    const bool explicit_size = cfg_.pct >= 0.0 || cfg_.hbm_gb >= 0.0;
+    if (cfg_.pct >= 0.0) hbm_budget = (size_t) ((double) total_all_bytes * (cfg_.pct / 100.0));
+    else if (cfg_.hbm_gb >= 0.0) hbm_budget = (size_t) std::min((double) total_all_bytes, cfg_.hbm_gb * (double) (1ULL << 30));
+    if (!force_n_hbm) {
+        size_t free_b = hbm_free(dev_);
+        if (peer_dev >= 0) free_b = std::min(free_b, hbm_free(peer_dev));
+        const size_t keep = total_ptrs * sizeof(uint8_t *) + total_hits * sizeof(uint32_t) + (16ULL << 20);
+        const size_t room = free_b > keep ? free_b - keep : 0, fit = room > reserve_hbm ? room - reserve_hbm : 0;
+        if (hbm_budget > (explicit_size ? room : fit)) {
+            if (explicit_size)
+                fprintf(stderr, "exp_cache: %s asks for %.2f GiB of experts in VRAM%s, but only %.2f GiB is free: using %.2f GiB\n",
+                        cfg_.pct >= 0.0 ? "G9_EXP_CACHE_PCT" : "G9_EXP_CACHE_GB", gib((double) hbm_budget), peer_dev >= 0 ? " a card" : "",
+                        gib((double) room), gib((double) fit));
+            hbm_budget = fit;
+        }
     }
 
     const double frac = total_all_bytes ? std::max(0.0, std::min(1.0, (double) hbm_budget / (double) total_all_bytes)) : 1.0;
@@ -214,15 +252,21 @@ void ExpCache::load(const GGUFFile & f, Weights & w, const std::vector<ExpLayerS
     // Allocate pinned non-coherent mapped GTT slab (includes per-layer 1-slot spare areas for lossless swaps).
     const bool need_gtt = gtt_total > 0;
     if (need_gtt) {
-        gtt_bytes_ = gtt_total;
+        check_pinned(gtt_total, peer_dev >= 0 ? 2 : 1);   // rank 0 of a row split checks for both cards, before any packing
         unsigned hflags = hipHostMallocMapped | hipHostMallocPortable;
 #ifdef hipHostMallocNonCoherent
         hflags |= hipHostMallocNonCoherent;
 #endif
         void * hp = nullptr, * dp = nullptr;
-        G9_CK(hipHostMalloc(&hp, gtt_bytes_, hflags));
-        G9_CK(hipHostGetDevicePointer(&dp, hp, 0));
+        if (const hipError_t e = hipHostMalloc(&hp, gtt_total, hflags); e != hipSuccess) {
+            char msg[256];
+            snprintf(msg, sizeof msg, "exp_cache: could not allocate %.2f GiB of pinned host memory for the experts kept outside VRAM (%s)",
+                     gib((double) gtt_total), hipGetErrorString(e));
+            throw std::runtime_error(msg);
+        }
         gtt_host_ = (uint8_t *) hp;
+        gtt_bytes_ = gtt_total;
+        G9_CK(hipHostGetDevicePointer(&dp, hp, 0));
         gtt_dev_ = (uint8_t *) dp;
     }
 
@@ -237,15 +281,16 @@ void ExpCache::load(const GGUFFile & f, Weights & w, const std::vector<ExpLayerS
     size_t ptr_cursor = 0;
     size_t hit_cursor = 0;
 
-    // Reusable pinned staging buffer for HBM2 experts (1 layer's HBM2 experts at a time, capped to 256 MiB).
+    // Reusable pinned staging buffer for HBM2 experts: at most 64 MiB (a larger expert: one expert), a layer goes up in chunks.
     size_t max_hbm_layer = 0;
     for (const Layer & L : layers_) max_hbm_layer = std::max(max_hbm_layer, (size_t) L.n_hbm * L.slot_bytes);
+    const size_t stage_bytes = std::min(max_hbm_layer, std::max((size_t) 64 << 20, max_slot_bytes));
     void * stage_p = nullptr;
-    if (max_hbm_layer > 0) G9_CK(hipHostMalloc(&stage_p, max_hbm_layer));
+    if (stage_bytes > 0) G9_CK(hipHostMalloc(&stage_p, stage_bytes));
     uint8_t * stage = (uint8_t *) stage_p;
 
     std::vector<uint8_t> cutbuf;
-    std::vector<uint8_t> packbuf;
+    std::vector<uint8_t> packbuf[4];   // the layer's matrices, packed (pageable)
 
     for (size_t li = 0; li < preps.size(); ++li) {
         const LayerPrep & lp = preps[li];
@@ -286,15 +331,14 @@ void ExpCache::load(const GGUFFile & f, Weights & w, const std::vector<ExpLayerS
                 src = cutbuf.data();
             }
 
-            // Pack all NE matrices in parallel with OpenMP, then scatter each expert into its bundled slot.
-            packbuf.resize(mp.L.bytes);
-            v4_pack(mp.L, src, packbuf.data());
+            // Pack all NE matrices in parallel with OpenMP, then scatter the GTT experts into their bundled slots.
+            packbuf[m].resize(mp.L.bytes);
+            v4_pack(mp.L, src, packbuf[m].data());
 
             for (int e = 0; e < L.ne; ++e) {
-                const uint8_t * packed_e = packbuf.data() + (size_t) e * mp.L.mat_bytes;
+                const uint8_t * packed_e = packbuf[m].data() + (size_t) e * mp.L.mat_bytes;
                 if (e < L.n_hbm) {
-                    L.loc[e] = e;
-                    memcpy(stage + (size_t) e * L.slot_bytes + L.mat_off[m], packed_e, mp.L.mat_bytes);
+                    L.loc[e] = e;   // uploaded below
                     h_ptrs[ptr_cursor + e] = hbm_base_dev + (size_t) e * L.slot_bytes + L.mat_off[m];
                 } else {
                     const int g = e - L.n_hbm;
@@ -309,8 +353,15 @@ void ExpCache::load(const GGUFFile & f, Weights & w, const std::vector<ExpLayerS
             w.add_mat(full.name, DevMat{mp.L, nullptr, L.d_ptrs[m]});
         }
 
-        if (L.n_hbm > 0) {
-            G9_CK(hipMemcpy(hbm_slab_.as<uint8_t>() + L.hbm_off, stage, (size_t) L.n_hbm * L.slot_bytes, hipMemcpyHostToDevice));
+        const int per = (int) std::min<size_t>((size_t) L.ne, stage_bytes / L.slot_bytes);   // experts a chunk (>= 1 when n_hbm > 0)
+        for (int e0 = 0; e0 < L.n_hbm; e0 += per) {
+            const int n = std::min(per, L.n_hbm - e0);
+            for (int m = 0; m < L.n_mats; ++m) {
+                const size_t mb = lp.mats[m].L.mat_bytes;
+                for (int i = 0; i < n; ++i)
+                    memcpy(stage + (size_t) i * L.slot_bytes + L.mat_off[m], packbuf[m].data() + (size_t) (e0 + i) * mb, mb);
+            }
+            G9_CK(hipMemcpy(hbm_slab_.as<uint8_t>() + L.hbm_off + (size_t) e0 * L.slot_bytes, stage, (size_t) n * L.slot_bytes, hipMemcpyHostToDevice));
         }
     }
 
@@ -371,7 +422,9 @@ void ExpCache::apply_swaps(const std::vector<SwapReq> & swaps, hipStream_t st) {
 
 void ExpCache::step(int n_tokens, hipStream_t st, ExpCache * peer, hipStream_t peer_st) {
     if (!active() || n_tokens <= 0) return;
-    const int cadence = cfg_.promote_every > 0 ? cfg_.promote_every : (cfg_.stats ? 32 : 0);
+    // nothing to swap when every expert is in HBM2 or every one in GTT: then only the statistics read the counters
+    const bool can_swap = cfg_.promote_every > 0 && tot_hbm_exps_ > 0 && tot_hbm_exps_ < tot_exps_;
+    const int cadence = can_swap ? cfg_.promote_every : (cfg_.stats ? 32 : 0);
     if (cadence <= 0) return;
     tok_acc_ += n_tokens;
     if (tok_acc_ < cadence) return;

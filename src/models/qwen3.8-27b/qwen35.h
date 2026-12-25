@@ -203,7 +203,7 @@ public:
 
 private:
     // ---- tensor split. ts_ (rank 0 only) holds the other rank; comm_ is set on both
-    struct TsRankArg { TsComm * comm; int rank, dev; bool rs; const std::vector<int> * exp_hbm = nullptr; };
+    struct TsRankArg { TsComm * comm; int rank, dev; bool rs; };
     Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o, const TsRankArg * peer_of);
     std::unique_ptr<TsGroup> ts_;
     TsGroup * ts_home_ = nullptr;          // rank 1: rank 0's group (its worker thread runs rank 1's calls; pf_yield)

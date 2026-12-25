@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.14 (`gfx900` / Vega 10 — NemoChonk-Nano-95B & HBM2/GTT ExpCache)
+
+- **NemoChonk-Nano-95B-A7B-Preview dual-MI25 engine (`arch "nemochonk"`, `G9_RSPLIT=0,1`):**
+  - Runs the 95.2B-parameter / 6.7B-active MXFP4 MoE model (`53.4 GB` GGUF) on dual 16 GiB MI25s (`2.47 GB` tensor-split trunk + `~57%` HBM2-resident MXFP4 experts + zero-copy mapped non-coherent GTT overflow, `~10 s` load, `55–60°C`).
+  - **Zero-scratch `gfx900` MXFP4 `pk_vperm` (`v_pk_fma_f16`) kernels (`0 B/lane` scratch across all 36 kernels):** eliminated `80 B/lane` decode and `144 B/lane` grouped prefill scratch spills (`k_nemo_mxfp4_up_act` 55→31 VGPR / 4→8 waves/SIMD with balanced 32-weight block scheduling; `k_nemo_mxfp4_down_w` 55→39 VGPR / 8-wave / 4→6 waves/SIMD; `k_nemo_mxfp4_up_grp` 64→52 VGPR / 3→4 waves/SIMD; `k_nemo_mxfp4_down_grp` 65→57 VGPR / 3→4 waves/SIMD, LDS halved).
+  - **Prefill pipeline & sparse-MQA speedup (dual MI25):** fused cross-card exchange adds directly into `k_nemo_hc_write_n`/`k_nemo_rmsnorm_n`, rotated 3 prefill exchange slots, batched long-context (`>2048`) Lightning Indexer scoring/top-K up to 16 tokens/launch, and chunked `Gemm` `all_logits` — **`pp 512` `246.0 → 284.3 tok/s` (+15.6%)**, **`pp 2048` `268.8 → 304.2 tok/s` (+13.2%)**, **`pp 3418` `281.2 → 353.1 tok/s` (+25.6%)**, **`pp 4096` `263.2 → 332.6 tok/s` (+26.4%)**, ABBA decode **`34.65 → 35.85 tok/s` (+3.5%)**, `--check-pf` PASS (`mean KLD 0.005082`, `94.1%` top-1).
+  - **NemoChonk serving, chat, grammars, fit & hardening:**
+    - Full Mistral v15 (`[SYSTEM_PROMPT]`, `[THINK]`/`[/THINK]`, `[TOOL_CALLS]`/`[ARGS]`, `[MODEL_SETTINGS]`) support in `src/text/text.cpp`, `tools/g9-api.h`, `tools/g9-stream.h`, and `NemoEngine` (`tools/g9-server.cpp`): handles `ministral3` typed content/thinking blocks (restoring multi-turn history and prefix reuse), `enable_thinking: false` → `"reasoning_effort": "none"`, strict-grammar `[THINK]` support (`response_format` + `tool_choice: required`), post-tool-result text answers, `G9_THINK_ROOM` / `thinking.budget_tokens`, `G9_WARMUP`, non-streaming client disconnect cancellation, and cross-card timeout recovery on `reset()`.
+    - Added `fit_nemo_est` / `fit_nemo_cards` / `fit_nemo_experts` / `fit_nemo_ctx` in `src/core/fit.cpp`, `g9-info --fit` & `--layouts` support, and `g9-nemochonk-chat-test` (**114/114 pass**).
+- **Bundled HBM2/GTT zero-copy MoE `ExpCache` (`src/core/exp_cache.hip`, `Qwen4-35B-A3B` & `NemoChonk`):**
+  - Graph-compatible fixed-address HBM2 expert pointer tables with dynamic decaying-LFU promotion (`G9_EXP_CACHE`, `G9_EXP_CACHE_PCT`, `G9_EXP_CACHE_GB`, `G9_EXP_PROMOTE`, `G9_EXP_MAX_SWAPS`, `G9_EXP_STATS`), **0 diff bytes** vs baseline on dual-MI25 Qwen4 `UD-Q4_K_XL` at 50% HBM2 residency (`13.6 → 8.2 GB` VRAM/card).
+  - Fixed `card_shared` swap race with Qwen4's concurrent reader thread, added `g9_pinned_room()` pre-checks and 64 MiB chunked staging, reserved VRAM checkpoints in auto-fit, clamped dual-card `n_hbm` to the tighter card's free memory, enabled promotion on `decode_batch`/`commit_col`, guarded merged `ffn_gate_up_exps` and `G9_MOE_LOOP`/`G9_MOE_CHECK`, and made `G9_EXP_CACHE=0` override `_PCT`/`_GB`.
+
 ## v0.13-wave13 (`gfx900` / Vega 10 — Muse Glimmer 1.5)
 
 - **Muse Glimmer 1.5 DFlash-2 adaptive speculation & lookup (`G9_GL_DFL_ADAPT=1`):**

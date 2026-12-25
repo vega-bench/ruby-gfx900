@@ -153,12 +153,22 @@ struct StreamGuard {
         return p == std::string::npos ? text.size() : p + s.size();
     }
 
+    // the length of a thinking tag at s[i] that is no part of the answer, else 0: </think>, Mistral's [/THINK], and its
+    // [THINK] when the thinking is empty (NemoChonk writes the opening tag itself)
+    static size_t think_tag(const std::string & s, size_t i) {
+        if (s.compare(i, 8, "</think>") == 0 || s.compare(i, 8, "[/THINK]") == 0) return 8;
+        if (s.compare(i, 7, "[THINK]") != 0) return 0;
+        const size_t e = s.find_first_not_of(" \t\r\n", i + 7);
+        if (e == std::string::npos) return s.size() - i;   // the reply stopped there
+        return s.compare(e, 8, "[/THINK]") == 0 ? e + 8 - i : 0;
+    }
+
     // is there anything besides white space and closing tags from `from` on?
     static bool has_text(const std::string & s, size_t from) {
         size_t i = from;
         while (i < s.size()) {
             if (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n') { ++i; continue; }
-            if (s.compare(i, 8, "</think>") == 0) { i += 8; continue; }
+            if (const size_t n = think_tag(s, i)) { i += n; continue; }
             if (s.compare(i, 12, "</tool_call>") == 0) { i += 12; continue; }
             return true;
         }
@@ -174,7 +184,7 @@ struct StreamGuard {
         }
         if (from >= text.size() || !has_text(text, from)) return;
         const size_t e = text.find_first_not_of(" \t\r\n", from);
-        if (e != std::string::npos && text.compare(e, 8, "</think>") == 0) from = text.find_first_not_of(" \t\r\n", e + 8);   // not part of the answer
+        if (const size_t n = e == std::string::npos ? 0 : think_tag(text, e)) from = text.find_first_not_of(" \t\r\n", e + n);   // not part of the answer
         const std::string tail = text.substr(from);
         if (!prev.tool_calls.empty()) {
             fprintf(stderr, "g9-server: dropped %zu byte(s) after a sent tool call: [%s]\n", tail.size(), preview(tail).c_str());

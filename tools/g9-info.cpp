@@ -5,6 +5,8 @@
 //   estimate of a 16 GB card's free memory). GB,GB: the free memory of card 0, card 1, ..; gpu: read from the cards, which
 //   gives the server's own number. It is the server's check itself (fit_qwen_cards / fit_glimmer_cards), so it follows the same
 //   environment: G9_RSPLIT, G9_TSPLIT, G9_SPLIT (a line a card; the card with the least room decides), G9_KV_HOST, G9_CKPT_VRAM, ..
+//   NemoChonk (fit_nemo_cards; G9_RSPLIT, G9_NEMO_UB, G9_EXP_CACHE_PCT / _GB): also how many experts HBM2 has room for and how
+//   much host memory (GTT) the others take, at the default context and at the largest.
 // --mtp-file, --dflash-file, --slots: as g9-server's (only --fit reads them). --mmproj (Muse Glimmer): room for the vision tower on
 //   the home card too, as g9-server keeps it (G9_VISION_GPU; G9_GL_IMAGE_MAX_TOKENS, G9_VISION_SPARE_MB, G9_VISION_RESIDENT).
 // --layouts: one tab-separated line per matrix the engine uploads, with the layout it picks (input for kernel tuning):
@@ -57,12 +59,21 @@ static bool engine_mat(const ModelConfig & mc, const TensorInfo & t) {
 
 static void layouts(const GGUFFile & f, const ModelConfig & mc) {
     const bool qwen = mc.arch == Arch::QWEN35 || mc.arch == Arch::GLIMMER;   // Glimmer: dense, one visit a block
+    const bool ink = mc.arch == Arch::INKLING;
+    const bool nemo = mc.arch == Arch::NEMOCHONK;
+    const bool flint = mc.arch == Arch::FLINT;
     std::map<int, int> visits;   // block -> evaluations a token
-    if (!qwen) for (int b : mc.ink.eval_block()) visits[b]++;
+    if (ink) for (int b : mc.ink.eval_block()) visits[b]++;
     const bool tied = f.find("output.weight") == nullptr;
-    const int used = qwen ? (mc.qwen.moe ? mc.qwen.n_expert_used : 1) : mc.ink.n_expert_used;
-    printf("# arch %s tied %d n_expert_used %d\n", mc.arch == Arch::GLIMMER ? "muse-glimmer" : qwen ? (mc.qwen.qwen4 ? "qwen4" : "qwen35") : "inkling",
-           tied ? 1 : 0, used);
+    const int used = qwen ? (mc.qwen.moe ? mc.qwen.n_expert_used : 1)
+                   : nemo ? mc.nemo.n_expert_used
+                   : flint ? mc.flint.n_expert_used
+                   : mc.ink.n_expert_used;
+    const char * aname = mc.arch == Arch::GLIMMER ? "muse-glimmer"
+                       : qwen ? (mc.qwen.qwen4 ? "qwen4" : "qwen35")
+                       : nemo ? "nemochonk"
+                       : flint ? "flint" : "inkling";
+    printf("# arch %s tied %d n_expert_used %d\n", aname, tied ? 1 : 0, used);
     std::map<std::string, V4Layout> L;
     std::vector<const TensorInfo *> mats;
     for (auto & t : f.tensors()) {
@@ -75,9 +86,10 @@ static void layouts(const GGUFFile & f, const ModelConfig & mc) {
     for (const TensorInfo * tp : mats) {
         const TensorInfo & t = *tp;
         const int b = block_of(t.name);
-        const char * role = b < 0 ? "head" : mc.arch == Arch::QWEN35 && b >= mc.qwen.n_layer ? "mtp" : "trunk";
+        const char * role = b < 0 ? "head"
+                          : ((mc.arch == Arch::QWEN35 && b >= mc.qwen.n_layer) || (nemo && b >= mc.nemo.n_layer)) ? "mtp" : "trunk";
         const int64_t n_mat = t.ne[2] * t.ne[3];
-        const int vis = b < 0 || qwen ? 1 : visits.count(b) ? visits[b] : 0;
+        const int vis = (b < 0 || !ink) ? 1 : visits.count(b) ? visits[b] : 0;
         const char * lay = "none";
         int kt = (int) t.type, glu = 0;
         auto it = L.find(t.name);
@@ -212,6 +224,60 @@ static void fit_report_glimmer(const GGUFFile & f, const GlimmerConfig & c, cons
     if (both) unsetenv("G9_TSPLIT");
 }
 
+// NemoChonk: one slot, f16 KV, no MTP. The cards as the engine picks them: G9_RSPLIT, else two when two are visible (gpu) or
+// given (GB,GB). One figure without G9_RSPLIT: one card, then two of that size
+static void fit_report_nemo(const GGUFFile & f, const NemoChonkConfig & c, const FitArgs & a) {
+    const int ub = fit_nemo_ubatch(), cap = c.n_ctx_train > 0 ? c.n_ctx_train : 1 << 22;
+    std::string env;
+    for (const char * v : {"G9_RSPLIT", "G9_EXP_CACHE_PCT", "G9_EXP_CACHE_GB"})
+        if (const char * e = getenv(v); e && *e) env += std::string(", ") + v + "=" + e;
+    printf("  fit (estimate: the engine's own formula, g9-server with one slot, %s, prefill chunk %d%s): f16 KV, no MTP head\n", a.what().c_str(), ub, env.c_str());
+    const char * rs = getenv("G9_RSPLIT");
+    std::vector<int> n_devs;   // what fit_nemo_cards is told is visible (0: not checked)
+    if (a.gpu) n_devs = {a.n_dev()};
+    else if (rs && *rs) n_devs = {0};
+    else if (a.gb.size() >= 2) n_devs = {2};
+    else n_devs = {1, 2};
+    for (int nd : n_devs) {
+        try {
+            const FitCards fc = fit_nemo_cards(f, c, ub, nd, a.room());
+            const int mx = std::min(fc.max_ctx(1), cap);
+            const size_t pool = fit_nemo_experts(c, fc, 0).set ? fit_nemo_experts(c, fc, 0).hbm_bytes : 0;
+            if (fc.c.size() == 1) printf("    one card: most that fits --ctx %d\n", mx);
+            else printf("    two cards (%s): most that fits --ctx %d (card %d decides)\n", fc.kind, mx, fc.c[fc.tight(1)].dev);
+            for (const FitCard & x : fc.c) {
+                printf("      card %d: trunk weights %.2f GB + ", x.dev, (x.p.weights - pool) / 1e9);
+                if (pool) printf("experts %.2f GB + ", pool / 1e9);
+                printf("buffers %.2f GB + KV %.1f KiB a token, %.2f GB free\n", (x.p.fixed + x.p.per_slot) / 1e9, (x.p.per_token + x.p.per_token_all) / 1024.0, x.p.free / 1e9);
+            }
+            if (mx <= 0) { printf("      does not fit\n"); continue; }
+            const int def = std::min(mx, NemoOptions().n_ctx);
+            for (int ctx : {def, mx}) {
+                const FitNemoExperts e = fit_nemo_experts(c, fc, ctx);
+                const double G = 1ULL << 30;
+                printf("      --ctx %d%s: %d of %d experts a layer in HBM2 (%.1f%%): %.2f GiB HBM2 + %.2f GiB GTT a card", ctx, ctx == mx ? " (max)" : " (default)",
+                       e.hbm, e.n_expert, e.pct(), e.hbm_bytes / G, e.gtt_bytes / G);
+                if (fc.c.size() > 1) printf(" (%.2f GiB of host memory in all)", fc.c.size() * e.gtt_bytes / G);
+                printf("\n");
+                if (def == mx) break;
+            }
+        } catch (const std::exception & e) { printf("    %s: refused: %s\n", nd == 1 ? "one card" : "cards", e.what()); }
+    }
+}
+
+// a tensor NemoChonk reads but does not run through the matvec kernels: "" when it loads as the engine wants it, else why not.
+// The routed experts go into its own MX4 layout (repack_mxfp4_slice), MTP blocks are not loaded, the rest are fp32 arrays
+static bool nemo_not_mat(const NemoChonkConfig & c, const TensorInfo & t, std::string & note) {
+    const int b = blk_index(t.name);
+    if (b >= c.n_layer) return true;
+    if (t.name.find("ffn_up_exps") != std::string::npos || t.name.find("ffn_down_exps") != std::string::npos) {
+        if (t.type != GGML_TYPE_MXFP4) note = std::string("NemoChonk's experts must be MXFP4, not ") + type_name(t.type);
+        else if (t.ne[0] % 128 || t.ne[1] % 64) note = "MXFP4 experts: rows of a multiple of 128 weights, in groups of 64, only";
+        return true;
+    }
+    return !nemochonk_is_mat(t);
+}
+
 int main(int argc, char ** argv) {
     if (argc < 2) { fprintf(stderr, "usage: g9-info MODEL.gguf [--keys] [--tensors] [--layouts] [--fit [GB[,GB..]|gpu]] [--mtp-file F|none] [--dflash-file F] [--mmproj F] [--slots N]\n"); return 1; }
     bool keys = false, tens = false, lays = false, fit = false;
@@ -252,12 +318,14 @@ int main(int argc, char ** argv) {
             h.first += t.nbytes; h.second++; total += t.nbytes;
             const bool mat = t.n_dims >= 2;
             std::string note;
-            if (mat) {
+            if (mc.arch == Arch::NEMOCHONK && nemo_not_mat(mc.nemo, t, note)) {
+                if (!note.empty()) gap += t.nbytes;
+            } else if (mat) {
                 try { v4_layout(t.type, t.ne[0], t.ne[1], t.ne[2] * t.ne[3]); }
                 catch (std::exception & e) { note = e.what(); unsup += t.nbytes; }
             }
             // a matrix the engine uploads (not the host-side embeddings): decode and prefill kernels (model.h)
-            if (note.empty() && engine_mat(mc, t) && t.name != "per_layer_token_embd.weight" &&
+            if (note.empty() && engine_mat(mc, t) && !(mc.arch == Arch::NEMOCHONK && blk_index(t.name) >= mc.nemo.n_layer) && t.name != "per_layer_token_embd.weight" &&
                 t.name != "token_embd.weight") {
                 note = matrix_kernel_gap(t);
                 if (!note.empty()) gap += t.nbytes;
@@ -273,6 +341,7 @@ int main(int argc, char ** argv) {
         if (fit && !fa.mmproj.empty() && mc.arch != Arch::GLIMMER) printf("  --mmproj: counted for Muse Glimmer only\n");
         if (fit && qwen) fit_report(argv[1], f, mc.qwen, fa);
         if (fit && mc.arch == Arch::GLIMMER) fit_report_glimmer(f, mc.glim, fa);
+        if (fit && mc.arch == Arch::NEMOCHONK) fit_report_nemo(f, mc.nemo, fa);
     } catch (std::exception & e) {
         fprintf(stderr, "error: %s\n", e.what());
         return 1;

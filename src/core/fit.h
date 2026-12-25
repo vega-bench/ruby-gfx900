@@ -95,6 +95,28 @@ int fit_glimmer_ctx(const GGUFFile & f, const GlimmerConfig & c, int chunk, int 
 // (unless set) as Flint's constructor does, so the sizes are the ones it loads.
 FitPlan fit_flint(const GGUFFile & f, const FlintConfig & c, int n_ubatch, int ckpt, int swa_keep);
 
+// NemoChonk (nemochonk.hip). Trunk weights, recurrent state, KV + indexer cache, decode and prefill scratch and the expert
+// tables of one card, as its constructor allocates them, plus the 640 MiB it leaves for the prefill GEMM and the runtime.
+// n_cards 2: rank's half of the tensor split (G9_RSPLIT=a,b). The routed MXFP4 experts count only where G9_EXP_CACHE_PCT or
+// G9_EXP_CACHE_GB fixes their HBM2 pool; else they take what is left and the rest are read from pinned host memory (GTT), so
+// they never decide whether a context fits: fit_nemo_experts says what is left for them. No card needed (free / total 0).
+FitPlan fit_nemo_est(const GGUFFile & f, const NemoChonkConfig & c, int n_ubatch, int rank, int n_cards);
+int fit_nemo_ubatch();                         // the prefill chunk: G9_NEMO_UB, else NemoOptions::n_ubatch
+std::vector<int> fit_nemo_devs(int n_dev);     // the cards NemoChonk runs on: G9_RSPLIT=a[,b], else 0,1 with two visible cards, else 0
+// the cards of a NemoChonk run (as fit_qwen_cards; n_dev also picks one or two cards when G9_RSPLIT is not set)
+FitCards fit_nemo_cards(const GGUFFile & f, const NemoChonkConfig & c, int n_ubatch, int n_dev, const FitRoom & room);
+// where the routed experts go with a context of n_ctx. Every card holds its half of the same experts: the fullest card decides.
+struct FitNemoExperts {
+    int n_moe = 0, n_expert = 0;               // MoE layers, experts a layer
+    int hbm = 0;                               // of n_expert: in HBM2
+    size_t hbm_bytes = 0, gtt_bytes = 0;       // a card
+    bool set = false;                          // G9_EXP_CACHE_PCT / G9_EXP_CACHE_GB: hbm_bytes is part of the plan's weights
+    double pct() const { return n_expert ? 100.0 * hbm / n_expert : 0.0; }
+};
+FitNemoExperts fit_nemo_experts(const NemoChonkConfig & c, const FitCards & fc, int n_ctx);
+// fit_ctx over fit_nemo_cards (the card with the least room decides); says where the experts go
+int fit_nemo_ctx(const GGUFFile & f, const NemoChonkConfig & c, int n_ubatch, int n_ctx, bool ctx_given, const std::string & model_path);
+
 // The context to run with. ctx_given: the user passed --ctx (then too big is an error; the default is lowered to
 // what fits, with a note). Throws std::runtime_error with a readable message when nothing fits.
 int fit_ctx(const FitPlan & p, int n_ctx, bool ctx_given, int n_slots, const std::string & model_path);
@@ -104,5 +126,6 @@ void vram_limit_from_env();
 
 // "VRAM: 14.1 of 16.0 GB in use" after loading
 void print_vram_use(const char * tool);
+void print_vram_use(const char * tool, const std::vector<int> & devs);   // a line for each of these cards
 
 } // namespace g9

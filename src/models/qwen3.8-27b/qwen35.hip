@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include "device.h"
+#include "fit.h"
 #include "g9_dot.h"
 #include "upload.h"
 #include "tsplit_cut.h"
@@ -2568,7 +2569,11 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
         const int b = t.name.rfind("blk.", 0) == 0 ? slice_index(blk_index(t.name)) : -1;
         return !(t.name.rfind("blk.", 0) == 0 && (b < 0 || ((!o.load_mtp || ext_head) && b >= n_trunk)));
     });
-    const bool use_exp_cache = c.qwen4 && !o.share && !split_ && (!comm_ || rs_) && exp_cache_cfg().enabled();
+    const bool ec_asked = c.qwen4 && c.moe && !o.share && !split_ && (!comm_ || rs_) && exp_cache_cfg().enabled();
+    // merged gate / up experts run on layer_moe, whose kernels count no hits: such a file loads whole
+    const bool use_exp_cache = ec_asked && !c.gate_up_merged;
+    if (ec_asked && !use_exp_cache && !ts_rank_)
+        fprintf(stderr, "exp_cache: off: this file has merged gate / up experts (ffn_gate_up_exps), which the cache does not support; every expert goes to VRAM\n");
     auto is_ec_tensor = [&](const TensorInfo & t) {
         if (!use_exp_cache || t.name.rfind("blk.", 0) != 0) return false;
         const int b = slice_index(blk_index(t.name));
@@ -2837,18 +2842,8 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
     if (kvh_ && !o.reader) kvh_report();
     if (!o.dflash_path.empty()) dfl_init(o.share ? o.share->dfl_.get() : nullptr);
     if (comm_) ts_hin_.alloc((size_t) std::max<int>(NMAX, pm_) * h_width() * 4);
-    std::vector<int> ec_hbm_counts;
-    if (use_exp_cache) {
-        std::vector<ExpLayerSpec> specs;
-        specs.reserve((size_t) c.n_layer);
-        for (int il = 0; il < c.n_layer; ++il) {
-            specs.push_back(ExpLayerSpec{il, {L(il, "ffn_gate_exps.weight"), L(il, "ffn_up_exps.weight"), L(il, "ffn_down_exps.weight")}});
-        }
-        exp_cache_.load(f, w_, specs, cut, ts_rank_, 768ULL << 20, true, peer_of ? peer_of->exp_hbm : nullptr);
-        ec_hbm_counts = exp_cache_.hbm_counts();
-    }
     if (ts_) {
-        const TsRankArg arg{comm_, 1, ts_->comm.dev[1], rs_, ec_hbm_counts.empty() ? nullptr : &ec_hbm_counts};
+        const TsRankArg arg{comm_, 1, ts_->comm.dev[1], rs_};
         ts_->peer.reset(new Qwen35(f, c0, o, &arg));
         Qwen35 & p = *ts_->peer;
         pm_ = p.pm_ = std::min(pm_, p.pm_);   // both ranks must cut a prompt into the same chunks
@@ -2859,6 +2854,26 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
         static const bool bal = rs_ && (getenv("G9_RS_BAL") && atoi(getenv("G9_RS_BAL")) != 0);   // tsplit.inc: TsWorker
         ts_->worker = std::make_unique<TsWorker>(p.ts_dev_, bal);
         p.ts_home_ = ts_.get();
+    }
+    if (use_exp_cache && !peer_of) {   // last: both cards' other buffers exist, so their free memory is what the experts can have
+        std::vector<ExpLayerSpec> specs;
+        specs.reserve((size_t) c.n_layer);
+        for (int il = 0; il < c.n_layer; ++il)
+            specs.push_back(ExpLayerSpec{il, {L(il, "ffn_gate_exps.weight"), L(il, "ffn_up_exps.weight"), L(il, "ffn_down_exps.weight")}});
+        size_t reserve = 768ULL << 20;   // prefill's GEMM slots and other buffers made on first use, and a margin
+        if (const int nv = fit_ckpt_vram(n_slots()); nv > 0) {   // g9-server's VRAM checkpoints, made as it runs (none under a split)
+            size_t state = 0;
+            for (const StateRegion & r : state_regions()) state += r.bytes;
+            reserve += state * (size_t) nv * (size_t) n_slots();
+        }
+        exp_cache_.load(f, w_, specs, cut, 0, reserve, true, nullptr, ts_ ? ts_->peer->ts_dev_ : -1);
+        if (ts_) {
+            Qwen35 & p = *ts_->peer;
+            const std::vector<int> counts = exp_cache_.hbm_counts();
+            G9_CK(hipSetDevice(p.ts_dev_));
+            p.exp_cache_.load(f, p.w_, specs, cut, p.ts_rank_, reserve, true, &counts);
+            G9_CK(hipSetDevice(ts_dev_));
+        }
     }
     reset();   // tensor split: after the peer and its worker exist (reset fans out to both halves)
 }
@@ -3638,6 +3653,12 @@ void Qwen35::layer_moe(int il, int nt) {
     const DevMat & Wg = M(L(il, mrg ? "ffn_gate_up_exps.weight" : "ffn_gate_exps.weight")), & Wd = M(L(il, "ffn_down_exps.weight"));
     const DevMat & Wu = mrg ? Wg : M(L(il, "ffn_up_exps.weight"));
     const bool packed = Wg.L.r11 || Wu.L.r11 || Wd.L.r11;
+    const bool cached = Wg.exps || Wu.exps || Wd.exps;   // ExpCache: per-expert pointers, W.d is null
+    if (cached) {
+        static const bool dbg = getenv("G9_MOE_LOOP") || getenv("G9_MOE_CHECK");
+        static const int said = dbg ? fprintf(stderr, "qwen4: G9_MOE_LOOP and G9_MOE_CHECK are ignored with the expert cache (G9_EXP_CACHE=0 turns it off)\n") : 0;
+        (void) said;
+    }
     if (packed && (nt <= mv_cols_ || !Wg.L.r11 || !Wu.L.r11 || !Wd.L.r11))
         throw std::runtime_error("qwen4: R11 weights reached an incompatible MoE path");
     if (!Wg.quant() || !Wu.quant() || !Wd.quant()) throw std::runtime_error("qwen35: float expert matrices are not supported");
@@ -3681,7 +3702,8 @@ void Qwen35::layer_moe(int il, int nt) {
         if (!mv_q8_ids(Wd, ids, nz, mhq_.p, F / QK8, mdn_.as<float>(), E, st_)) throw nogk(Wd);
         // debug: each slot against one mv_q8 of its expert, same inputs; the first one-token step of each layer (a prompt
         // runs through prefill / forward_n, so n_past_ is never 0 here in practice)
-        if (moe_check_ && nt == 1 && moe_checked_.insert(il).second) {
+        // (not with ExpCache: mv_q8 reads W.d, which cached experts do not have)
+        if (moe_check_ && !cached && nt == 1 && moe_checked_.insert(il).second) {
             std::vector<int> hid(K);
             G9_CK(hipMemcpyAsync(hid.data(), ids, (size_t) K * 4, hipMemcpyDeviceToHost, st_));
             G9_CK(hipStreamSynchronize(st_));
@@ -3711,7 +3733,7 @@ void Qwen35::layer_moe(int il, int nt) {
         static const bool loop = getenv("G9_MOE_LOOP") != nullptr;
         static const bool mmq = !getenv("G9_MOE_MMQ") || atoi(getenv("G9_MOE_MMQ")) != 0;
         int step[3];
-        bool items = !loop, mm[3], pk[3];   // pk: gfx900's packed K-quant kernels (mmqk_pk.inc); they read v4, not R11's layout
+        bool items = !loop || cached, mm[3], pk[3];   // pk: gfx900's packed K-quant kernels (mmqk_pk.inc); they read v4, not R11's layout
         for (int j = 0; j < 3; ++j) {
             const int ng = mmq ? mv_mmq_cols(*Wm[j]) : 0, np = ng > 0 && !packed ? mmqk_pk_cols(*Wm[j]) : 0, nc = np > 0 ? np : ng;
             pk[j] = np > 0;
@@ -3719,6 +3741,7 @@ void Qwen35::layer_moe(int il, int nt) {
             step[j] = nc > 0 ? nc : mv_q8_items_nt(*Wm[j]);
             items = items && step[j] > 0;
         }
+        if (cached && !items) throw std::runtime_error("qwen4: the expert cache needs a grouped prefill kernel for these expert types (G9_EXP_CACHE=0 turns it off)");
         // A live tune change must never send packed bytes to a v4-only reader.
         if (packed && (!items || !mm[0] || !mm[1] || !mm[2] ||
                        !q4_r11_mmq_ok(Wg.L) || !q4_r11_mmq_ok(Wu.L) || !q4_r11_mmq_ok(Wd.L)))
@@ -4245,7 +4268,9 @@ const float * Qwen35::prefill_embd(const float * embd, int nx, int ny, bool mtp_
 }
 
 void Qwen35::exp_cache_step(int n_tokens) {
-    if (!exp_cache_.active()) return;
+    // The reader prefills on its own stream with the same pointer tables: no swap while it may run. The counters go on
+    // counting, the first step after it reads them.
+    if (card_shared || !exp_cache_.active()) return;
     ExpCache * peer_ec = ts_ && ts_->peer ? &ts_->peer->exp_cache_ : nullptr;
     hipStream_t peer_st = ts_ && ts_->peer ? ts_->peer->st_ : nullptr;
     exp_cache_.step(n_tokens, st_, peer_ec, peer_st);
@@ -4303,8 +4328,16 @@ const float * Qwen35::decode(int token, const float * embd, const int * pos4in) 
 }
 
 const float * Qwen35::decode_batch(const int * slots, const int32_t * toks, int B) {
-    if (ts_fan()) return ts_run([=](Qwen35 & r) { return r.decode_batch(slots, toks, B); });
-    if (c_.qwen4) return q4_decode_batch(slots, toks, B);
+    if (ts_fan()) {
+        const float * r = ts_run([=](Qwen35 & q) { return q.decode_batch(slots, toks, B); });
+        exp_cache_step(B);
+        return r;
+    }
+    if (c_.qwen4) {
+        const float * r = q4_decode_batch(slots, toks, B);
+        if (!comm_) exp_cache_step(B);
+        return r;
+    }
     const QwenConfig & c = c_;
     const int E = c.n_embd;
     if (B < 1 || B > BMAX) throw std::runtime_error("qwen35: decode_batch 1..BMAX slots");
@@ -4508,6 +4541,7 @@ void Qwen35::commit_col(int s, int col, int a) {
     dfl_feed(col, a, n_past_);
     n_past_ += a;
     kvh_flush();
+    if (!comm_) exp_cache_step(a);
 }
 
 void Qwen35::commit(int a) {

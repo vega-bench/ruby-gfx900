@@ -2477,8 +2477,31 @@ public:
         mc_ = load_config(f_);
         NemoOptions o;
         o.n_ctx = n_ctx;
-        if (getenv("G9_NEMO_UB")) o.n_ubatch = std::max(1, atoi(getenv("G9_NEMO_UB")));
+        o.n_ubatch = fit_nemo_ubatch();   // G9_NEMO_UB, as the fit check
         m_ = std::make_unique<NemoChonk>(f_, mc_.nemo, o);
+        warmup();
+    }
+    // G9_WARMUP (default 1; --no-warmup): at load, one prefill chunk, a decode step (its HIP graphs are captured) and the
+    // device top-1, then reset. The kernels, rocBLAS and the GEMM's buffers (the 640 MiB the expert cache leaves free) are
+    // set up here, so a card too full for them fails at load and not at the first request
+    void warmup() {
+        if (getenv("G9_WARMUP") && atoi(getenv("G9_WARMUP")) == 0) return;
+        const auto t0 = clk::now();
+        NemoChonk & m = *m_;
+        const int n = std::min(m.n_ubatch(), n_ctx_ - 1);   // and a row for the decode step
+        if (n < 1) return;
+        std::vector<int32_t> w(n);
+        for (int i = 0; i < n; ++i) w[i] = (int32_t) ((1000 + (int64_t) i * 7 % 997) % m.n_vocab());
+        reset_state();
+        m.forward(w.data(), n, true);
+        std::vector<float> lg(m.n_vocab());
+        m.logits_to_host(lg.data());
+        m.decode(w[0]);
+        int32_t id = 0;
+        float v = 0;
+        m.topk_to_host(1, &id, &v);   // waits for both cards
+        reset_state();
+        fprintf(stderr, "g9-server: warm-up %.2f s (--no-warmup skips)\n", std::chrono::duration<double>(clk::now() - t0).count());
     }
     int n_slots() const override { return 1; }
     int n_embd() const override { return mc_.nemo.n_embd; }
@@ -2486,19 +2509,25 @@ public:
         if (T.empty()) throw std::runtime_error("empty prompt");
         if ((int) T.size() + 8 > n_ctx_) throw std::runtime_error("prompt longer than the context (" + std::to_string(n_ctx_) + ")");
         if (!r.imgs.empty()) throw std::runtime_error("NemoChonk takes text only");
+        const auto gone = [&] { return r.gone && r.gone->load(std::memory_order_relaxed); };
         std::lock_guard<std::mutex> lk(mu_);
         NemoChonk & m = *m_;
         GenOut out;
         const int N = (int) T.size();
         out.n_prompt = N;
+        if (gone()) {   // the client left while the request waited: the state stays as it is for the next one
+            out.finish = "cancelled";
+            fprintf(stderr, "g9-server: the client left before its request began (%d prompt tokens)\n", N);
+            on_text(out.text, true);
+            return out;
+        }
         auto t0 = clk::now();
         // Exact prefix reuse when the request extends the current state cleanly
         size_t L = 0;
         while (L < cur_.size() && L < T.size() && cur_[L] == T[L]) ++L;
         L = std::min<size_t>(L, (size_t) (N - 1));
-        if (L < cur_.size() || m.n_past() != (int) cur_.size()) {
-            m.reset();
-            cur_.clear();
+        if (dirty_ || L < cur_.size() || m.n_past() != (int) cur_.size()) {
+            reset_state();
             L = 0;
         }
         out.n_reused = (int) L;
@@ -2510,11 +2539,10 @@ public:
                 m.forward(&T[a], n, last);
                 cur_.insert(cur_.end(), T.begin() + a, T.begin() + a + n);
                 a += n;
-                if (a < N && r.gone && r.gone->load(std::memory_order_relaxed)) throw ReadGone();
+                if (a < N && gone()) throw ReadGone();
             }
             Sampler smp(r.sp, m.n_vocab());
             if (r.grammar) smp.set_tool_grammar(*tx, *r.grammar);
-            for (int32_t t : T) smp.accept(t);
             smp.begin_reply();
 
             const int tkK = (r.logprobs < 0 && !r.grammar) ? smp.topk_needed() : 0;
@@ -2535,6 +2563,18 @@ public:
             };
 
             const int max_new = std::min(r.max_tokens, n_ctx_ - N - 8);
+            int think_budget = 0, n_think = 0;
+            bool in_think = false, wrap_now = false;
+            std::vector<int32_t> wrap_toks;
+            if (r.think_room && r.think_end >= 0 && r.logprobs < 0) {
+                think_budget = max_new >= 1024 ? max_new - std::min(std::max(512, max_new / 4), max_new / 2) : 0;
+                if (r.think_max > 0) think_budget = think_budget ? std::min(think_budget, r.think_max) : r.think_max;
+                in_think = r.think_open;
+                if (think_budget > 0) {
+                    wrap_toks = tx->tokenize("\n\n" + r.think_msg + "\n", false, false);
+                    wrap_toks.push_back(r.think_end);
+                }
+            }
             int32_t y = max_new > 0 ? sample_next() : 0;
             auto t1 = clk::now();
             out.t_prompt = std::chrono::duration<double>(t1 - t0).count();
@@ -2542,7 +2582,7 @@ public:
             for (auto & s : r.stop) maxstop = std::max(maxstop, s.size());
             out.finish = "length";
 
-            for (int step = 0; step < max_new; ++step) {
+            while (out.n_gen < max_new) {
                 smp.accept(y);
                 if (tx->is_eog(y)) { out.finish = "stop"; break; }
                 if (r.logprobs >= 0) out.lps.push_back(token_logprob(lg.data(), (int) lg.size(), y, r.logprobs));
@@ -2555,20 +2595,47 @@ public:
                     if (p != std::string::npos) { out.text.resize(p); out.stop_word = s; out.finish = "stop"; stopped = true; break; }
                 }
                 if (stopped) break;
+                if (think_budget > 0) {
+                    if (y == r.think_end) in_think = false;
+                    else if (y == r.think_start) in_think = true;
+                    else if (in_think) ++n_think;
+                    if (in_think && n_think >= think_budget && utf8_ok(out.text) == out.text.size()) wrap_now = true;
+                }
                 const size_t safe = utf8_ok(out.text.substr(0, out.text.size() - std::min(out.text.size(), maxstop ? maxstop - 1 : 0)));
                 if (!on_text(out.text.substr(0, safe), false)) { out.finish = "cancelled"; break; }
-                if (step + 1 >= max_new) break;
+                if (out.n_gen >= max_new) break;
+                if (gone()) { out.finish = "cancelled"; break; }   // not streamed: on_text never says the client left. y is not in the state yet
+                if (wrap_now) {
+                    wrap_now = false;
+                    const int k = (int) wrap_toks.size();
+                    if (k > 0 && max_new - out.n_gen - k >= 1 && m.n_past() + 1 + k + 8 <= n_ctx_) {
+                        fprintf(stderr, "g9-server: NemoChonk: thinking closed at %d tokens, %d left for the answer\n", n_think, max_new - out.n_gen - k);
+                        think_budget = 0; in_think = false;
+                        m.decode(y);
+                        cur_.push_back(y);
+                        for (int32_t t : wrap_toks) {
+                            smp.accept(t);
+                            out.text += tx->piece(t, std::binary_search(r.keep.begin(), r.keep.end(), t));
+                            ++out.n_gen;
+                        }
+                        m.forward(wrap_toks.data(), k, true);
+                        cur_.insert(cur_.end(), wrap_toks.begin(), wrap_toks.end());
+                        y = sample_next();
+                        continue;
+                    }
+                    think_budget = 0;
+                }
                 m.decode(y);
                 cur_.push_back(y);
                 y = sample_next();
             }
             out.t_gen = std::chrono::duration<double>(clk::now() - t1).count();
-        } catch (const ReadGone &) {
-            m.reset(); cur_.clear();
+        } catch (const ReadGone &) {   // between two chunks: the state holds exactly cur_, a retry goes on from here
+            fprintf(stderr, "g9-server: the client left while its prompt was read: the %zu tokens read so far are kept\n", cur_.size());
             out.finish = "cancelled";
             out.t_prompt = std::chrono::duration<double>(clk::now() - t0).count();
-        } catch (...) {
-            m.reset(); cur_.clear();
+        } catch (...) {   // the state is unknown. The reset can throw too (a cross-card timeout stands): the first error is the one to report
+            try { reset_state(); } catch (const std::exception & e) { fprintf(stderr, "g9-server: NemoChonk: reset after an error failed: %s\n", e.what()); }
             throw;
         }
         fprintf(stderr, "g9-server: prompt %d (%d reused) %.2f s, %d generated (%s), %.1f tok/s\n", out.n_prompt, out.n_reused, out.t_prompt,
@@ -2577,10 +2644,18 @@ public:
         return out;
     }
 private:
+    // cur_ and the model back to empty. A reset that throws leaves dirty_ set, so nothing is reused until one succeeds
+    void reset_state() {
+        cur_.clear();
+        dirty_ = true;
+        m_->reset();
+        dirty_ = false;
+    }
     GGUFFile f_;
     ModelConfig mc_;
     std::unique_ptr<NemoChonk> m_;
-    std::vector<int32_t> cur_;
+    std::vector<int32_t> cur_;   // the tokens the state holds
+    bool dirty_ = false;
     int n_ctx_;
     std::mutex mu_;
 };
@@ -3234,7 +3309,8 @@ int main(int argc, char ** argv) {
             mtp_d = 0;
             if (kv_q8) fprintf(stderr, "g9-server: NemoChonk: f16 KV cache only (--kv q8_0 ignored)\n");
             kv_q8 = false;
-            if (!ctx_given) n_ctx = 16384;
+            if (!ctx_given) n_ctx = NemoOptions().n_ctx;
+            n_ctx = fit_nemo_ctx(ff, mc.nemo, fit_nemo_ubatch(), n_ctx, ctx_given, argv[1]);
         }
         if (arch == Arch::INKLING) {
             ink_dev = ink_card(cards_arg);
@@ -3307,7 +3383,11 @@ int main(int argc, char ** argv) {
         else engp = std::make_unique<Engine>(argv[1], n_ctx, mtp_d, mtp_file, kv_q8, n_slots, bmax, cards.empty() ? 0 : cards[0]);
     } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
     GenEngine & eng = *engp;
-    print_vram_use("g9-server");
+    if (arch == Arch::NEMOCHONK) {   // one card or two, not always the current one
+        int nd = 0;
+        G9_CK(hipGetDeviceCount(&nd));
+        print_vram_use("g9-server", fit_nemo_devs(nd));
+    } else print_vram_use("g9-server");
     Text & tx = *eng.tx;
     const bool ink_chat = tx.inkling_chat();   // Inkling-family reply blocks and reasoning_effort (Text::inkling_parse)
     std::unique_ptr<Vision> vis;   // --mmproj: image input; encoding is serialised (one mtmd context)
@@ -3790,6 +3870,8 @@ int main(int argc, char ** argv) {
             } else {
                 gp->grammar_lazy = false;
                 gp->generation_prompt = cp.generation_prompt;   // the thinking the template opened stays free
+                gp->thinking_start_tag = cp.thinking_start_tag;
+                gp->thinking_end_tags = cp.thinking_end_tags;
             }
             g.grammar = gp;
         }
@@ -3884,10 +3966,15 @@ int main(int argc, char ** argv) {
         // Keep explicit G9_THINK_ROOM=0 and all unstructured requests unchanged.
         const bool reserve_json = small_schema_room && !getenv("G9_THINK_ROOM") && !schema.is_null() && in.enable_thinking;
         if ((think_room || reserve_json) && !ink_chat) {
-            auto one = [&](const char * t) { const auto v = tx.tokenize(t, false, true); return v.size() == 1 ? v[0] : -1; };
+            auto one = [&](const std::string & t) { const auto v = tx.tokenize(t, false, true); return v.size() == 1 ? v[0] : -1; };
             budget_from(body, g);
-            g.think_start = one("<think>"); g.think_end = one("</think>");
-            const size_t a = cp.generation_prompt.rfind("<think>"), b = cp.generation_prompt.rfind("</think>");
+            const std::string ts = cp.thinking_start_tag.empty() ? "<think>" : cp.thinking_start_tag;
+            std::string te = "</think>";
+            for (const auto & tag : cp.thinking_end_tags) {
+                if (tag != "[TOOL_CALLS]" && tag != "<tool_call>") { te = tag; break; }
+            }
+            g.think_start = one(ts); g.think_end = one(te);
+            const size_t a = cp.generation_prompt.rfind(ts), b = cp.generation_prompt.rfind(te);
             g.think_open = a != std::string::npos && (b == std::string::npos || b < a);
         }
         p.stream = body.value("stream", false);

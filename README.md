@@ -8,7 +8,7 @@
 
 <br/>
 
-[![Latest Release](https://img.shields.io/badge/release-v0.13-10b981.svg)](https://github.com/vega-bench/ruby-gfx900/releases/latest)
+[![Latest Release](https://img.shields.io/badge/release-v0.14-10b981.svg)](https://github.com/vega-bench/ruby-gfx900/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![GPU: gfx900](https://img.shields.io/badge/GPU-MI25%20%2F%20WX%209100%20%2F%20Vega%2010-e11d48.svg)](#hardware-tested)
 [![ROCm 6.3.4](https://img.shields.io/badge/ROCm-6.3.4%20GHCR%20Docker-6366f1.svg)](#quickstart-prebuilt-docker--rocm-634)
@@ -37,9 +37,9 @@
 
 ## At a Glance (Dual $120 AMD Instinct MI25 · 32 GiB HBM2 · 196K Context)
 
-| Qwen4-35B-A3B (MoE + MTP) | Muse Glimmer 1.5 30B (Dense + DFlash-2) | Qwen3.8-27B (Dense + MTP) | Total GPU Cost & Memory |
-| :---: | :---: | :---: | :---: |
-| **179–230 tok/s** cold code<br/>**453–485 tok/s** Claude Code edits<br/>**1,689–1,961 tok/s** prefill | **104.7 tok/s** cold code · **70.1 tok/s** chat<br/>**111.8–276 tok/s** Claude Code edits<br/>**132.8 tok/s** 4-slot · **560 tok/s** prefill | **41–42 tok/s** MTP decode<br/>**324 tok/s** `pp2048` prefill<br/>*(also runs single-card 16 GiB)* | **~$240–$300** for 2× MI25<br/>*(32 GiB HBM2 · 968 GB/s)*<br/>**Prebuilt ROCm 6.3.4 Docker** |
+| Qwen4-35B-A3B (MoE + MTP) | Muse Glimmer 1.5 30B (Dense + DFlash-2) | NemoChonk-Nano-95B (95B MXFP4 MoE) | Qwen3.8-27B (Dense + MTP) | Total GPU Cost & Memory |
+| :---: | :---: | :---: | :---: | :---: |
+| **179–230 tok/s** cold code<br/>**453–485 tok/s** Claude Code edits<br/>**1,689–1,961 tok/s** prefill | **104.7 tok/s** cold code · **70.1 tok/s** chat<br/>**111.8–276 tok/s** Claude Code edits<br/>**132.8 tok/s** 4-slot · **560 tok/s** prefill | **35.9–41 tok/s** decode<br/>**284–353 tok/s** prefill (`>2K` sparse)<br/>*(53.4 GB GGUF · HBM2+GTT ExpCache)* | **41–42 tok/s** MTP decode<br/>**324 tok/s** `pp2048` prefill<br/>*(also runs single-card 16 GiB)* | **~$240–$300** for 2× MI25<br/>*(32 GiB HBM2 · 968 GB/s)*<br/>**Prebuilt ROCm 6.3.4 Docker** |
 
 ---
 

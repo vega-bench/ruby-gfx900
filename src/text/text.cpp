@@ -44,12 +44,29 @@ Text::Text(const std::string & path) {
     if (!model_) throw std::runtime_error("Text: could not load vocab from " + path);
     vocab_ = llama_model_get_vocab(model_);
     // Minja-compatible Mistral v15 (InstructTokenizerV15) template matching NemoChonk's exact control tokens.
+    // llama.cpp picks its ministral3 handler for it (common/parsers/ministral3.cpp), which hands over system and assistant
+    // content as typed blocks ({'type': 'text', 'text': ..}, {'type': 'thinking', 'thinking': ..}) and drops
+    // reasoning_content; the other roles, and a plain rendering, have strings. blocks() writes either, text parts joined
+    // as they are (as Mistral's own templates do).
     static const char * const k_nemochonk_tmpl =
+        "{%- macro blocks(content) -%}"
+            "{%- if content is string -%}"
+                "{{- content -}}"
+            "{%- elif content -%}"
+                "{%- for block in content -%}"
+                    "{%- if block.type == 'text' -%}"
+                        "{{- block.text -}}"
+                    "{%- elif block.type == 'thinking' and block.thinking -%}"
+                        "{{- '[THINK]' + block.thinking + '[/THINK]' -}}"
+                    "{%- endif -%}"
+                "{%- endfor -%}"
+            "{%- endif -%}"
+        "{%- endmacro -%}"
         "{{- bos_token -}}"
         "{%- set ns = namespace(first_user=true) -%}"
         "{%- for message in messages -%}"
         "{%- if message.role == 'system' -%}"
-            "{{- '[SYSTEM_PROMPT]' + (message.content or '') + '[/SYSTEM_PROMPT]' -}}"
+            "{{- '[SYSTEM_PROMPT]' -}}{{- blocks(message.content) -}}{{- '[/SYSTEM_PROMPT]' -}}"
         "{%- elif message.role == 'user' -%}"
             "{%- if ns.first_user -%}"
                 "{%- set ns.first_user = false -%}"
@@ -62,21 +79,21 @@ Text::Text(const std::string & path) {
                     "{%- endfor -%}"
                     "{{- '][/AVAILABLE_TOOLS]' -}}"
                 "{%- endif -%}"
-                "{%- set effort = reasoning_effort | default('high', true) -%}"
+                "{%- set effort = reasoning_effort | default('none' if enable_thinking is defined and not enable_thinking else 'high', true) -%}"
                 "{{- '[MODEL_SETTINGS]' + ({'reasoning_effort': effort} | tojson) + '[/MODEL_SETTINGS]' -}}"
             "{%- endif -%}"
-            "{{- '[INST]' + (message.content or '') + '[/INST]' -}}"
+            "{{- '[INST]' -}}{{- blocks(message.content) -}}{{- '[/INST]' -}}"
         "{%- elif message.role == 'assistant' -%}"
             "{%- set r = message.reasoning_content or message.reasoning -%}"
             "{%- if r %}{{- '[THINK]' + r + '[/THINK]' -}}{% endif -%}"
-            "{%- if message.content %}{{- message.content -}}{% endif -%}"
+            "{{- blocks(message.content) -}}"
             "{%- for call in (message.tool_calls or []) -%}"
                 "{%- set args = call.function.arguments or {} -%}"
                 "{{- '[TOOL_CALLS]' + call.function.name + '[ARGS]' + (args if args is string else (args | tojson)) -}}"
             "{%- endfor -%}"
             "{%- if not message.prefix %}{{ eos_token }}{% endif -%}"
         "{%- elif message.role == 'tool' -%}"
-            "{{- '[TOOL_RESULTS]' + (message.content or '') + '[/TOOL_RESULTS]' -}}"
+            "{{- '[TOOL_RESULTS]' -}}{{- blocks(message.content) -}}{{- '[/TOOL_RESULTS]' -}}"
         "{%- endif -%}"
         "{%- endfor -%}";
     try {
@@ -120,7 +137,7 @@ common_chat_params Text::chat_params(const std::vector<ChatMsg> & msgs, bool add
     in.enable_thinking = thinking;
     if (!thinking && inkling_chat()) in.chat_template_kwargs["reasoning_effort"] = "0";   // the template ignores enable_thinking
     else if (!thinking && tmpl_ && common_chat_templates_source(tmpl_).find("[MODEL_SETTINGS]") != std::string::npos)
-        in.chat_template_kwargs["reasoning_effort"] = "\"low\"";
+        in.chat_template_kwargs["reasoning_effort"] = "\"none\"";   // off, as effort_for("none")
     return common_chat_templates_apply(tmpl_, in);
 }
 
@@ -368,9 +385,30 @@ bool Sampler::set_tool_grammar(const Text & tx, const common_chat_params & p) {
         if (!gmr_) { fprintf(stderr, "g9: the tool-call grammar did not parse: sampling without it\n"); return false; }
     }
     auto one = [&](const char * s) { const auto v = tx.tokenize(s, false, true); return v.size() == 1 ? v[0] : -1; };
-    think_start_ = one("<think>");
-    think_end_ = one("</think>");
-    const size_t a = p.generation_prompt.rfind("<think>"), b = p.generation_prompt.rfind("</think>");
+    // the thinking's tags: the template's own (Mistral: [THINK], ended by [/THINK] or straight by [TOOL_CALLS]), else
+    // <think>. Parameters without tags (the server's response_format) take [THINK] when the vocabulary has no <think>.
+    std::string open = p.thinking_start_tag;
+    std::vector<std::string> close = p.thinking_end_tags;
+    if (open.empty() || one(open.c_str()) < 0 ||
+        std::none_of(close.begin(), close.end(), [&](const std::string & s) { return one(s.c_str()) >= 0; })) {
+        const bool mistral = one("<think>") < 0 && one("[THINK]") >= 0;
+        open = mistral ? "[THINK]" : "<think>";
+        close = {mistral ? "[/THINK]" : "</think>"};
+    }
+    // llama.cpp also lists <tool_call> as an end tag of Qwen's thinking; here one inside <think> has always been free text
+    // (the model quotes it), so the <think> models keep their one pair
+    if (open == "<think>") close = {"</think>"};
+    think_start_ = one(open.c_str());
+    think_end_.clear(); think_call_.clear();
+    const size_t a = p.generation_prompt.rfind(open);
+    size_t b = std::string::npos;   // the last end tag in the prompt
+    for (const auto & s : close) {
+        const int32_t t = one(s.c_str());
+        // an end tag that also starts the grammar is the first token of the call
+        if (t >= 0) (std::find(toks.begin(), toks.end(), t) != toks.end() ? think_call_ : think_end_).push_back(t);
+        const size_t e = p.generation_prompt.rfind(s);
+        if (e != std::string::npos && (b == std::string::npos || e > b)) b = e;
+    }
     in_think_ = a != std::string::npos && (b == std::string::npos || b < a);   // the template opened the thinking
     // a grammar that is not lazy, after a prompt that neither opened nor closed the thinking: the model may open it
     think_first_ = !p.grammar_lazy && a == std::string::npos && b == std::string::npos && think_start_ >= 0;
@@ -469,7 +507,9 @@ void Sampler::accept(int32_t tok) {
     if (gmr_) {
         tail_ += tx_->piece(tok, true);
         if (tail_.size() > 64) tail_.erase(0, tail_.size() - 64);
-        if (tok == think_end_) in_think_ = false;
+        auto in = [tok](const std::vector<int32_t> & v) { return std::find(v.begin(), v.end(), tok) != v.end(); };
+        if (in(think_call_)) in_think_ = false;   // [THINK]...[TOOL_CALLS]: ends the thinking and goes to the grammar below
+        if (in(think_end_)) in_think_ = false;
         else if (tok == think_start_) { in_think_ = true; think_first_ = false; }
         else if (!in_think_ && allowed(tok)) {
             think_first_ = false;
