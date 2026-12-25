@@ -93,8 +93,23 @@ public:
 inline int glimmer_vision_max_patches(const GlimmerVisionHParams & hp, int max_tokens) {
     return std::max(max_tokens, hp.video_max_frame_tokens * hp.video_pool * hp.video_pool) * hp.n_merge * hp.n_merge;
 }
+// Two cards (G9_VISION_DUAL): the first window of the second card, which takes windows [s, end) and the home card [0, s), so that the
+// larger share is as small as it can be with at most cap1 patches on the second. 0: the home card alone (one window, or a picture
+// so small that the exchanges would cost more than they save).
+inline int glimmer_vision_split(const std::vector<std::pair<int, int>> & segs, int cap1) {
+    int T = 0, best = 0, most = 0, t0 = 0;
+    for (auto & s : segs) T += s.second;
+    if (T < 1024) return 0;
+    for (int s = 1; s < (int) segs.size(); ++s) {
+        t0 += segs[s - 1].second;
+        const int t1 = T - t0, m = std::max(t0, t1);
+        if (t1 <= cap1 && (!best || m < most)) { best = s; most = m; }
+    }
+    return best;
+}
 // VRAM the tower of this mmproj takes on the home card, with what glimmer_vision_gpu_make wants free beside it: its buffers and
 // the streamed weights' slots (G9_VISION_RESIDENT=1: all weights). For the fit check before the model is loaded (fit_extra).
+// The same with a second card (G9_VISION_DUAL). That one needs less, and is left out when it has not even that.
 // From the file's shapes only: no card needed. In g9core (glimmer_vision_gpu.inc). Throws when the file is no Glimmer projector.
 size_t glimmer_vision_gpu_need_bytes(const std::string & mmproj_path, int max_tokens);
 // G9_VISION_GPU without a card to ask (g9-info): 1 / auto yes, 0 no, unset or empty: in a gfx900 build (G9_GFX900). g9-server
@@ -114,8 +129,9 @@ static inline int glimmer_image_max_tokens() {
     if (!e || !*e) e = getenv("G9_VISION_MAX_TOKENS");
     return e && atoi(e) > 0 ? std::max(16, std::min(4096, atoi(e))) : 1024;
 }
-// null with the reason in `why` when the card has no room or the file another shape. Weak: a program without g9core has none.
-__attribute__((weak)) std::unique_ptr<GlimmerVisionGpu> glimmer_vision_gpu_make(const GlimmerVisionGpuDesc & d, int dev, std::string & why);
+// On card dev, with dev1 (< 0: none) for half of the larger pictures when that one has the room (info() says if not).
+// null with the reason in `why` when card dev has no room or the file another shape. Weak: a program without g9core has none.
+__attribute__((weak)) std::unique_ptr<GlimmerVisionGpu> glimmer_vision_gpu_make(const GlimmerVisionGpuDesc & d, int dev, int dev1, std::string & why);
 
 struct GlimmerVisionOutput {
     int nx = 0, ny = 0;           // output token grid (merged): rows are in raster order, nx a row
@@ -180,7 +196,10 @@ public:
     // Run the tower on card dev from now on, the patch embedding too (resizing the picture and the position table stays on the
     // CPU; G9_VISION_PROF=1 prints the time of both sides). False with the reason in
     // info when it cannot: then, and for any image the card fails on, the CPU encodes. Call it before the first encode.
+    // With G9_TSPLIT=a,b and dev one of the two, the other card takes half of every larger picture (G9_VISION_DUAL=0: not).
     bool enable_gpu(int dev, std::string & info);
+    // the same with the second card named: dev1 < 0 or G9_VISION_DUAL=0: card dev0 alone
+    bool enable_gpu(int dev0, int dev1, std::string & info);
     bool on_gpu() const;
 
     // Encode one still image: packed RGB u8, w*h*3 bytes, row-major. Resizes (Lanczos, Pillow-exact),

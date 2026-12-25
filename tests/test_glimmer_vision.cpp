@@ -3,8 +3,9 @@
 //   g++ -O3 -fopenmp -march=native -std=c++17 -Isrc/text src/text/glimmer_vision.cpp tests/test_glimmer_vision.cpp -o test_glimmer_vision
 //   ./test_glimmer_vision /path/mmproj-Muse-Glimmer-1.5-30B-BF16.gguf [--size WxH] [--threads N] [--dump out.f32] [--ref ref.f32]
 //
-// --gpu DEV: also the tower on that card against this CPU encode (images and a video pair): the CMake target test_glimmer_vision_gpu
+// --gpu DEV[,DEV1]: also the tower on that card against this CPU encode (images and a video pair): the CMake target test_glimmer_vision_gpu
 //   (this file with g9core, G9_VISION_GPU_TEST); test_glimmer_vision has no GPU code and says so.
+//   With DEV1 the larger pictures run on both cards; G9_VISION_DUAL=0 leaves it out, for a comparison with the same command line.
 //   --cache DIR keeps the CPU's rows there (minutes an image on a small machine), a file for each set of options that changes them;
 //   --fill only makes them, without the card.
 //
@@ -99,7 +100,7 @@ int main(int argc, char ** argv) {
     g9::GlimmerVisionEncoder::Options opt;
     opt.verbose = true;
     std::string dump, ref;
-    int gpu = -1;
+    int gpu = -1, gpu1 = -1;
     bool fill = false, layers = false;
     std::string cache, only;   // --only: one of the images below by name (image-896x896): a card cools between runs
     for (int i = 2; i < argc; ++i) {
@@ -108,7 +109,7 @@ int main(int argc, char ** argv) {
         else if (a == "--threads" && i + 1 < argc) opt.n_threads = atoi(argv[++i]);
         else if (a == "--dump" && i + 1 < argc) dump = argv[++i];
         else if (a == "--ref" && i + 1 < argc) ref = argv[++i];
-        else if (a == "--gpu" && i + 1 < argc) gpu = atoi(argv[++i]);
+        else if (a == "--gpu" && i + 1 < argc) sscanf(argv[++i], "%d,%d", &gpu, &gpu1);
         else if (a == "--cache" && i + 1 < argc) cache = argv[++i];
         else if (a == "--fill") fill = true;
         else if (a == "--layers") layers = true;
@@ -157,6 +158,31 @@ int main(int argc, char ** argv) {
         CHECK(same, "Lanczos keeps a flat 300x200 image flat at 280x252");
     }
 
+    printf("[two cards: whole windows to each]\n");
+    {
+        using Segs = std::vector<std::pair<int, int>>;
+        const auto segs = [](int gw, int gh) {   // the encoder's windows of a gw x gh patch grid: offset, length
+            Segs s;
+            int o = 0;
+            for (int y = 0; y < gh; y += 32) for (int x = 0; x < gw; x += 32) { const int n = std::min(32, gw - x) * std::min(32, gh - y); s.push_back({o, n}); o += n; }
+            return s;
+        };
+        struct Case { int gw, gh, s, t0; };   // patches; the second card's first window, the home card's patches
+        const Case cases[] = {
+            {20, 20, 0, 0},         // one window
+            {40, 20, 0, 0},         // two, but 800 patches
+            {64, 64, 2, 2048},      // 896x896
+            {84, 48, 2, 2048},      // 1280x720: 2048 + 1984
+            {48, 36, 1, 1024},      // a video pair of 640x480: 1024, 512, 128, 64
+            {48, 84, 3, 2560},      // 720x1280: 1536 + 2496 would be more than the second card has buffers for
+        };
+        for (const Case & c : cases) {
+            const Segs sg = segs(c.gw, c.gh);
+            const int s = g9::glimmer_vision_split(sg, 2048), t0 = s ? sg[s].first : 0;
+            CHECK(s == c.s && t0 == c.t0, "%dx%d patches, %zu windows: %d + %d patches", c.gw, c.gh, sg.size(), s ? t0 : c.gw * c.gh, s ? c.gw * c.gh - t0 : 0);
+        }
+    }
+
     printf("[load]\n");
     const auto t0 = std::chrono::steady_clock::now();
     g9::GlimmerVisionEncoder enc(path, opt);
@@ -186,10 +212,12 @@ int main(int argc, char ** argv) {
 #endif
         if (!fill) {
             const auto tg = std::chrono::steady_clock::now();
-            const bool on = ge.enable_gpu(gpu, info);
+            const bool on = gpu1 >= 0 ? ge.enable_gpu(gpu, gpu1, info) : ge.enable_gpu(gpu, info);
             printf("  %s, set up in %.0f ms\n", info.c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tg).count());
             CHECK(on, "the encoder is on the card");
             if (!on) return 1;
+            const char * du = getenv("G9_VISION_DUAL");   // not one card's times for two's
+            if (gpu1 >= 0) CHECK((info.rfind("cards ", 0) == 0) == !(du && *du && atoi(du) == 0), "%s", gpu1 == gpu ? "two different cards" : "the second card is in use, or off by G9_VISION_DUAL=0");
         }
         auto cmp = [&](int w, int h, bool video) {
             const std::string name = std::string(video ? "video" : "image") + "-" + std::to_string(w) + "x" + std::to_string(h);
