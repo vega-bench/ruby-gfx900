@@ -101,7 +101,8 @@ static DFlash2Target gl_dflash_target(Glimmer * g, const GGUFFile & f) {
     DFlash2Target tg;
     tg.embed = DFlash2Target::embed_from(f, f.at("token_embd.weight"));
     tg.lm_head = [g](const float * h, const void * hq8, int rows, float * lg, int64_t ld, hipStream_t st) { g->lm_head_raw(h, hq8, rows, lg, ld, st); };
-    if (g->tsplit() && g->lm_split()) {
+    // DFlash-2 splits over two cards at most; with more ranks it runs on the home card through lm_head_raw.
+    if (g->tsplit() && g->lm_split() && g->n_ranks() == 2) {
         tg.peer.dev0 = g->home_device();
         tg.peer.dev1 = g->peer_device();
         tg.peer.st1 = g->peer_stream();

@@ -592,7 +592,7 @@ struct Fleet {
     std::vector<std::unique_ptr<Card>> c;
     std::vector<ExpCache *> peers;
     std::vector<hipStream_t> sts;
-    Fleet(int n, int nd, const GGUFFile & f, const std::vector<ExpLayerSpec> & specs, bool cut) {
+    Fleet(int n, int nd, const GGUFFile & f, const std::vector<ExpLayerSpec> & specs, bool cut, size_t reserve_hbm = 0) {
         std::vector<int> devs, counts;
         for (int k = 1; k < n; ++k) devs.push_back(k % nd);
         const std::function<TensorSlice(const TensorInfo &)> slice = cut ? cut_slice : std::function<TensorSlice(const TensorInfo &)>();
@@ -601,7 +601,7 @@ struct Fleet {
             c.push_back(std::make_unique<Card>());
             Card & x = *c.back();
             if (cut) { x.part = k; x.n_parts = n; }
-            x.ec.load_n(f, x.w, specs, slice, k, 0, k == 0, k ? &counts : nullptr, k ? std::vector<int>{} : devs, n);
+            x.ec.load_n(f, x.w, specs, slice, k, reserve_hbm, k == 0, k ? &counts : nullptr, k ? std::vector<int>{} : devs, n);
             if (k == 0) counts = x.ec.hbm_counts();
             else { peers.push_back(&x.ec); sts.push_back(x.st); }
         }
@@ -683,6 +683,17 @@ static void test_fleet(int n, int nd, const GGUFFile & f, const std::vector<ExpL
 static std::vector<DevBuf> fill_card(int dev, size_t leave) {
     std::vector<DevBuf> hog;
     G9_CK(hipSetDevice(dev));
+    // Prefer one large allocation first so the remaining `leave` bytes stay contiguous on ROCm.
+    const size_t free0 = device_free_bytes();
+    if (free0 > leave + (16u << 20)) {
+        void * p = nullptr;
+        const size_t want = (free0 - leave) & ~((size_t) (2u << 20) - 1);
+        if (want > 0 && hipMalloc(&p, want) == hipSuccess) {
+            hog.emplace_back();
+            hog.back().p = p;
+            hog.back().n = want;
+        }
+    }
     for (size_t n = 1ull << 30; n >= (2u << 20); n /= 2)
         while (device_free_bytes() >= leave + n) {
             void * p = nullptr;
@@ -699,11 +710,11 @@ static std::vector<DevBuf> fill_card(int dev, size_t leave) {
 static void test_least_room(int nd, const GGUFFile & f, const std::vector<ExpLayerSpec> & specs) {
     if (nd < 2) { printf("  SKIP the card with the least room decides: needs 2 devices\n"); return; }
     const int n = std::min(nd, 8);
-    const size_t leave = 190u << 20;
+    const size_t leave = 220u << 20, reserve = 64u << 20;
     const std::vector<DevBuf> hog = fill_card(n - 1, leave);
-    Fleet a(n, nd, f, specs, false);
+    Fleet a(n, nd, f, specs, false, reserve);
     const ExpCache & ec = a.lead().ec;
-    check(ec.total_hbm_experts() > 0 && ec.total_hbm_experts() < ec.total_experts() && ec.hbm_bytes() <= leave && a.same() && a.intact(f),
+    check(ec.total_hbm_experts() > 0 && ec.total_hbm_experts() < ec.total_experts() && ec.hbm_bytes() <= leave - reserve && a.same() && a.intact(f),
           std::to_string(n) + " cards, the last with " + std::to_string(leave >> 20) + " MiB free: " + std::to_string(ec.hbm_bytes() >> 20) + " MiB of experts on each");
 }
 

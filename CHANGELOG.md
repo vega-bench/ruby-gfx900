@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased (`gfx900` / Vega 10 — Multi-GPU 3×/4×/6×/8× MI25 Support)
+
+- **HIP-graph-safe N-card collective engine (`src/core/comm_n.{h,hip}`, `tools/g9-comm-n-test.cpp`):**
+  - Added 18 zero-spill `gfx900` kernels (`0` scratch, `0` SGPR/VGPR spills, 16–39 VGPRs): butterfly all-reduce for `N = 2, 4, 8`, canonical rank-order gather all-reduce for `N = 3, 5, 6, 7`, pipeline `send_f32`/`recv_f32`, HIP-graph `d_seq` base offsets, per-pair P2P/host-mailbox fallback, and virtual multi-rank host-sync mode (`G9_ALLOW_DUP_DEVS=1` / `G9_COMM_HOST_SYNC=1`) for testing 3–8 ranks on 2 physical cards.
+  - **Dual-MI25 verified (`g9-comm-n-test` PASS):** `N = 2` GPU P2P modes 2/1/0 bit-exact + 50 HIP graph replays + 2³² sequence wrap + pipeline + timeout (`12 KiB` fp32 `7.50 µs`, fp16 `6.42 µs`; `4 MiB` fp16 `12.40 GB/s`), plus `N = 3, 4, 6, 8` host-sync PASS.
+- **N-card parser, N-way weight slicing, KV-head replication & multi-peer `ExpCache` (`src/core/cards.h`, `src/core/model.{h,cpp}`, `src/core/tsplit_cut.h`, `src/core/exp_cache.{h,hip}`, `tests/test_ncard_slice.cpp`, `tests/test_exp_cache_elastic.cpp`):**
+  - Generalized `G9_TSPLIT`, `G9_RSPLIT`, `G9_SPLIT=d0,d1,...,home[:c1,c2,...]`, and `--cards` replica groups (`0,1;2,3`) across 2–8 cards, with `Weights::load(..., n_parts)` and `TensorSlice::rep` KV-head replication when `n_head_kv < n_cards` (`test_ncard_slice`: **4,521/4,521 PASS**, ASan/UBSan clean).
+  - Generalized `ExpCache` (`load_n`, `step_n`, `shrink_hbm_by_n`, `reclaim_hbm_n`) to 2–8 symmetric cards with a 100%-HBM2 zero-GTT fast path (`test_exp_cache_elastic`: **all ok** on live dual MI25s across 2/3/4/6/8-rank swaps, shrinks, reclaims, full-card refusal, zero-GTT, and tighter-card auto-fit).
+- **N-card auto-fit planner & `g9-info` (`src/core/fit.{h,cpp}`, `tools/g9-info.cpp`):**
+  - Plans 2–8 card tensor, row, and uneven/mixed-VRAM pipeline splits (`G9_SPLIT=0,1,2` auto-balances cuts across heterogeneous 16 GiB / 8 GiB cards; `g9-loader-test`: **67/67 PASS**).
+  - Real-GGUF 16 GiB MI25 plans: 4× MI25 NemoChonk + MTP-3 + `rotor4` fits **512/512 (100%) experts in HBM2 with `0.00 GiB` GTT** up to **1M ctx** (`63.3%` HBM2); 3× MI25 Qwen3.8-27B (`G9_SPLIT=0,1,2`, auto-cuts `24,47`) fits **452K ctx**; 4× MI25 Qwen3.8-27B (`G9_TSPLIT`) fits **832K ctx**; 4× MI25 Muse Glimmer 1.5 fits **1M ctx** in **`7.36 / 16.00 GB`/card** (`rotor4`).
+- **4×/8× MI25 NemoChonk (`src/models/nemochonk/nemochonk.{h,hip}`, `tools/g9-nemo-spec-test.cpp`):**
+  - Runs on `N = 1, 2, 4, 8` cards via `CommN` with 100%-HBM2 zero-GTT fast path and N-way MTP-3 + vocab gather (`G9_NEMO_COMM=1` opts 2-card runs into `CommN`).
+  - **Dual-MI25 verified:** 2-card GPU + HIP-graph `CommN` (`G9_NEMO_COMM=1 --need-bits`) **0/64 bit-exact logit diffs** (`KL 0`, `95.8 tok/s` MTP+lookup vs `89.1 tok/s` baseline); 4-card virtual-rank (`0,1,0,1`) + MTP-3 **PASS** (`0/63` verify stress bit-diffs, `0/128` lookup/MTP token diffs, KL `3.3e-6` vs 2-card ref).
+- **4× MI25 Muse Glimmer 1.5 (`src/models/muse-glimmer/{glimmer.h,glimmer.hip,glimmer_graph.inc,tsplit.inc}`, `tools/g9-server-glimmer.inc`, `tests/test_glimmer_state.cpp`):**
+  - Supports 4-card `G9_TSPLIT` via `CommN` with block-aligned uneven `19/19/20/20` FFN cuts (`gl_ff_cut` for `n_ff = 19968 = 78×256`), KV-head replication (`8` Q-heads/KV-head across `k_gl_attn_v2` and `rotor4`/`q8_0`, 0 new spills, all 2-card kernels machine-code identical), and home-card DFlash-2.
+  - **Dual-MI25 verified (4-card virtual-rank `0,1,0,1`, both `f16` and `rotor4`):** all 12 `test_glimmer_state` suites (`mirror` `0/699` bit-diffs across ranks 1..3, `graphs:70,900` `0/162` verify bit-diffs, `slots` `0/74` batch bit-diffs, `prefill:1300,2400` `48/48` top-1, `ckpt:1500`, `archive`) **PASSED (0 failures)**.
+- **Arbitrary 2–8 card `G9_SPLIT` pipeline & 4× Qwen3.8-27B `G9_TSPLIT` (`src/models/qwen3.8-27b/{qwen35.h,qwen35.hip,tsplit.inc}`):**
+  - Generalized layer-pipeline split to 2–8 cards (including 3-card `G9_SPLIT=0,1,2` on Qwen3.8-27B and Qwen4-35B-A3B 4-stream residual) and 4-card `G9_TSPLIT` via `CommN` (all 301 existing GPU functions machine-code identical, TSan clean).
+  - **Dual-MI25 verified:** 3-card `G9_SPLIT=0,1,0` matches 2-card `G9_SPLIT=1,0` **byte-for-byte** (`mtp=0` and `mtp=2`) and **`0/2490` `--check-n` diffs** on both Qwen3.8-27B and Qwen4-35B-A3B; 4-card `G9_TSPLIT=0,1,0,1` Qwen3.8-27B passes `--check-n` (**0/2490 diffs**) and `--check-pf` (1,848 pos, mean KLD `0.000339`, `99.4%` top-1).
+- **Multi-card replica serving (`--cards '0,1;2,3'`) & docs (`tools/g9-server.cpp`, `tools/g9-gen.cpp`, `docs/multi-gpu.md`, `docs/env.md`, `docs/faq.md`):**
+  - Serves multiple multi-card split replicas behind the existing router (`--cards '0,1;2,3'`), reports per-replica cards in `/slots` and `/v1/models` (`meta.replicas`), logs per-card VRAM across all GPUs, and documents 3/4/6/8-card MI25 configurations (`g9-api-test`: **107/107 PASS**).
+
 ## v0.15 (`gfx900` / Vega 10 — NemoChonk MTP-3, Stacked N-Gram Lookup, RotorQuant 4-Bit KV & Elastic ExpCache)
 
 - **NemoChonk-Nano-95B native `blk.40` MTP-3 + HIP-graphed `verify_n` + GDP rollback (`src/models/nemochonk/nemochonk.{h,hip}`, `tools/g9-server.cpp`, `tools/g9-gen.cpp`, `src/core/mtp_head.{h,cpp}`):**
