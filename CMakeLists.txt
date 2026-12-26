@@ -55,7 +55,7 @@ set(LCPP ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp)
 
 # ---- our library ----
 set(G9_SOURCES src/core/gguf_file.cpp src/core/config.cpp src/core/repack.cpp src/core/fit.cpp src/core/mtp_head.cpp)
-foreach(f src/core/planner.cpp src/core/ckpt.cpp src/core/device.hip src/core/dgraph.hip src/core/exp_cache.hip src/kernels/gemm.hip src/kernels/kv_rotor.hip src/core/model.cpp
+foreach(f src/core/planner.cpp src/core/ckpt.cpp src/core/device.hip src/core/dgraph.hip src/core/exp_cache.hip src/core/comm_n.hip src/kernels/gemm.hip src/kernels/kv_rotor.hip src/core/model.cpp
           src/models/qwen3.8-27b/qwen35.hip src/models/qwen4-35b-a3b/dflash2.hip src/models/inkling-2-mini/inkling.hip src/models/flint/flint.hip
           src/models/nemochonk/nemochonk.hip
           src/models/qwen3-embed/embed.hip src/models/muse-glimmer/glimmer.hip src/models/muse-glimmer/dflash2.hip
@@ -99,6 +99,8 @@ endif()
 set_source_files_properties(src/models/muse-glimmer/glimmer.hip PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 # k_gl_w4 (Glimmer's verify / decode with G9_GL_W4=1 and the DFlash-2 drafter): the same bits whichever caller, any launch width
 set_source_files_properties(src/models/muse-glimmer/gl_w4.hip PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+# CommN: bit-identical butterfly / canonical all-reduce sums across all ranks
+set_source_files_properties(src/core/comm_n.hip PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 if (G9_GFX900)
     target_compile_definitions(g9core PUBLIC G9_GFX900)   # PUBLIC: g9-server and g9-info pick defaults by it (G9_VISION_GPU)
     set_source_files_properties(src/kernels/mv_gfx900.hip PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-fopenmp")   # -fopenmp: lm9_pack
@@ -141,6 +143,7 @@ g9_tool(g9-repack-test)
 g9_tool(g9-mvtest)
 g9_tool(g9-dqtest)
 g9_tool(g9-kv-rotor-test)
+g9_tool(g9-comm-n-test)
 g9_tool(g9-nemo-spec-test g9text)   # NemoChonk speculative decoding against plain decode(), by bits
 g9_tool(g9-kld llama-common)
 g9_tool(g9-gen g9text)
@@ -258,3 +261,8 @@ add_executable(test_exp_cache_elastic EXCLUDE_FROM_ALL tests/test_exp_cache_elas
 target_compile_definitions(test_exp_cache_elastic PRIVATE G9_EXP_CACHE_GPU_TEST)
 target_link_libraries(test_exp_cache_elastic PRIVATE g9core)
 set_target_properties(test_exp_cache_elastic PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+
+# N-card card-list / pipeline / replica parsers, N-way weight slicing, and KV-head replication (CPU only)
+add_executable(test_ncard_slice EXCLUDE_FROM_ALL tests/test_ncard_slice.cpp)
+target_include_directories(test_ncard_slice PRIVATE src/core ${LCPP}/ggml/include)
+set_target_properties(test_ncard_slice PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)

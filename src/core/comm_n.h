@@ -33,6 +33,7 @@
 // A rank that waits longer than G9_COMM_TIMEOUT_MS (30000) gives up and reports it; the results are then garbage. Look at check_err()
 // after a pass.
 #pragma once
+#include "cards.h"
 #include "device.h"
 #include <hip/hip_fp16.h>
 #include <atomic>
@@ -40,8 +41,6 @@
 #include <vector>
 
 namespace g9 {
-
-constexpr int G9_MAX_CARDS = 8;
 
 class CommN {
 public:
