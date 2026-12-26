@@ -1,5 +1,13 @@
 // NemoChonk-Nano-95B-A7B-Preview (arch "nemochonk", llama.cpp src/models/nemochonk.cpp) forward pass for gfx900.
-// Dual-MI25 (G9_RSPLIT=0,1) + bundled HBM2/GTT zero-copy MXFP4 ExpCache + pk_vperm (v_pk_fma_f16) MoE kernels.
+// 1, 2, 4 or 8 cards (G9_RSPLIT=0,1 / 0,1,2,3 / 0,..,7) + bundled HBM2/GTT zero-copy MXFP4 ExpCache + pk_vperm (v_pk_fma_f16) MoE kernels.
+//
+// How the cards add their parts up:
+//   2 cards    a fused exchange: the kernel that needs a sum trades halves with the other card itself, through mapped host memory
+//   4, 8       CommN (comm_n.h): an all-reduce kernel before it, recorded into the decode graphs, one host thread a card
+//   G9_NEMO_COMM=1       CommN on two cards too: the same bits as the fused exchange, so two cards can check that path
+//   G9_ALLOW_DUP_DEVS=1  a card listed more than once (0,1,0,1: 4 ranks on 2 cards, for tests): CommN adds on the host, no graphs, slow
+// Another number of cards cuts the matrices' sums in other places, so its logits differ from this one's in the last bits, as 1 card's do
+// from 2 cards'. On one number of cards decode() and verify_n() agree bit for bit.
 #pragma once
 #include <hip/hip_runtime.h>
 #include <cstdint>
@@ -7,6 +15,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include "cards.h"
 #include "config.h"
 #include "device.h"
 #include "gguf_file.h"
@@ -31,6 +40,7 @@ struct NemoOptions {
 constexpr int NEMO_SPEC_COLS = 16;
 
 struct NemoCard;
+class CommN;
 
 class NemoChonk {
 public:
@@ -42,6 +52,9 @@ public:
     int n_ctx() const { return o_.n_ctx; }
     int n_ubatch() const { return o_.n_ubatch; }
     int n_past() const { return n_past_; }
+    int n_cards() const { return n_cards_; }
+    bool graphs_on() const;          // steps are replayed as HIP graphs: G9_GRAPH, and not with CommN's host-sync mode
+    const char * exchange() const;   // how the cards' parts are added up, for logs
 
     void reset();
     // Single-token decode step (HIP-graphed).
@@ -81,13 +94,19 @@ private:
     NemoOptions o_;
     const TensorInfo * emb_ = nullptr;
     int n_cards_ = 1;
-    int devs_[2] = {0, 1};
+    int devs_[G9_MAX_CARDS] = {};
     int n_past_ = 0;
-    uint32_t xchg_seq_ = 0;
     std::vector<float> h_emb_;
-    std::unique_ptr<NemoCard> card_[2];
+    std::unique_ptr<CommN> comm_;                 // the all-reduces; null: one card, or two with the fused exchange. Outlives card_'s streams
+    size_t comm_floats_ = 0;                      // the largest one
+    std::unique_ptr<NemoCard> card_[G9_MAX_CARDS];
+    struct Pool;                                  // with comm_: a host thread for each card but the first
+    std::unique_ptr<Pool> pool_;
+    // f on every card, its device current: at the same time with pool_ (what CommN's host-sync mode needs), else one after the other
+    void each_card(const std::function<void(NemoCard &)> & f);
 
-    // Cross-card 3072-float trunk / MoE reduction & pinned host embedding (mapped coherent)
+    // The fused exchange of two cards: 3072-float trunk / MoE sums (mapped coherent). And the pinned host embedding
+    bool fused_ = false;
     float * h_xchg_[2] = {nullptr, nullptr};
     int * h_flag_[2] = {nullptr, nullptr};
     int * h_xchg_err_ = nullptr;
@@ -102,7 +121,7 @@ private:
     int vmax_ = 0;                                // widest verify_n
     std::vector<int32_t> vf_tok_;                 // the tokens of a verify_n that is not committed yet
     int logits_row_ = -1;                         // the row of the last verify the current logits are (-1: NemoCard::logits)
-    void * h_top_[2] = {nullptr, nullptr};        // mapped: top-2 parts of verify_n's rows, then of an MTP draft
+    void * h_top_[G9_MAX_CARDS] = {};             // mapped: top-2 parts of verify_n's rows, then of an MTP draft
     struct Mtp;                                   // host state of the MTP block
     std::unique_ptr<Mtp> mtp_;
     void no_verify(const char * what) const;      // throws between verify_n and commit_verify
@@ -110,7 +129,7 @@ private:
     void row_to_host(int row, float * out) const;
     void topk_row(int row, int k, int32_t * ids, float * vals) const;
     void top2_rows(int row0, int n, int32_t * ids, float * lead) const;
-    // one step of both cards: rec's kernels, captured once a key and replayed (DGraphs), d_pos = pos
+    // one step of all cards: rec's kernels, captured once a key and replayed (DGraphs), d_pos = pos
     void launch_step(uint64_t key, int pos, const std::function<void(NemoCard &)> & rec);
     void maybe_promote(bool force_stats = false);
     void sync_all() const;
