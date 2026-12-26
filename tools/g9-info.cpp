@@ -5,8 +5,10 @@
 //   estimate of a 16 GB card's free memory). GB,GB: the free memory of card 0, card 1, ..; gpu: read from the cards, which
 //   gives the server's own number. It is the server's check itself (fit_qwen_cards / fit_glimmer_cards), so it follows the same
 //   environment: G9_RSPLIT, G9_TSPLIT, G9_SPLIT (a line a card; the card with the least room decides), G9_KV_HOST, G9_CKPT_VRAM, ..
-//   NemoChonk (fit_nemo_cards; G9_RSPLIT, G9_NEMO_UB, G9_EXP_CACHE_PCT / _GB): also how many experts HBM2 has room for and how
-//   much host memory (GTT) the others take, at the default context and at the largest.
+//   A split may list 2 to 8 cards (G9_RSPLIT=0,1,2,3); a layer split's cards are shown with their layers [first, end), and
+//   without cuts (G9_SPLIT=0,1,2, not 0,1,2:16,32) with those that fit the most context.
+//   NemoChonk (fit_nemo_cards; G9_RSPLIT, G9_NEMO_UB, G9_KV, G9_EXP_CACHE_PCT / _GB): also how many experts HBM2 has room for and
+//   how much host memory (GTT) the others take, at the default context and at the largest.
 // --mtp-file, --dflash-file, --slots: as g9-server's (only --fit reads them). --mmproj (Muse Glimmer): room for the vision tower on
 //   the home card too, as g9-server keeps it (G9_VISION_GPU; G9_GL_IMAGE_MAX_TOKENS, G9_VISION_SPARE_MB, G9_VISION_RESIDENT).
 // --layouts: one tab-separated line per matrix the engine uploads, with the layout it picks (input for kernel tuning):
@@ -123,6 +125,7 @@ struct FitArgs {
         if (gpu) { if (hipGetDeviceCount(&n) != hipSuccess || n < 1) throw std::runtime_error("--fit gpu: no card"); }
         return n;
     }
+    int n_given() const { return gpu ? n_dev() : (int) gb.size(); }   // cards whose free memory is known
     FitRoom room() const {
         if (gpu) return fit_room_gpu;
         return [this](int dev, FitPlan & p) { p.free = p.total = (size_t) (gb[std::min((size_t) std::max(dev, 0), gb.size() - 1)] * 1e9); };
@@ -141,22 +144,41 @@ struct FitArgs {
     }
 };
 
-// "f16  KV, MTP on : .."; two cards: the most that fits, then a line a card
+// "0,1,2,3"
+static std::string first_cards(int n) {
+    std::string s;
+    for (int i = 0; i < n; ++i) s += (i ? "," : "") + std::to_string(i);
+    return s;
+}
+
+// "two cards", "4 cards", "8 ranks on 2 cards"
+static std::string n_cards(const FitCards & fc) {
+    const int n = (int) fc.c.size(), r = fc.n_ranks();
+    const std::string s = n == 1 ? "one card" : n == 2 ? "two cards" : std::to_string(n) + " cards";
+    return r > n ? std::to_string(r) + " ranks on " + s : s;
+}
+
+// "f16  KV, MTP on : .."; several cards: the most that fits, then a line a card
 static void fit_line(const char * what, const FitCards & fc, int slots, int cap) {
     const int mx = std::min(fc.max_ctx(slots), cap);
     auto figures = [&](const FitPlan & p) {
         printf("weights %.2f GB + buffers %.2f GB + KV %.1f KiB a token", p.weights / 1e9, (p.fixed + (size_t) slots * p.per_slot) / 1e9,
                (p.per_token * slots + p.per_token_all) / 1024.0);
     };
-    if (fc.c.size() == 1) {
+    if (fc.n_ranks() == 1) {
         printf("    %s: ", what); figures(fc.c[0].p); printf(": most that fits --ctx %d\n", mx);
         return;
     }
     printf("    %s: most that fits --ctx %d (card %d decides)", what, mx, fc.c[fc.tight(slots)].dev);
-    if (fc.split_k) printf(", K = %d%s: layers 0 .. %d on card %d", fc.split_k, fc.k_chosen ? " chosen" : "", fc.split_k - 1, fc.c[0].dev);
+    if (fc.n_ranks() > 2) printf(", %s, %s", fc.kind, n_cards(fc).c_str());
+    if (fc.split_k) {
+        printf(", %s = ", fc.split_cuts.size() == 1 ? "K" : "cuts");
+        for (size_t i = 0; i < fc.split_cuts.size(); ++i) printf("%s%d", i ? "," : "", fc.split_cuts[i]);
+        if (fc.k_chosen) printf(" chosen");
+    }
     printf("\n");
     for (const FitCard & x : fc.c) {
-        printf("      card %d (%s): ", x.dev, x.role); figures(x.p);
+        printf("      card %d (%s%s%s): ", x.dev, x.role.c_str(), fc.split_k ? ", layers " : "", fc.layers(x).c_str()); figures(x.p);
         printf(" = %.2f of %.2f GB free at --ctx %d; alone --ctx %d\n", x.p.need(mx, slots) / 1e9, x.p.free / 1e9, mx, std::min(x.p.max_ctx(slots), cap));
     }
 }
@@ -189,8 +211,9 @@ static void fit_report(const char * path, const GGUFFile & f, const QwenConfig &
         }
 }
 
-// Glimmer, f16 KV, the server's prefill chunk: one card, or the ranks of G9_TSPLIT=a,b. Without --dflash-file: no taps, then
-// the 5 of a DFlash-2 drafter (its own memory not counted). Neither set: what a G9_TSPLIT=0,1 would fit, too
+// Glimmer, G9_GL_KV, the server's prefill chunk: one card, or the ranks of G9_TSPLIT=a,b[,...]. Without --dflash-file: no taps,
+// then the 5 of a DFlash-2 drafter (its own memory not counted). Neither set: what a G9_TSPLIT=0,1 would fit, too, and with
+// 4 cards G9_TSPLIT=0,1,2,3
 static void fit_report_glimmer(const GGUFFile & f, const GlimmerConfig & c, const FitArgs & a) {
     const int chunk = getenv("G9_PCHUNK") ? std::max(Glimmer::NMAX + 1, atoi(getenv("G9_PCHUNK"))) : GlimmerOptions().prefill_chunk;
     const int slots = std::min(a.slots, Glimmer::MAX_SLOTS);   // as g9-server; a drafter context each
@@ -210,58 +233,78 @@ static void fit_report_glimmer(const GGUFFile & f, const GlimmerConfig & c, cons
            a.dflash.empty() ? "" : ": drafter ", a.dflash.c_str(), vis.c_str());
     const char * ts = getenv("G9_TSPLIT");
     const bool both = !(ts && *ts);
-    for (int split = 0; split < (both ? 2 : 1); ++split) {
-        if (split) {
-            if (a.gpu && a.n_dev() < 2) break;
-            setenv("G9_TSPLIT", "0,1", 1);
-        }
+    std::vector<int> splits = {0};   // cards of a G9_TSPLIT to try; 0: as it is set
+    if (both && !(a.gpu && a.n_dev() < 2)) splits.push_back(2);
+    if (both && a.n_given() >= 4) splits.push_back(4);
+    for (int split : splits) {
+        const std::string list = first_cards(split);
+        if (split) setenv("G9_TSPLIT", list.c_str(), 1);
         for (int taps : {0, dfl2::NTAP}) {
             if (!taps && !a.dflash.empty()) continue;
-            const std::string what = std::string(!both ? "" : split ? "with G9_TSPLIT=0,1, " : "one card, ") + std::to_string(taps) + " taps";
-            fit_line(what.c_str(), fit_glimmer_cards(f, c, chunk, taps, a.n_dev(), a.room()), slots, c.n_ctx_train);
+            const std::string what = (!both ? "" : split ? "with G9_TSPLIT=" + list + ", " : "one card, ") + std::to_string(taps) + " taps";
+            try {
+                fit_line(what.c_str(), fit_glimmer_cards(f, c, chunk, taps, a.n_dev(), a.room()), slots, c.n_ctx_train);
+            } catch (const std::exception & e) { printf("    %s: refused: %s\n", what.c_str(), e.what()); }
         }
     }
     if (both) unsetenv("G9_TSPLIT");
 }
 
-// NemoChonk: one slot, f16 KV, no MTP. The cards as the engine picks them: G9_RSPLIT, else two when two are visible (gpu) or
-// given (GB,GB). One figure without G9_RSPLIT: one card, then two of that size
-static void fit_report_nemo(const GGUFFile & f, const NemoChonkConfig & c, const FitArgs & a) {
+// NemoChonk: one slot, G9_KV, the MTP block as g9-server picks it (--mtp-file F, else the one beside the model; none: no drafts).
+// The cards as the engine picks them: G9_RSPLIT, else two when two are visible (gpu) or given (GB,GB). Without G9_RSPLIT and with
+// one figure: one card, then two of that size; with 4 or 8 cards: a G9_RSPLIT over them, too
+static void fit_report_nemo(const char * path, const GGUFFile & f, const NemoChonkConfig & c, const FitArgs & a) {
     const int ub = fit_nemo_ubatch(), cap = c.n_ctx_train > 0 ? c.n_ctx_train : 1 << 22;
+    FitNemoOpts o;
+    o.kv = fit_nemo_kv("");
+    o.mtp_path = resolve_nemo_mtp_head(path, c, a.mtp_file).path;
+    if (!o.mtp_path.empty()) o.spec_max = NEMO_SPEC_COLS;
     std::string env;
-    for (const char * v : {"G9_RSPLIT", "G9_EXP_CACHE_PCT", "G9_EXP_CACHE_GB"})
+    for (const char * v : {"G9_RSPLIT", "G9_EXP_CACHE_PCT", "G9_EXP_CACHE_GB", "G9_NEMO_MTP_GTT"})
         if (const char * e = getenv(v); e && *e) env += std::string(", ") + v + "=" + e;
-    printf("  fit (estimate: the engine's own formula, g9-server with one slot, %s, prefill chunk %d%s): f16 KV, no MTP head\n", a.what().c_str(), ub, env.c_str());
+    printf("  fit (estimate: the engine's own formula, g9-server with one slot, %s, prefill chunk %d%s): %s KV, %s%s\n", a.what().c_str(), ub, env.c_str(),
+           fit_nemo_kv_name(o.kv), o.mtp_path.empty() ? "no MTP head" : "MTP head ", o.mtp_path.c_str());
     const char * rs = getenv("G9_RSPLIT");
-    std::vector<int> n_devs;   // what fit_nemo_cards is told is visible (0: not checked)
-    if (a.gpu) n_devs = {a.n_dev()};
-    else if (rs && *rs) n_devs = {0};
-    else if (a.gb.size() >= 2) n_devs = {2};
-    else n_devs = {1, 2};
-    for (int nd : n_devs) {
+    struct Run { int nd; std::string split; };   // what fit_nemo_cards is told is visible (0: not checked), a G9_RSPLIT to try
+    std::vector<Run> runs;
+    if (a.gpu) runs = {{a.n_dev(), ""}};
+    else if (rs && *rs) runs = {{0, ""}};
+    else if (a.gb.size() >= 2) runs = {{2, ""}};
+    else runs = {{1, ""}, {2, ""}};
+    if (!(rs && *rs))
+        for (int n : {4, 8}) if (a.n_given() >= n) runs.push_back({0, first_cards(n)});
+    for (const Run & run : runs) {
+        if (!run.split.empty()) setenv("G9_RSPLIT", run.split.c_str(), 1);
+        const std::string with = run.split.empty() ? "" : "with G9_RSPLIT=" + run.split + ", ";
         try {
-            const FitCards fc = fit_nemo_cards(f, c, ub, nd, a.room());
-            const int mx = std::min(fc.max_ctx(1), cap);
-            const size_t pool = fit_nemo_experts(c, fc, 0).set ? fit_nemo_experts(c, fc, 0).hbm_bytes : 0;
-            if (fc.c.size() == 1) printf("    one card: most that fits --ctx %d\n", mx);
-            else printf("    two cards (%s): most that fits --ctx %d (card %d decides)\n", fc.kind, mx, fc.c[fc.tight(1)].dev);
+            const FitCards fc = fit_nemo_cards(f, c, ub, run.nd, a.room(), o);
+            const int mx = std::min(fc.max_ctx(1), cap), R = fc.n_ranks();
+            const char * each = R > (int) fc.c.size() ? "rank" : "card";
+            const FitNemoExperts e0 = fit_nemo_experts(c, fc, 0, o);
+            if (R == 1) printf("    one card: most that fits --ctx %d\n", mx);
+            else printf("    %s%s (%s): most that fits --ctx %d (card %d decides)\n", with.c_str(), n_cards(fc).c_str(), fc.kind, mx, fc.c[fc.tight(1)].dev);
             for (const FitCard & x : fc.c) {
-                printf("      card %d: trunk weights %.2f GB + ", x.dev, (x.p.weights - pool) / 1e9);
+                const size_t pool = e0.set ? e0.hbm_bytes * x.ranks.size() : 0;
+                printf("      card %d", x.dev);
+                if (x.ranks.size() > 1) printf(" (%s)", x.role.c_str());
+                printf(": trunk weights %.2f GB + ", (x.p.weights - pool) / 1e9);
                 if (pool) printf("experts %.2f GB + ", pool / 1e9);
                 printf("buffers %.2f GB + KV %.1f KiB a token, %.2f GB free\n", (x.p.fixed + x.p.per_slot) / 1e9, (x.p.per_token + x.p.per_token_all) / 1024.0, x.p.free / 1e9);
             }
-            if (mx <= 0) { printf("      does not fit\n"); continue; }
+            if (mx <= 0) printf("      does not fit\n");
             const int def = std::min(mx, NemoOptions().n_ctx);
             for (int ctx : {def, mx}) {
-                const FitNemoExperts e = fit_nemo_experts(c, fc, ctx);
+                if (mx <= 0) break;
+                const FitNemoExperts e = fit_nemo_experts(c, fc, ctx, o);
                 const double G = 1ULL << 30;
-                printf("      --ctx %d%s: %d of %d experts a layer in HBM2 (%.1f%%): %.2f GiB HBM2 + %.2f GiB GTT a card", ctx, ctx == mx ? " (max)" : " (default)",
-                       e.hbm, e.n_expert, e.pct(), e.hbm_bytes / G, e.gtt_bytes / G);
-                if (fc.c.size() > 1) printf(" (%.2f GiB of host memory in all)", fc.c.size() * e.gtt_bytes / G);
+                printf("      --ctx %d%s: %d of %d experts a layer in HBM2 (%.1f%%): %.2f GiB HBM2 + %.2f GiB GTT a %s", ctx, ctx == mx ? " (max)" : " (default)",
+                       e.hbm, e.n_expert, e.pct(), e.hbm_bytes / G, e.gtt_bytes / G, each);
+                if (R > 1) printf(" (%.2f GiB of host memory in all)", R * e.gtt_bytes / G);
                 printf("\n");
                 if (def == mx) break;
             }
-        } catch (const std::exception & e) { printf("    %s: refused: %s\n", nd == 1 ? "one card" : "cards", e.what()); }
+        } catch (const std::exception & e) { printf("    %s%s: refused: %s\n", with.c_str(), run.nd == 1 ? "one card" : "cards", e.what()); }
+        if (!run.split.empty()) unsetenv("G9_RSPLIT");
     }
 }
 
@@ -341,7 +384,7 @@ int main(int argc, char ** argv) {
         if (fit && !fa.mmproj.empty() && mc.arch != Arch::GLIMMER) printf("  --mmproj: counted for Muse Glimmer only\n");
         if (fit && qwen) fit_report(argv[1], f, mc.qwen, fa);
         if (fit && mc.arch == Arch::GLIMMER) fit_report_glimmer(f, mc.glim, fa);
-        if (fit && mc.arch == Arch::NEMOCHONK) fit_report_nemo(f, mc.nemo, fa);
+        if (fit && mc.arch == Arch::NEMOCHONK) fit_report_nemo(argv[1], f, mc.nemo, fa);
     } catch (std::exception & e) {
         fprintf(stderr, "error: %s\n", e.what());
         return 1;

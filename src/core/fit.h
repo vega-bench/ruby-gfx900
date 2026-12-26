@@ -2,6 +2,7 @@
 // state and the prefill buffers, against the free memory on the card. Picks a context that fits (or says why not)
 // instead of failing half-way through loading.
 #pragma once
+#include <algorithm>
 #include <functional>
 #include <string>
 #include <vector>
@@ -42,25 +43,38 @@ FitPlan fit_qwen(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool k
 FitPlan fit_qwen_est(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool kv_q8, int ckpt_per_slot, const std::string & mtp_path,
                      int lo, int hi, bool head);
 
-// rank `rank` (0: card a, with the head; 1: card b) of the tensor split G9_TSPLIT=a,b, without the card (free / total 0):
-// the half of each tensor the loader cuts (tsplit_cut.h), the rest whole, the half-width config's KV, state and buffers
+// rank `rank` (0: the first card, with the head) of the tensor split G9_TSPLIT=a,b[,...] over n_cards, without the card (free /
+// total 0): its share of each tensor the loader cuts (tsplit_cut.h), the rest whole, the narrower config's KV, state and buffers.
+// Fewer KV heads than cards (n_cards a multiple of them): every card keeps a copy of one
 FitPlan fit_qwen_ts_est(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool kv_q8, int ckpt_per_slot, const std::string & mtp_path,
-                        int rank);
+                        int rank, int n_cards = 2);
 
 // one card of a layer split: trunk layers [lo, hi), head: the embeddings, output and MTP block; dev: the card (-1: current)
 FitPlan fit_qwen_part(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool kv_q8, int ckpt_per_slot, const std::string & mtp_path,
                       int lo, int hi, bool head, int dev);
 
 // One card of a run and what it must hold (dev -1: the current card)
-struct FitCard { int dev = -1; const char * role = ""; FitPlan p; };
+struct FitCard {
+    int dev = -1;
+    std::string role;
+    FitPlan p;
+    std::vector<int> ranks;   // the ranks (layer split: stages) it runs: one, or more where a card is listed twice
+};
 
-// The cards of a run: one, or the two of G9_RSPLIT=a,b (row split), G9_TSPLIT=a,b (tensor split) or G9_SPLIT=far,home[:K]
-// (layer split). A context fits when it fits on every card.
+// The cards of a run: one, or the 2 to 8 of G9_RSPLIT=a,b[,...] (row split), G9_TSPLIT=a,b[,...] (tensor split) or
+// G9_SPLIT=d0,d1[,...][:c1[,...]] (layer split: stage s on card ds holds layers [c(s), c(s + 1)), the last card is home: it also
+// has the head and the MTP block). A context fits when it fits on every card. G9_ALLOW_DUP_DEVS=1 (testing) lets a card be
+// listed more than once: it is one entry of c, with the sum of its ranks' plans.
 struct FitCards {
     const char * kind = "one card";   // or "row split", "tensor split", "layer split"
-    std::vector<FitCard> c;           // layer split: far, home; else rank 0 (home), rank 1
-    int split_k = 0;                  // layer split: layers [0, K) are on the far card
-    bool k_chosen = false;            // K was not given: this one fits the most context
+    std::vector<FitCard> c;           // layer split: the first stage's card first, home last; else rank 0 (home), rank 1, ..
+    int split_k = 0;                  // layer split: split_cuts[0], layers [0, K) are on the first card; else 0
+    bool k_chosen = false;            // the cuts were not given: these fit the most context
+    std::vector<int> split_cuts;      // layer split: the stages' first layers from the second stage on; else empty
+    std::vector<int> devs;            // the card of each rank or stage, as listed
+    int n_layer = 0;                  // layer split: trunk layers
+    int n_ranks() const { return (int) std::max(devs.size(), c.size()); }
+    std::string layers(const FitCard & x) const;   // layer split: "[0, 16)", the layers x holds; else ""
     int tight(int n_slots) const;     // the card with the least room (ties: the first)
     int max_ctx(int n_slots) const;
 };
@@ -74,7 +88,7 @@ FitCards fit_qwen_cards(const GGUFFile & f, const QwenConfig & c, bool load_mtp,
                         int n_slots, int n_dev, const FitRoom & room);
 
 // fit_ctx over fit_qwen_cards with the cards' own free memory: the card with the least room decides. A layer split without
-// K writes the K it picked back into G9_SPLIT for the model constructor.
+// cuts writes those it picked back into G9_SPLIT (0,1,2:15,30) for the model constructor.
 extern size_t fit_extra;   // VRAM fit_qwen_ctx keeps free on one card for what is loaded beside the model (the DFlash2 drafter)
 int fit_qwen_ctx(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool kv_q8, int ckpt_per_slot, const std::string & mtp_path,
                  int n_ctx, bool ctx_given, int n_slots, const std::string & model_path);
@@ -84,11 +98,11 @@ int fit_qwen_ctx(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool k
 FitPlan fit_ink(const GGUFFile & f, const InklingConfig & c, int n_ubatch, int ckpt, bool kv_q8 = false);
 
 // Muse Glimmer (glimmer.hip). chunk: the prefill chunk (GlimmerOptions::prefill_chunk), n_taps: DFlash2 feature taps (0: none).
-// rank -1: one card; 0 / 1: that rank of the tensor split G9_TSPLIT=a,b (half of each tensor glimmer_ts_slice cuts, rank 1
-// without the lm head). No card needed (free / total 0). The plan's per_token (the global layers' rows) and per_slot (the
-// sliding-window layers' rings) are one slot's: need() and max_ctx() take the slots.
-FitPlan fit_glimmer_est(const GGUFFile & f, const GlimmerConfig & c, int chunk, int n_taps, int rank);
-// the cards of a Glimmer run: one, or both ranks of G9_TSPLIT=a,b (as fit_qwen_cards)
+// rank -1: one card; else that rank of the tensor split G9_TSPLIT=a,b[,...] over n_cards (its share of each tensor
+// glimmer_ts_slice cuts; an lm head that is not cut is on rank 0 only). No card needed (free / total 0). The plan's per_token (the
+// global layers' rows) and per_slot (the sliding-window layers' rings) are one slot's: need() and max_ctx() take the slots.
+FitPlan fit_glimmer_est(const GGUFFile & f, const GlimmerConfig & c, int chunk, int n_taps, int rank, int n_cards = 2);
+// the cards of a Glimmer run: one, or the ranks of G9_TSPLIT=a,b[,...] (as fit_qwen_cards)
 FitCards fit_glimmer_cards(const GGUFFile & f, const GlimmerConfig & c, int chunk, int n_taps, int n_dev, const FitRoom & room);
 // fit_ctx over fit_glimmer_cards (the card with the least room decides); n_ctx: a slot's
 int fit_glimmer_ctx(const GGUFFile & f, const GlimmerConfig & c, int chunk, int n_taps, int n_ctx, bool ctx_given, int n_slots, const std::string & model_path);
@@ -99,7 +113,7 @@ FitPlan fit_flint(const GGUFFile & f, const FlintConfig & c, int n_ubatch, int c
 
 // NemoChonk (nemochonk.hip). Trunk weights, recurrent state, KV + indexer cache, decode and prefill scratch and the expert
 // tables of one card, as its constructor allocates them, plus the 640 MiB it leaves for the prefill GEMM and the runtime.
-// n_cards 2: rank's half of the tensor split (G9_RSPLIT=a,b). The routed MXFP4 experts count only where G9_EXP_CACHE_PCT or
+// n_cards 2, 4 or 8: rank's share of the tensor split (G9_RSPLIT=a,b[,...]). The routed MXFP4 experts count only where G9_EXP_CACHE_PCT or
 // G9_EXP_CACHE_GB fixes their HBM2 pool; else they take what is left and the rest are read from pinned host memory (GTT), so
 // they never decide whether a context fits: fit_nemo_experts says what is left for them. No card needed (free / total 0).
 // FitNemoOpts: the NemoOptions of the run that take memory. The default: f16 KV, no speculative decoding, no MTP block
@@ -112,14 +126,14 @@ FitPlan fit_nemo_est(const GGUFFile & f, const NemoChonkConfig & c, int n_ubatch
 KvQuantType fit_nemo_kv(const std::string & arg);   // --kv (empty: G9_KV, else f16): f16, q8_0 or rotor4; throws on another name
 const char * fit_nemo_kv_name(KvQuantType t);
 int fit_nemo_ubatch();                         // the prefill chunk: G9_NEMO_UB, else NemoOptions::n_ubatch
-std::vector<int> fit_nemo_devs(int n_dev);     // the cards NemoChonk runs on: G9_RSPLIT=a[,b], else 0,1 with two visible cards, else 0
+std::vector<int> fit_nemo_devs(int n_dev);     // the cards NemoChonk runs on, a rank each: G9_RSPLIT=a[,b,...], else 0,1 with two visible cards, else 0
 // the cards of a NemoChonk run (as fit_qwen_cards; n_dev also picks one or two cards when G9_RSPLIT is not set)
 FitCards fit_nemo_cards(const GGUFFile & f, const NemoChonkConfig & c, int n_ubatch, int n_dev, const FitRoom & room, const FitNemoOpts & o = {});
-// where the routed experts go with a context of n_ctx. Every card holds its half of the same experts: the fullest card decides.
+// where the routed experts go with a context of n_ctx. Every rank holds its share of the same experts: the fullest card decides.
 struct FitNemoExperts {
     int n_moe = 0, n_expert = 0;               // MoE layers that share the HBM2 pool (the MTP block is one more), experts a layer
     int hbm = 0;                               // of n_expert: in HBM2
-    size_t hbm_bytes = 0, gtt_bytes = 0;       // a card
+    size_t hbm_bytes = 0, gtt_bytes = 0;       // a rank (a card, unless G9_ALLOW_DUP_DEVS puts several on one)
     bool set = false;                          // G9_EXP_CACHE_PCT / G9_EXP_CACHE_GB: hbm_bytes is part of the plan's weights
     double pct() const { return n_expert ? 100.0 * hbm / n_expert : 0.0; }
 };
