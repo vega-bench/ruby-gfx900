@@ -20,9 +20,10 @@ V4Layout weight_layout(const TensorInfo & t) {
 void Weights::load(const GGUFFile & f, const std::function<bool(const TensorInfo &)> & is_mat,
                    const std::function<bool(const TensorInfo &)> & skip, bool verbose,
                    const std::function<TensorSlice(const TensorInfo &)> & slice, int part, const std::set<std::string> & r11,
-                   const std::function<V4Layout(const TensorInfo &)> & layout_fn) {
+                   const std::function<V4Layout(const TensorInfo &)> & layout_fn,
+                   int n_parts) {
     auto t0 = std::chrono::steady_clock::now();
-    struct Item { const TensorInfo * t; bool mat; V4Layout L; size_t off, bytes; bool deq = false; TensorSlice cut; TensorInfo sh; };
+    struct Item { const TensorInfo * t; bool mat; V4Layout L; size_t off, bytes; bool deq = false; TensorSlice cut; SlicePart keep; TensorInfo sh; };
     std::vector<Item> items;
     size_t total = 0, stage = 0, repacked = 0;
     for (auto & t : f.tensors()) {
@@ -31,11 +32,8 @@ void Weights::load(const GGUFFile & f, const std::function<bool(const TensorInfo
         it.sh = t;
         if (slice) it.cut = slice(t);
         if (it.cut.dim >= 0) {
-            const int d = it.cut.dim;
-            const int64_t C = it.cut.chunk, blk = ggml_blck_size(t.type);
-            if (d > 1 || C < 2 || C % 2 || t.ne[d] % C || (d == 0 && (C / 2) % blk))
-                throw std::runtime_error("weights: cannot halve " + t.name);
-            it.sh.ne[d] = t.ne[d] / 2;
+            it.keep = slice_part(it.cut, t.ne, ggml_blck_size(t.type), part, n_parts, t.name);
+            it.sh.ne[it.cut.dim] = t.ne[it.cut.dim] / it.keep.parts;
         }
         {
         const TensorInfo & t = it.sh;
@@ -46,7 +44,7 @@ void Weights::load(const GGUFFile & f, const std::function<bool(const TensorInfo
                 const int64_t nm = t.ne[2] * t.ne[3];
                 it.L = F.r4 ? row4_layout(t.type, t.ne[0], t.ne[1], nm) : F.row ? row_layout(t.type, t.ne[0], t.ne[1], nm) : v4_layout(t.type, t.ne[0], t.ne[1], nm);
             }
-            if (it.cut.dim == 1 && it.cut.same) it.L.cut = 2;
+            if (it.cut.dim == 1 && it.cut.same) it.L.cut = it.keep.parts;   // n_parts, less when ranks share a part (rep)
             // fp32 rows of a GDN alpha / beta of another type (Q4_K, ...): dequantised by ggml at load (gdn_ab_raw)
             const ggml_type raw = gdn_ab_raw(t.type, t.name, t.ne[1], t.ne[2] * t.ne[3]);
             it.deq = raw != GGML_TYPE_COUNT && raw != t.type;
@@ -72,24 +70,10 @@ void Weights::load(const GGUFFile & f, const std::function<bool(const TensorInfo
     for (auto & it : items) {
         const TensorInfo & t = it.sh;
         const uint8_t * src = f.data(*it.t);
-        if (it.cut.dim >= 0) {   // the kept half, in the file's own type
+        if (it.cut.dim >= 0) {   // the kept part, in the file's own type
             const TensorInfo & full = *it.t;
-            const size_t rb = ggml_row_size(full.type, full.ne[0]), orb = ggml_row_size(t.type, t.ne[0]);
-            const int64_t nmat = full.ne[2] * full.ne[3], half = it.cut.chunk / 2;
-            cutbuf.resize(orb * (size_t) (t.ne[1] * nmat));
-            uint8_t * o = cutbuf.data();
-            for (int64_t m = 0; m < nmat; ++m) {
-                const uint8_t * mp = src + (size_t) (m * full.ne[1]) * rb;
-                if (it.cut.dim == 1) {
-                    for (int64_t c0 = 0; c0 < full.ne[1]; c0 += it.cut.chunk, o += (size_t) half * rb)
-                        memcpy(o, mp + (size_t) (c0 + part * half) * rb, (size_t) half * rb);
-                } else {
-                    const size_t hb = ggml_row_size(full.type, half);
-                    for (int64_t r = 0; r < full.ne[1]; ++r)
-                        for (int64_t c0 = 0; c0 < full.ne[0]; c0 += it.cut.chunk, o += hb)
-                            memcpy(o, mp + (size_t) r * rb + ggml_row_size(full.type, c0 + part * half), hb);
-                }
-            }
+            cutbuf.resize(ggml_row_size(t.type, t.ne[0]) * (size_t) t.nrows());
+            slice_copy(it.cut, it.keep, full.ne, ggml_blck_size(full.type), ggml_type_size(full.type), src, cutbuf.data());
             src = cutbuf.data();
         }
         if (it.mat) {

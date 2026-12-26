@@ -5,26 +5,25 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include "cards.h"       // TensorSlice
 #include "gguf_file.h"
 #include "mv.h"
 #include "device.h"
 
 namespace g9 {
 
-// half of a tensor for the two-card tensor split: every `chunk` consecutive rows (dim 1) or row elements (dim 0) are cut
-// in two and one half kept. dim -1: the whole tensor.
-struct TensorSlice { int dim = -1; int64_t chunk = 0; bool same = false, full = false; };   // same: sums in the whole matrix's order (V4Layout::cut); full: and in the whole matrix's layout
-
 class Weights {
 public:
     // is_mat: tensors multiplied as matrices (v4 layout); others with n_dims <= 2 become fp32 arrays.
     // skip: tensors not uploaded at all (e.g. the token embedding, looked up on the host).
+    // slice: the cut of a tensor on a split over n_parts cards (cards.h), of which this one keeps part `part`.
     // r11: complete routed expert triples validated by the Qwen4 loader.
     void load(const GGUFFile & f, const std::function<bool(const TensorInfo &)> & is_mat,
               const std::function<bool(const TensorInfo &)> & skip, bool verbose = true,
               const std::function<TensorSlice(const TensorInfo &)> & slice = nullptr, int part = 0,
               const std::set<std::string> & r11 = {},
-              const std::function<V4Layout(const TensorInfo &)> & layout_fn = nullptr);
+              const std::function<V4Layout(const TensorInfo &)> & layout_fn = nullptr,
+              int n_parts = 2);
 
     // rows [r0, r0 + n) of a loaded matrix under a new name (qwen4exp's merged attn_qkv_gate / ssm_beta_alpha). v4: r0
     // a multiple of 64 (whole row groups, rg-major: v4_word_offset); ROW: any r0. One matrix (no experts).
