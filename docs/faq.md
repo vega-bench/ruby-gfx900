@@ -42,9 +42,10 @@ Results from WX 9100, Vega FE, and RX Vega 56 / 64 are welcome in
 
 Two, yes. Check exact per-card fit first with `g9-info MODEL.gguf --fit gpu` and your split env vars:
 - **Row split (`-e G9_RSPLIT=0,1 -e G9_KV_HOST=1`):** recommended for **Qwen4-35B-A3B** on dual 16 GiB MI25 / WX 9100 (both cards work on every token, up to 196K+ host-KV context and 4 slots).
-- **Tensor split (`-e G9_TSPLIT=0,1`):** recommended for **Muse Glimmer 1.5 30B** (+ DFlash-2) and **Qwen3.8-27B** on dual 16 GiB cards.
-- **Layer split (`-e G9_SPLIT=1,0`):** puts the first layers on one card and the rest on the other; replies are byte-identical to one card.
-See [multi-gpu.md](multi-gpu.md). More than two cards: not yet.
+- **Row / Tensor split (`-e G9_RSPLIT=0,1,2,3` / `-e G9_TSPLIT=0,1,2,3`):** supports **2, 4, or 8 cards** for **NemoChonk-Nano-95B** (100% HBM2 on 4× MI25), **2 or 4 cards** for **Muse Glimmer 1.5 30B** (+ DFlash-2) and **Qwen3.8-27B**, and **2 cards** for **Qwen4-35B-A3B**.
+- **Layer / Pipeline split (`-e G9_SPLIT=0,1,2` or `0,1,2,3`):** supports **2 to 8 arbitrary cards** (including **3-card** and mixed 16 GiB + 8 GiB rigs) with automatic balanced layer cuts; replies are byte-identical to one card.
+- **Multi-card replicas (`--cards '0,1;2,3'`):** runs independent multi-GPU replicas behind one `g9-server` for parallel throughput.
+See [multi-gpu.md](multi-gpu.md).
 
 ## Can it offload to system RAM?
 

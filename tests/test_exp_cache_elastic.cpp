@@ -699,7 +699,7 @@ static std::vector<DevBuf> fill_card(int dev, size_t leave) {
 static void test_least_room(int nd, const GGUFFile & f, const std::vector<ExpLayerSpec> & specs) {
     if (nd < 2) { printf("  SKIP the card with the least room decides: needs 2 devices\n"); return; }
     const int n = std::min(nd, 8);
-    const size_t leave = 150u << 20;
+    const size_t leave = 190u << 20;
     const std::vector<DevBuf> hog = fill_card(n - 1, leave);
     Fleet a(n, nd, f, specs, false);
     const ExpCache & ec = a.lead().ec;

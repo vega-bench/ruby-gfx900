@@ -599,13 +599,22 @@ FitPlan fit_glimmer_est(const GGUFFile & f, const GlimmerConfig & c0, int chunk,
     const bool tied = f.find("output.weight") == nullptr;
     const int n = rank >= 0 ? n_cards : 1;
     GlimmerConfig c = c0;
-    if (rank >= 0) {   // as glimmer_ts_config
+    bool uneven_ff = false;
+    if (rank >= 0) {   // as glimmer_ts_config (with uneven 256-block FFN split for n > 2 when n_ff % (256 * n) != 0, e.g. 19968 over 4 -> 19/19/20/20)
         want_ranks("tensor split", rank, n);
         if (c.n_head % n || !cut_kv_heads(c.n_head_kv, n))
             throw std::runtime_error("tensor split: head count (" + std::to_string(c0.n_head) + " q / " + std::to_string(c0.n_head_kv) + " kv) does not divide" + over(n));
         c.n_head /= n;
-        if (c.n_ff % (256 * n)) throw std::runtime_error("tensor split: a card's feed-forward width" + over(n) + " is not a multiple of 256");
-        c.n_ff /= n;
+        if (n < 3) {
+            if (c.n_ff % (256 * n)) throw std::runtime_error("tensor split: a card's feed-forward width" + over(n) + " is not a multiple of 256");
+            c.n_ff /= n;
+        } else {
+            if (c.n_ff % 256 || c.n_ff / 256 < n)
+                throw std::runtime_error("tensor split: a card's feed-forward width" + over(n) + " is not a multiple of 256");
+            const int b = c.n_ff / 256, q = b / n, big_r = n - b % n;
+            uneven_ff = (b % n) != 0;
+            c.n_ff = (q + (rank >= big_r ? 1 : 0)) * 256;
+        }
     }
     const bool lm_split = rank >= 0 && !tied && glimmer_ts_lm_on() && c.n_vocab % n == 0;   // else the lm head is rank 0's
     size_t big = 0;   // the largest prefill GEMM group (int8 weights + scales)
@@ -615,10 +624,18 @@ FitPlan fit_glimmer_est(const GGUFFile & f, const GlimmerConfig & c0, int chunk,
         if (lm && rank > 0 && !lm_split) continue;
         TensorInfo t = t0;
         if (rank >= 0) {
-            const TensorSlice s = lm ? TensorSlice{lm_split ? 1 : -1, c0.n_vocab} : glimmer_ts_slice(c0, t0);
-            if (s.dim == 0) want_blocks(t0, s.chunk, n);
-            const bool kv = t.name.find(".attn_k.weight") != std::string::npos || t.name.find(".attn_v.weight") != std::string::npos;
-            if (s.dim >= 0) t.ne[s.dim] /= kv ? c0.n_head_kv / c.n_head_kv : n;
+            const bool is_ffn = t.name.find(".ffn_gate.weight") != std::string::npos ||
+                                t.name.find(".ffn_up.weight") != std::string::npos ||
+                                t.name.find(".ffn_down.weight") != std::string::npos;
+            if (uneven_ff && is_ffn) {
+                const int d = t.name.find(".ffn_down.weight") != std::string::npos ? 0 : 1;
+                t.ne[d] = c.n_ff;
+            } else {
+                const TensorSlice s = lm ? TensorSlice{lm_split ? 1 : -1, c0.n_vocab} : glimmer_ts_slice(c0, t0);
+                if (s.dim == 0) want_blocks(t0, s.chunk, n);
+                const bool kv = t.name.find(".attn_k.weight") != std::string::npos || t.name.find(".attn_v.weight") != std::string::npos;
+                if (s.dim >= 0) t.ne[s.dim] /= kv ? c0.n_head_kv / c.n_head_kv : n;
+            }
         }
         p.weights += mat_bytes(t);
     }
@@ -640,11 +657,12 @@ FitPlan fit_glimmer_est(const GGUFFile & f, const GlimmerConfig & c0, int chunk,
         p.per_slot += (size_t) c.n_global() * 2 * kv_rotor_window_bytes(kc);
     }
     // pass buffers (T rows): residual x2, xn, t, q8, q / gate / ao, k / v, ffn gate / up; logits (NMAX rows, rank 0); taps;
-    // attention partials; the prefill attention budget (G9_GL_ATTN_MB, 256); the GEMM's two weight slots (int8 + scales)
+    // attention partials; the prefill attention budget (G9_GL_ATTN_MB, 256); the GEMM's two weight slots (int8 + scales); CommN mailboxes (>2 cards)
     const size_t lg_bytes = lm_split ? NMAX * (size_t) (c.n_vocab / n) * 4 : (rank > 0 ? 0 : NMAX * (size_t) c.n_vocab * 4);
     const size_t q8 = (size_t) (std::max(E, F) / 32) * 36;
     p.fixed = T * (4 * E * 4 + q8 + 3 * HQ * 4 + 2 * HK * 4 + 2 * F * 4) + lg_bytes +
-              T * (size_t) n_taps * E * 4 + (size_t) 1024 * 16 * 130 * 4 + ((size_t) 256 << 20) + 2 * (big * 3 / 2) + SPARE + MISC;
+              T * (size_t) n_taps * E * 4 + (size_t) 1024 * 16 * 130 * 4 + ((size_t) 256 << 20) + 2 * (big * 3 / 2) +
+              (n > 2 ? ((size_t) 64 << 20) : 0) + SPARE + MISC;
     if (rank <= 0) p.weights += fit_extra;   // beside it on the home card: g9-server's DFlash2 drafter (weights, ring, scratch), the vision tower
     return p;
 }
