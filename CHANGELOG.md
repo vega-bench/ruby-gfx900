@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (`gfx900` / Vega 10 — Multi-GPU 3×/4×/6×/8× MI25 Support)
+## v0.16 (`gfx900` / Vega 10 — Multi-GPU 3×/4×/6×/8× MI25 Support)
 
 - **HIP-graph-safe N-card collective engine (`src/core/comm_n.{h,hip}`, `tools/g9-comm-n-test.cpp`):**
   - Added 18 zero-spill `gfx900` kernels (`0` scratch, `0` SGPR/VGPR spills, 16–39 VGPRs): butterfly all-reduce for `N = 2, 4, 8`, canonical rank-order gather all-reduce for `N = 3, 5, 6, 7`, pipeline `send_f32`/`recv_f32`, HIP-graph `d_seq` base offsets, per-pair P2P/host-mailbox fallback, and virtual multi-rank host-sync mode (`G9_ALLOW_DUP_DEVS=1` / `G9_COMM_HOST_SYNC=1`) for testing 3–8 ranks on 2 physical cards.

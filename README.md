@@ -8,7 +8,7 @@
 
 <br/>
 
-[![Latest Release](https://img.shields.io/badge/release-v0.15-10b981.svg)](https://github.com/vega-bench/ruby-gfx900/releases/latest)
+[![Latest Release](https://img.shields.io/badge/release-v0.16-10b981.svg)](https://github.com/vega-bench/ruby-gfx900/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![GPU: gfx900](https://img.shields.io/badge/GPU-MI25%20%2F%20WX%209100%20%2F%20Vega%2010-e11d48.svg)](#hardware-tested)
 [![ROCm 6.3.4](https://img.shields.io/badge/ROCm-6.3.4%20GHCR%20Docker-6366f1.svg)](#quickstart-prebuilt-docker--rocm-634)
@@ -254,11 +254,12 @@ Read the full methodology, thermal/power breakdown, and `llama-benchy` `e2e_ttft
 1. **`gfx900` (Vega 10) Compute Backend:**
    * Inline GCN assembly `sdot4` emulation (`--fp-contract=off` exactness) + rolled K-quant loops staying under Vega 10's 32 KiB I-cache with 0 VGPR spills
    * Multi-column `Q8_0`/`BF16`/`Q6_K` matvecs, double-buffered packed FP16 (`v_pk_fma_f16`) kernels, exact packed 16-bit MoE decode/prefill (`v_pk_mad_u16`/`v_sad_u16`), grouped FP16 rocBLAS prefill GEMMs, opt-in FlashAttention-2 prefill, and per-card HIP decode & draft graphs ([`docs/dev/decode-graphs.md`](docs/dev/decode-graphs.md))
-2. **Multi-GPU, Long-Context & Elastic Memory Scaling:**
+2. **Multi-GPU (2×–8× MI25), Long-Context & Elastic Memory Scaling:**
+   * **HIP-graph-safe `CommN` collective engine (2–8 GPUs):** 18 zero-spill `gfx900` butterfly (`N=2,4,8`) & canonical-gather (`N=3,5,6,7`) all-reduce + pipeline send/recv kernels (`src/core/comm_n.{h,hip}`), powering **4×/8× NemoChonk** (`100%` HBM2 zero-GTT up to 1M ctx), **4× Muse Glimmer 1.5** (`19/19/20/20` block-aligned FFN + KV-head replication), **3×–8× `G9_SPLIT` pipelines** (auto-balanced across even or mixed-VRAM cards), **4× Qwen3.8-27B `G9_TSPLIT`**, and **multi-card replica groups** (`--cards '0,1;2,3'`)
    * Dual-GPU row-split (`G9_RSPLIT`) and tensor-split (`G9_TSPLIT`) with symmetric P2P all-reduce (`G9_RS_P2P=2`), multi-slot serving (`--slots 2..8`), and pinned host-RAM KV cache (`G9_KV_HOST=1`) scaling to 196K+ context on 2×16 GiB cards
    * **RotorQuant `SO(4)` 4-bit & `Q8_0` KV cache kernels** (`G9_KV=q8_0|rotor4`, `G9_GL_KV=q8_0|rotor4`): 52 zero-spill `gfx900` kernels with FP16 attention-sink + recent-window retention (**3.56× smaller KV**, **2.09–2.14× faster** 128K decode attention at `807–860 GB/s` f16-eq, saving **14 GiB** at 4×196K on Glimmer)
-   * **Elastic HBM2/GTT `ExpCache` + warm-start profiles** (`G9_EXP_ELASTIC=1`, `G9_EXP_PROFILE`): graph-safe dynamic HBM2↔GTT expert sizing (bit-identical `G9_LOGIT_HASH`) and checksummed per-layer hot-expert warm starts (**+81.6%** cold-to-warm NemoChonk decode)
-   * Multi-card `g9-info MODEL.gguf --fit gpu` sizing for every split mode before launch
+   * **Multi-peer Elastic HBM2/GTT `ExpCache` + warm-start profiles** (`G9_EXP_ELASTIC=1`, `G9_EXP_PROFILE`, 2–8 symmetric cards): graph-safe dynamic HBM2↔GTT expert sizing (bit-identical `G9_LOGIT_HASH`) and checksummed per-layer hot-expert warm starts (**+81.6%** cold-to-warm NemoChonk decode)
+   * Multi-card `g9-info MODEL.gguf --fit gpu` sizing for every 1–8 card split mode before launch ([`docs/multi-gpu.md`](docs/multi-gpu.md))
 3. **NemoChonk-Nano-95B & Muse Glimmer 1.5:**
    * Full 95.2B MXFP4 MoE engine (`arch "nemochonk"`) with zero-scratch `pk_vperm` kernels, HIP-graphed `verify_n` + exact GDP state rollback, native `blk.40` MTP-3 auto-pickup (**114.8 tok/s** MTP+lookup), Mistral v15 chat/thinking/grammars, and `rotor4` KV
    * Full dense 30B Muse Glimmer 1.5 engine with adaptive DFlash-2 verify widths (`G9_GL_DFL_ADAPT=1`), spill-free long-context attention (`k_gl_attn_v2`), mixed-precision global `rotor4` KV + FP16 SWA rings, native ATEM tool/JSON grammars, `thinking.budget_tokens`, and dual-card window-split GPU ViT-G/14 vision (`G9_VISION_GPU=1`, `G9_VISION_DUAL=1`)
@@ -279,6 +280,8 @@ You do **not** need a dual-MI25 250 W unlock rig to use `ruby-gfx900`. Any Linux
 | **1× 8 GiB** *(RX Vega 56 / 64)* | `Qwen3.5 4B` / `9B`, small `IQ2`/`Q4` quants, `Qwen3-Embedding` / `Reranker` | Single card (`KV=q8_0`); run `g9-info MODEL.gguf --fit gpu` to check exact max context |
 | **1× 16 GiB** *(MI25 stock 170 W, WX 9100, Vega FE)* | `Qwen3.8-27B` (`UD-IQ3_XXS`, `~38K` ctx w/ `KV=q8_0`), `Qwen3.5 9B` (multi-slot), `Flint 40B` (exp.), `Clef-2` | Single card, no 250 W unlock or ReBAR required (`KV=q8_0`, `G9_CKPT_VRAM=0` if tight) |
 | **2× 16 GiB** *(2× MI25 / WX 9100, 32 GiB HBM2)* | `Qwen4-35B-A3B` (`UD-Q4_K_XL`, 196K ctx) · `Muse Glimmer 1.5 30B` (`UD-Q4_K_XL` + DFlash-2, 196K+ ctx) · `NemoChonk-Nano-95B` (`UD-Q4_K_XL` + MTP-3 + `rotor4` KV) · `Qwen3.8-27B` (`UD-Q6_K`) · `Inkling 2 Mini` | `G9_RSPLIT=0,1 G9_KV_HOST=1` (Qwen4), `G9_RSPLIT=0,1 G9_KV=rotor4` (NemoChonk), or `G9_TSPLIT=0,1` (Glimmer/27B); check with `g9-info MODEL.gguf --fit gpu`; on OCuLink/x4 add `G9_RS_P2P=0` |
+| **3× 16 GiB** *(or mixed 16+8 GiB, 48 GiB HBM2)* | `Qwen3.8-27B` (`UD-Q6_K`, **452K ctx** w/ MTP) · `Qwen4-35B-A3B` (`UD-Q4_K_XL`/`Q5_K_XL`) | `G9_SPLIT=0,1,2` (auto-balanced layer cuts across even or mixed-VRAM cards; `G9_SPLIT=0,1,2:c1,c2` to override) |
+| **4× / 8× 16 GiB** *(64 / 128 GiB HBM2 · 1.94 / 3.87 TB/s)* | **NemoChonk-Nano-95B (`512/512` 100% HBM2, `0 GiB` GTT, up to 1M ctx)** · `Muse Glimmer 1.5` (**1M ctx**, `7.4 GB`/card `rotor4`) · `Qwen3.8-27B` (**832K ctx**) · 2× parallel dual-card replicas | `G9_RSPLIT=0,1,2,3` (NemoChonk), `G9_TSPLIT=0,1,2,3` (Glimmer/27B), or `--cards '0,1;2,3'` (2× aggregate Qwen4 / Glimmer replicas) — see [`docs/multi-gpu.md`](docs/multi-gpu.md) |
 
 ## Hardware Tested
 
@@ -352,6 +355,17 @@ docker run --rm -it --ipc=host --ulimit memlock=-1 \
   ghcr.io/vega-bench/ruby-gfx900:latest
 ```
 
+**4× 16 GiB MI25 (64 GiB HBM2) — NemoChonk-Nano-95B (100% HBM2, `0 GiB` GTT) or 2× Parallel Qwen4 Replicas:**
+
+```bash
+# 4-card NemoChonk: all 512/512 experts fit in HBM2 (zero GTT overflow)
+G9_RSPLIT=0,1,2,3 G9_KV=rotor4 g9-server NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf \
+  --mtp-file mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf --ctx 196608
+
+# Or 2× dual-card Qwen4 replicas behind one endpoint (2× throughput):
+g9-server Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --cards '0,1;2,3' --ctx 196608
+```
+
 **Single 16 GiB card (MI25 / WX 9100 / Vega FE — Qwen3.8-27B):**
 
 ```bash
@@ -416,6 +430,7 @@ docker run --rm -it \
 | [**Technical Write-Up**](https://vega-bench.github.io/ruby-gfx900/) ([Markdown](docs/writeup.md)) | Full engineering story: Dell 5820 ReBAR unlock, the 140 mV AVFS trap, and optimization history |
 | [**Independent Verification Report**](https://vega-bench.github.io/ruby-gfx900/verification.html) ([Markdown](docs/verification.md)) | Full `llama-benchy`, official `openai` & `anthropic` SDK results, raw logs, and reproduction guide |
 | [**MI25 250 W Unlock Kit**](mi25-kit/README.md) | `vega10_avfs_keep` DKMS module, `mi25-pptable-250w.sh`, 16 GiB ReBAR, thermal watchdog, and Docker script |
+| [**Multi-GPU Guide (2×–8× MI25)**](docs/multi-gpu.md) · [**Environment Reference**](docs/env.md) | 2/3/4/6/8-card recipes (`G9_RSPLIT`, `G9_TSPLIT`, `G9_SPLIT`, `--cards '0,1;2,3'`), hardware notes, and all `G9_*` env vars |
 | [**Architecture**](docs/architecture.md) · [**Server API**](docs/api.md) | Engine layout + OpenAI `/v1/chat/completions`, Anthropic `/v1/messages`, and Ollama endpoints |
 | [**MTP Head**](docs/mtp-head.md) · [**Long Context (QSA + Host KV)**](docs/qwen4-long-context.md) | Separate 12-07 MTP head setup + how `G9_KV_HOST=1` scales to 196K–250K context |
 | [**Troubleshooting**](docs/troubleshooting.md) · [**FAQ**](docs/faq.md) | Common ROCm/Docker fixes, OCuLink/PCIe diagnostics, quant selection, and multi-GPU notes |
