@@ -11,6 +11,13 @@
 // possible down to min_rewind(): W - n_swa + 1 tokens (the prefill chunk) below the furthest position once it has wrapped.
 // Further back: state_regions() / set_restored(), a copy of the rings taken at that length (g9-server's checkpoints).
 //
+// G9_GL_KV=q8_0 | rotor4 (GlimmerOptions::kv_type; f16): the global layers' rows, the only ones that grow with n_ctx, in kv_rotor.h's
+// low-bit formats: 136 / 72 bytes a row of 128 dims, not 256. The sliding-window rings stay f16. Each slot also has an fp16 window of these
+// layers, the first 8 tokens and a ring of the latest 96: a token reads its last 64 keys and the first 8 from there, the ones between from
+// the low-bit rows. decode() and forward_n() (k_gl_attn_lb: k_gl_attn_v2 on such rows) still give the same bits, also in decode_batch
+// and by graph. The ring's slack is a rolled back forward_n; a longer rewind takes the window back from the copy made when the last prompt
+// was read (the same bits), or makes its rows from the low-bit ones where that copy does not reach (close, not the same bits).
+//
 // Slots (GlimmerOptions::n_slots, 1 .. 8): as many sequences, each with its own KV rows, rings and length. set_slot picks the one every
 // call works on (slot 0 at the start: with one slot nothing changes); decode_batch gives several slots a token each in one
 // pass, the weights read once, each slot's logits decode()'s bit for bit.
@@ -54,6 +61,7 @@
 #include "config.h"
 #include "dgraph.h"
 #include "gguf_file.h"
+#include "kv_rotor.h"
 #include "model.h"
 #include "gl_w4.h"
 
@@ -82,6 +90,7 @@ struct GlimmerOptions {
     int n_ctx = 4096;          // a slot
     int prefill_chunk = 1024;  // tokens a prefill chunk (GEMM); G9_PCHUNK overrides
     int n_slots = 1;           // sequences (1 .. 8), each with its own KV cache
+    KvQuantType kv_type = KvQuantType::F16;   // the global layers' K and V; G9_GL_KV=f16|q8_0|rotor4 overrides
 };
 
 bool glimmer_is_mat(const TensorInfo & t);   // the tensors Glimmer uploads as matrices (Weights::load is_mat)
@@ -139,9 +148,11 @@ public:
     int rewind_floor(int want) const { return want <= 0 ? 0 : want >= min_rewind() ? want : 0; }
     int swa_base() const { return sbase_; }   // the oldest position the sliding-window rings hold
     int swa_rows() const { return W_; }
+    KvQuantType kv_type() const { return kvq_; }   // of the global layers' rows
 
     // ---- checkpoints (ckpt.h) of a state at n_past(): what a rewind cannot get back, the sliding-window rings. rank: this
     // card's (1: the peer's, each region with its stream; empty without a tensor split)
+    // (with low-bit global rows also their fp16 window)
     std::vector<StateRegion> state_regions(int rank) const;
     std::vector<StateRegion> seq_regions(int rank, int n) const;   // rows [0, n) of the global layers' K and V (chat resume)
     void set_restored(int n);         // the rings hold a checkpoint taken at length n again, the global layers rows [0, n)
@@ -209,6 +220,7 @@ private:
     void upload_rows(const float * rows, int nt);
     void layer(int il, int nt, int p0, bool gemm, bool pf_f16, bool w4y_direct);   // gemm: the matmuls through gemm_ (pf_f16: fused fp16 prefill path)
     void attn_dec(int il, int nt, int p0, bool w4y_direct);    // nt <= NMAX: split-K attention (decode / verify)
+    void attn_comb(int r, int nt, int nch, bool w4y_direct);   // part_'s chunks, gated: ao_ (q8_) from row r on, or w4y_
     void attn_pf(int il, int nt, int p0);     // prefill chunk: K-tiled online-softmax rocBLAS
     void attn_pf_h(int il, int nt, int p0, const void * q_scaled, const void * fg_gate, int64_t fg_stride, int64_t gate_off, void * ao_h);
     void mv(const DevMat & W, const float * x, const void * xq, float * out, int nt);   // xq: x's q8_1 (null: quantise x)
@@ -246,11 +258,30 @@ private:
 
     // KV: per layer K, V, the slots' one after the other; SWA layers a ring of W_ rows
     std::vector<DevBuf> kc_, vc_;
-    int64_t kv_slot(int il) const { return (int64_t) (c_.is_swa[il] ? W_ : o_.n_ctx) * kvrow_; }   // halves a slot
-    void * Kc(int il) const { return kc_[il].as<char>() + slot_ * kv_slot(il) * 2; }                     // the active slot's
-    void * Vc(int il) const { return vc_[il].as<char>() + slot_ * kv_slot(il) * 2; }
-    struct SlotState { int n_past = 0, sbase = 0; };
-    std::vector<SlotState> ss_;               // the slots' (the active one's are n_past_, sbase_)
+    int64_t kv_slot(int il) const { return (int64_t) (c_.is_swa[il] ? W_ : o_.n_ctx) * kvrow_; }   // halves a slot (fp16 rows)
+    size_t row_bytes(int il) const { return c_.n_head_kv * kv_rotor_row_bytes(lowbit(il) ? kvq_ : KvQuantType::F16, c_.head_dim); }
+    size_t kv_bytes(int il) const { return (size_t) (c_.is_swa[il] ? W_ : o_.n_ctx) * row_bytes(il); }   // a slot
+    void * Kc(int il) const { return kc_[il].as<char>() + slot_ * kv_bytes(il); }                     // the active slot's
+    void * Vc(int il) const { return vc_[il].as<char>() + slot_ * kv_bytes(il); }
+    // low-bit rows in the global layers (kvq_)
+    KvQuantType kvq_ = KvQuantType::F16;
+    bool lowbit() const { return kvq_ != KvQuantType::F16; }
+    bool lowbit(int il) const { return lowbit() && !c_.is_swa[il]; }
+    // a slot's fp16 window: its ring has the positions from base on; its copy (lbs_) those of [cb, cn)
+    struct LbWin { int base = 0, cb = 0, cn = 0; };
+    LbWin win_;                               // the active slot's
+    std::vector<int> lb_at_;                  // layer -> its place in a slot's window (-1)
+    size_t lbw_slot_ = 0;                     // bytes of a slot's window: per global layer K, V [LB_ROWS][n_head_kv][128] halves
+    DevBuf lbw_, lbs_;                        // the slots' windows; the copies, made when a prompt has been read
+    DevBuf lbk_, lbv_;                        // a prefill chunk's K and V, rotated fp16
+    DevBuf lbp_;                              // a graph's first position, for kv_rotor_store_f32
+    KvRotorCache lb_cache(int il, int slot) const;
+    void lb_window(int slot, int p0, int nt, LbWin & w);   // before a pass: the ring has what it reads
+    void lb_keep();                           // after a prompt: the copy
+    void attn_lb(int il, int nt, int p0, bool w4y_direct);   // attn_dec of such a layer, its rows stored first
+    void attn_pf_lb(int il, int nt, int p0, int64_t fg_stride, int64_t gate_off);   // attn_pf_h
+    struct SlotState { int n_past = 0, sbase = 0; LbWin win; };
+    std::vector<SlotState> ss_;               // the slots' (the active one's are n_past_, sbase_, win_)
     int slot_ = 0;
     GlBatchMeta bat_ = {};                    // n > 0: decode_batch's pass is being launched
     int W_ = 0, sbase_ = 0;                   // sbase_: the oldest position the rings hold

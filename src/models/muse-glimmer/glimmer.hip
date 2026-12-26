@@ -1118,6 +1118,529 @@ k_gl_attn_batch(const float * __restrict__ q, const __half * __restrict__ K, con
     gl_attn_v2_body<1>(q, K + so, V + so, part, p - b, gl_lo(p, swa), swa > 0 ? m.ring[b] : 0, W, swa, kvrow, Hq, nt, nch, cap, scale);
 }
 
+// ---- the global layers' K and V in low-bit rows (G9_GL_KV=q8_0 | rotor4; rows, rotation and fp16 window: kv_rotor.h) ----
+// q is rotated as the rows are (k_gl_qk_lb, k_gl_qk_h_lb), the scan runs on rotated values and its sums are rotated back at the end of it.
+// A decoded or verified token at p reads keys 0 .. LB_SINK - 1 and the last LB_RECENT (its own included) from the fp16 window, the keys
+// between from the low-bit rows. These layers have no RoPE and no sliding window.
+constexpr int LB_SINK = 8, LB_RECENT = 64, LB_RING = 96, LB_ROWS = LB_SINK + LB_RING, LB_STAGE = 4;
+static_assert(LB_RING >= LB_RECENT + Glimmer::NMAX, "a forward_n of NMAX tokens, rolled back, leaves the window whole");
+static_assert(LB_STAGE >= 1 && LB_STAGE <= 4, "gl_unrot8 / gl_rot1: a row's rotation within 64 lanes");
+__constant__ KvRotorTab g_gl_rot = kv_rotor_make_tab();
+
+// R x of a row, a dim a lane (d = the lane's; kv_rotor_ref_rotate)
+static __device__ __forceinline__ float gl_rot1(float x, int d, int kvh, int seed) {
+    const int i = d & 3, j = d >> 2;
+    const float o1 = __shfl_xor(x, 1, 64), o2 = __shfl_xor(x, 2, 64), o3 = __shfl_xor(x, 3, 64);
+    const auto dim = [&](int k) { const int e = i ^ k; return e == 0 ? x : e == 1 ? o1 : e == 2 ? o2 : o3; };   // of the lane's 4-tuple
+    const float * m = g_gl_rot.m[kvr_rotor_of(j, kvh, seed)][i];
+    float y = fmaf(m[3], dim(3), fmaf(m[2], dim(2), fmaf(m[1], dim(1), m[0] * dim(0))));
+#pragma unroll
+    for (int s = 0; s < LB_STAGE; ++s) { const float o = __shfl_xor(y, 4 << s, 64); y = (j >> s) & 1 ? o - y : y + o; }
+    return y * kvr_stage_scale(LB_STAGE);
+}
+// x = R^T x of a row, dims 8a .. 8a + 7 in lane a of 16 (kv_rotor_ref_inv_rotate)
+static __device__ __forceinline__ void gl_unrot8(float (& x)[8], int a, int kvh, int seed) {
+#pragma unroll
+    for (int s = LB_STAGE - 1; s > 0; --s)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { const float o = __shfl_xor(x[i], 1 << (s - 1), 64); x[i] = (a >> (s - 1)) & 1 ? o - x[i] : x[i] + o; }
+    const float sc = kvr_stage_scale(LB_STAGE);
+    float t[2][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) { t[0][i] = (x[i] + x[i + 4]) * sc; t[1][i] = (x[i] - x[i + 4]) * sc; }
+#pragma unroll
+    for (int u = 0; u < 2; ++u) {
+        float y[4];
+        kvr_so4_t(g_gl_rot.m[kvr_rotor_of(2 * a + u, kvh, seed)], t[u], y);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) x[4 * u + i] = y[i];
+    }
+}
+
+// dims 8 d8 .. 8 d8 + 7 of a low-bit row as loaded: the codes, their group's header in w; and as fp16
+template <KvQuantType TY> static __device__ __forceinline__ uint4 gl_lb_load(const uint8_t * row, int d8) {
+    const uint32_t hdr = ((const uint32_t *) (row + (TY == KvQuantType::Q8_0 ? HD : HD / 2)))[d8 >> 3];
+    if constexpr (TY == KvQuantType::Q8_0) { const uint2 u = ((const uint2 *) row)[d8]; return make_uint4(u.x, u.y, 0, hdr); }
+    else return make_uint4(((const uint32_t *) row)[d8], 0, 0, hdr);
+}
+template <KvQuantType TY> static __device__ __forceinline__ uint4 gl_lb_open(uint4 r) {
+    const float s = kvr_h2f((uint16_t) r.w), z = kvr_h2f((uint16_t) (r.w >> 16));
+    uint32_t h[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float c0, c1;
+        if constexpr (TY == KvQuantType::Q8_0) {
+            const uint32_t w = i < 2 ? r.x : r.y;
+            c0 = (float) (int8_t) (w >> (16 * (i & 1))); c1 = (float) (int8_t) (w >> (16 * (i & 1) + 8));
+        } else { c0 = (float) ((r.x >> (8 * i)) & 15u); c1 = (float) ((r.x >> (8 * i + 4)) & 15u); }
+        h[i] = __builtin_bit_cast(uint32_t, __floats2half2_rn(fmaf(s, c0, z), fmaf(s, c1, z)));
+    }
+    return make_uint4(h[0], h[1], h[2], h[3]);
+}
+
+// a slot's rows of a layer as the kernels take them: low-bit [position][kv heads][row], the fp16 window [LB_ROWS][kv heads][HD]
+struct GlLbKv { const uint8_t * k, * v; const __half * kf, * vf; int seed; };
+
+// gl_qk_body for such a layer, but the rows are not written: q normed and rotated, k normed, both in place (kv_rotor_store_f32 takes k_
+// and v_ from there). Knows no position: the same launch in a graph and for decode_batch
+__global__ void __launch_bounds__(HD) k_gl_qk_lb(float * __restrict__ q, float * __restrict__ k, const float * __restrict__ qn,
+        const float * __restrict__ kn, int Hq, int Hkv, float eps, int seed) {
+    __shared__ float sh[HD / 64];
+    const int h = blockIdx.x, tk = blockIdx.y, d = threadIdx.x;
+    const bool isq = h < Hq;
+    float * x = isq ? q + ((int64_t) tk * Hq + h) * HD + d : k + ((int64_t) tk * Hkv + h - Hq) * HD + d;
+    const float v = *x;
+    const float r = rsqrtf(gl_block_sum<HD>(v * v, sh) / HD + eps);
+    float y = (v * r) * (isq ? qn[d] : kn[d]);
+    if (isq) y = gl_rot1(y, d, h / (Hq / Hkv), seed);
+    *x = y;
+}
+// k_gl_qk_h for such a layer: q scaled, rotated fp16 in attn_pf_h's layout, k and v fp32 for kv_rotor_store_f32
+__global__ void __launch_bounds__(HD) k_gl_qk_h_lb(const __half * __restrict__ qkvg, int64_t ntot, const float * __restrict__ qn,
+        const float * __restrict__ kn, __half * __restrict__ qh_out, float * __restrict__ k, float * __restrict__ v, int nt, int Hq, int Hkv,
+        float eps, float attn_scale, int seed) {
+    __shared__ float sh[HD / 64];
+    const int tk = blockIdx.x, d = threadIdx.x, G = Hq / Hkv;
+    const __half * row = qkvg + (int64_t) tk * ntot + d;
+    const float qnd = qn[d], knd = kn[d];
+    for (int h = 0; h < Hq; ++h) {
+        const float x = __half2float(row[(int64_t) h * HD]);
+        const float r = rsqrtf(gl_block_sum<HD>(x * x, sh) / HD + eps);
+        const int g = h / G, j = h % G;
+        qh_out[(((int64_t) g * nt + tk) * G + j) * HD + d] = __float2half(gl_rot1((x * r) * qnd, d, g, seed) * attn_scale);
+    }
+    for (int hk = 0; hk < Hkv; ++hk) {
+        const float x = __half2float(row[(int64_t) (Hq + hk) * HD]);
+        const float r = rsqrtf(gl_block_sum<HD>(x * x, sh) / HD + eps);
+        const int64_t o = ((int64_t) tk * Hkv + hk) * HD + d;
+        k[o] = (x * r) * knd;
+        v[o] = __half2float(row[(int64_t) (Hq + Hkv + hk) * HD]);
+    }
+}
+
+// gl_attn_v2_body on such rows (its blocks, lanes, chunks and arithmetic; read that first). What is different: a chunk's keys are read in
+// up to three runs of tiles, the same order for every token: tile 0 of the window (the sinks), the low-bit rows, the window's ring. A tile
+// that holds window keys of some of a token's keys and low-bit ones of others is thus read once from each side, masked by the token's own
+// position, so what a token computes still does not depend on the block's other tokens (a run without keys of its own changes nothing).
+template <KvQuantType TY, int MR>
+static __device__ __forceinline__ void gl_attn_lb_body(const float * __restrict__ q, const GlLbKv kvp, float * __restrict__ part, int p0,
+        int Hq, int Hkv, int nt, int nch, int cap, float scale) {
+    constexpr int G = 16, BK = 64;
+    constexpr int UK = 8, UV = 4;
+    constexpr int RB = (int) kv_rotor_row_bytes(TY, HD);
+    typedef uint32_t rowv __attribute__((ext_vector_type(MR)));
+    alignas(16) __shared__ uint32_t qs[HD / 2][G][MR];
+    alignas(16) __shared__ uint32_t ps[BK / 2][G][MR];
+    __shared__ uint4 kv[256];
+    const int tid = threadIdx.x, a = tid & 15, h = tid >> 4;
+    const int t0 = blockIdx.x * MR, c = blockIdx.y, kvh = blockIdx.z;
+    const int t1 = min(nt, t0 + MR) - 1, ke = p0 + t1 + 1;
+    const auto ch_of = [&](int tk) { return gl_ch2(p0 + tk + 1, cap); };
+    const int chs[2] = {ch_of(t0), ch_of(t1)};
+    const int nsw = chs[0] == chs[1] ? 1 : 2;
+    const int sa[2] = {c * chs[0], c * chs[1]}, sb[2] = {min(sa[0] + chs[0], ke), min(sa[1] + chs[1], ke)};
+    const int64_t row0 = (int64_t) t0 * Hq + kvh * G + h;
+    float2 * pm = (float2 *) (part + (int64_t) nt * Hq * nch * HD);
+    if (sa[0] >= sb[0] && (nsw == 1 || sa[1] >= sb[1])) {
+        if (a == 0)
+            for (int m = 0; m <= t1 - t0; ++m) pm[(row0 + m * Hq) * nch + c] = make_float2(-INFINITY, 0.0f);
+        return;
+    }
+#pragma unroll
+    for (int m = 0; m < MR; ++m)
+#pragma unroll
+        for (int u = 0; u < 2; ++u) {
+            const int i4 = tid + 256 * u, hq = i4 >> 5, d2 = 2 * (i4 & 31);
+            const bool on = t0 + m <= t1;
+            const float4 v = on ? ((const float4 *) (q + ((int64_t) (t0 + m) * Hq + kvh * G) * HD))[i4] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            qs[d2][hq][m]     = __builtin_bit_cast(uint32_t, __floats2half2_rn(v.x * scale, v.y * scale));
+            qs[d2 + 1][hq][m] = __builtin_bit_cast(uint32_t, __floats2half2_rn(v.z * scale, v.w * scale));
+        }
+
+    constexpr float LOG2E = 1.4426950408889634f, NONE = -3e30f, ISNONE = -1e29f;
+    // token tk's low-bit keys are LB_SINK .. recent(tk) - 1; those of the block's tokens: up to r1, their ring rows: from r0
+    const auto recent = [&](int tk) { return max(LB_SINK, p0 + tk + 1 - LB_RECENT); };
+    const int r0 = recent(t0), r1 = recent(t1), rb = (ke - 1) / LB_RING * LB_RING;
+    const int rs = Hkv * RB, ws = Hkv * HD;
+    const uint8_t * Kl = kvp.k + kvh * RB, * Vl = kvp.v + kvh * RB;          // the kv head's, low-bit
+    const __half * Kw = kvp.kf + kvh * HD, * Vw = kvp.vf + kvh * HD;         // and of the window
+    // the runs: 0 tile 0 of the window, 1 the low-bit rows, 2 the ring, 3 none left
+    struct Tile { int run, k0; };
+    const auto low = [](Tile t) { return t.run == 1; };
+    // dims 8 d8 .. of key k in t's rows, as loaded; zeros where the block's tokens have no key there (that row may never have been written)
+    const auto fetch = [&](Tile t, const uint8_t * lo, const __half * wi, int k, int d8) -> uint4 {
+        if (low(t)) return k >= LB_SINK && k < r1 ? gl_lb_load<TY>(lo + (int64_t) k * rs, d8) : make_uint4(0, 0, 0, 0);
+        if (!((k < LB_SINK || k >= r0) && k < ke)) return make_uint4(0, 0, 0, 0);
+        const int w = k < LB_SINK ? k : LB_SINK + gl_row(k, rb, LB_RING);
+        return ((const uint4 *) (wi + (int64_t) w * ws))[d8];
+    };
+    const auto fetch_k = [&](Tile t, int d0) { return fetch(t, Kl, Kw, t.k0 + (tid >> 2), (d0 >> 3) + (tid & 3)); };
+    const auto fetch_v = [&](Tile t, int ks0) { return fetch(t, Vl, Vw, t.k0 + ks0 + (tid >> 4), a); };
+    float O[MR][8], mx[MR], l[MR];
+#pragma unroll
+    for (int m = 0; m < MR; ++m) {
+        mx[m] = NONE; l[m] = 0.0f;
+#pragma unroll
+        for (int d = 0; d < 8; ++d) O[m][d] = 0.0f;
+    }
+    __syncthreads();
+
+#pragma clang loop unroll(disable)
+    for (int u = 0; u < nsw; ++u) {
+        const int ch = chs[u], k1 = sb[u];
+        if (sa[u] >= k1) continue;
+        const int l1 = r1 > LB_SINK ? min(k1, r1) : 0, w0 = max(max(sa[u], BK), r0 & ~(BK - 1));
+        const auto from = [&](int run, int k0) -> Tile {   // that tile, or the first one of the next run that has any
+            if (run == 1 && k0 >= l1) { run = 2; k0 = w0; }
+            if (run == 2 && k0 >= k1) run = 3;
+            return {run, k0};
+        };
+        Tile t = sa[u] == 0 ? Tile{0, 0} : from(1, sa[u]);
+        uint4 cur = fetch_k(t, 0);   // the next LDS fill
+#pragma clang loop unroll(disable)
+        while (t.run < 3) {
+            const Tile nx = t.run == 0 ? from(1, 0) : from(t.run, t.k0 + BK);
+            // ---- s = K q
+            float s[MR][4];
+#pragma unroll
+            for (int m = 0; m < MR; ++m) s[m][0] = s[m][1] = s[m][2] = s[m][3] = 0.0f;
+#pragma clang loop unroll(disable)
+            for (int d0 = 0; d0 < HD; d0 += 32) {
+                {
+                    uint16_t * ks = (uint16_t *) kv + (tid & 3) * 8 * BK + (tid >> 2);
+                    const uint4 x = low(t) ? gl_lb_open<TY>(cur) : cur;
+                    const uint32_t w[4] = {x.x, x.y, x.z, x.w};
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) { ks[2 * i * BK] = (uint16_t) w[i]; ks[(2 * i + 1) * BK] = (uint16_t) (w[i] >> 16); }
+                }
+                __syncthreads();
+                cur = d0 + 32 < HD ? fetch_k(t, d0 + 32) : fetch_v(t, 0);
+                const uint2 * ks2 = (const uint2 *) kv;
+                uint32_t acc[2][MR] = {};
+#pragma clang loop unroll(disable)
+                for (int i0 = 0; i0 < 16; i0 += UK) {
+#pragma unroll
+                    for (int i = i0; i < i0 + UK; ++i) {
+                        const uint2 e = ks2[2 * i * 16 + a], o = ks2[(2 * i + 1) * 16 + a];
+                        const rowv qv = *(const rowv *) qs[(d0 >> 1) + i][h];
+#pragma unroll
+                        for (int m = 0; m < MR; ++m) {
+                            acc[0][m] = gl_fa_fma_hi(o.x, qv[m], gl_fa_fma_lo(e.x, qv[m], acc[0][m]));
+                            acc[1][m] = gl_fa_fma_hi(o.y, qv[m], gl_fa_fma_lo(e.y, qv[m], acc[1][m]));
+                        }
+                    }
+                }
+#pragma unroll
+                for (int m = 0; m < MR; ++m) {
+                    s[m][0] = gl_mix_lo(acc[0][m], 1.0f, s[m][0]); s[m][1] = gl_mix_hi(acc[0][m], 1.0f, s[m][1]);
+                    s[m][2] = gl_mix_lo(acc[1][m], 1.0f, s[m][2]); s[m][3] = gl_mix_hi(acc[1][m], 1.0f, s[m][3]);
+                }
+                __syncthreads();
+            }
+            // ---- online softmax
+            const bool all = nsw == 1 && t1 - t0 == MR - 1 && low(t) && t.k0 >= LB_SINK && t.k0 + BK <= r0;   // nothing to mask
+            float wt[MR];
+#pragma unroll
+            for (int m = 0; m < MR; ++m) {
+                if (!all) {
+                    const int p = p0 + t0 + m, rc = recent(t0 + m);
+                    const bool on = t0 + m <= t1 && ch_of(t0 + m) == ch;
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const int k = t.k0 + 4 * a + i;
+                        const bool lowk = k >= LB_SINK && k < rc;
+                        if (!on || k > p || lowk != low(t)) s[m][i] = NONE;
+                    }
+                }
+                float mt = fmaxf(fmaxf(s[m][0], s[m][1]), fmaxf(s[m][2], s[m][3]));
+#pragma unroll
+                for (int o = 8; o > 0; o >>= 1) mt = fmaxf(mt, __shfl_xor(mt, o, 16));
+                const bool none = mt < ISNONE;
+                const float mo = mx[m], mn = fmaxf(mo, mt), m0 = none ? 0.0f : mt;
+                const float corr = mo < ISNONE ? 0.0f : exp2f((mo - mn) * LOG2E);
+                wt[m] = none ? 0.0f : exp2f((mt - mn) * LOG2E);
+                const float e0 = exp2f((s[m][0] - m0) * LOG2E), e1 = exp2f((s[m][1] - m0) * LOG2E);
+                const float e2 = exp2f((s[m][2] - m0) * LOG2E), e3 = exp2f((s[m][3] - m0) * LOG2E);
+                float ls = (e0 + e1) + (e2 + e3);
+#pragma unroll
+                for (int o = 8; o > 0; o >>= 1) ls += __shfl_xor(ls, o, 16);
+                l[m] = l[m] * corr + ls * wt[m];
+                mx[m] = mn;
+#pragma unroll
+                for (int d = 0; d < 8; ++d) O[m][d] *= corr;
+                ps[2 * a][h][m]     = __builtin_bit_cast(uint32_t, __floats2half2_rn(e0, e1));
+                ps[2 * a + 1][h][m] = __builtin_bit_cast(uint32_t, __floats2half2_rn(e2, e3));
+            }
+            // ---- o += p V
+            uint32_t acc[4][MR] = {};
+#pragma clang loop unroll(disable)
+            for (int ks0 = 0; ks0 < BK; ks0 += 16) {
+                kv[tid] = low(t) ? gl_lb_open<TY>(cur) : cur;
+                __syncthreads();
+                if (ks0 + 16 < BK) cur = fetch_v(t, ks0 + 16);
+                else if (nx.run < 3) cur = fetch_k(nx, 0);
+#pragma clang loop unroll(disable)
+                for (int i0 = 0; i0 < 8; i0 += UV) {
+#pragma unroll
+                    for (int i = i0; i < i0 + UV; ++i) {
+                        const uint4 e = kv[2 * i * 16 + a], o = kv[(2 * i + 1) * 16 + a];
+                        const rowv pv = *(const rowv *) ps[(ks0 >> 1) + i][h];
+                        const uint32_t ea[4] = {e.x, e.y, e.z, e.w}, oa[4] = {o.x, o.y, o.z, o.w};
+#pragma unroll
+                        for (int n = 0; n < 4; ++n)
+#pragma unroll
+                            for (int m = 0; m < MR; ++m) acc[n][m] = gl_fa_fma_hi(oa[n], pv[m], gl_fa_fma_lo(ea[n], pv[m], acc[n][m]));
+                    }
+                }
+                __syncthreads();
+            }
+#pragma unroll
+            for (int m = 0; m < MR; ++m)
+#pragma unroll
+                for (int n = 0; n < 4; ++n) {
+                    O[m][2 * n]     = gl_mix_lo(acc[n][m], wt[m], O[m][2 * n]);
+                    O[m][2 * n + 1] = gl_mix_hi(acc[n][m], wt[m], O[m][2 * n + 1]);
+                }
+            t = nx;
+        }
+    }
+    // the chunk's sums rotated back here, a token's own: k_gl_comb adds chunks as it does those of fp16 rows
+#pragma unroll
+    for (int m = 0; m < MR; ++m) gl_unrot8(O[m], a, kvh, kvp.seed);
+#pragma unroll
+    for (int m = 0; m < MR; ++m) {
+        if (t0 + m > t1) continue;
+        const int64_t r = (row0 + m * Hq) * nch + c;
+        const bool none = mx[m] < ISNONE;
+        if (a == 0) pm[r] = make_float2(none ? -INFINITY : mx[m], l[m]);
+        if (none) continue;
+        float4 * pr = (float4 *) (part + r * HD) + 2 * a;
+        pr[0] = make_float4(O[m][0], O[m][1], O[m][2], O[m][3]);
+        pr[1] = make_float4(O[m][4], O[m][5], O[m][6], O[m][7]);
+    }
+}
+template <KvQuantType TY, int MR>
+__global__ void __launch_bounds__(256)
+#ifdef __HIP_DEVICE_COMPILE__
+__attribute__((amdgpu_waves_per_eu(2)))
+#endif
+k_gl_attn_lb(const float * __restrict__ q, GlLbKv kv, float * __restrict__ part, DInt p0_, int Hq, int Hkv, int nt, int nch, int cap, float scale) {
+    gl_attn_lb_body<TY, MR>(q, kv, part, p0_.get(dint_base(g_gl_step.p0)), Hq, Hkv, nt, nch, cap, scale);
+}
+// decode_batch: token b with its own slot's rows (a slot's: kvslot bytes, its window's: wslot halves further) and position (k_gl_attn_batch)
+template <KvQuantType TY>
+__global__ void __launch_bounds__(256)
+#ifdef __HIP_DEVICE_COMPILE__
+__attribute__((amdgpu_waves_per_eu(2)))
+#endif
+k_gl_attn_lb_batch(const float * __restrict__ q, GlLbKv kv, float * __restrict__ part, GlBatchMeta m, int64_t kvslot, int64_t wslot,
+        int Hq, int Hkv, int nt, int nch, int cap, float scale) {
+    const int b = blockIdx.x;
+    const int64_t s = m.slot[b];
+    const GlLbKv own = {kv.k + s * kvslot, kv.v + s * kvslot, kv.kf + s * wslot, kv.vf + s * wslot, kv.seed};
+    gl_attn_lb_body<TY, 1>(q, own, part, m.pos[b] - b, Hq, Hkv, nt, nch, cap, scale);
+}
+
+// k_gl_flash_attn on such rows (G = 16). All of the chunk's own keys (Kc, Vc: its rows rotated, fp16) and the LB_RECENT before it are read as
+// fp16, so its tokens see at least as many fp16 keys as decoded ones. Runs before the chunk goes to the cache: the ring still ends at p0
+template <KvQuantType TY>
+__global__ void __launch_bounds__(256)
+#ifdef __HIP_DEVICE_COMPILE__
+__attribute__((amdgpu_waves_per_eu(2)))
+#endif
+k_gl_flash_attn_lb(const __half * __restrict__ Q, GlLbKv kvp, const __half * __restrict__ Kc, const __half * __restrict__ Vc,
+        const __half * __restrict__ fg_gate, int64_t fg_stride, int64_t gate_off, __half * __restrict__ ao_h, int nt, int p0, int Hq, int Hkv) {
+    constexpr int G = 16, BR = 64, BC = 64;
+    constexpr int RB = (int) kv_rotor_row_bytes(TY, HD);
+    __shared__ uint4 qs[HD / 2][16];
+    __shared__ uint4 ps[BC / 2][16];
+    __shared__ uint4 kvs[256];
+
+    const int tid = threadIdx.x, wv = tid >> 6, lane = tid & 63, a = lane & 15, b = lane >> 4, wb = wv * 4 + b;
+    const int bx = (int) gridDim.x - 1 - (int) blockIdx.x;
+    const int r0 = bx * BR, g = blockIdx.y, rows_tot = G * nt;
+    const __half * Qg = Q + (int64_t) g * rows_tot * HD;
+    {
+        uint32_t * qs_u32 = (uint32_t *) qs;
+        const int r_ld = tid >> 4, c4 = tid & 15, b_q = r_ld & 3, m_q = r_ld >> 2;
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const int gr = r0 + u * 16 + r_ld;
+            const uint4 qv = gr < rows_tot ? ((const uint4 *) (Qg + (int64_t) gr * HD))[c4] : make_uint4(0, 0, 0, 0);
+            const int dst_wb = u * 4 + b_q;
+            qs_u32[((4 * c4 + 0) * 16 + dst_wb) * 4 + m_q] = qv.x;
+            qs_u32[((4 * c4 + 1) * 16 + dst_wb) * 4 + m_q] = qv.y;
+            qs_u32[((4 * c4 + 2) * 16 + dst_wb) * 4 + m_q] = qv.z;
+            qs_u32[((4 * c4 + 3) * 16 + dst_wb) * 4 + m_q] = qv.w;
+        }
+    }
+    __syncthreads();
+
+    const int r_base = wv * 16 + b;
+    const int pos_wv = p0 + __builtin_amdgcn_readfirstlane(min(nt - 1, (r0 + wv * 16) / G));   // the wave's token (its 16 rows)
+    const int k_end = p0 + min(nt - 1, (r0 + BR - 1) / G) + 1;
+    // key k: the sinks and the last LB_RECENT before the chunk in the window, low-bit ones between, then the chunk's own
+    const int rc = p0 - LB_RECENT, rb = p0 > 0 ? (p0 - 1) / LB_RING * LB_RING : 0, rs = Hkv * RB, ws = Hkv * HD;
+    const auto is_f16 = [&](int k) { return k < LB_SINK || k >= rc; };
+    const auto fetch = [&](bool low, const uint8_t * lo, const __half * wi, const __half * own, int k, int d8) -> uint4 {
+        if (k >= k_end) return make_uint4(0, 0, 0, 0);
+        if (low || !is_f16(k)) return gl_lb_load<TY>(lo + (int64_t) k * rs + g * RB, d8);
+        const __half * r = k >= p0 ? own + (int64_t) (k - p0) * ws : wi + (int64_t) (k < LB_SINK ? k : LB_SINK + gl_row(k, rb, LB_RING)) * ws;
+        return ((const uint4 *) (r + g * HD))[d8];
+    };
+    const auto open = [&](bool low, uint4 x, int k) { return low || (!is_f16(k) && k < k_end) ? gl_lb_open<TY>(x) : x; };
+
+    float O_f[4][8];
+    float m_row[4], l_row[4];
+#pragma unroll
+    for (int m = 0; m < 4; ++m) {
+        m_row[m] = -3e30f;
+        l_row[m] = 0.0f;
+#pragma unroll
+        for (int d = 0; d < 8; ++d) O_f[m][d] = 0.0f;
+    }
+
+    constexpr float LOG2E = 1.4426950408889634f;
+    const int kk_k = tid >> 2, c4_k = tid & 3;
+    const int kk_v = tid >> 4, c4_v = tid & 15;
+
+    for (int k0 = 0; k0 < k_end; k0 += BC) {
+        const bool low = k0 >= LB_SINK && k0 + BC <= rc;   // the whole tile
+        uint32_t acc_s[2][4] = {};
+
+        const auto fetch_k = [&](int d0) { return fetch(low, kvp.k, kvp.kf, Kc, k0 + kk_k, (d0 >> 3) + c4_k); };
+        uint4 kv_cur = fetch_k(0);
+#pragma clang loop unroll(disable)
+        for (int d0 = 0; d0 < HD; d0 += 32) {
+            {
+                uint16_t * ksh = (uint16_t *) kvs + c4_k * 8 * 64 + kk_k;
+                const uint4 x = open(low, kv_cur, k0 + kk_k);
+                const uint32_t w[4] = {x.x, x.y, x.z, x.w};
+#pragma unroll
+                for (int i = 0; i < 4; ++i) { ksh[2 * i * 64] = (uint16_t) w[i]; ksh[(2 * i + 1) * 64] = (uint16_t) (w[i] >> 16); }
+            }
+            __syncthreads();
+            if (d0 + 32 < HD) kv_cur = fetch_k(d0 + 32);
+            const uint2 * ks2 = (const uint2 *) kvs;
+            const int dp0 = d0 >> 1;
+#pragma unroll
+            for (int h = 0; h < 16; ++h) {
+                const uint2 k0p = ks2[(2 * h)     * 16 + a];
+                const uint2 k1p = ks2[(2 * h + 1) * 16 + a];
+                const uint4 qv  = qs[dp0 + h][wb];
+                const uint32_t qa[4] = {qv.x, qv.y, qv.z, qv.w};
+#pragma unroll
+                for (int m = 0; m < 4; ++m) {
+                    acc_s[0][m] = gl_fa_fma_hi(k1p.x, qa[m], gl_fa_fma_lo(k0p.x, qa[m], acc_s[0][m]));
+                    acc_s[1][m] = gl_fa_fma_hi(k1p.y, qa[m], gl_fa_fma_lo(k0p.y, qa[m], acc_s[1][m]));
+                }
+            }
+            __syncthreads();
+        }
+
+        const int kc0 = k0 + 4 * a;
+        const bool full_valid = k0 + BC <= pos_wv + 1;
+        uint32_t p_lo[4], p_hi[4];
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            const float2 s01 = __half22float2(__builtin_bit_cast(__half2, acc_s[0][m]));
+            const float2 s23 = __half22float2(__builtin_bit_cast(__half2, acc_s[1][m]));
+            float s0 = s01.x, s1 = s01.y, s2 = s23.x, s3 = s23.y;
+            if (!full_valid) {
+                if (kc0     > pos_wv) s0 = -3e30f;
+                if (kc0 + 1 > pos_wv) s1 = -3e30f;
+                if (kc0 + 2 > pos_wv) s2 = -3e30f;
+                if (kc0 + 3 > pos_wv) s3 = -3e30f;
+            }
+            float mt = fmaxf(fmaxf(s0, s1), fmaxf(s2, s3));
+#pragma unroll
+            for (int o = 8; o > 0; o >>= 1) mt = fmaxf(mt, __shfl_xor(mt, o, 16));
+            const float mo = m_row[m];
+            const float mn = fmaxf(mo, mt);
+            const float corr = (mo < -1e29f || mn < -1e29f) ? 0.0f : exp2f((mo - mn) * LOG2E);
+            const float e0 = s0 > -1e29f ? exp2f((s0 - mn) * LOG2E) : 0.0f;
+            const float e1 = s1 > -1e29f ? exp2f((s1 - mn) * LOG2E) : 0.0f;
+            const float e2 = s2 > -1e29f ? exp2f((s2 - mn) * LOG2E) : 0.0f;
+            const float e3 = s3 > -1e29f ? exp2f((s3 - mn) * LOG2E) : 0.0f;
+            float ls = (e0 + e1) + (e2 + e3);
+#pragma unroll
+            for (int o = 8; o > 0; o >>= 1) ls += __shfl_xor(ls, o, 16);
+            l_row[m] = l_row[m] * corr + ls;
+            m_row[m] = mn;
+#pragma unroll
+            for (int d = 0; d < 8; ++d) O_f[m][d] *= corr;
+            p_lo[m] = __builtin_bit_cast(uint32_t, __floats2half2_rn(e0, e1));
+            p_hi[m] = __builtin_bit_cast(uint32_t, __floats2half2_rn(e2, e3));
+        }
+        ps[2 * a][wb]     = make_uint4(p_lo[0], p_lo[1], p_lo[2], p_lo[3]);
+        ps[2 * a + 1][wb] = make_uint4(p_hi[0], p_hi[1], p_hi[2], p_hi[3]);
+
+        const auto fetch_v = [&](int ks0) { return fetch(low, kvp.v, kvp.vf, Vc, k0 + ks0 + kk_v, c4_v); };
+        uint4 vv_cur = fetch_v(0);
+        uint32_t acc_o[4][4] = {};
+
+#pragma clang loop unroll(disable)
+        for (int ks0 = 0; ks0 < BC; ks0 += 16) {
+            kvs[kk_v * 16 + c4_v] = open(low, vv_cur, k0 + ks0 + kk_v);
+            __syncthreads();
+            if (ks0 + 16 < BC) vv_cur = fetch_v(ks0 + 16);
+            const int kp0 = ks0 >> 1;
+#pragma unroll
+            for (int h = 0; h < 8; ++h) {
+                const uint4 v0 = kvs[(2 * h)     * 16 + a];
+                const uint4 v1 = kvs[(2 * h + 1) * 16 + a];
+                const uint4 pv = ps[kp0 + h][wb];
+                const uint32_t va0[4] = {v0.x, v0.y, v0.z, v0.w};
+                const uint32_t va1[4] = {v1.x, v1.y, v1.z, v1.w};
+                const uint32_t pa[4]  = {pv.x, pv.y, pv.z, pv.w};
+#pragma unroll
+                for (int n = 0; n < 4; ++n)
+#pragma unroll
+                    for (int m = 0; m < 4; ++m)
+                        acc_o[n][m] = gl_fa_fma_hi(va1[n], pa[m], gl_fa_fma_lo(va0[n], pa[m], acc_o[n][m]));
+            }
+            __syncthreads();
+        }
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+#pragma unroll
+            for (int n = 0; n < 4; ++n) {
+                const float2 f = __half22float2(__builtin_bit_cast(__half2, acc_o[n][m]));
+                O_f[m][2 * n]     += f.x;
+                O_f[m][2 * n + 1] += f.y;
+            }
+        }
+    }
+
+    // normalised, rotated back, times sigmoid(gate)
+#pragma unroll
+    for (int m = 0; m < 4; ++m) {
+        const float inv = l_row[m] > 0.0f ? 1.0f / l_row[m] : 0.0f;
+#pragma unroll
+        for (int d = 0; d < 8; ++d) O_f[m][d] *= inv;
+        gl_unrot8(O_f[m], a, g, kvp.seed);
+    }
+#pragma unroll
+    for (int m = 0; m < 4; ++m) {
+        const int gr = r0 + r_base + 4 * m;
+        if (gr >= rows_tot) continue;
+        const int tk = gr / G, j = gr % G;
+        const int64_t h_off = (int64_t) (g * G + j) * HD;
+        const uint4 gv = ((const uint4 *) (fg_gate + (int64_t) tk * fg_stride + gate_off + h_off))[a];
+        const uint32_t ga[4] = {gv.x, gv.y, gv.z, gv.w};
+        uint32_t oa[4];
+#pragma unroll
+        for (int n = 0; n < 4; ++n) {
+            const float2 gf = __half22float2(__builtin_bit_cast(__half2, ga[n]));
+            oa[n] = __builtin_bit_cast(uint32_t, __floats2half2_rn(O_f[m][2 * n]     * (1.0f / (1.0f + __expf(-gf.x))),
+                                                                   O_f[m][2 * n + 1] * (1.0f / (1.0f + __expf(-gf.y)))));
+        }
+        ((uint4 *) (ao_h + (int64_t) tk * Hq * HD + h_off))[a] = make_uint4(oa[0], oa[1], oa[2], oa[3]);
+    }
+}
+
+__global__ void k_gl_pos(int * p, int v) { *p = v; }   // the position kv_rotor_store_f32 reads in a graph
+
 // ---- prefill attention (K-tiled online softmax + rocBLAS fp16/fp32) ----
 __global__ void k_gl_q2h_scale(const float * __restrict__ q, __half * __restrict__ qh, int t0, int rows, int G, int g, int Hq, float scale) {
     const int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x;
@@ -1429,6 +1952,13 @@ __global__ void __launch_bounds__(256) k_gl_tap(const float4 * __restrict__ x, f
 // k_gl_w4 (Q4_K matvecs of 1 .. 16 columns, the weights read once) is in gl_w4.{h,hip}, shared with dflash2.hip
 
 int env_int(const char * n, int d) { const char * v = getenv(n); return v && *v ? atoi(v) : d; }
+const char * kv_name(KvQuantType t) { return t == KvQuantType::F16 ? "f16" : t == KvQuantType::Q8_0 ? "q8_0" : "rotor4"; }
+KvQuantType env_kv(KvQuantType d) {   // G9_GL_KV
+    const char * v = getenv("G9_GL_KV");
+    if (!v || !*v) return d;
+    for (KvQuantType t : {KvQuantType::F16, KvQuantType::Q8_0, KvQuantType::ROTOR4}) if (!strcmp(v, kv_name(t))) return t;
+    throw std::runtime_error(std::string("G9_GL_KV=") + v + ": f16, q8_0 or rotor4");
+}
 
 // rows of the fp16 prefill's GEMMs for a chunk of nt tokens: whole fours (the fast Tensile solution takes no others: pp354 311 tok/s,
 // pp356 458), the rows past nt zeros in and out. Everything but the GEMMs keeps to the nt real rows. G9_GL_PF_PAD=0: nt rows
@@ -1528,9 +2058,25 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
     // a layer's slots one after the other
     W_ = std::min(o_.n_ctx, c.n_swa - 1 + T_);
     kc_.resize(c.n_layer); vc_.resize(c.n_layer);
+    kvq_ = env_kv(o_.kv_type);
+    if (lowbit() && Hq != 16 * Hkv) throw std::runtime_error("glimmer: G9_GL_KV=" + std::string(kv_name(kvq_)) + " needs 16 q heads a kv head");
     for (int il = 0; il < c.n_layer; ++il) {
-        kc_[il].alloc((size_t) o_.n_slots * kv_slot(il) * 2);
-        vc_[il].alloc((size_t) o_.n_slots * kv_slot(il) * 2);
+        kc_[il].alloc((size_t) o_.n_slots * kv_bytes(il));
+        vc_[il].alloc((size_t) o_.n_slots * kv_bytes(il));
+    }
+    if (lowbit()) {
+        lb_at_.assign(c.n_layer, -1);
+        int ng = 0;
+        for (int il = 0; il < c.n_layer; ++il) if (lowbit(il)) lb_at_[il] = ng++;
+        lbw_slot_ = (size_t) ng * 2 * LB_ROWS * kvrow_ * 2;
+        lbw_.alloc((size_t) o_.n_slots * lbw_slot_); lbs_.alloc((size_t) o_.n_slots * lbw_slot_);
+        lbk_.alloc((size_t) T_ * kvrow_ * 2); lbv_.alloc((size_t) T_ * kvrow_ * 2);
+        lbp_.alloc(4);
+        if (rank_ == 0) {
+            const double mb = (double) o_.n_slots * ng * 2 * o_.n_ctx * Hkv / 1048576.0;
+            fprintf(stderr, "g9: glimmer: global layers' KV in %s rows: %.0f MB%s (f16: %.0f MB), fp16 windows %.1f MB\n", kv_name(kvq_),
+                    mb * kv_rotor_row_bytes(kvq_, HD), comm_ ? " a card" : "", mb * kv_rotor_row_bytes(KvQuantType::F16, HD), 2.0 * o_.n_slots * lbw_slot_ / 1048576.0);
+        }
     }
     const size_t T = pf_pad_rows(T_);   // rows a pass buffer holds: a pass's T_ at most, and its GEMMs' padding
     for (auto & x : xres_) x.alloc(T * E * 4);
@@ -1720,7 +2266,7 @@ void Glimmer::set_on_tap_rank(std::function<void(int rank, const float * rows, i
 
 void Glimmer::reset() {
     if (ts_fan()) { ts_run([](Glimmer & r) { r.reset(); }); return; }
-    n_past_ = 0; last_n_ = 0; sbase_ = 0; tap_n_ = 0;
+    n_past_ = 0; last_n_ = 0; sbase_ = 0; tap_n_ = 0; win_ = LbWin();
     G9_CK(hipStreamSynchronize(st_));
 }
 
@@ -1729,9 +2275,9 @@ void Glimmer::set_slot(int s) {
     if (s < 0 || s >= o_.n_slots) throw std::runtime_error("glimmer: slot " + std::to_string(s) + " of " + std::to_string(o_.n_slots));
     if (s == slot_) return;
     if (ts_fan()) { ts_run([=](Glimmer & r) { r.set_slot(s); }); return; }
-    ss_[slot_] = {n_past_, sbase_};
+    ss_[slot_] = {n_past_, sbase_, win_};
     slot_ = s;
-    n_past_ = ss_[s].n_past; sbase_ = ss_[s].sbase;
+    n_past_ = ss_[s].n_past; sbase_ = ss_[s].sbase; win_ = ss_[s].win;
     last_n_ = 0;
 }
 
@@ -1767,7 +2313,8 @@ std::vector<StateRegion> Glimmer::state_regions(int rank) const {
     }
     std::vector<StateRegion> r;
     for (int il = 0; il < c_.n_layer; ++il)
-        if (c_.is_swa[il]) { r.push_back({Kc(il), (size_t) kv_slot(il) * 2}); r.push_back({Vc(il), (size_t) kv_slot(il) * 2}); }
+        if (c_.is_swa[il]) { r.push_back({Kc(il), kv_bytes(il)}); r.push_back({Vc(il), kv_bytes(il)}); }
+    if (lowbit()) r.push_back({lbw_.as<char>() + slot_ * lbw_slot_, lbw_slot_});
     return r;
 }
 
@@ -1775,7 +2322,7 @@ std::vector<StateRegion> Glimmer::seq_regions(int rank, int n) const {
     if (rank == 1) return ts_ ? ts_->peer->seq_regions(0, n) : std::vector<StateRegion>{};
     std::vector<StateRegion> r;
     for (int il = 0; il < c_.n_layer; ++il)
-        if (!c_.is_swa[il]) for (void * b : {Kc(il), Vc(il)}) r.push_back({b, (size_t) n * kvrow_ * 2});
+        if (!c_.is_swa[il]) for (void * b : {Kc(il), Vc(il)}) r.push_back({b, (size_t) n * row_bytes(il)});
     return r;
 }
 
@@ -1784,6 +2331,57 @@ void Glimmer::set_restored(int n) {
     if (n < 0 || n > o_.n_ctx) throw std::runtime_error("glimmer: set_restored out of range");
     sbase_ = W_ >= o_.n_ctx ? 0 : std::max(0, n - (c_.n_swa - 1));
     n_past_ = n; last_n_ = 0; tap_n_ = 0;
+    win_ = LbWin{std::max(0, n - LB_RECENT), 0, 0};
+}
+
+// ------------------------------------------------------------------ the global layers' low-bit rows (G9_GL_KV)
+
+KvRotorCache Glimmer::lb_cache(int il, int slot) const {
+    KvRotorCache k;
+    k.type = kvq_; k.D = HD; k.n_kvh = c_.n_head_kv;
+    k.k = kc_[il].as<uint8_t>() + slot * kv_bytes(il);
+    k.v = vc_[il].as<uint8_t>() + slot * kv_bytes(il);
+    k.kf = (uint16_t *) (lbw_.as<char>() + slot * lbw_slot_) + (int64_t) lb_at_[il] * 2 * LB_ROWS * kvrow_;
+    k.vf = k.kf + LB_ROWS * kvrow_;
+    k.p.seed = il; k.p.n_stage = LB_STAGE; k.p.n_sink = LB_SINK; k.p.n_recent = LB_RECENT; k.p.n_ring = LB_RING;
+    return k;
+}
+
+// Before a pass of nt tokens at p0: the ring must hold the LB_RECENT positions below p0. It does after any forward_n and its commit; not
+// after a longer rewind (other positions are in those rows then). They come back from the copy of the last prompt's end where it has
+// them (the same request again: the same bits), else from their low-bit rows.
+void Glimmer::lb_window(int slot, int p0, int nt, LbWin & w) {
+    if (!lowbit()) return;
+    const int need = std::max(LB_SINK, p0 - LB_RECENT);
+    if (w.base > need) {
+        if (w.cb <= need && p0 <= w.cn) {
+            G9_CK(hipMemcpyAsync(lbw_.as<char>() + slot * lbw_slot_, lbs_.as<char>() + slot * lbw_slot_, lbw_slot_, hipMemcpyDeviceToDevice, st_));
+            w.base = w.cb;
+        } else {
+            for (int il = 0; il < c_.n_layer; ++il) {
+                if (!lowbit(il)) continue;
+                const KvRotorCache k = lb_cache(il, slot);
+                KvRotorCache ring;   // the ring as an fp16 cache: rows go in as they are, they are rotated already
+                ring.type = KvQuantType::F16; ring.D = HD; ring.n_kvh = k.n_kvh; ring.p.n_stage = -1;
+                ring.k = (uint8_t *) (k.kf + LB_SINK * kvrow_); ring.v = (uint8_t *) (k.vf + LB_SINK * kvrow_);
+                for (int q = need, n; q < std::min(p0, w.base); q += n) {
+                    n = std::min({std::min(p0, w.base) - q, LB_RING - q % LB_RING, T_});
+                    kv_rotor_dequant_row(st_, k, false, q, n, k_.as<float>(), true);
+                    kv_rotor_dequant_row(st_, k, true, q, n, v_.as<float>(), true);
+                    kv_rotor_store_f32(st_, ring, k_.as<float>(), v_.as<float>(), n, q % LB_RING);
+                }
+            }
+            w.base = need;
+        }
+    }
+    w.cn = std::min(w.cn, p0);   // the pass writes the rows from p0 on
+    w.base = std::max(w.base, p0 + nt - LB_RING);
+}
+
+void Glimmer::lb_keep() {
+    if (!lowbit()) return;
+    G9_CK(hipMemcpyAsync(lbs_.as<char>() + slot_ * lbw_slot_, lbw_.as<char>() + slot_ * lbw_slot_, lbw_slot_, hipMemcpyDeviceToDevice, st_));
+    win_.cb = win_.base; win_.cn = n_past_;
 }
 
 // ------------------------------------------------------------------ taps
@@ -1863,7 +2461,7 @@ void Glimmer::mv(const DevMat & W, const float * x, const void * xq, float * out
 
 int Glimmer::dec_nch(int nt, int p0, int swa) const {
     int nch = 1;
-    if (attn_v2_) {   // absolute chunks, counted from the first one of column 0 (<= nch2_: gl_cap2)
+    if (attn_v2_ || (!swa && lowbit())) {   // absolute chunks, counted from the first one of column 0 (<= nch2_: gl_cap2)
         for (int t = 0; t < nt; ++t) {
             const int p = p0 + t, CH = gl_ch2(p + 1 - gl_lo(p, swa), gl_cap2(nch2_, swa));
             nch = std::max(nch, p / CH - gl_lo(p0, swa) / CH + 1);
@@ -1931,11 +2529,73 @@ void Glimmer::attn_dec(int il, int nt, int p0, bool w4y_direct) {
         }
     } else if (attn_dec_f16_) launch_dec(std::true_type{},  std::integral_constant<int, 0>{});
     else                      launch_dec(std::false_type{}, std::integral_constant<int, 0>{});
+    attn_comb(0, nt, nch, w4y_direct);
+}
+
+void Glimmer::attn_comb(int r, int nt, int nch, bool w4y_direct) {
+    const int Hq = c_.n_head, ntl = w4y_direct ? gl_w4_ntl(nt) : 0;
+    const int64_t o = (int64_t) r * Hq * HD;
+    const float * part = part_.as<float>(), * gate = g_.as<float>() + o;
+    float * ao = ao_.as<float>() + o;
+    uint32_t * ylg = w4y_.as<uint32_t>();
+    const dim3 grid(Hq, nt);
     if (w4y_direct) {
-        if (f16_w4) k_gl_comb<2><<<dim3(c.n_head, nt), HD, 0, st_>>>(part, gate, ao_.as<float>(), nch, c.n_head, nt, ntl, nullptr, ylg);
-        else        k_gl_comb<1><<<dim3(c.n_head, nt), HD, 0, st_>>>(part, gate, ao_.as<float>(), nch, c.n_head, nt, ntl, nullptr, ylg);
+        if (gl_w4_use_f16()) k_gl_comb<2><<<grid, HD, 0, st_>>>(part, gate, ao, nch, Hq, nt, ntl, nullptr, ylg);
+        else                 k_gl_comb<1><<<grid, HD, 0, st_>>>(part, gate, ao, nch, Hq, nt, ntl, nullptr, ylg);
     } else
-        k_gl_comb<0><<<dim3(c.n_head, nt), HD, 0, st_>>>(part, gate, ao_.as<float>(), nch, c.n_head, nt, 0, (gl_q8_1 *) q8_.p, nullptr);
+        k_gl_comb<0><<<grid, HD, 0, st_>>>(part, gate, ao, nch, Hq, nt, 0, (gl_q8_1 *) q8_.p + o / 32, nullptr);
+}
+
+template <KvQuantType V> using GlKvType = std::integral_constant<KvQuantType, V>;
+template <class F> static void gl_with_kv(KvQuantType t, F f) {
+    if (t == KvQuantType::Q8_0) f(GlKvType<KvQuantType::Q8_0>{}); else f(GlKvType<KvQuantType::ROTOR4>{});
+}
+static GlLbKv gl_lb_rows(const KvRotorCache & k) { return {k.k, k.v, (const __half *) k.kf, (const __half *) k.vf, k.p.seed}; }
+
+// k_, v_ (k_gl_qk_lb) into the cache, then the attention: NMAX tokens at a time, a pass has more only in a prefill without G9_GL_PF_F16 (the
+// ring holds what a token reads only until LB_RING - LB_RECENT more are stored)
+void Glimmer::attn_lb(int il, int nt, int p0, bool w4y_direct) {
+    const GlimmerConfig & c = c_;
+    const int Hq = c.n_head, Hkv = c.n_head_kv, cap = nch2_;
+    const bool bat = bat_.n > 0, gr = graph_on();
+    for (int r = 0; r < nt; r += NMAX) {
+        const int n = std::min(NMAX, nt - r);
+        const float * k = k_.as<float>() + r * kvrow_, * v = v_.as<float>() + r * kvrow_, * q = q_.as<float>() + (int64_t) r * Hq * HD;
+        float * part = part_.as<float>();
+        int nch = gr ? gg_->nch[0] : bat ? 1 : dec_nch(n, p0 + r, 0);
+        if (bat) for (int b = 0; b < n; ++b) {
+            kv_rotor_store_f32(st_, lb_cache(il, bat_.slot[b]), k + b * kvrow_, v + b * kvrow_, 1, bat_.pos[b]);
+            nch = std::max(nch, dec_nch(1, bat_.pos[b], 0));
+        } else kv_rotor_store_f32(st_, lb_cache(il, slot_), k, v, n, gr ? 0 : p0 + r, gr ? lbp_.as<int>() : nullptr);
+        const GlLbKv kv = gl_lb_rows(lb_cache(il, bat ? 0 : slot_));
+        const DInt dp0 = gd_p0(p0 + r);
+        gl_with_kv(kvq_, [&](auto ty) {
+            constexpr KvQuantType TY = decltype(ty)::value;
+            const int MR = n >= 3 ? 4 : n;   // as k_gl_attn_v2
+            const dim3 g2((n + MR - 1) / MR, nch, Hkv);
+            if (bat) k_gl_attn_lb_batch<TY><<<dim3(n, nch, Hkv), 256, 0, st_>>>(q, kv, part, bat_, (int64_t) kv_bytes(il), (int64_t) (lbw_slot_ / 2), Hq, Hkv, n, nch, cap, c.attn_scale);
+            else switch (MR) {
+                case 1:  k_gl_attn_lb<TY, 1><<<g2, 256, 0, st_>>>(q, kv, part, dp0, Hq, Hkv, n, nch, cap, c.attn_scale); break;
+                case 2:  k_gl_attn_lb<TY, 2><<<g2, 256, 0, st_>>>(q, kv, part, dp0, Hq, Hkv, n, nch, cap, c.attn_scale); break;
+                default: k_gl_attn_lb<TY, 4><<<g2, 256, 0, st_>>>(q, kv, part, dp0, Hq, Hkv, n, nch, cap, c.attn_scale); break;
+            }
+        });
+        attn_comb(r, n, nch, w4y_direct);
+    }
+}
+
+// q_ (rotated fp16), k_, v_ of k_gl_qk_h_lb and the gate in fg_ -> ao_ (fp16), and the chunk into the cache
+void Glimmer::attn_pf_lb(int il, int nt, int p0, int64_t fg_stride, int64_t gate_off) {
+    const KvRotorCache k = lb_cache(il, slot_);
+    KvRotorCache own = k;   // the chunk's rows as an fp16 cache of their own
+    own.type = KvQuantType::F16; own.kf = own.vf = nullptr;
+    own.k = lbk_.as<uint8_t>(); own.v = lbv_.as<uint8_t>();
+    kv_rotor_store_f32(st_, own, k_.as<float>(), v_.as<float>(), nt, 0);
+    gl_with_kv(kvq_, [&](auto ty) {
+        k_gl_flash_attn_lb<decltype(ty)::value><<<dim3((unsigned) ((16 * nt + 63) / 64), (unsigned) c_.n_head_kv), 256, 0, st_>>>(q_.as<__half>(), gl_lb_rows(k),
+            lbk_.as<__half>(), lbv_.as<__half>(), fg_.as<__half>(), fg_stride, gate_off, ao_.as<__half>(), nt, p0, c_.n_head, c_.n_head_kv);
+    });
+    kv_rotor_store_f32(st_, k, k_.as<float>(), v_.as<float>(), nt, p0);
 }
 
 static void grow(DevBuf & b, size_t n) { if (b.n < n) b.alloc(n); }
@@ -2049,7 +2709,7 @@ void Glimmer::attn_pf(int il, int nt, int p0) {
 void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16, bool w4y_direct) {
     const GlimmerConfig & c = c_;
     const int E = c.n_embd, F = c.n_ff, Hq = c.n_head, Hkv = c.n_head_kv;
-    const bool swa = c.is_swa[il];
+    const bool swa = c.is_swa[il], lb = lowbit(il);
     const float * inv_freq = rope_inv_.as<float>() + (swa ? HD / 2 : 0);
     const bool last = il + 1 == c.n_layer;
     tap(il, nt);
@@ -2064,10 +2724,16 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16, bool w4y_dir
         const DevMat * W4[4] = {&Wq, &Wk, &Wv, &Wg};
         gemm_->run_multi_h(W4, 4, xn_.p, fg_.p, ntg);
         const int64_t nq = (int64_t) Hq * HD, nk = (int64_t) Hkv * HD, ntot = 2 * nq + 2 * nk;
-        k_gl_qk_h<<<nt, HD, 0, st_>>>(fg_.as<__half>(), ntot, V(il, "attn_q_norm.weight"),
-            V(il, "attn_k_norm.weight"), q_.as<__half>(), (__half *) Kc(il), (__half *) Vc(il),
-            inv_freq, nt, Hq, Hkv, c.eps, p0, swa ? ring_ : 0, W_, swa ? 1 : 0, c.attn_scale, kvrow_);
-        attn_pf_h(il, nt, p0, q_.p, fg_.p, ntot, nq + 2 * nk, ao_.p);
+        if (lb) {
+            k_gl_qk_h_lb<<<nt, HD, 0, st_>>>(fg_.as<__half>(), ntot, V(il, "attn_q_norm.weight"), V(il, "attn_k_norm.weight"), q_.as<__half>(),
+                k_.as<float>(), v_.as<float>(), nt, Hq, Hkv, c.eps, c.attn_scale, il);
+            attn_pf_lb(il, nt, p0, ntot, nq + 2 * nk);
+        } else {
+            k_gl_qk_h<<<nt, HD, 0, st_>>>(fg_.as<__half>(), ntot, V(il, "attn_q_norm.weight"),
+                V(il, "attn_k_norm.weight"), q_.as<__half>(), (__half *) Kc(il), (__half *) Vc(il),
+                inv_freq, nt, Hq, Hkv, c.eps, p0, swa ? ring_ : 0, W_, swa ? 1 : 0, c.attn_scale, kvrow_);
+            attn_pf_h(il, nt, p0, q_.p, fg_.p, ntot, nq + 2 * nk, ao_.p);
+        }
         gemm_->run_h(Wo, ao_.p, fg_.p, ntg);
         if (comm_) {
             if (!comm_->sum_mix_h<1>(rank_, nt, E, xres_[cur_].as<float>(), fg_.as<__half>(), V(il, "post_attention_norm.weight"), c.post_eps,
@@ -2148,13 +2814,16 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16, bool w4y_dir
         mv(Wk, nullptr, q8_.p, k_.as<float>(), nt);
         mv(Wv, nullptr, q8_.p, v_.as<float>(), nt);
     }
-    if (bat_.n)
+    if (lb)
+        k_gl_qk_lb<<<dim3(Hq + Hkv, nt), HD, 0, st_>>>(q_.as<float>(), k_.as<float>(), V(il, "attn_q_norm.weight"), V(il, "attn_k_norm.weight"), Hq, Hkv, c.eps, il);
+    else if (bat_.n)
         k_gl_qk_batch<<<dim3(Hq + Hkv, nt), HD, 0, st_>>>(q_.as<float>(), k_.as<float>(), v_.as<float>(), V(il, "attn_q_norm.weight"),
             V(il, "attn_k_norm.weight"), kc_[il].as<__half>(), vc_[il].as<__half>(), inv_freq, Hq, Hkv, c.eps, bat_, kv_slot(il), W_, swa ? 1 : 0, kvrow_);
     else k_gl_qk<<<dim3(Hq + Hkv, nt), HD, 0, st_>>>(q_.as<float>(), k_.as<float>(), v_.as<float>(), V(il, "attn_q_norm.weight"),
         V(il, "attn_k_norm.weight"), (__half *) Kc(il), (__half *) Vc(il), inv_freq, Hq, Hkv, c.eps, gd_p0(p0), swa ? gd_sb() : DInt(0), W_, swa ? 1 : 0, kvrow_);
     const bool pf = nt > NMAX;
-    if (pf) attn_pf(il, nt, p0);
+    if (lb) attn_lb(il, nt, p0, w4y_direct);
+    else if (pf) attn_pf(il, nt, p0);
     else attn_dec(il, nt, p0, w4y_direct);   // also writes w4y_ directly (or q8_ of ao_)
     if (gemm) gemm_->run(Wo, ao_.as<float>(), (int64_t) Hq * HD, t_.as<float>(), E, nt);
     else if (w4y_direct) {
@@ -2333,7 +3002,9 @@ const float * Glimmer::pass(const float * rows, int nt, int lm, float * host) {
     const bool w4y_direct = !gemm && all_w4_ && w4min_ > 0 && nt >= w4min_ && nt <= GLW4_NT && !(lm == 1 && nt > 1);
     if (gemm) gemm_->begin();
     swa_ring(p0, nt);
+    lb_window(slot_, p0, nt, win_);
     const bool gr = graph_begin(nt, lm, host, gemm, w4y_direct);   // its kernels take their positions and counts from g_gl_step
+    if (gr && lowbit()) k_gl_pos<<<1, 1, 0, st_>>>(lbp_.as<int>(), p0);   // kv_rotor's from there
     upload_rows(rows, nt);
     // x = rms(embd) (no weight); xn = rms(x) * attn_norm of layer 0
     if (pf_f16) {
@@ -2388,7 +3059,7 @@ const float * Glimmer::decode(int32_t token) {
 void Glimmer::decode_batch(const int * slots, const int32_t * toks, int nb) {
     if (ts_fan()) { ts_run([=](Glimmer & r) { r.decode_batch(slots, toks, nb); }); return; }
     if (nb < 1 || nb > o_.n_slots) throw std::runtime_error("glimmer: decode_batch of " + std::to_string(nb) + " slots (1 .. " + std::to_string(o_.n_slots) + ")");
-    ss_[slot_] = {n_past_, sbase_};
+    ss_[slot_] = {n_past_, sbase_, win_};
     for (int b = 0; b < nb; ++b) {   // all that can be refused, before anything is launched or counted
         const int s = slots[b];
         if (s < 0 || s >= o_.n_slots) throw std::runtime_error("glimmer: slot " + std::to_string(s) + " of " + std::to_string(o_.n_slots));
@@ -2414,6 +3085,7 @@ void Glimmer::decode_batch(const int * slots, const int32_t * toks, int nb) {
         SlotState & s = ss_[slots[b]];
         bat_.slot[b] = slots[b]; bat_.pos[b] = s.n_past;
         bat_.ring[b] = swa_ring(s.n_past, 1, s.sbase);
+        lb_window(slots[b], s.n_past, 1, s.win);
     }
     bat_.n = nb;
     const bool w4y_direct = all_w4_;   // as pass()
@@ -2425,7 +3097,7 @@ void Glimmer::decode_batch(const int * slots, const int32_t * toks, int nb) {
     for (int il = 0; il < c.n_layer; ++il) layer(il, nb, 0, false, false, w4y_direct);
     pass_head(nb, 2, nullptr, w4y_direct);
     for (int b = 0; b < nb; ++b) ++ss_[slots[b]].n_past;
-    n_past_ = ss_[was].n_past; sbase_ = ss_[was].sbase;
+    n_past_ = ss_[was].n_past; sbase_ = ss_[was].sbase; win_ = ss_[was].win;
     last_n_ = 0; tap_n_ = 0;
 }
 
@@ -2480,6 +3152,7 @@ const float * Glimmer::prefill_any(const int32_t * toks, const float * rows, int
         n_past_ += nt;
     }
     last_n_ = 0;
+    lb_keep();
     return lg;
 }
 

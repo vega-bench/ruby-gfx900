@@ -20,7 +20,9 @@
 //   1. a long prompt lookup (LookupCtl::find_ix, 6+ tokens matched, up to G9_GL_LOOKUP_N = 15 drafts: with the pending token
 //      the 16 columns k_gl_w4 takes in one read of the weights; past GlLookGate when DFlash-2 could draft instead): the
 //      longest match among the state's own tokens and lookup_strip's copy of the prompt without line numbers, the copy's of
-//      two equal ones (G9_LOOKUP_STRIP; Claude Code Read -> Write: the numbered lines' match breaks at every line's end);
+//      two equal ones (G9_LOOKUP_STRIP; Claude Code Read -> Write: the numbered lines' match breaks at every line's end).
+//      Where neither has a match: the tables of what every slot has read and written before, in host RAM (NgramStack::offer_pools,
+//      ngram_pool.h; G9_NGRAM_STACK=0: not). Their drafts then take the lookup's way: GlLookGate, the verify, its counts;
 //   2. else DFlash-2 (--dflash-file, or an --mtp-file whose architecture is "dflash"): up to --dflash-n-max (15) drafts from
 //      the target's own hidden states (taps of layers 2/14/26/38/50, ingested after every pass). GlDflCtl (dfl_ctl.h) picks
 //      how many of them to verify, 3 / 5 / 7 / 11 / 15, by their confidences and the measured times, --dflash-n-max at most
@@ -43,6 +45,7 @@
 #include "glimmer_vision.h"
 #include "../src/models/muse-glimmer/dflash2.h"
 #include "dfl_ctl.h"
+#include "ngram_pool.h"
 #include "hash/hash.h"
 #include "stb/stb_image.h"
 #include <climits>
@@ -364,6 +367,8 @@ public:
             g_pf.end(0);
             cur_imgs_ = req;
             ix_.extend(cur_);
+            const bool learn = spec_mode >= 1 && lk_on;   // the n-gram tables: the prompt here, then each pass's tokens
+            if (learn) stack_.begin_reply(cur_, alt.tok);
 
             const int V = m.n_vocab();
             Sampler smp(r.sp, V);
@@ -449,6 +454,7 @@ public:
                 return on_text(out.text.substr(0, safe), false);
             };
             long n_lk = 0, n_dfl = 0, n_plain = 0, acc_lk = 0, acc_dfl = 0, dr_lk = 0, dr_dfl = 0;
+            long n_pool = 0, acc_pool = 0, dr_pool = 0;   // of the lookup's: the n-gram tables'
             double dfl_ms = 0;
             bool warned = false;
             auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
@@ -456,6 +462,7 @@ public:
             struct Cycle {
                 int room = 0, nd = 0, src = 0;   // src: 1 lookup, 2 DFlash-2
                 int lk_len = 0, lk_c = 0;        // the lookup's match on offer (0: none); its drafts (in lkd) when DFlash-2 goes first
+                bool pool = false;               // ... is the n-gram tables'
                 bool dfl_ok = false, queued = false;   // DFlash-2 can draft; its draft is on the stream (draft_finish is due)
                 clk::time_point t0, tq;          // the cycle's start, the draft's
             } cy;
@@ -475,6 +482,10 @@ public:
                         int c2 = 0;
                         const int l2 = LookupCtl::find_ix(alt, false, h, nh, d2, nmax, c2, at);
                         if (l2 > 0 && l2 >= len) { len = l2; c = c2; std::copy(d2, d2 + c2, d); }
+                    }
+                    if (len <= 0) {
+                        len = stack_.offer_pools(h, nh, d, nmax, c);
+                        cy.pool = len > 0;
                     }
                     if (len > 0 && c > 0) {
                         cy.lk_len = len;
@@ -506,6 +517,7 @@ public:
                 m.prefill(v.data(), (int) v.size());
                 cur_.insert(cur_.end(), v.begin(), v.end());
                 ix_.extend(cur_);
+                if (learn) stack_.observe_tokens(v);
                 if (dft_ && dctx_.hi > m.n_past()) DFlash2Drafter::trim(dctx_, m.n_past());
                 for (int32_t t : r.gl_wrap) { note(t); if (!(live = take(t))) return; }
                 rows_in(1);
@@ -552,9 +564,11 @@ public:
                 }
                 cur_.insert(cur_.end(), in.begin(), in.begin() + 1 + a);
                 ix_.extend(cur_);
+                if (learn) stack_.observe_tokens(in.data(), 1 + a);
                 if (dft_ && dctx_.hi > m.n_past()) DFlash2Drafter::trim(dctx_, m.n_past());
                 ++out.cycles; out.accepted += a;
                 if (src == 1) { ++n_lk; dr_lk += nd; acc_lk += a; } else if (src == 2) { ++n_dfl; dr_dfl += nd; acc_dfl += a; } else ++n_plain;
+                if (src == 1 && cy.pool) { ++n_pool; dr_pool += nd; acc_pool += a; }
                 dfl_ms += t_draft;
                 if (src == 2) ctl_.observe((float) t_draft, (float) ms(tv, te), nd, a, conf);
                 if (cy.dfl_ok && cy.lk_len > 0 && (src == 1 || src == 2)) gate_.seen(cy.lk_len, src == 1, nd, a, ms(cy.t0, clk::now()));
@@ -567,6 +581,8 @@ public:
                                 "plain %ld; %.2f tokens a pass; lookups left to DFlash-2: %ld short, %ld backing off, %ld by rate\n",
                         n_lk, acc_lk, dr_lk, n_dfl, acc_dfl, dr_dfl, n_dfl ? dfl_ms / n_dfl : 0.0, n_plain,
                         out.cycles ? (double) (out.cycles + out.accepted) / out.cycles : 0.0, gate_.n_short, gate_.n_cool, gate_.n_rate);
+            if (n_pool > 0)
+                fprintf(stderr, "g9-server: Muse Glimmer drafts: %ld of the lookup's cycles from the n-gram tables, %ld/%ld kept\n", n_pool, acc_pool, dr_pool);
             if (n_dfl > 0 && ctl_.on)
                 fprintf(stderr, "g9-server: Muse Glimmer DFlash-2 passes by drafts verified: 3: %ld, 5: %ld, 7: %ld, 11: %ld, 15: %ld; verify %.1f / %.1f / %.1f / %.1f / %.1f ms, "
                                 "draft %.1f ms, confidence x %.2f\n", ctl_.picked[0], ctl_.picked[1], ctl_.picked[2], ctl_.picked[3], ctl_.picked[4],
@@ -702,6 +718,8 @@ private:
     std::vector<int32_t> cur_;      // the tokens the state holds
     std::vector<ImgKey> cur_imgs_;  // its image spans by identity
     LookupIndex ix_;                // cur_, for lookup drafts
+    std::shared_ptr<NgramPools> pools_ = std::make_shared<NgramPools>();   // every reply's text (host RAM, made at the first token)
+    NgramStack stack_{pools_};
     GlLookGate gate_;               // lookup vs DFlash-2
     GlDflCtl ctl_;                  // how many of DFlash-2's drafts to verify (its times hold for the process)
     std::vector<StateRegion> part_[2];   // a checkpoint's regions, by card
@@ -741,7 +759,7 @@ public:
         m_ = std::make_unique<Glimmer>(f_, mc_.glim, o);
         dev_ = m_->home_device();
         G9_CK(hipSetDevice(dev_));
-        for (int s = 0; s < m_->n_slots(); ++s) S_.emplace_back();
+        for (int s = 0; s < m_->n_slots(); ++s) S_.emplace_back().stack.share(pools_);
         if (!dflash.empty()) {
             DFlash2Drafter::Opts op;
             op.n_max = std::max(1, std::min(dfl2::P, dfl_n_max));
@@ -827,6 +845,7 @@ private:
         std::vector<int32_t> cur;            // its tokens
         std::vector<ImgKey> cur_imgs;        // its image spans by identity
         LookupIndex ix;                      // cur, for lookup drafts
+        NgramStack stack;                    // on the engine's tables (pools_)
         DFlash2Ctx dctx;
         std::vector<StateRegion> part[2];    // a checkpoint's regions, by card
         DevBuf bounds;                       // DFlash2Ctx::Bounds, as a region
@@ -848,6 +867,7 @@ private:
         size_t maxstop = 0;
         clk::time_point t1;                  // the prompt's end
         long n_lk = 0, n_dfl = 0, n_plain = 0, n_shared = 0, acc_lk = 0, acc_dfl = 0, dr_lk = 0, dr_dfl = 0;
+        long n_pool = 0, acc_pool = 0, dr_pool = 0;   // of the lookup's: the n-gram tables'
         double dfl_ms = 0;
     };
 
@@ -1015,6 +1035,8 @@ private:
         if (S.n_lk + S.n_dfl + S.n_shared > 0)
             fprintf(stderr, "g9-server: slot %d: lookup %ld cycles %ld/%ld kept, DFlash-2 %ld cycles %ld/%ld kept (%.2f ms a draft), plain %ld, shared steps %ld\n",
                     s, S.n_lk, S.acc_lk, S.dr_lk, S.n_dfl, S.acc_dfl, S.dr_dfl, S.n_dfl ? S.dfl_ms / S.n_dfl : 0.0, S.n_plain, S.n_shared);
+        if (S.n_pool > 0)
+            fprintf(stderr, "g9-server: slot %d: %ld of the lookup's cycles from the n-gram tables, %ld/%ld kept\n", s, S.n_pool, S.acc_pool, S.dr_pool);
         S.live.n_prompt_cache.store((int) S.cur.size(), std::memory_order_relaxed);
         S.live.processing.store(false, std::memory_order_release);
         publish(*S.job, "", true);
@@ -1035,7 +1057,7 @@ private:
         const auto t0 = clk::now();
         S.gr = S.lp = S.use_dfl = S.warned = false;
         S.tb = {}; S.said.clear();
-        S.n_lk = S.n_dfl = S.n_plain = S.n_shared = S.acc_lk = S.acc_dfl = S.dr_lk = S.dr_dfl = 0; S.dfl_ms = 0;
+        S.n_lk = S.n_dfl = S.n_plain = S.n_shared = S.acc_lk = S.acc_dfl = S.dr_lk = S.dr_dfl = S.n_pool = S.acc_pool = S.dr_pool = 0; S.dfl_ms = 0;
         out.n_prompt = N;
         out.finish = "length";
         use(s);
@@ -1133,6 +1155,7 @@ private:
         }
         S.cur_imgs = req;
         S.ix.extend(S.cur);
+        if (learn_) S.stack.begin_reply(S.cur, job->alt.tok);
 
         const int V = m.n_vocab();
         S.smp = std::make_unique<Sampler>(r.sp, V);
@@ -1236,6 +1259,7 @@ private:
         m_->prefill(v.data(), (int) v.size());
         S.cur.insert(S.cur.end(), v.begin(), v.end());
         S.ix.extend(S.cur);
+        if (learn_) S.stack.observe_tokens(v);
         for (int32_t t : r.gl_wrap) { note(S, t); if (!take(S, t)) return false; }
         rows_in(1, S.tkK, S.tkK == 1);
         return take(S, S.pend = draw(S, 0));
@@ -1269,6 +1293,7 @@ private:
             try {
                 S.cur.push_back(tk[b]);
                 S.ix.extend(S.cur);
+                if (learn_) S.stack.observe_tokens(&tk[b], 1);
                 ++S.job->out.cycles;
                 ++(nb > 1 ? S.n_shared : S.n_plain);
                 const int32_t y = draw(S, b);
@@ -1291,6 +1316,7 @@ private:
         const auto tc = clk::now();
         const int room = std::min({Glimmer::NMAX - 1, S.max_new - out.n_gen, n_ctx_ - m.n_past() - 2});
         const bool dfl_ok = S.use_dfl && room > 0 && S.dctx.hi == m.n_past();   // not after shared steps: the next pass's taps start it again
+        bool pool = false;                           // the lookup's match is the n-gram tables'
         int nd = 0, src = 0, lk_len = 0, lk_c = 0;   // src: 1 lookup, 2 DFlash-2; lk_*: the match on offer, its drafts (in lkd) when DFlash-2 goes first
         double t_draft = 0;
         if (S.spec >= 1 && room > 0 && lk_on_) {
@@ -1303,6 +1329,10 @@ private:
                 int c2 = 0;
                 const int l2 = LookupCtl::find_ix(S.job->alt, false, h, nh, d2, nmax, c2, at);
                 if (l2 > 0 && l2 >= len) { len = l2; c = c2; std::copy(d2, d2 + c2, d); }
+            }
+            if (len <= 0) {
+                len = S.stack.offer_pools(h, nh, d, nmax, c);
+                pool = len > 0;
             }
             if (len > 0 && c > 0) {
                 lk_len = len;
@@ -1341,9 +1371,11 @@ private:
         }
         S.cur.insert(S.cur.end(), in, in + 1 + a);
         S.ix.extend(S.cur);
+        if (learn_) S.stack.observe_tokens(in, 1 + a);
         if (S.dctx.hi > m.n_past()) DFlash2Drafter::trim(S.dctx, m.n_past());
         ++out.cycles; out.accepted += a;
         if (src == 1) { ++S.n_lk; S.dr_lk += nd; S.acc_lk += a; } else if (src == 2) { ++S.n_dfl; S.dr_dfl += nd; S.acc_dfl += a; } else ++S.n_plain;
+        if (src == 1 && pool) { ++S.n_pool; S.dr_pool += nd; S.acc_pool += a; }
         S.dfl_ms += t_draft;
         if (src == 2) ctl_.observe((float) t_draft, (float) ms(tv, te), nd, a, conf);
         if (dfl_ok && lk_len > 0 && src) gate_.seen(lk_len, src == 1, nd, a, ms(tc, clk::now()));
@@ -1455,6 +1487,7 @@ private:
     ModelConfig mc_;
     std::unique_ptr<Glimmer> m_;
     std::unique_ptr<DFlash2Drafter> dft_;    // its weights and buffers serve every slot (S.dctx: a context each)
+    std::shared_ptr<NgramPools> pools_ = std::make_shared<NgramPools>();   // every slot's text (host RAM, made at the first token)
     std::deque<Slot> S_;
     std::unique_ptr<ConvArchive> arch_[2];
     size_t part_bytes_ = 0;                  // a checkpoint's bytes on card 0
@@ -1464,6 +1497,7 @@ private:
     bool defer_tap_ = false;                 // a pass's taps are not ingested by the pass
     const bool lk_on_ = !getenv("G9_LOOKUP") || atoi(getenv("G9_LOOKUP")) != 0;
     const int spec_mode_ = getenv("G9_GL_SPEC") ? atoi(getenv("G9_GL_SPEC")) : 2;
+    const bool learn_ = spec_mode_ >= 1 && lk_on_;   // the n-gram tables are fed (and asked)
     const double share_ = std::min(0.95, std::max(0.0, getenv("G9_DECODE_SHARE") ? atof(getenv("G9_DECODE_SHARE")) : 0.5));
     double owed_ = 0;                        // decode time owed for reading time spent, ms
     clk::time_point mark_;
