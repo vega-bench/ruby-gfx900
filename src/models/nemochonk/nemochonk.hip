@@ -8,10 +8,14 @@
 //   - Clamped ReLU^2 FFN (16 * tanh(relu(x) / 16))^2 for dense, shared, and routed experts
 //   - gfx900 mv9 fast multi-matrix Q8_0 matvecs + HIP Decode Graphs (DGraphs) on both cards
 //   - Bundled HBM2 + mapped zero-copy GTT MXFP4 ExpCache with zero-LDS pk_vperm (v_perm_b32 + v_pk_fma_f16)
-//     and dynamic decaying-LFU promotion (graph-compatible via fixed-address HBM2 pointer tables).
+//     and dynamic decaying-LFU promotion (graph-compatible via fixed-address HBM2 pointer tables), started from an expert
+//     frequency profile of earlier runs when there is one (G9_EXP_PROFILE, exp_cache_plan.h)
+//   - K / V rows of the sparse-MQA layers and the MTP block as fp16, or (G9_KV=q8_0 / rotor4) rotated low-bit rows with an fp16
+//     window of the first and the latest tokens (kv_rotor.h)
 
 #include "nemochonk.h"
 #include "dgraph.h"
+#include "exp_cache_plan.h"
 #include "gemm.h"
 #include "mv.h"
 #ifdef G9_GFX900
@@ -125,6 +129,12 @@ static __device__ __forceinline__ float block_sum256(float v, float * sh4) {
 __global__ void k_nemo_step_prep(int * __restrict__ d_pos, int pos, int * __restrict__ m9_step, int m9_base) {
     *d_pos = pos;
     if (m9_step) *m9_step = m9_base;
+}
+
+// Low-bit KV: d_pos[t] = d_pos[0] + t, the positions of a captured step's K columns (kv_rotor's launches read one each). 1 block of 64
+__global__ void k_nemo_pos_cols(int * d_pos, int K) {
+    const int t = threadIdx.x;
+    if (t > 0 && t < K) d_pos[t] = d_pos[0] + t;
 }
 
 // Init 3-stream residual from mapped pinned host embedding
@@ -1571,6 +1581,23 @@ constexpr int64_t HEAD_ROWS = 8192;
 constexpr int TOP2_PARTS = 64;    // k_nemo_top2's blocks a row
 constexpr int MTP_COLS = 16;      // rows of the MTP block's KV cache a launch (mtp_ingest)
 
+// The low-bit KV cache's fp16 window: the first tokens and the latest ones. The query at position p reads the ring's rows of p - 63 .. p,
+// and a store at position s replaces the row of s - 96: rows up to p + 32 may be there already (a chunk's later tokens, rejected
+// drafts). So a prefill chunk is stored and attended to NEMO_KV_AHEAD tokens at a time, and no pass or draft runs further ahead.
+constexpr int NEMO_KV_SINK = 8, NEMO_KV_RECENT = 64, NEMO_KV_RING = 96;
+constexpr int NEMO_KV_AHEAD = NEMO_KV_RING - NEMO_KV_RECENT;
+static_assert(NEMO_KV_AHEAD >= NEMO_SPEC_COLS && NEMO_KV_AHEAD >= MTP_COLS, "the fp16 ring is too short for a rollback");
+
+static const char * kv_name(KvQuantType t) { return t == KvQuantType::F16 ? "f16" : t == KvQuantType::Q8_0 ? "q8_0" : "rotor4"; }
+
+// G9_KV, else the option
+static KvQuantType kv_type_env(KvQuantType opt) {
+    const char * e = getenv("G9_KV");
+    if (!e || !*e) return opt;
+    for (KvQuantType t : {KvQuantType::F16, KvQuantType::Q8_0, KvQuantType::ROTOR4}) if (!strcmp(e, kv_name(t))) return t;
+    throw std::runtime_error(std::string("nemochonk: G9_KV=") + e + ": want f16, q8_0 or rotor4");
+}
+
 // ---- Per-card state ----
 struct NemoCard {
     int dev = 0;
@@ -1635,6 +1662,11 @@ struct NemoCard {
     DevBuf k_cache;
     DevBuf v_cache;
     DevBuf ik_cache;
+    // Low-bit KV: k_cache, v_cache (mt_kc, mt_vc) hold its rows; the fp16 windows of all layers, and each layer's view: the trunk's by
+    // LayerRef::sub_idx, then the MTP block's. Empty: fp16 rows
+    DevBuf k_win, v_win, kv_part;
+    std::vector<KvRotorCache> kvr;
+    int kv_nch = 0;                              // chunks a scan is split into: one number for every path, the sums' order depends on it
 
     // Scratch buffers
     DevBuf streams;
@@ -1681,7 +1713,7 @@ struct NemoCard {
     size_t up_bytes = 0, dn_bytes = 0, slab_bytes = 0;
     size_t up_rg_bytes = 0, dn_rg_bytes = 0;
     int up_nsb = 0, dn_nsb = 0;
-    int h_per_layer = 0, gtt_per_layer = 0;      // slots a layer; GTT: the experts outside HBM2 and a spare one (0: none outside)
+    std::vector<size_t> hbm_off, gtt_off;        // [n_moe] slots of the layers before (a layer's numbers: ExpState)
     uint8_t * hbm_pool = nullptr;
     uint8_t * gtt_host = nullptr;
     uint8_t * gtt_dev = nullptr;
@@ -1706,13 +1738,13 @@ struct NemoCard {
     }
 
     uint8_t * hbm_slot_ptr(int m, int slot) const {
-        return hbm_pool + ((size_t) m * h_per_layer + slot) * slab_bytes;
+        return hbm_pool + (hbm_off[m] + slot) * slab_bytes;
     }
     uint8_t * gtt_slot_host(int m, int slot) const {
-        return gtt_host + ((size_t) m * gtt_per_layer + slot) * slab_bytes;
+        return gtt_host + (gtt_off[m] + slot) * slab_bytes;
     }
     uint8_t * gtt_slot_dev(int m, int slot) const {
-        return gtt_dev + ((size_t) m * gtt_per_layer + slot) * slab_bytes;
+        return gtt_dev + (gtt_off[m] + slot) * slab_bytes;
     }
 };
 
@@ -1749,8 +1781,28 @@ static void nemo_mv_q8_one(NemoCard & C, const DevMat & W, const void * y, int64
     nemo_mv_q8_multi(C, m, o, s, 1, y, ys, nt, reuse_y);
 }
 
-// Sparse-MQA of one column, C.cur -> this card's part of C.tmp_embd. variant 1: more than top-K keys, so the indexer picks them
-static void rec_mqa(NemoCard & C, const NemoChonkConfig & c, const NemoCard::LayerRef & lr, __half * kc, __half * vc, __half * ikc, int variant) {
+// Low-bit KV: stores the rows k, v [T][256] and runs the attention of the queries q [T][heads][256] (rotated in place) over them.
+// Token t is at position d_pos[t], or pos0 + t without d_pos. The first n_plain tokens read all their keys, a later one the
+// idx_topk keys idx[t]. Whatever T is, a token gets one scan split into kv_nch chunks, so its bits are decode()'s.
+static void rec_kv_rotor(NemoCard & C, const NemoChonkConfig & c, const KvRotorCache & kr, const float * k, const float * v, float * q,
+                         const int * idx, int n_plain, int T, int pos0, const int * d_pos, float * out) {
+    const int H = C.attn_h_loc, hd = c.head_dim;
+    const size_t hq = (size_t) H * hd;
+    const float scale = 1.0f / sqrtf((float) hd);
+    kv_rotor_rotate_q(C.st, kr, q, q, T * H);
+    for (int t0 = 0; t0 < T; t0 += NEMO_KV_AHEAD) {
+        const int n = std::min(NEMO_KV_AHEAD, T - t0);
+        kv_rotor_store_f32(C.st, kr, k + (size_t) t0 * hd, v + (size_t) t0 * hd, n, pos0 + t0, d_pos ? d_pos + t0 : nullptr);
+        for (int t = t0; t < t0 + n; ++t)
+            kv_rotor_attn_decode(C.st, kr, q + t * hq, H, scale, pos0 + t, d_pos ? d_pos + t : nullptr,
+                                 t < n_plain ? nullptr : idx + (size_t) t * c.idx_topk, c.idx_topk, C.kv_nch, C.kv_part.as<float>(), out + t * hq);
+    }
+}
+
+// Sparse-MQA of one column, C.cur -> this card's part of C.tmp_embd. variant 1: more than top-K keys, so the indexer picks them.
+// kr: the layer's low-bit cache, or null: fp16 rows kc, vc
+static void rec_mqa(NemoCard & C, const NemoChonkConfig & c, const NemoCard::LayerRef & lr, __half * kc, __half * vc, __half * ikc,
+                    const KvRotorCache * kr, int variant) {
     hipStream_t st = C.st;
     const int D = c.n_embd;
     const int * d_pos = C.d_pos.as<int>();
@@ -1764,12 +1816,12 @@ static void rec_mqa(NemoCard & C, const NemoChonkConfig & c, const NemoCard::Lay
     const int64_t as[4] = {C.attn_h_loc * c.head_dim, c.head_dim, c.head_dim, c.idx_dim};
     nemo_mv_q8_multi(C, am, ao, as, 4, C.q8_buf.p, D / QK8, 1, false);
 
-    k_nemo_store_kv_f16<<<1, 256, 0, st>>>(C.attn_k.as<float>(), C.attn_v.as<float>(), kc, vc, d_pos, c.head_dim);
+    if (!kr) k_nemo_store_kv_f16<<<1, 256, 0, st>>>(C.attn_k.as<float>(), C.attn_v.as<float>(), kc, vc, d_pos, c.head_dim);
     k_nemo_layernorm<<<1, 256, 0, st>>>(C.idx_ik.as<float>(), lr.idx_k_norm, lr.idx_k_norm_b,
                                          nullptr, ikc, d_pos, c.idx_dim, c.eps_ln);
 
     if (variant == 0) {
-        k_nemo_mqa<<<C.attn_h_loc, 256, 0, st>>>(C.attn_q.as<float>(), kc, vc, nullptr, d_pos, 0, mqa_scale, C.attn_out.as<float>());
+        if (!kr) k_nemo_mqa<<<C.attn_h_loc, 256, 0, st>>>(C.attn_q.as<float>(), kc, vc, nullptr, d_pos, 0, mqa_scale, C.attn_out.as<float>());
     } else {
         k_nemo_layernorm<<<1, 256, 0, st>>>(C.cur.as<float>(), lr.idx_q_norm, lr.idx_q_norm_b,
                                              C.idx_qn.as<float>(), nullptr, nullptr, D, c.eps_ln);
@@ -1778,8 +1830,11 @@ static void rec_mqa(NemoCard & C, const NemoChonkConfig & c, const NemoCard::Lay
         k_nemo_idx_proj<<<c.idx_heads, 256, 0, st>>>(lr.idx_proj, C.cur.as<float>(), C.idx_iw.as<float>(), D, idx_scale);
         k_nemo_idx_score<<<256, 256, 0, st>>>(C.idx_iq.as<float>(), C.idx_iw.as<float>(), ikc, C.idx_scores.as<float>(), d_pos);
         k_nemo_idx_topk<<<1, 256, 0, st>>>(C.idx_scores.as<float>(), d_pos, c.idx_topk, C.idx_topk.as<int>());
-        k_nemo_mqa<<<C.attn_h_loc, 256, 0, st>>>(C.attn_q.as<float>(), kc, vc, C.idx_topk.as<int>(), d_pos, c.idx_topk, mqa_scale, C.attn_out.as<float>());
+        if (!kr) k_nemo_mqa<<<C.attn_h_loc, 256, 0, st>>>(C.attn_q.as<float>(), kc, vc, C.idx_topk.as<int>(), d_pos, c.idx_topk, mqa_scale, C.attn_out.as<float>());
     }
+    if (kr)
+        rec_kv_rotor(C, c, *kr, C.attn_k.as<float>(), C.attn_v.as<float>(), C.attn_q.as<float>(), C.idx_topk.as<int>(), variant == 0 ? 1 : 0,
+                     1, 0, d_pos, C.attn_out.as<float>());
     const int ao_k = C.attn_h_loc * c.head_dim;
     quantize_q8_1(C.attn_out.as<float>(), C.q8_buf.p, ao_k, 1, st);
     nemo_mv_q8_one(C, *lr.wo, C.q8_buf.p, ao_k / QK8, C.tmp_embd.as<float>(), D, 1);
@@ -1885,10 +1940,11 @@ struct NemoChonk::Mtp {
 
 // Shared dynamic LFU ExpCache bookkeeping
 struct NemoChonk::ExpState {
-    int n_moe = 0, n_exp = 0, h_per = 0, c_per = 0;
-    int promote_every = 16;
-    int max_swaps = 16;
-    bool print_stats_env = false;
+    int n_moe = 0, n_exp = 0;
+    ExpCacheCfg cfg;                         // G9_EXP_PROMOTE, _MAX_SWAPS, _STATS, _PROFILE*
+    std::vector<int> layer_idx, n_hbm;       // [n_moe] the model's layer number, the experts in HBM2
+    size_t n_hot = 0, n_cold = 0;            // experts in HBM2 / GTT, all layers
+    std::vector<uint64_t> lookups, hits, swaps;   // [n_moe]
     int steps = 0;
     uint64_t total_hits = 0, total_misses = 0, total_swaps = 0;
     double swap_ms = 0.0;
@@ -1898,10 +1954,22 @@ struct NemoChonk::ExpState {
     std::vector<float> score;
     std::vector<uint32_t> seen;
     std::vector<uint32_t> h_hits;
+
+    bool saves() const { return !cfg.profile.empty() && cfg.profile_save; }
+    void save() const {
+        ExpProfile p;
+        p.layer_idx = layer_idx;
+        for (int m = 0; m < n_moe; ++m) p.score.emplace_back(score.begin() + (size_t) m * n_exp, score.begin() + (size_t) (m + 1) * n_exp);
+        std::string why;
+        if (exp_profile_write(cfg.profile, p, &why)) fprintf(stderr, "nemochonk: expert profile saved to %s\n", cfg.profile.c_str());
+        else fprintf(stderr, "nemochonk: expert profile %s not saved: %s\n", cfg.profile.c_str(), why.c_str());
+    }
 };
 
 NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOptions & o)
     : f_(f), c_(c), o_(o) {
+    o_.kv_type = kv_type_env(o_.kv_type);
+    const bool kv_low = o_.kv_type != KvQuantType::F16;
     emb_ = &f_.at("token_embd.weight");
     h_emb_.resize(c_.n_embd);
 
@@ -2012,9 +2080,9 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
         C.use_mv9 = use_mv9_env;
         G9_CK(hipStreamCreate(&C.st));
         C.gemm = std::make_unique<Gemm>(C.st);
-        C.d_pos.alloc(sizeof(int));
+        C.d_pos.alloc((size_t) VX * sizeof(int));   // [0]: the step's position; the others: k_nemo_pos_cols
         C.d_xchg_seq.alloc((size_t) VX * sizeof(int));
-        G9_CK(hipMemset(C.d_pos.p, 0, sizeof(int)));
+        G9_CK(hipMemset(C.d_pos.p, 0, C.d_pos.n));
         G9_CK(hipMemset(C.d_xchg_seq.p, 0, C.d_xchg_seq.n));
 #ifdef G9_GFX900
         C.mv9b.alloc();
@@ -2217,8 +2285,9 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
         // Allocate state & scratch buffers
         C.conv_state.alloc((size_t) C.n_gdp * 3 * C.conv_dim_loc * sizeof(float));
         C.ssm_state.alloc((size_t) C.n_gdp * C.gdp_h_loc * c_.ssm_v_dim() * c_.ssm_state * sizeof(float));
-        C.k_cache.alloc((size_t) C.n_attn * o_.n_ctx * c_.head_dim * sizeof(__half));
-        C.v_cache.alloc((size_t) C.n_attn * o_.n_ctx * c_.head_dim * sizeof(__half));
+        const size_t kv_layer = (size_t) o_.n_ctx * kv_rotor_row_bytes(o_.kv_type, c_.head_dim);   // K or V of a layer
+        C.k_cache.alloc(C.n_attn * kv_layer);
+        C.v_cache.alloc(C.n_attn * kv_layer);
         C.ik_cache.alloc((size_t) C.n_attn * o_.n_ctx * c_.idx_dim * sizeof(__half));
 
         C.streams.alloc((size_t) 3 * c_.n_embd * sizeof(float));
@@ -2321,8 +2390,8 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
             G9_CK(hipHostGetDevicePointer((void **) &C.d_top, h_top_[r], 0));
         }
         if (mtp_) {
-            C.mt_kc.alloc((size_t) o_.n_ctx * c_.head_dim * sizeof(__half));
-            C.mt_vc.alloc((size_t) o_.n_ctx * c_.head_dim * sizeof(__half));
+            C.mt_kc.alloc(kv_layer);
+            C.mt_vc.alloc(kv_layer);
             C.mt_ikc.alloc((size_t) o_.n_ctx * c_.idx_dim * sizeof(__half));
             C.mt_h.alloc((size_t) mtp_->cap * c_.n_embd * sizeof(float));
             C.mt_hin.alloc((size_t) c_.n_embd * sizeof(float));
@@ -2330,6 +2399,27 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
             C.mt_x.alloc((size_t) MTP_COLS * c_.n_embd * sizeof(float));
             C.mt_logits.alloc((size_t) C.v_loc * sizeof(float));
             G9_CK(hipHostGetDevicePointer((void **) &C.d_mt_emb, mtp_->h_emb, 0));
+        }
+
+        if (kv_low) {
+            KvRotorCache k;
+            k.type = o_.kv_type; k.D = c_.head_dim; k.n_kvh = 1;
+            k.p.n_sink = NEMO_KV_SINK; k.p.n_recent = NEMO_KV_RECENT; k.p.n_ring = NEMO_KV_RING;
+            const size_t win = kv_rotor_window_bytes(k);   // K or V of a layer
+            const int n_kv = C.n_attn + (mtp_ ? 1 : 0);
+            C.k_win.alloc(n_kv * win);
+            C.v_win.alloc(n_kv * win);
+            for (int a = 0; a < n_kv; ++a) {
+                const bool mt = a == C.n_attn;
+                k.p.seed = a;
+                k.k = mt ? C.mt_kc.as<uint8_t>() : C.k_cache.as<uint8_t>() + a * kv_layer;
+                k.v = mt ? C.mt_vc.as<uint8_t>() : C.v_cache.as<uint8_t>() + a * kv_layer;
+                k.kf = (uint16_t *) (C.k_win.as<uint8_t>() + a * win);
+                k.vf = (uint16_t *) (C.v_win.as<uint8_t>() + a * win);
+                C.kvr.push_back(k);
+            }
+            C.kv_nch = kv_rotor_chunks(k, C.attn_h_loc, std::min(o_.n_ctx, c_.idx_topk));
+            C.kv_part.alloc(kv_rotor_part_bytes(k, C.attn_h_loc, C.kv_nch));
         }
 
         const size_t n_moe_all = C.n_moe + (mtp_ ? 1 : 0);
@@ -2369,31 +2459,65 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
     const size_t slab_b = up_b + dn_b;
     const size_t total_exp_b = (size_t) n_pool * c_.n_expert * slab_b;
     const size_t hbm_budget = env_bytes_pct(min_free, total_exp_b);
-    const int h_per = std::min(c_.n_expert, (int) (hbm_budget / ((size_t) n_pool * slab_b)));
-    const int c_per = c_.n_expert - h_per;
-    auto h_of = [&](int m) { return m < n_pool ? h_per : 0; };   // layer m's experts in HBM2 at the start
-    const size_t gtt_slabs = (size_t) n_pool * (c_per > 0 ? c_per + 1 : 0) + (size_t) (n_moe - n_pool) * c_.n_expert;
-
     exp_ = std::make_unique<ExpState>();
-    exp_->n_moe = n_moe;
-    exp_->n_exp = c_.n_expert;
-    exp_->h_per = h_per;
-    exp_->c_per = c_per;
-    if (const char * e = getenv("G9_EXP_PROMOTE"); e && *e) exp_->promote_every = std::max(0, atoi(e));
-    if (const char * e = getenv("G9_EXP_MAX_SWAPS"); e && *e) exp_->max_swaps = std::max(1, std::min(64, atoi(e)));
-    exp_->print_stats_env = (getenv("G9_EXP_STATS") && atoi(getenv("G9_EXP_STATS")) != 0);
-    exp_->in_hbm.assign((size_t) n_moe * c_.n_expert, 0);
-    exp_->slot_of.assign((size_t) n_moe * c_.n_expert, 0);
-    exp_->spare_slot.assign(n_moe, c_per);
-    exp_->score.assign((size_t) n_moe * c_.n_expert, 0.0f);
-    exp_->seen.assign((size_t) n_moe * c_.n_expert, 0u);
-    exp_->h_hits.assign((size_t) n_moe * c_.n_expert, 0u);
+    ExpState & X = *exp_;
+    X.cfg = exp_cache_cfg_from(getenv);
+    X.n_moe = n_moe;
+    X.n_exp = c_.n_expert;
+    X.layer_idx = card_[0]->moe_layer;
+    if (mtp_) X.layer_idx.push_back(mil);
+
+    // The experts' use in earlier runs (G9_EXP_PROFILE): the initial scores, and which experts start in HBM2
+    ExpProfile prof;
+    bool have_prof = false;
+    if (!X.cfg.profile.empty()) {
+        const char * path = X.cfg.profile.c_str();
+        std::string why;
+        const ExpProfileRead rd = exp_profile_read(X.cfg.profile, prof, &why);
+        if (rd == ExpProfileRead::ok) why = exp_profile_mismatch(prof, X.layer_idx, std::vector<int>((size_t) n_moe, c_.n_expert));
+        have_prof = rd == ExpProfileRead::ok && why.empty();
+        if (rd == ExpProfileRead::missing) fprintf(stderr, "nemochonk: no expert profile at %s yet: starting cold\n", path);
+        else if (!have_prof)
+            fprintf(stderr, "nemochonk: warning: expert profile %s ignored: %s%s\n", path, why.c_str(),
+                    rd == ExpProfileRead::ok && X.cfg.profile_save ? " (replaced by this model's on exit; G9_EXP_PROFILE_SAVE=0 keeps it)" : "");
+    }
+    if (!have_prof) prof.score.assign((size_t) n_moe, std::vector<float>((size_t) c_.n_expert, 0.0f));
+
+    // HBM2 experts a layer: the same number for every layer, or by need with a profile (G9_EXP_PROFILE_WEIGHT=0: not)
+    const bool weighted = have_prof && X.cfg.profile_weight;
+    if (weighted)
+        X.n_hbm = exp_weighted_counts(std::vector<int>((size_t) n_pool, c_.n_expert), std::vector<size_t>((size_t) n_pool, slab_b),
+                                      {prof.score.begin(), prof.score.begin() + n_pool}, std::min(hbm_budget, total_exp_b));
+    else
+        X.n_hbm.assign((size_t) n_pool, (int) std::min<size_t>(c_.n_expert, hbm_budget / ((size_t) n_pool * slab_b)));
+    X.n_hbm.resize((size_t) n_moe, 0);
+
+    // order[m]: layer m's experts, the first n_hbm[m] in HBM2 slots 0 .., the others in GTT slots 0 .. (without a profile: by number).
+    // A layer with experts on both sides has one more GTT slot, for the swaps
+    std::vector<std::vector<int>> order;
+    std::vector<size_t> hbm_off, gtt_off;
+    size_t gtt_slabs = 0;
+    X.in_hbm.assign((size_t) n_moe * c_.n_expert, 0);
+    X.slot_of.assign((size_t) n_moe * c_.n_expert, 0);
+    X.score.reserve((size_t) n_moe * c_.n_expert);
+    X.seen.assign((size_t) n_moe * c_.n_expert, 0u);
+    X.h_hits.assign((size_t) n_moe * c_.n_expert, 0u);
+    X.lookups.assign(n_moe, 0); X.hits.assign(n_moe, 0); X.swaps.assign(n_moe, 0);
     for (int m = 0; m < n_moe; ++m) {
-        for (int e = 0; e < c_.n_expert; ++e) {
-            const size_t id = (size_t) m * c_.n_expert + e;
-            if (e < h_of(m)) { exp_->in_hbm[id] = 1; exp_->slot_of[id] = e; }
-            else             { exp_->in_hbm[id] = 0; exp_->slot_of[id] = e - h_of(m); }
+        const int nh = X.n_hbm[m], nc = c_.n_expert - nh;
+        order.push_back(exp_hot_order(prof.score[m]));
+        X.score.insert(X.score.end(), prof.score[m].begin(), prof.score[m].end());
+        for (int i = 0; i < c_.n_expert; ++i) {
+            const size_t id = (size_t) m * c_.n_expert + order[m][i];
+            X.in_hbm[id] = i < nh;
+            X.slot_of[id] = i < nh ? i : i - nh;
         }
+        X.spare_slot.push_back(nc);
+        hbm_off.push_back(X.n_hot);
+        gtt_off.push_back(gtt_slabs);
+        X.n_hot += nh;
+        X.n_cold += nc;
+        gtt_slabs += nc + (nh > 0 && nc > 0 ? 1 : 0);
     }
 
     auto t_exp0 = std::chrono::steady_clock::now();
@@ -2407,16 +2531,18 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
         C.dn_nsb = ff_loc / 128;
         C.up_rg_bytes = (size_t) C.up_nsb * MX4_SB_BYTES;
         C.dn_rg_bytes = (size_t) C.dn_nsb * MX4_SB_BYTES;
-        C.h_per_layer = h_per;
-        C.gtt_per_layer = c_per > 0 ? c_per + 1 : 0;
-        if (h_per > 0) G9_CK(hipMalloc(&C.hbm_pool, (size_t) n_pool * h_per * slab_b));
+        C.hbm_off = hbm_off;
+        C.gtt_off = gtt_off;
+        if (X.n_hot > 0) G9_CK(hipMalloc(&C.hbm_pool, X.n_hot * slab_b));
         if (gtt_slabs > 0) {
             G9_CK(hipHostMalloc(&C.gtt_host, gtt_slabs * slab_b, hipHostMallocMapped | hipHostMallocPortable | hipHostMallocNonCoherent));
             G9_CK(hipHostGetDevicePointer((void **) &C.gtt_dev, C.gtt_host, 0));
         }
     }
 
-    const size_t stage_bytes = (size_t) std::max(1, h_per) * slab_b;
+    const auto h_mm = std::minmax_element(X.n_hbm.begin(), X.n_hbm.begin() + n_pool);
+    const int h_min = *h_mm.first, h_max = *h_mm.second;
+    const size_t stage_bytes = (size_t) std::max(1, h_max) * slab_b;
     std::vector<uint8_t> stage(stage_bytes);
     std::vector<uint8_t *> up_ptrs[2], dn_ptrs[2];
     for (int r = 0; r < n_cards_; ++r) {
@@ -2426,7 +2552,8 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
     for (int m = 0; m < n_moe; ++m) {
         const GGUFFile & mof = m < n_trunk ? f_ : mf;
         const std::string p = m < n_trunk ? "blk." + std::to_string(card_[0]->moe_layer[m]) + "." : mp;
-        const int h_m = h_of(m);
+        const int h_m = X.n_hbm[m];
+        const std::vector<int> & ord = order[m];
         const TensorInfo & tu = mof.at(p + "ffn_up_exps.weight");
         const TensorInfo & td = mof.at(p + "ffn_down_exps.weight");
         if (tu.type != GGML_TYPE_MXFP4 || td.type != GGML_TYPE_MXFP4)
@@ -2443,8 +2570,9 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
             const int k0 = r * ff_loc;
             if (h_m > 0) {
 #pragma omp parallel for schedule(static)
-                for (int e = 0; e < h_m; ++e) {
-                    uint8_t * dst = stage.data() + (size_t) e * slab_b;
+                for (int i = 0; i < h_m; ++i) {
+                    const int e = ord[i];
+                    uint8_t * dst = stage.data() + (size_t) i * slab_b;
                     repack_mxfp4_slice(raw_u + (size_t) e * raw_u_mat, c_.moe_latent, row0, 0, c_.moe_latent, ff_loc, dst);
                     repack_mxfp4_slice(raw_d + (size_t) e * raw_d_mat, ff_full, 0, k0, ff_loc, c_.moe_latent, dst + up_b);
                 }
@@ -2452,15 +2580,16 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
             }
             if (h_m < c_.n_expert) {
 #pragma omp parallel for schedule(static)
-                for (int e = h_m; e < c_.n_expert; ++e) {
-                    uint8_t * dst = C.gtt_slot_host(m, e - h_m);
+                for (int i = h_m; i < c_.n_expert; ++i) {
+                    const int e = ord[i];
+                    uint8_t * dst = C.gtt_slot_host(m, i - h_m);
                     repack_mxfp4_slice(raw_u + (size_t) e * raw_u_mat, c_.moe_latent, row0, 0, c_.moe_latent, ff_loc, dst);
                     repack_mxfp4_slice(raw_d + (size_t) e * raw_d_mat, ff_full, 0, k0, ff_loc, c_.moe_latent, dst + up_b);
                 }
             }
-            for (int e = 0; e < c_.n_expert; ++e) {
-                const size_t id = (size_t) m * c_.n_expert + e;
-                uint8_t * base = (e < h_m) ? C.hbm_slot_ptr(m, e) : C.gtt_slot_dev(m, e - h_m);
+            for (int i = 0; i < c_.n_expert; ++i) {
+                const size_t id = (size_t) m * c_.n_expert + ord[i];
+                uint8_t * base = (i < h_m) ? C.hbm_slot_ptr(m, i) : C.gtt_slot_dev(m, i - h_m);
                 up_ptrs[r][id] = base;
                 dn_ptrs[r][id] = base + up_b;
             }
@@ -2473,28 +2602,48 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
         G9_CK(hipMemcpy(C.d_dn_ptrs.p, dn_ptrs[r].data(), dn_ptrs[r].size() * sizeof(uint8_t *), hipMemcpyHostToDevice));
     }
     const double t_exp = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_exp0).count();
-    fprintf(stderr, "nemochonk: MXFP4 ExpCache %d/%d experts/layer in HBM2 (%.1f%%), %.2f GiB HBM2 + %.2f GiB GTT/card, repacked in %.1f s (promote=%d, max_swaps=%d, mv9=%d, graph=%d)\n",
-            h_per, c_.n_expert, 100.0 * h_per / c_.n_expert,
-            (double) ((size_t) n_pool * h_per * slab_b) / (double) (1ULL << 30),
+    const std::string h_str = (h_min < h_max ? std::to_string(h_min) + ".." : std::string()) + std::to_string(h_max);
+    fprintf(stderr, "nemochonk: MXFP4 ExpCache %s/%d experts/layer in HBM2 (%.1f%%), %.2f GiB HBM2 + %.2f GiB GTT/card, repacked in %.1f s (promote=%d, max_swaps=%d, mv9=%d, graph=%d)\n",
+            h_str.c_str(), c_.n_expert, 100.0 * (double) X.n_hot / ((double) n_pool * c_.n_expert),
+            (double) (X.n_hot * slab_b) / (double) (1ULL << 30),
             (double) (gtt_slabs * slab_b) / (double) (1ULL << 30),
-            t_exp, exp_->promote_every, exp_->max_swaps, use_mv9_env ? 1 : 0, DGraphs::enabled() ? 1 : 0);
+            t_exp, X.cfg.promote_every, X.cfg.max_swaps, use_mv9_env ? 1 : 0, DGraphs::enabled() ? 1 : 0);
+    if (have_prof)
+        fprintf(stderr, "nemochonk: warm start: the hottest experts of %s are in HBM2 (%s)\n", X.cfg.profile.c_str(),
+                weighted ? "slots a layer by its need" : "the same number a layer");
     {
         const NemoCard & C = *card_[0];
         const double M = 1.0 / (1 << 20);
+        {
+            const size_t rows = C.k_cache.n + C.v_cache.n + C.mt_kc.n + C.mt_vc.n, win = C.k_win.n + C.v_win.n;
+            const size_t f16 = (size_t) (C.n_attn + (mtp_ ? 1 : 0)) * 2 * o_.n_ctx * c_.head_dim * sizeof(__half);
+            fprintf(stderr, "nemochonk: KV cache %s, %d layers%s x %d tokens, %zu B a row: %.1f MiB a card", kv_name(o_.kv_type), C.n_attn,
+                    mtp_ ? " + MTP" : "", o_.n_ctx, kv_rotor_row_bytes(o_.kv_type, c_.head_dim), (double) (rows + win) * M);
+            if (kv_low)
+                fprintf(stderr, " (%.1f of it the fp16 window: the first %d and the last %d tokens), fp16 rows would take %.1f",
+                        (double) win * M, NEMO_KV_SINK, NEMO_KV_RECENT, (double) f16 * M);
+            fprintf(stderr, "; indexer keys %.1f MiB\n", (double) (C.ik_cache.n + C.mt_ikc.n) * M);
+        }
         if (vmax_)
             fprintf(stderr, "nemochonk: verify up to %d columns: GDP states %.1f MiB + a pass's inputs %.1f MiB + logits %.1f MiB a card (%d GDP layers)\n", vmax_,
                     (double) (C.v_bak_conv.n + C.v_bak_ssm.n) * M, (double) (C.v_hist.n + C.v_alpha.n + C.v_beta.n) * M, (double) C.v_logits.n * M, C.n_gdp);
         if (mtp_)
             fprintf(stderr, "nemochonk: MTP block %s: %.1f MiB dense + %.1f MiB KV / indexer in HBM2 a card, experts %.1f MiB a card (%d of %d in HBM2 at the start)\n",
                     mp.c_str(), (double) C.MW.bytes() * M, (double) (C.mt_kc.n + C.mt_vc.n + C.mt_ikc.n) * M, (double) ((size_t) c_.n_expert * slab_b) * M,
-                    h_of(n_trunk), c_.n_expert);
+                    X.n_hbm[n_trunk], c_.n_expert);
     }
 
     reset();
 }
 
 NemoChonk::~NemoChonk() {
-    if (exp_ && exp_->print_stats_env) print_stats();
+    if (exp_ && (exp_->cfg.stats || exp_->saves())) {
+        try {   // the last counts are still on the card, and reading them waits for the streams: that throws after an exchange timeout
+            if (exp_->cfg.stats) print_stats();
+            else maybe_promote(true);
+        } catch (const std::exception & e) { fprintf(stderr, "nemochonk: the last expert counts are lost: %s\n", e.what()); }
+        if (exp_->saves() && exp_->total_hits + exp_->total_misses > 0) exp_->save();
+    }
     for (int r = 0; r < n_cards_; ++r) card_[r].reset();
     if (h_emb_pin_) (void) hipHostFree(h_emb_pin_);
     for (int r = 0; r < 2; ++r) {
@@ -2551,12 +2700,12 @@ void NemoChonk::reset() {
 }
 
 void NemoChonk::maybe_promote(bool force_stats) {
-    if (!exp_ || exp_->c_per == 0) return;
+    if (!exp_ || (exp_->n_cold == 0 && !exp_->cfg.stats && !exp_->saves())) return;   // nothing to swap, and nobody asks for the counts
     const bool force_promo = (exp_->steps < 0);
     if (force_promo) exp_->steps = 0;
     if (!force_stats && !force_promo) {
         ++exp_->steps;
-        const int iv = exp_->promote_every > 0 ? exp_->promote_every : 16;
+        const int iv = exp_->cfg.promote_every > 0 ? exp_->cfg.promote_every : 16;
         if (exp_->steps % iv != 0) return;
     }
 
@@ -2572,13 +2721,14 @@ void NemoChonk::maybe_promote(bool force_stats) {
         for (int e = 0; e < n_exp; ++e) {
             const size_t id = (size_t) m * n_exp + e;
             const uint32_t d = exp_->h_hits[id];
-            if (exp_->in_hbm[id]) exp_->total_hits += d;
+            exp_->lookups[m] += d;
+            if (exp_->in_hbm[id]) { exp_->total_hits += d; exp_->hits[m] += d; }
             else                  exp_->total_misses += d;
             exp_->score[id] = exp_->score[id] * 0.90f + (float) d;
             exp_->seen[id] += d;
         }
     }
-    if (force_stats || exp_->promote_every == 0 || exp_->h_per == 0) return;
+    if (force_stats || exp_->cfg.promote_every == 0 || exp_->n_hot == 0 || exp_->n_cold == 0) return;
 
     // Per layer: the coldest residents against the hottest GTT experts, pair by pair while the gain passes the hysteresis. An expert
     // is in one pair at most, so every pointer is patched at most once a cycle.
@@ -2594,7 +2744,7 @@ void NemoChonk::maybe_promote(bool force_stats) {
         float lo = 1e30f;
         for (int e = 0; e < n_exp; ++e) if (hot[e]) { hots.push_back(e); lo = std::min(lo, sc[e]); }
         for (int e = 0; e < n_exp; ++e) if (!hot[e] && seen[e] >= 2u && worth(sc[e], lo)) colds.push_back(e);
-        const int lim = std::min({(int) hots.size(), (int) colds.size(), exp_->max_swaps});
+        const int lim = std::min({(int) hots.size(), (int) colds.size(), exp_->cfg.max_swaps});
         if (lim == 0) continue;
         std::partial_sort(hots.begin(), hots.begin() + lim, hots.end(), [&](int a, int b) { return sc[a] != sc[b] ? sc[a] < sc[b] : a < b; });
         std::partial_sort(colds.begin(), colds.begin() + lim, colds.end(), [&](int a, int b) { return sc[a] != sc[b] ? sc[a] > sc[b] : a < b; });
@@ -2603,7 +2753,7 @@ void NemoChonk::maybe_promote(bool force_stats) {
     }
     if (cands.empty()) return;
     std::stable_sort(cands.begin(), cands.end(), [](const Cand & a, const Cand & b) { return a.gain > b.gain; });
-    const int n_sw = std::min((int) cands.size(), exp_->max_swaps);
+    const int n_sw = std::min((int) cands.size(), exp_->cfg.max_swaps);
 
     auto t0 = std::chrono::steady_clock::now();
     PatchBatch pb[2];
@@ -2642,6 +2792,7 @@ void NemoChonk::maybe_promote(bool force_stats) {
         exp_->in_hbm[ih] = 0; exp_->slot_of[ih] = sp_slot;
         exp_->spare_slot[ca.m] = c_slot;
         ++exp_->total_swaps;
+        ++exp_->swaps[ca.m];
     }
     for (int r = 0; r < n_cards_; ++r) flush(r);
     sync_all();
@@ -2657,6 +2808,14 @@ void NemoChonk::print_stats() const {
             tot ? 100.0 * (double) exp_->total_hits / (double) tot : 100.0,
             (unsigned long long) exp_->total_swaps, exp_->swap_ms,
             card_[0]->graphs.captures(), (long long) card_[0]->graphs.replays());
+    if (exp_->cfg.stats < 2) return;
+    fprintf(stderr, "  layer   hbm/ne     hit%%    lookups   swaps\n");
+    for (int m = 0; m < exp_->n_moe; ++m) {
+        char hit[16] = "-";
+        if (exp_->lookups[m]) snprintf(hit, sizeof hit, "%.2f", 100.0 * (double) exp_->hits[m] / (double) exp_->lookups[m]);
+        fprintf(stderr, "  %5d %4d/%-4d %7s %10llu %7llu\n", exp_->layer_idx[m], exp_->n_hbm[m], exp_->n_exp, hit,
+                (unsigned long long) exp_->lookups[m], (unsigned long long) exp_->swaps[m]);
+    }
 }
 
 void NemoChonk::launch_step(uint64_t gkey, int pos, const std::function<void(NemoCard &)> & rec) {
@@ -2758,8 +2917,10 @@ const float * NemoChonk::decode(int token) {
                 nemo_mv_q8_one(C, *lr.wo, C.q8_buf.p, C.gdp_inner_loc / QK8, C.tmp_embd.as<float>(), D, 1);
             } else {
                 const size_t a = lr.sub_idx;
-                rec_mqa(C, c_, lr, C.k_cache.as<__half>() + a * o_.n_ctx * c_.head_dim, C.v_cache.as<__half>() + a * o_.n_ctx * c_.head_dim,
-                        C.ik_cache.as<__half>() + a * o_.n_ctx * c_.idx_dim, variant);
+                const KvRotorCache * kr = C.kvr.empty() ? nullptr : &C.kvr[a];
+                rec_mqa(C, c_, lr, kr ? nullptr : C.k_cache.as<__half>() + a * o_.n_ctx * c_.head_dim,
+                        kr ? nullptr : C.v_cache.as<__half>() + a * o_.n_ctx * c_.head_dim,
+                        C.ik_cache.as<__half>() + a * o_.n_ctx * c_.idx_dim, kr, variant);
             }
 
             // 3. Fused 3-stream write + cross-card sum of mixer output (3072 floats = 12 KiB)
@@ -2907,11 +3068,12 @@ void NemoChonk::forward_chunk(const int32_t * tokens, int T, bool need_logits, f
                 float * ao4[4] = {C.pf_aq.as<float>(), C.pf_ak.as<float>(), C.pf_av.as<float>(), C.pf_ik.as<float>()};
                 C.gemm->run_multi(am4, 4, C.pf_cur.as<float>(), D, ao4, T);
 
-                __half * kc = C.k_cache.as<__half>() + (size_t) a * o_.n_ctx * c_.head_dim;
-                __half * vc = C.v_cache.as<__half>() + (size_t) a * o_.n_ctx * c_.head_dim;
+                const KvRotorCache * kr = C.kvr.empty() ? nullptr : &C.kvr[a];
+                __half * kc = kr ? nullptr : C.k_cache.as<__half>() + (size_t) a * o_.n_ctx * c_.head_dim;
+                __half * vc = kr ? nullptr : C.v_cache.as<__half>() + (size_t) a * o_.n_ctx * c_.head_dim;
                 __half * ikc = C.ik_cache.as<__half>() + (size_t) a * o_.n_ctx * c_.idx_dim;
 
-                k_nemo_store_kv_n<<<T, 256, 0, st>>>(C.pf_ak.as<float>(), C.pf_av.as<float>(), kc, vc, row_pos(pos0), c_.head_dim);
+                if (!kr) k_nemo_store_kv_n<<<T, 256, 0, st>>>(C.pf_ak.as<float>(), C.pf_av.as<float>(), kc, vc, row_pos(pos0), c_.head_dim);
                 k_nemo_layernorm_n<<<T, 256, 0, st>>>(C.pf_ik.as<float>(), lr.idx_k_norm, lr.idx_k_norm_b,
                                                       nullptr, ikc, row_pos(pos0), c_.idx_dim, c_.eps_ln);
 
@@ -2931,8 +3093,12 @@ void NemoChonk::forward_chunk(const int32_t * tokens, int T, bool need_logits, f
                     }
                     idx_all = C.pf_topk_all.as<int>();
                 }
-                k_nemo_mqa_n<<<dim3(C.attn_h_loc, T), 256, 0, st>>>(
-                    C.pf_aq.as<float>(), kc, vc, idx_all, row_pos(pos0), c_.idx_topk, mqa_scale, C.pf_aout.as<float>());
+                if (kr)
+                    rec_kv_rotor(C, c_, *kr, C.pf_ak.as<float>(), C.pf_av.as<float>(), C.pf_aq.as<float>(), idx_all, c_.idx_topk - pos0, T,
+                                 pos0, nullptr, C.pf_aout.as<float>());
+                else
+                    k_nemo_mqa_n<<<dim3(C.attn_h_loc, T), 256, 0, st>>>(
+                        C.pf_aq.as<float>(), kc, vc, idx_all, row_pos(pos0), c_.idx_topk, mqa_scale, C.pf_aout.as<float>());
                 C.gemm->run(*lr.wo, C.pf_aout.as<float>(), C.attn_h_loc * c_.head_dim, C.pf_tmp.as<float>(), D, T);
             }
         }
@@ -3121,7 +3287,7 @@ void NemoChonk::forward_chunk(const int32_t * tokens, int T, bool need_logits, f
     logits_row_ = -1;
     if (mtp_) mtp_feed(tokens, T, true);
     // Warm ExpCache on the prompt's active experts right after prefill!
-    if (exp_ && exp_->promote_every > 0 && T >= exp_->promote_every) {
+    if (exp_ && exp_->cfg.promote_every > 0 && T >= exp_->cfg.promote_every) {
         exp_->steps = -1;
         maybe_promote(false);
     }
@@ -3145,6 +3311,7 @@ void NemoChonk::verify_n(const int32_t * tokens, int K) {
     for (int t = 0; t < K; ++t) embed_row(f_, *emb_, tokens[t], h_emb_pin_ + (size_t) t * D);
     const int pos0 = n_past_;
     const int var = pos0 + K > c_.idx_topk ? 1 : 0;   // some column has more than top-K keys (k_nemo_mqa_n decides a column)
+    const int n_plain = std::max(0, std::min(K, c_.idx_topk - pos0));   // the columns before that one. The low-bit KV's launches differ
     const float clamp_c = c_.relu_clamp;
     const float inv_clamp = clamp_c > 0.0f ? (1.0f / clamp_c) : 0.0f;
     const float mqa_scale = 1.0f / sqrtf((float) c_.head_dim);
@@ -3161,6 +3328,7 @@ void NemoChonk::verify_n(const int32_t * tokens, int K) {
                 C.d_xchg_seq.as<int>(), C.d_xchg_err, C.wait_lim);
         };
         k_nemo_init_streams_n<<<(K * D + 255) / 256, 256, 0, st>>>(C.d_emb_pin, streams, D, K);
+        if (!C.kvr.empty()) k_nemo_pos_cols<<<1, 64, 0, st>>>(C.d_pos.as<int>(), K);
 
         for (int il = 0; il < c_.n_layer; ++il) {
             const auto & lr = C.L[il];
@@ -3200,10 +3368,11 @@ void NemoChonk::verify_n(const int32_t * tokens, int K) {
                 const int64_t as[4] = {hq, c_.head_dim, c_.head_dim, c_.idx_dim};
                 nemo_mv_q8_multi(C, am, ao, as, 4, q8, D / QK8, K, false);
 
-                __half * kc = C.k_cache.as<__half>() + a * o_.n_ctx * c_.head_dim;
-                __half * vc = C.v_cache.as<__half>() + a * o_.n_ctx * c_.head_dim;
+                const KvRotorCache * kr = C.kvr.empty() ? nullptr : &C.kvr[a];
+                __half * kc = kr ? nullptr : C.k_cache.as<__half>() + a * o_.n_ctx * c_.head_dim;
+                __half * vc = kr ? nullptr : C.v_cache.as<__half>() + a * o_.n_ctx * c_.head_dim;
                 __half * ikc = C.ik_cache.as<__half>() + a * o_.n_ctx * c_.idx_dim;
-                k_nemo_store_kv_n<<<K, 256, 0, st>>>(C.pf_ak.as<float>(), C.pf_av.as<float>(), kc, vc, pos, c_.head_dim);
+                if (!kr) k_nemo_store_kv_n<<<K, 256, 0, st>>>(C.pf_ak.as<float>(), C.pf_av.as<float>(), kc, vc, pos, c_.head_dim);
                 k_nemo_layernorm_n<<<K, 256, 0, st>>>(C.pf_ik.as<float>(), lr.idx_k_norm, lr.idx_k_norm_b, nullptr, ikc, pos, c_.idx_dim, c_.eps_ln);
                 if (var) {
                     k_nemo_layernorm_n<<<K, 256, 0, st>>>(cur, lr.idx_q_norm, lr.idx_q_norm_b, C.pf_qn.as<float>(), nullptr, pos, D, c_.eps_ln);
@@ -3217,8 +3386,12 @@ void NemoChonk::verify_n(const int32_t * tokens, int K) {
                         k_nemo_idx_topk_n<<<rows, 256, 0, st>>>(C.pf_scores.as<float>(), pos, t0, o_.n_ctx, c_.idx_topk, C.pf_topk_all.as<int>());
                     }
                 }
-                k_nemo_mqa_n<<<dim3(C.attn_h_loc, K), 256, 0, st>>>(
-                    C.pf_aq.as<float>(), kc, vc, var ? C.pf_topk_all.as<int>() : nullptr, pos, c_.idx_topk, mqa_scale, C.pf_aout.as<float>());
+                if (kr)
+                    rec_kv_rotor(C, c_, *kr, C.pf_ak.as<float>(), C.pf_av.as<float>(), C.pf_aq.as<float>(), C.pf_topk_all.as<int>(), n_plain, K,
+                                 0, C.d_pos.as<int>(), C.pf_aout.as<float>());
+                else
+                    k_nemo_mqa_n<<<dim3(C.attn_h_loc, K), 256, 0, st>>>(
+                        C.pf_aq.as<float>(), kc, vc, var ? C.pf_topk_all.as<int>() : nullptr, pos, c_.idx_topk, mqa_scale, C.pf_aout.as<float>());
                 quantize_q8_1(C.pf_aout.as<float>(), q8, hq, K, st);
                 nemo_mv_q8_one(C, *lr.wo, q8, hq / QK8, upd, D, K);
             }
@@ -3246,7 +3419,8 @@ void NemoChonk::verify_n(const int32_t * tokens, int K) {
         nemo_mv_q8_one(C, *C.output_w, q8, D / QK8, C.v_logits.as<float>(), C.v_loc, K);
         k_nemo_top2<<<dim3(TOP2_PARTS, K), 256, 0, st>>>(C.v_logits.as<float>(), C.v_loc, C.v_off, C.d_top);
     };
-    launch_step(DGraphs::key(K, 2 + var), pos0, record);
+    const bool mixed = !card_[0]->kvr.empty() && n_plain > 0 && n_plain < K;   // a graph of its own for each such split
+    launch_step(DGraphs::key(K, mixed ? 16 + n_plain : 2 + var), pos0, record);
 
     emb_busy_ = true;
     vf_tok_.assign(tokens, tokens + K);
@@ -3344,7 +3518,8 @@ void NemoChonk::mtp_ingest(int pos0, const int32_t * next, const float * const *
             float * ao[3] = {C.pf_ak.as<float>(), C.pf_av.as<float>(), C.pf_ik.as<float>()};
             const int64_t as[3] = {c_.head_dim, c_.head_dim, c_.idx_dim};
             nemo_mv_q8_multi(C, am, ao, as, 3, q8, D / QK8, T, false);
-            k_nemo_store_kv_n<<<T, 256, 0, st>>>(C.pf_ak.as<float>(), C.pf_av.as<float>(), C.mt_kc.as<__half>(), C.mt_vc.as<__half>(), pos, c_.head_dim);
+            if (!C.kvr.empty()) kv_rotor_store_f32(st, C.kvr.back(), C.pf_ak.as<float>(), C.pf_av.as<float>(), T, pos0 + t0);
+            else k_nemo_store_kv_n<<<T, 256, 0, st>>>(C.pf_ak.as<float>(), C.pf_av.as<float>(), C.mt_kc.as<__half>(), C.mt_vc.as<__half>(), pos, c_.head_dim);
             k_nemo_layernorm_n<<<T, 256, 0, st>>>(C.pf_ik.as<float>(), C.M.idx_k_norm, C.M.idx_k_norm_b, nullptr, C.mt_ikc.as<__half>(), pos, c_.idx_dim, c_.eps_ln);
         }
     }
@@ -3381,6 +3556,7 @@ int NemoChonk::mtp_draft(int32_t tok, int depth, int32_t * out, float * lead) {
     Mtp & M = *mtp_;
     const int D = c_.n_embd, p = n_past_ - 1;
     depth = std::min(depth, o_.n_ctx - std::max(p, 0));
+    if (o_.kv_type != KvQuantType::F16) depth = std::min(depth, NEMO_KV_AHEAD);   // rows further on would replace committed ones in the fp16 ring
     if (p < 0 || depth < 1) return 0;
     if (M.past + M.pend != n_past_ || M.pend < 1) throw std::runtime_error("nemochonk: the MTP block's rows are out of step with the trunk's");
 
@@ -3416,7 +3592,8 @@ int NemoChonk::mtp_draft(int32_t tok, int depth, int32_t * out, float * lead) {
         nemo_mv_q8_one(C, *C.eh_proj, C.v_q8.p, 2 * D / QK8, x, D, 1);
         norm(x, lr.ffn_pre_exp_norm, C.shortcut.as<float>());
         norm(x, lr.attn_norm, cur);
-        rec_mqa(C, c_, lr, C.mt_kc.as<__half>(), C.mt_vc.as<__half>(), C.mt_ikc.as<__half>(), var);
+        const KvRotorCache * kr = C.kvr.empty() ? nullptr : &C.kvr.back();
+        rec_mqa(C, c_, lr, kr ? nullptr : C.mt_kc.as<__half>(), kr ? nullptr : C.mt_vc.as<__half>(), C.mt_ikc.as<__half>(), kr, var);
         add(C.tmp_embd.as<float>(), nullptr, x);
         norm(x, lr.ffn_norm, cur);
         rec_moe(C, c_, lr, moe_bufs_1(C), 1);
