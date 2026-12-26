@@ -451,9 +451,19 @@ FitPlan fit_glimmer_est(const GGUFFile & f, const GlimmerConfig & c0, int chunk,
     (void) lm;
     const size_t T = (size_t) std::max(chunk, 24), NMAX = 24;
     const size_t row = HK * 2 * 2;   // K + V of a position, f16
-    p.per_token = (size_t) c.n_global() * row;
+    KvQuantType gl_kv = KvQuantType::F16;
+    if (const char * e = env_set("G9_GL_KV")) {
+        if (!strcmp(e, "q8_0")) gl_kv = KvQuantType::Q8_0;
+        else if (!strcmp(e, "rotor4")) gl_kv = KvQuantType::ROTOR4;
+    }
+    p.per_token = (size_t) c.n_global() * 2 * (size_t) c.n_head_kv * kv_rotor_row_bytes(gl_kv, c.head_dim);
     // SWA layers: a window of n_swa - 1 rows plus a pass (chunk) and the shift scratch (glimmer.hip swa_slide)
     p.per_slot = (size_t) c.n_swa_layers() * (c.n_swa + T) * row + (size_t) c.n_swa * row;
+    if (gl_kv != KvQuantType::F16) {
+        KvRotorCache kc;
+        kc.type = gl_kv; kc.D = c.head_dim; kc.n_kvh = c.n_head_kv;
+        p.per_slot += (size_t) c.n_global() * 2 * kv_rotor_window_bytes(kc);
+    }
     // pass buffers (T rows): residual x2, xn, t, q8, q / gate / ao, k / v, ffn gate / up; logits (NMAX rows, rank 0); taps;
     // attention partials; the prefill attention budget (G9_GL_ATTN_MB, 256); the GEMM's two weight slots (int8 + scales)
     const bool lm_split = rank >= 0 && !tied && glimmer_ts_lm_on() && (c.n_vocab % 2 == 0);
