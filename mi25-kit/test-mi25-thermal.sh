@@ -50,6 +50,20 @@ check "killed: caps restored" '[[ $(capof 1) == 250 && $(capof 2) == 250 ]]'
 (sleep 1; echo 170000000 > "$D/hwmon1/power1_cap") &
 $T run --cap 200 -- sleep 3 2> "$D/err"
 check "another writer's cap is left and reported" '[[ $(capof 1) == 170 && $(capof 2) == 250 ]] && grep -q "another writer" "$D/err"'
+card 1 40 45 42; card 2 41 47 43
+
+rm -f "$D/hwmon2/temp3_input"
+$T status >/dev/null 2> "$D/err"; rc=$?
+check "dead HBM sensor: status fails closed" '((rc == 2)) && grep -q "temp3_input" "$D/err"'
+$T run -- touch "$D/dead_ran" 2> "$D/err"; rc=$?
+check "dead HBM sensor: run refuses to start" '((rc == 2)) && [[ ! -e $D/dead_ran ]]'
+card 2 41 47 43
+
+rm -f "$D/dead_hook"
+(sleep 1; echo 0 > "$D/hwmon2/temp2_input") &
+s=$SECONDS; $T run --cap 220 --on-stop "touch $D/dead_hook" -- sleep 30 2> "$D/err"; rc=$?
+check "dead sensor mid-run: stopped fail-closed, exit 99" '((rc == 99 && SECONDS - s < 10)) && grep -q "failing closed" "$D/err"'
+check "dead sensor mid-run: --on-stop ran and caps restored" '[[ -e $D/dead_hook && $(capof 1) == 250 && $(capof 2) == 250 ]]'
 
 ((bad)) && { echo "thermal: $bad of $((ok + bad)) checks FAILED"; exit 1; }
 echo "thermal: $ok checks, all passed"

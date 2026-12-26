@@ -22,7 +22,7 @@ Flashing an MI25 to the signed WX 9100 VBIOS unlocks standard workstation compat
 
 You can raise `SocketPowerLimit` at runtime with [`upp`](https://github.com/sibradzic/upp) (bypassing Vega 10's PSP RSA VBIOS signature check)—**but** `amdgpu` automatically sends a `DisableSmuFeatures(AVFS)` message whenever a custom `pp_table` is written, kicking Vega 10 onto static voltages **~140 mV higher** at 1 GHz and burning huge power/heat for nothing.
 
-[`vega10-avfs-keep/vega10_avfs_keep.c`](vega10-avfs-keep/vega10_avfs_keep.c) is a 56-line GPL-2.0 `kprobe` module that strips `AVFS_FEATURE` (`bit 10`) out of `DisableSmuFeatures` calls in `vega10_enable_smc_features`.
+[`vega10-avfs-keep/vega10_avfs_keep.c`](vega10-avfs-keep/vega10_avfs_keep.c) (originally from [`superslor/slor-gfx900`](https://github.com/superslor/slor-gfx900), GPL-2.0) is a 56-line `kprobe` module that strips `AVFS_FEATURE` (`bit 10`) out of `DisableSmuFeatures` calls in `vega10_enable_smc_features`.
 
 ### Install via DKMS
 

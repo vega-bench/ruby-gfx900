@@ -443,4 +443,4 @@ If this saved you from buying a $2,000+ GPU—or if you want these exact kernels
 ## License & Credits
 
 * Engine: **MIT License** — Copyright (c) 2026 G0ldd1, with `gfx900` port and additions by **vega-bench**.
-* `vega10_avfs_keep` kernel module (in companion kit): **GPL-2.0**.
+* `vega10_avfs_keep` kernel module (in `mi25-kit/`): **GPL-2.0**, originally authored in [`superslor/slor-gfx900`](https://github.com/superslor/slor-gfx900).

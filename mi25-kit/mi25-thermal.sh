@@ -34,19 +34,26 @@ for h in "$HWMON_ROOT"/hwmon*; do
   CARDS+=("$h"); NAMES+=("$(basename "$(readlink -f "$h/device")")")
 done
 
-rd() { local v=""; read -r v 2>/dev/null < "$1"; echo "${v:-0}"; }
-sample() {   # card index -> E J M (C), P C (W)
-  local h=${CARDS[$1]} p
-  E=$(($(rd "$h/temp1_input") / 1000)); J=$(($(rd "$h/temp2_input") / 1000)); M=$(($(rd "$h/temp3_input") / 1000))
+rd_u() { local v=""; read -r v 2>/dev/null < "$1" || return 1; [[ "$v" =~ ^[0-9]+$ ]] || return 1; echo "$v"; }
+rd_temp() { local v; v=$(rd_u "$1") || return 1; ((v > 0)) || return 1; echo $((v / 1000)); }
+rd_cap() { local v; v=$(rd_u "${CARDS[$1]}/power1_cap") || return 1; echo $((v / 1000000)); }
+sample() {   # card index -> E J M (C), P C (W); returns non-zero if any temperature sensor is unreadable or <= 0 mC
+  local h=${CARDS[$1]} p v
+  SENSOR_ERR=""
+  E=$(rd_temp "$h/temp1_input") || { SENSOR_ERR="temp1_input (edge)"; return 1; }
+  J=$(rd_temp "$h/temp2_input") || { SENSOR_ERR="temp2_input (junction)"; return 1; }
+  M=$(rd_temp "$h/temp3_input") || { SENSOR_ERR="temp3_input (HBM)"; return 1; }
   p=$h/power1_average; [[ -e $p ]] || p=$h/power1_input
-  P=$(($(rd "$p") / 1000000)); C=$(($(rd "$h/power1_cap") / 1000000))
+  v=$(rd_u "$p") || v=0; P=$((v / 1000000))
+  v=$(rd_u "$h/power1_cap") || v=0; C=$((v / 1000000))
 }
 set_cap() {   # card index, watts; checks that it took
-  local h=${CARDS[$1]} w=$2 mx
-  mx=$(($(rd "$h/power1_cap_max") / 1000000))
+  local h=${CARDS[$1]} w=$2 mx cur
+  mx=$(rd_u "$h/power1_cap_max") || { echo "mi25-thermal: ${NAMES[$1]}: cannot read power1_cap_max" >&2; return 1; }
+  mx=$((mx / 1000000))
   ((w >= MIN_W && w <= mx)) || { echo "mi25-thermal: ${NAMES[$1]}: $w W is outside $MIN_W .. $mx W" >&2; return 1; }
   { echo $((w * 1000000)) > "$h/power1_cap"; } 2>/dev/null || { echo "mi25-thermal: ${NAMES[$1]}: cannot write power1_cap (root?)" >&2; return 1; }
-  (($(rd "$h/power1_cap") / 1000000 == w)) || { echo "mi25-thermal: ${NAMES[$1]}: the cap did not take" >&2; return 1; }
+  cur=$(rd_cap "$1") && ((cur == w)) || { echo "mi25-thermal: ${NAMES[$1]}: the cap did not take" >&2; return 1; }
 }
 num() { [[ "${2:-}" =~ ^[0-9]+$ ]] || die "$1 needs a whole number"; }
 
@@ -55,13 +62,13 @@ sub=${1:-status}; (($#)) && shift
 case "$sub" in
 status)
   for i in "${!CARDS[@]}"; do
-    sample "$i"
+    sample "$i" || die "${NAMES[$i]}: unreadable/dead sensor $SENSOR_ERR"
     echo "${NAMES[$i]}: edge $E C, junction $J C, HBM $M C, $P W (cap $C W)"
   done ;;
 cool)
   lim=${1:-50}; num cool "$lim"
   while :; do
-    hot=0; for i in "${!CARDS[@]}"; do sample "$i"; ((E < lim)) || hot=1; done
+    hot=0; for i in "${!CARDS[@]}"; do sample "$i" || die "${NAMES[$i]}: unreadable/dead sensor $SENSOR_ERR"; ((E < lim)) || hot=1; done
     ((hot)) || exit 0
     sleep 2
   done ;;
@@ -88,17 +95,17 @@ run)
   ((!floor || soft < lj)) || die "--soft must be below --junction"
   orig=() top=() want=() pe=() pj=() pm=() pp=() sum=() n=0 pid="" moved=0 stopped=0
   for i in "${!CARDS[@]}"; do
-    sample "$i"
+    sample "$i" || die "${NAMES[$i]}: unreadable/dead sensor $SENSOR_ERR"
     orig[i]=$C; want[i]=$C; top[i]=$C; pe[i]=0; pj[i]=0; pm[i]=0; pp[i]=0; sum[i]=0
   done
   restore() {
     trap - EXIT; trap '' INT TERM HUP   # nothing may cut the restore short
-    local i ok=1
+    local i cur ok=1
     [[ -n $pid ]] && kill -0 "$pid" 2>/dev/null && kill -TERM -- "-$pid" 2>/dev/null
     for i in "${!CARDS[@]}"; do
-      sample "$i"
       ((want[i] == orig[i])) && continue          # never touched
-      if ((C != want[i])); then echo "mi25-thermal: ${NAMES[$i]}: another writer set the cap to $C W; left as it is" >&2; continue; fi
+      cur=$(rd_cap "$i") || cur=-1
+      if ((cur >= 0 && cur != want[i])); then echo "mi25-thermal: ${NAMES[$i]}: another writer set the cap to $cur W; left as it is" >&2; continue; fi
       set_cap "$i" "${orig[$i]}" || ok=0
     done
     ((ok)) || { echo "mi25-thermal: A CAP WAS NOT RESTORED: check status" >&2; exit 3; }
@@ -113,7 +120,16 @@ run)
   while kill -0 "$pid" 2>/dev/null; do
     n=$((n + 1))
     for i in "${!CARDS[@]}"; do
-      sample "$i"
+      if ! sample "$i"; then
+        if ((!stopped)); then
+          echo "mi25-thermal: STOP: ${NAMES[$i]}: unreadable/dead sensor $SENSOR_ERR (failing closed)" >&2
+          stopped=1
+          kill -TERM -- "-$pid" 2>/dev/null
+          [[ -n $stopcmd ]] && bash -c "$stopcmd" >&2
+          { sleep 5; kill -KILL -- "-$pid" 2>/dev/null; } &
+        fi
+        continue
+      fi
       ((E > pe[i])) && pe[i]=$E; ((J > pj[i])) && pj[i]=$J; ((M > pm[i])) && pm[i]=$M; ((P > pp[i])) && pp[i]=$P
       sum[i]=$((sum[i] + P))
       [[ -n $log ]] && echo "$((SECONDS - t0)),${NAMES[$i]},$E,$J,$M,$P,$C" >> "$log"

@@ -5,6 +5,8 @@
  * takes AVFS out of every DisableSmuFeatures message (vega10_enable_smc_features) and leaves the driver's own
  * bookkeeping alone, so a reset re-enables it as usual. Load it before the table is written. "flips" counts the
  * messages it changed.
+ *
+ * Originally authored in superslor/slor-gfx900 (https://github.com/superslor/slor-gfx900), GPL-2.0.
  */
 #include <linux/module.h>
 #include <linux/kprobes.h>
