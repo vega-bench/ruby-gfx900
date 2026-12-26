@@ -299,7 +299,7 @@ struct LookupTrail {
         int at = -1, a2 = -1, cc = 0;
         c = 0;
         check(h, n);
-        bool ow = true, near = false;
+        bool ow = true;
         len = LookupCtl::find_ix(ic, true, h, n, t, 1, cc, at);
         if (!ia.tok.empty() && (tie || len < LookupCtl::CAP)) {
             const int l2 = LookupCtl::find_ix(ia, false, h, n, t, 1, cc, a2);
@@ -315,7 +315,7 @@ struct LookupTrail {
                 if (q >= lmin && (q > best || (q == best && std::abs(i - w) < std::abs(bi - w)))) { best = q; bi = i; }
             }
             if (best && best >= len && a[bi + 1] >= 0) {
-                near = true; ow = bown; at = bi + 1; len = LookupCtl::CAP;
+                ow = bown; at = bi + 1; len = LookupCtl::CAP;
                 if (sub && !told) learn(a, h, n, at, best);
                 told = true;
                 ++n_near;
@@ -326,6 +326,15 @@ struct LookupTrail {
         c = std::min(ng, nmax);
         std::copy(gen, gen + c, out);
         return c > 0 ? len : 0;
+    }
+    // offer(), and where it has nothing the drafts of `pools` (NgramStack in ngram_pool.h, whose offer_stacked calls this one:
+    // offer_pools(h, n, out, nmax, c) returns the length matched, 0: none). offer() runs every time, as it follows the copy
+    // from cycle to cycle. No draft is a negative id
+    template <class Pools, class H> int offer_stacked(Pools & pools, const LookupIndex & ic, const LookupIndex & ia, const H & h, int n, int32_t * out, int nmax, int & c) {
+        nmax = std::max(0, nmax);
+        const int l = offer(ic, ia, h, n, out, nmax, c);
+        c = (int) (std::find_if(out, out + c, [](int32_t t) { return t < 0; }) - out);
+        return l > 0 && c > 0 ? l : pools.offer_pools(h, n, out, nmax, c);
     }
 };
 
