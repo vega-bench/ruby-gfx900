@@ -11,12 +11,12 @@ if (NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release)
 endif()
 # the GPU target: gfx906 (MI50 / MI60, the default) or gfx900 (MI25 / Vega 10: no v_dot*, see src/kernels/g9_dot.h).
-# -DGPU_TARGETS=gfx900 or -DAMDGPU_TARGETS=gfx900 picks it.
+# -DGPU_TARGETS=gfx900, -DAMDGPU_TARGETS=gfx900, or -DCMAKE_HIP_ARCHITECTURES=gfx900 picks it.
 if (DEFINED GPU_TARGETS AND NOT GPU_TARGETS STREQUAL "")
     set(CMAKE_HIP_ARCHITECTURES ${GPU_TARGETS})
 elseif (DEFINED AMDGPU_TARGETS AND NOT AMDGPU_TARGETS STREQUAL "")
     set(CMAKE_HIP_ARCHITECTURES ${AMDGPU_TARGETS})
-else()
+elseif (NOT DEFINED CMAKE_HIP_ARCHITECTURES OR CMAKE_HIP_ARCHITECTURES STREQUAL "")
     set(CMAKE_HIP_ARCHITECTURES gfx906)
 endif()
 message(STATUS "g9: HIP target ${CMAKE_HIP_ARCHITECTURES}")
@@ -55,7 +55,7 @@ set(LCPP ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp)
 
 # ---- our library ----
 set(G9_SOURCES src/core/gguf_file.cpp src/core/config.cpp src/core/repack.cpp src/core/fit.cpp src/core/mtp_head.cpp)
-foreach(f src/core/planner.cpp src/core/ckpt.cpp src/core/device.hip src/core/dgraph.hip src/core/exp_cache.hip src/kernels/gemm.hip src/core/model.cpp
+foreach(f src/core/planner.cpp src/core/ckpt.cpp src/core/device.hip src/core/dgraph.hip src/core/exp_cache.hip src/kernels/gemm.hip src/kernels/kv_rotor.hip src/core/model.cpp
           src/models/qwen3.8-27b/qwen35.hip src/models/qwen4-35b-a3b/dflash2.hip src/models/inkling-2-mini/inkling.hip src/models/flint/flint.hip
           src/models/nemochonk/nemochonk.hip
           src/models/qwen3-embed/embed.hip src/models/muse-glimmer/glimmer.hip src/models/muse-glimmer/dflash2.hip
@@ -140,6 +140,8 @@ g9_tool(g9-checkpoint-test)
 g9_tool(g9-repack-test)
 g9_tool(g9-mvtest)
 g9_tool(g9-dqtest)
+g9_tool(g9-kv-rotor-test)
+g9_tool(g9-nemo-spec-test g9text)   # NemoChonk speculative decoding against plain decode(), by bits
 g9_tool(g9-kld llama-common)
 g9_tool(g9-gen g9text)
 g9_tool(g9-vbench g9text)   # check passes of 1 .. 8 columns: ms a pass, logits against decode()
@@ -243,3 +245,16 @@ if (G9_GLIMMER_TESTS)
     target_include_directories(test_glimmer_api PRIVATE src/text tools ${LCPP}/vendor)
     set_target_properties(test_glimmer_api PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 endif()
+
+# Host-RAM stacked n-gram lookup drafter & load-aware DFlash-2 verify scaling (CPU only, no HIP)
+find_package(Threads REQUIRED)
+add_executable(test_ngram_stack EXCLUDE_FROM_ALL tests/test_ngram_stack.cpp)
+target_include_directories(test_ngram_stack PRIVATE src/core)
+target_link_libraries(test_ngram_stack PRIVATE Threads::Threads)
+set_target_properties(test_ngram_stack PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+
+# Elastic ExpCache: profiles, weighted HBM2 allocation, elastic chunks on CPU + GPU smoke test on device 0
+add_executable(test_exp_cache_elastic EXCLUDE_FROM_ALL tests/test_exp_cache_elastic.cpp)
+target_compile_definitions(test_exp_cache_elastic PRIVATE G9_EXP_CACHE_GPU_TEST)
+target_link_libraries(test_exp_cache_elastic PRIVATE g9core)
+set_target_properties(test_exp_cache_elastic PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
