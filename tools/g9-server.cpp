@@ -31,6 +31,10 @@
 // lookups (G9_LOOKUP_STRIP) and the DFlash-2 drafter (--dflash-file F, or an --mtp-file of architecture dflash; --dflash-n-max
 // N, default 15; --mtp 0: off), images through the ViT-G/14 encoder of a muse-glimmer-1.5 --mmproj (on
 // the home card with G9_VISION_GPU, the default of a gfx900 build, else on the CPU).
+// NemoChonk files (arch nemochonk) run on NemoEngine: one slot, one card or two (G9_RSPLIT=a,b), text only, --kv f16, q8_0 or
+// rotor4 (or G9_KV). Lossless speculative decoding, greedy and sampled: copies from the context and from earlier replies
+// (G9_LOOKUP_STRIP, G9_NGRAM_STACK), else drafts of the MTP block in --mtp-file or in the one mtp-*.gguf next to the model
+// (--mtp auto, the default: 3 a cycle; --mtp 0: no drafts of either kind).
 #include "httplib.h"
 #include <nlohmann/json.hpp>
 #include "chat.h"
@@ -54,6 +58,7 @@
 #include "fit.h"
 #include "mtp_head.h"
 #include "spec_ctl.h"
+#include "ngram_pool.h"
 #include "dfl_ctl.h"
 #include "../src/models/qwen4-35b-a3b/dflash2.h"
 #include <hip/hip_runtime.h>
@@ -467,6 +472,10 @@ public:
         if (mtp_d_ > 0 && !m_->has_mtp()) { fprintf(stderr, "g9-server: no MTP head: --mtp off\n"); mtp_d_ = 0; }
         if (draft_vocab > 0) m_->mtp_vocab = draft_vocab;   // the draft lm_head scores only ids 0 .. N - 1 (the verify is exact)
         S_.resize(n_slots);
+        if (m_->cfg().qwen4 && mtp_d_ > 0) {   // what one slot read or wrote, all draft from
+            const auto pools = std::make_shared<NgramPools>();
+            for (auto & S : S_) S.stack.share(pools);
+        }
         live_ = std::make_unique<LiveSlot[]>(n_slots);
         for (int s = 0; s < n_slots; ++s) {
             live_[s].n_ctx.store(n_ctx, std::memory_order_relaxed);
@@ -623,7 +632,8 @@ private:
         DraftStop stop;                           // a head file's: how far to draft
         SpecCtl ctl;                              // MTP: depth and lookup drafts (spec_ctl.h)
         LookupIndex ix;                           // cur's tokens, for the long lookups
-        LookupTrail trail;                        // Qwen4: the copy this reply is making
+        NgramStack stack;                         // Qwen4: the copy this reply is making, then what earlier replies held
+        bool learn = false;                       // Qwen4: stack follows cur
         CopyCtl::Reply copy;                      // dense models: this reply's copied stretches
         std::unique_ptr<Sampler> smp;
         int max_new = 0;
@@ -938,7 +948,9 @@ private:
         S.bl_ok = mtp_d_ > 0;
         S.ctl = SpecCtl();
         S.copy = CopyCtl::Reply();
-        S.trail = LookupTrail();
+        static const bool lk_on = !getenv("G9_LOOKUP") || atoi(getenv("G9_LOOKUP")) != 0;
+        S.learn = S.bl_ok && lk_on && m.cfg().qwen4;
+        if (S.learn) S.stack.begin_reply(S.cur, j.alt.tok);
         if (S.bl_ok) S.ix.sync(S.cur);
         S.lk_run = false;
         if (getenv("G9_DFLASH_LOG") && S.sw.n[0] + S.sw.n[1])   // the slot's last reply
@@ -990,11 +1002,12 @@ private:
     }
 
     // the long lookup of slot S's tokens then y (nh of them), in those tokens or in the request's numbered lines without
-    // their numbers (Job::alt, lookup_strip): Qwen4's follows its copies (LookupTrail), a dense model's takes the longest match
+    // their numbers (Job::alt, lookup_strip): Qwen4's follows its copies (LookupTrail) and, without a match there, takes what
+    // the slots have read and written before (NgramStack; G9_NGRAM_STACK=0: LookupTrail alone), a dense model's takes the longest match
     int lk_find(Slot & S, int nh, int32_t * out, int nmax, int & c) const {
         auto h = [&](int i) { return i < nh - 1 ? S.cur[i] : S.y; };
         S.ix.extend(S.cur);
-        if (m_->cfg().qwen4) return S.trail.offer(S.ix, S.job->alt, h, nh, out, nmax, c);
+        if (m_->cfg().qwen4) return S.stack.offer_stacked(S.ix, S.job->alt, h, nh, out, nmax, c);
         int at = -1;
         const int len = LookupCtl::find_ix(S.ix, true, h, nh, out, nmax, c, at);
         if (S.job->alt.tok.empty() || len >= LookupCtl::CAP) return len;
@@ -1244,6 +1257,7 @@ private:
         ctl.tok(nxt);
         S.cur.push_back(S.y);
         for (int k = 0; k < a; ++k) S.cur.push_back(d[k]);
+        if (S.learn) S.stack.observe_tokens(&S.cur[S.cur.size() - (size_t) a - 1], a + 1);
         if (!S.keep_pairs) S.mtp_n = sched_ ? S.cur.size() - a : S.cur.size();
         ++out.cycles; out.accepted += acc;
         S.y = nxt;
@@ -1346,6 +1360,7 @@ private:
         for (int b = 0; b < B; ++b) {
             Slot & S = S_[sl[b]];
             S.cur.push_back(S.y);
+            if (S.learn) S.stack.observe_tokens(&S.y, 1);
             S.y = nt[b];
             if (S.bl_ok && h) {
                 own(S);
@@ -2468,22 +2483,32 @@ private:
 };
 
 // NemoChonk-Nano-95B (arch "nemochonk"): single-slot engine with dual-MI25 trunk tensor-split, bundled MXFP4 HBM2/GTT
-// ExpCache + dynamic LFU promotion, batched prefill (Gemm + grouped B=8 pk_vperm), and HIP-graphed decode.
+// ExpCache + dynamic LFU promotion, batched prefill (Gemm + grouped B=8 pk_vperm), and HIP-graphed decode. Lossless speculative
+// decoding (--mtp 0: off): drafts copied from the context and from earlier replies (NgramStack, G9_LOOKUP=0: none) or, without a
+// match, made by the MTP block (--mtp-file, or found next to the model), all checked by NemoChonk::verify_n.
 class NemoEngine : public GenEngine {
 public:
-    NemoEngine(const std::string & path, int n_ctx) : n_ctx_(n_ctx) {
+    // fo: the memory options the fit check counted; mtp_d: the MTP block's drafts a cycle (0 without one)
+    NemoEngine(const std::string & path, int n_ctx, const FitNemoOpts & fo, int mtp_d)
+        : lookup_(fo.spec_max > 1 && lookup_on()), mtp_d_(mtp_d), n_ctx_(n_ctx) {
         tx = std::make_unique<Text>(path);
         f_.open(path);
         mc_ = load_config(f_);
         NemoOptions o;
         o.n_ctx = n_ctx;
         o.n_ubatch = fit_nemo_ubatch();   // G9_NEMO_UB, as the fit check
+        o.kv_type = fo.kv;
+        o.spec_max = fo.spec_max;
+        o.mtp_path = fo.mtp_path;
+        stop_.init(joint_on);
         m_ = std::make_unique<NemoChonk>(f_, mc_.nemo, o);
         warmup();
     }
+    static bool lookup_on() { return SpecCtl::envi("G9_LOOKUP", 1) != 0; }
     // G9_WARMUP (default 1; --no-warmup): at load, one prefill chunk, a decode step (its HIP graphs are captured) and the
-    // device top-1, then reset. The kernels, rocBLAS and the GEMM's buffers (the 640 MiB the expert cache leaves free) are
-    // set up here, so a card too full for them fails at load and not at the first request
+    // device top-1, with drafts also the usual widths of verify_n and an MTP draft, then reset. The kernels, rocBLAS and the
+    // GEMM's buffers (the 640 MiB the expert cache leaves free) are set up here, so a card too full for them fails at load and
+    // not at the first request
     void warmup() {
         if (getenv("G9_WARMUP") && atoi(getenv("G9_WARMUP")) == 0) return;
         const auto t0 = clk::now();
@@ -2500,6 +2525,15 @@ public:
         int32_t id = 0;
         float v = 0;
         m.topk_to_host(1, &id, &v);   // waits for both cards
+        for (const int K : {mtp_d_ + 1, LK_FIRST + 1, m.spec_max()}) {
+            if (K < 2 || K > std::min(m.spec_max(), n) || m.n_past() + K > n_ctx_) continue;
+            int32_t t[NEMO_SPEC_COLS];
+            if (mtp_d_ > 0) m.mtp_draft(id, mtp_d_, t, nullptr);
+            m.verify_n(w.data(), K);
+            m.verify_argmax(t);
+            m.commit_verify(1);   // and the rewind of the rejected ones
+            m.topk_to_host(1, &id, &v);
+        }
         reset_state();
         fprintf(stderr, "g9-server: warm-up %.2f s (--no-warmup skips)\n", std::chrono::duration<double>(clk::now() - t0).count());
     }
@@ -2509,6 +2543,8 @@ public:
         if (T.empty()) throw std::runtime_error("empty prompt");
         if ((int) T.size() + 8 > n_ctx_) throw std::runtime_error("prompt longer than the context (" + std::to_string(n_ctx_) + ")");
         if (!r.imgs.empty()) throw std::runtime_error("NemoChonk takes text only");
+        LookupIndex alt;   // the prompt's numbered lines without their numbers
+        if (lookup_) alt.extend(lookup_strip(*tx, T));
         const auto gone = [&] { return r.gone && r.gone->load(std::memory_order_relaxed); };
         std::lock_guard<std::mutex> lk(mu_);
         NemoChonk & m = *m_;
@@ -2541,6 +2577,10 @@ public:
                 a += n;
                 if (a < N && gone()) throw ReadGone();
             }
+            if (lookup_) {   // the drafts only: what the slot's text and the earlier replies hold
+                ix_.sync(cur_);
+                stack_.begin_reply(cur_, alt.tok);
+            }
             Sampler smp(r.sp, m.n_vocab());
             if (r.grammar) smp.set_tool_grammar(*tx, *r.grammar);
             smp.begin_reply();
@@ -2549,10 +2589,13 @@ public:
             std::vector<float> lg(tkK > 0 ? 0 : m.n_vocab());
             std::vector<int32_t> ki(std::max(1, tkK));
             std::vector<float> kv(std::max(1, tkK));
-            auto sample_next = [&]() -> int32_t {
-                if (tkK == 1) { m.topk_to_host(1, ki.data(), kv.data()); return ki[0]; }
-                if (tkK > 1) { m.topk_to_host(tkK, ki.data(), kv.data()); return smp.sample_topk(ki.data(), kv.data(), tkK); }
-                m.logits_to_host(lg.data());
+            // the sampler's own draw from the current logits, or (row >= 0) from that row of the last verify_n: the same numbers
+            auto pick = [&](int row = -1) -> int32_t {
+                if (tkK > 0) {
+                    if (row < 0) m.topk_to_host(tkK, ki.data(), kv.data()); else m.verify_topk_to_host(row, tkK, ki.data(), kv.data());
+                    return tkK == 1 ? ki[0] : smp.sample_topk(ki.data(), kv.data(), tkK);
+                }
+                if (row < 0) m.logits_to_host(lg.data()); else m.verify_logits_to_host(row, lg.data());
                 int32_t y = smp.sample(lg.data());
                 if (!smp.allowed(y)) {
                     int32_t ai[64]; float av[64];
@@ -2575,60 +2618,108 @@ public:
                     wrap_toks.push_back(r.think_end);
                 }
             }
-            int32_t y = max_new > 0 ? sample_next() : 0;
+            int32_t y = max_new > 0 ? pick() : 0;   // the pending token: in the reply, not in the state yet
             auto t1 = clk::now();
             out.t_prompt = std::chrono::duration<double>(t1 - t0).count();
             size_t maxstop = 0;
             for (auto & s : r.stop) maxstop = std::max(maxstop, s.size());
             out.finish = "length";
 
-            while (out.n_gen < max_new) {
-                smp.accept(y);
-                if (tx->is_eog(y)) { out.finish = "stop"; break; }
-                if (r.logprobs >= 0) out.lps.push_back(token_logprob(lg.data(), (int) lg.size(), y, r.logprobs));
-                out.text += tx->piece(y, std::binary_search(r.keep.begin(), r.keep.end(), y));
+            // the state took these tokens
+            auto took = [&](const int32_t * t, int n) {
+                cur_.insert(cur_.end(), t, t + n);
+                if (!lookup_) return;
+                for (int i = 0; i < n; ++i) ix_.push(t[i]);
+                stack_.observe_tokens(t, n);
+            };
+            // the reply takes token t: false when it ends there (out.finish set)
+            auto emit = [&](int32_t t) {
+                smp.accept(t);
+                if (tx->is_eog(t)) { out.finish = "stop"; return false; }
+                if (r.logprobs >= 0) out.lps.push_back(token_logprob(lg.data(), (int) lg.size(), t, r.logprobs));
+                out.text += tx->piece(t, std::binary_search(r.keep.begin(), r.keep.end(), t));
                 ++out.n_gen;
-                bool stopped = false;
                 for (auto & s : r.stop) {
                     const size_t from = out.text.size() > s.size() + 64 ? out.text.size() - s.size() - 64 : 0;
                     const size_t p = s.empty() ? std::string::npos : out.text.find(s, from);
-                    if (p != std::string::npos) { out.text.resize(p); out.stop_word = s; out.finish = "stop"; stopped = true; break; }
+                    if (p != std::string::npos) { out.text.resize(p); out.stop_word = s; out.finish = "stop"; return false; }
                 }
-                if (stopped) break;
                 if (think_budget > 0) {
-                    if (y == r.think_end) in_think = false;
-                    else if (y == r.think_start) in_think = true;
+                    if (t == r.think_end) in_think = false;
+                    else if (t == r.think_start) in_think = true;
                     else if (in_think) ++n_think;
                     if (in_think && n_think >= think_budget && utf8_ok(out.text) == out.text.size()) wrap_now = true;
                 }
                 const size_t safe = utf8_ok(out.text.substr(0, out.text.size() - std::min(out.text.size(), maxstop ? maxstop - 1 : 0)));
-                if (!on_text(out.text.substr(0, safe), false)) { out.finish = "cancelled"; break; }
-                if (out.n_gen >= max_new) break;
-                if (gone()) { out.finish = "cancelled"; break; }   // not streamed: on_text never says the client left. y is not in the state yet
-                if (wrap_now) {
-                    wrap_now = false;
-                    const int k = (int) wrap_toks.size();
-                    if (k > 0 && max_new - out.n_gen - k >= 1 && m.n_past() + 1 + k + 8 <= n_ctx_) {
-                        fprintf(stderr, "g9-server: NemoChonk: thinking closed at %d tokens, %d left for the answer\n", n_think, max_new - out.n_gen - k);
-                        think_budget = 0; in_think = false;
-                        m.decode(y);
-                        cur_.push_back(y);
-                        for (int32_t t : wrap_toks) {
-                            smp.accept(t);
-                            out.text += tx->piece(t, std::binary_search(r.keep.begin(), r.keep.end(), t));
-                            ++out.n_gen;
-                        }
-                        m.forward(wrap_toks.data(), k, true);
-                        cur_.insert(cur_.end(), wrap_toks.begin(), wrap_toks.end());
-                        y = sample_next();
-                        continue;
-                    }
-                    think_budget = 0;
-                }
+                if (!on_text(out.text.substr(0, safe), false)) { out.finish = "cancelled"; return false; }
+                if (out.n_gen >= max_new) return false;
+                if (gone()) { out.finish = "cancelled"; return false; }   // not streamed: on_text never says the client left
+                return true;
+            };
+            // the thinking reached its budget: y as a decode step, the closing sentence and </think> in one forward, then the
+            // answer's first token in y. false: no room left, the reply goes on as it was
+            auto close_think = [&]() {
+                wrap_now = false;
+                const int k = (int) wrap_toks.size();
+                const bool room = k > 0 && max_new - out.n_gen - k >= 1 && m.n_past() + 1 + k + 8 <= n_ctx_;
+                think_budget = 0;
+                if (!room) return false;
+                fprintf(stderr, "g9-server: NemoChonk: thinking closed at %d tokens, %d left for the answer\n", n_think, max_new - out.n_gen - k);
+                in_think = false;
                 m.decode(y);
-                cur_.push_back(y);
-                y = sample_next();
+                took(&y, 1);
+                for (int32_t t : wrap_toks) {
+                    smp.accept(t);
+                    out.text += tx->piece(t, std::binary_search(r.keep.begin(), r.keep.end(), t));
+                    ++out.n_gen;
+                }
+                m.forward(wrap_toks.data(), k, true);
+                took(wrap_toks.data(), k);
+                y = pick();
+                return true;
+            };
+
+            // A cycle: y and its drafts in one verify_n, whose row i is decode()'s logits after the tokens up to i, by bits. The
+            // sampler draws from row after row as plain decode would, and a draft is kept while it is that very draw: the same
+            // text at any temperature and seed, with penalties and the tool grammar too. Logprobs and a grammar that holds the whole
+            // answer (response_format, tool_choice required) take plain steps
+            const bool spec = m.spec_max() > 1 && r.logprobs < 0 && !(r.grammar && !r.grammar->grammar_lazy);
+            long lk_n = 0, lk_dr = 0, lk_acc = 0, mt_n = 0, mt_dr = 0, mt_acc = 0;
+            bool run = false;   // the last cycle kept all of a lookup's drafts
+            bool more = max_new > 0 && emit(y);
+            while (more) {
+                if (wrap_now && close_think()) { more = emit(y); continue; }
+                const auto ta = clk::now();
+                int32_t t[NEMO_SPEC_COLS], am[NEMO_SPEC_COLS];
+                t[0] = y;
+                Drafts d;
+                if (const int room = spec ? std::min(m.spec_max(), max_new - out.n_gen) - 1 : 0; room > 0) d = draft(alt, t, room, run);
+                const int pos = m.n_past();
+                int a = 0;   // drafts kept
+                if (d.n == 0) {
+                    m.decode(y);
+                    took(&y, 1);
+                    y = pick();
+                    more = emit(y);
+                } else {
+                    m.verify_n(t, d.n + 1);
+                    if (tkK == 1) m.verify_argmax(am);
+                    for (;; ++a) {
+                        y = tkK == 1 ? am[a] : pick(a);
+                        const bool held = a < d.n && y == t[a + 1];
+                        more = emit(y);
+                        if (!held || !more || wrap_now) break;
+                    }
+                    // y stays pending, as after a plain step, also when it is a draft that ended the reply or the thinking
+                    m.commit_verify(a + 1);
+                    took(t, a + 1);
+                    ++out.cycles; out.accepted += a;
+                    if (d.lookup) { ++lk_n; lk_dr += d.n; lk_acc += a; } else { ++mt_n; mt_dr += d.n; mt_acc += a; }
+                }
+                run = d.lookup && a == d.n;
+                if (d.bucket >= 0 && more && timed(pos, d.n + 1)) lkc_.seen(d.bucket, d.lookup, a + 1, std::chrono::duration<double, std::milli>(clk::now() - ta).count());
             }
+            if (lk_n + mt_n) fprintf(stderr, "g9-server: NemoChonk drafts: lookup %ld of %ld kept in %ld cycles, MTP %ld of %ld in %ld\n", lk_acc, lk_dr, lk_n, mt_acc, mt_dr, mt_n);
             out.t_gen = std::chrono::duration<double>(clk::now() - t1).count();
         } catch (const ReadGone &) {   // between two chunks: the state holds exactly cur_, a retry goes on from here
             fprintf(stderr, "g9-server: the client left while its prompt was read: the %zu tokens read so far are kept\n", cur_.size());
@@ -2644,6 +2735,39 @@ public:
         return out;
     }
 private:
+    static constexpr int LK_FIRST = 7;    // the most copied tokens a cycle checks, unless the last cycle's all held and ..
+    static constexpr int LK_WIDE = 24;    // .. the match is this long (a file written back): then spec_max - 1
+    struct Drafts { int n = 0, bucket = -1; bool lookup = false; };   // bucket: LookupCtl's, of the match on offer (-1: none)
+    // this cycle's drafts after t[0] (pending; the state holds cur_) into t[1 ..], at most room. A copy when there is a match and
+    // copies of such lengths have been the faster choice (LookupCtl), else the MTP block's, as many as are likely to hold
+    Drafts draft(const LookupIndex & alt, int32_t * t, int room, bool run) {
+        Drafts d;
+        if (lookup_) {
+            const int n = (int) cur_.size() + 1, wide = std::min(room, m_->spec_max() - 1);
+            int c = 0;
+            const int len = stack_.offer_stacked(ix_, alt, [&](int i) { return i < n - 1 ? cur_[i] : t[0]; }, n, t + 1, wide, c);
+            if (!run || len < LK_WIDE) c = std::min(c, LK_FIRST);
+            if (len > 0 && c > 0) {
+                d.bucket = LookupCtl::bucket(len);
+                if (lkc_.pick(d.bucket)) { d.n = c; d.lookup = true; return d; }
+            }
+        }
+        if (mtp_d_ < 1) return d;
+        float lead[NEMO_SPEC_COLS];
+        const int got = m_->mtp_draft(t[0], std::min(room, mtp_d_), t + 1, lead);
+        for (int go = 2; d.n < got && go == 2;) {   // 0: leave it out, 1: the last one, 2: go on
+            go = stop_.on ? stop_.see(d.n, lead[d.n]) : lead[d.n] >= mtp_gap ? 2 : 1;
+            d.n += go > 0;
+        }
+        return d;
+    }
+    // may a cycle of K columns from position pos be timed: not the first one of its kind, which captures its HIP graph
+    bool timed(int pos, int K) {
+        const uint64_t bit = 1ull << (K + (pos + K > mc_.nemo.idx_topk ? 32 : 0));
+        const bool seen = timed_ & bit;
+        timed_ |= bit;
+        return seen;
+    }
     // cur_ and the model back to empty. A reset that throws leaves dirty_ set, so nothing is reused until one succeeds
     void reset_state() {
         cur_.clear();
@@ -2656,6 +2780,13 @@ private:
     std::unique_ptr<NemoChonk> m_;
     std::vector<int32_t> cur_;   // the tokens the state holds
     bool dirty_ = false;
+    bool lookup_ = false;        // copied drafts
+    int mtp_d_ = 0;              // the MTP block's drafts a cycle at most
+    LookupIndex ix_;             // cur_, for the lookups
+    NgramStack stack_;           // the copies, and what earlier replies held (host RAM)
+    LookupCtl lkc_;              // copies or not, by measured rate, over all replies
+    DraftStop stop_;
+    uint64_t timed_ = 0;
     int n_ctx_;
     std::mutex mu_;
 };
@@ -3156,7 +3287,7 @@ int main(int argc, char ** argv) {
     if (argc >= 2 && argv[1][0] == '-' && argv[1][1] == '-') return g9rag::rag_main(argc, argv);   // no chat model: --embed / --rerank only
     if (argc < 2) {
         fprintf(stderr, "usage: g9-server MODEL.gguf [--host H] [--port P] [--ctx N] [--mtp D|auto] [--mtp-file F|none] [--alias NAME] [--no-think]\n"
-                        "                 [--kv q8_0] [--api-key KEY | --api-key-file F] [--slots N] [--batch-max B] [--mmproj F]\n"
+                        "                 [--kv q8_0|rotor4] [--api-key KEY | --api-key-file F] [--slots N] [--batch-max B] [--mmproj F]\n"
                         "                 [--draft-vocab N] [--mtp-gap G] [--edit-checkpoint] [--sys-checkpoint] [--chat-resume MB]\n"
                         "                 [--dflash-file F] [--dflash-n-max N]   (Muse Glimmer: DFlash-2 drafts)\n"
                         "                 [--video-fps F] [--video-max-frames N] [--video-dir D]\n"
@@ -3167,7 +3298,8 @@ int main(int argc, char ** argv) {
         return 1;
     }
     if (const char * e = getenv("G9_DFLASH")) dflash_path = e;
-    std::string host = "127.0.0.1", alias, mtp_file, api_key, mmproj, video_dir;
+    FitNemoOpts nemo;   // NemoChonk: KV type, drafts, MTP block
+    std::string host = "127.0.0.1", alias, kv_arg, mtp_file, api_key, mmproj, video_dir;
     VideoOpts video_def;
     int port = 8080, n_ctx = 32768, mtp_d = -1, n_slots = 1, bmax = 4;   // mtp_d -1: not given (the head file's depth, else off); -2: auto
     int vocab_arg = -1, dfl_n_max = -1;
@@ -3215,7 +3347,7 @@ int main(int argc, char ** argv) {
         else if (a == "--frequency-penalty") sp_def.freq_pen = std::stof(next());
         else if (a == "--repeat-penalty") sp_def.rep_pen = std::stof(next());
         else if (a == "--repeat-last-n") sp_def.pen_last_n = std::stoi(next());
-        else if (a == "--kv") kv_q8 = next() == "q8_0";
+        else if (a == "--kv") { kv_arg = next(); kv_q8 = kv_arg == "q8_0"; }   // rotor4: NemoChonk only
         else if (a == "--slots") n_slots = std::max(1, std::stoi(next()));
         else if (a == "--batch-max") { bmax = std::max(1, std::stoi(next())); bmax_given = true; }
         else if (a == "--mmproj") {
@@ -3252,6 +3384,7 @@ int main(int argc, char ** argv) {
                         n_slots == 1 && dflash_path.empty() && arch == Arch::QWEN35 && !mc.qwen.moe && !mc.qwen.qwen4 &&
                         mc.qwen.n_layer == 32 && (mc.qwen.n_embd == 2560 || mc.qwen.n_embd == 4096);
         if (arch != Arch::QWEN35 && arch != Arch::INKLING && arch != Arch::GLIMMER && arch != Arch::FLINT && arch != Arch::NEMOCHONK) throw std::runtime_error("unsupported architecture");
+        if (kv_arg == "rotor4" && arch != Arch::NEMOCHONK) fprintf(stderr, "g9-server: --kv rotor4 is NemoChonk's: ignored\n");
         if (arch == Arch::GLIMMER) {
             if (n_slots > Glimmer::MAX_SLOTS) { fprintf(stderr, "g9-server: Muse Glimmer: --slots %d at most\n", Glimmer::MAX_SLOTS); n_slots = Glimmer::MAX_SLOTS; }
             if (!cards_arg.empty()) fprintf(stderr, "g9-server: Muse Glimmer: --cards is not used (G9_TSPLIT=a,b splits it over two cards)\n");
@@ -3305,12 +3438,23 @@ int main(int argc, char ** argv) {
         if (arch == Arch::NEMOCHONK) {
             if (n_slots > 1) fprintf(stderr, "g9-server: NemoChonk: one slot\n");
             n_slots = 1;
-            if (mtp_d > 0) fprintf(stderr, "g9-server: no MTP head: --mtp off\n");
-            mtp_d = 0;
-            if (kv_q8) fprintf(stderr, "g9-server: NemoChonk: f16 KV cache only (--kv q8_0 ignored)\n");
-            kv_q8 = false;
+            nemo.kv = fit_nemo_kv(kv_arg);   // --kv, else G9_KV
+            // drafts: on unless --mtp 0. Copies need no MTP block; with one, --mtp auto (the default) is depth 3 or its file's
+            if (mtp_d != 0) {
+                const MtpHead hd = resolve_nemo_mtp_head(argv[1], mc.nemo, mtp_file);
+                MtpSettings ms{};
+                fprintf(stderr, "g9-server: %s\n", mtp_settings(hd, !hd.path.empty(), mtp_d < 0 ? -2 : mtp_d, gap_arg, vocab_arg, false, true, ms).c_str());
+                if (ms.vocab > 0) fprintf(stderr, "g9-server: NemoChonk: the draft vocab is always the full one\n");
+                mtp_d = std::min(ms.depth, NEMO_SPEC_COLS - 1);
+                mtp_gap = ms.gap;
+                joint_on = gap_arg < 0 && !getenv("G9_MTP_GAP") && DraftStop::joint();   // else the gap, if any
+                if (mtp_d > 0) nemo.mtp_path = hd.path;
+                if (mtp_d > 0 || NemoEngine::lookup_on()) nemo.spec_max = NEMO_SPEC_COLS;
+            }
+            fprintf(stderr, "g9-server: NemoChonk: %s KV cache, drafts: %s\n", fit_nemo_kv_name(nemo.kv),
+                    !nemo.spec_max ? "off" : !mtp_d ? "copies only" : NemoEngine::lookup_on() ? "copies, else the MTP block's" : "the MTP block's");
             if (!ctx_given) n_ctx = NemoOptions().n_ctx;
-            n_ctx = fit_nemo_ctx(ff, mc.nemo, fit_nemo_ubatch(), n_ctx, ctx_given, argv[1]);
+            n_ctx = fit_nemo_ctx(ff, mc.nemo, fit_nemo_ubatch(), n_ctx, ctx_given, argv[1], nemo);
         }
         if (arch == Arch::INKLING) {
             ink_dev = ink_card(cards_arg);
@@ -3379,7 +3523,7 @@ int main(int argc, char ** argv) {
         else if (arch == Arch::INKLING && n_slots > 1) engp = std::make_unique<InkSlots>(argv[1], n_ctx, kv_q8, n_slots, ink_dev);
         else if (arch == Arch::INKLING) engp = std::make_unique<InkEngine>(argv[1], n_ctx, kv_q8, ink_dev);
         else if (arch == Arch::FLINT) engp = std::make_unique<FlintEngine>(argv[1], n_ctx, ink_dev);
-        else if (arch == Arch::NEMOCHONK) engp = std::make_unique<NemoEngine>(argv[1], n_ctx);
+        else if (arch == Arch::NEMOCHONK) engp = std::make_unique<NemoEngine>(argv[1], n_ctx, nemo, mtp_d);
         else engp = std::make_unique<Engine>(argv[1], n_ctx, mtp_d, mtp_file, kv_q8, n_slots, bmax, cards.empty() ? 0 : cards[0]);
     } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
     GenEngine & eng = *engp;
@@ -3414,7 +3558,7 @@ int main(int argc, char ** argv) {
         glim_date = getenv("G9_GL_DATE") ? getenv("G9_GL_DATE") : b;
     }
     const std::string arch_name = arch == Arch::INKLING ? "inkling" : glim ? "muse-glimmer" : arch == Arch::FLINT ? "flint" : arch == Arch::NEMOCHONK ? "nemochonk" : "qwen35";
-    g9diag::Diag diag({argv[1], alias, arch_name, kv_q8 ? "q8_0" : "f16", mmproj, n_ctx, eng.n_slots(), mtp_d,
+    g9diag::Diag diag({argv[1], alias, arch_name, arch == Arch::NEMOCHONK ? fit_nemo_kv_name(nemo.kv) : kv_q8 ? "q8_0" : "f16", mmproj, n_ctx, eng.n_slots(), mtp_d,
                        eng.kv_host(), think_default});
     diag.start([] { return g_met.inflight.load() > 0; });
     const int64_t model_bytes = file_size(argv[1]);

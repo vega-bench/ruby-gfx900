@@ -15,6 +15,7 @@
 #include "fit.h"
 #include "mtp_head.h"
 #include "spec_ctl.h"
+#include "ngram_pool.h"
 #include "dfl_ctl.h"
 #include "vision.h"
 #include "chat.h"
@@ -316,6 +317,7 @@ int main(int argc, char ** argv) {
     std::string mtp_file, image, mmproj, dflash;
     int depth = 0, pp = 0, batch = 0;
     bool pipe = false;
+    std::string kv_arg;
     bool kv_q8 = false, kv_host = false, pfile = false, lookup = false;
     int dfl_n_max = 15;
     SamplerParams sp;
@@ -340,7 +342,7 @@ int main(int argc, char ** argv) {
         else if (a == "--check-pf") check_pf_ = true;   // decode vs batched prefill logits (KLD), every prompt position
         else if (a == "--depth") depth = std::stoi(next());
         else if (a == "--pp") pp = std::stoi(next());   // bench: prefill of pp random tokens (warm-up + 2 timed runs), then exit
-        else if (a == "--kv") kv_q8 = next() == "q8_0";            // KV cache type: f16 (default) or q8_0   // bench: start at KV depth N (zero rows), tg at depth
+        else if (a == "--kv") { kv_arg = next(); kv_q8 = kv_arg == "q8_0"; }   // KV cache type: f16 (default) or q8_0 (NemoChonk: rotor4 too)   // bench: start at KV depth N (zero rows), tg at depth
         else if (a == "--mtp-file") mtp_file = next();       // MTP head from another GGUF; "none": no auto-pickup (mtp_head.h)            // forward_n / commit vs decode(), logits bit for bit
         else if (a == "--dflash") dflash = next();   // Qwen4, greedy: drafts from a DFlash2 GGUF (Muse Glimmer: as --dflash-file)
         else if (a == "--dflash-file") dflash = next();   // Muse Glimmer: DFlash-2 drafts (dflash-Muse-Glimmer-1.5-*.gguf)
@@ -355,7 +357,7 @@ int main(int argc, char ** argv) {
         else if (a == "--top-p") sp.top_p = std::stof(next());
         else if (a == "--min-p") sp.min_p = std::stof(next());
         else if (a == "--seed") sp.seed = (uint32_t) std::stoul(next());
-        else if (a == "--lookup") lookup = true;   // Glimmer: prompt-lookup drafts verified by forward_n (up to 24 columns)
+        else if (a == "--lookup") lookup = true;   // Glimmer: prompt-lookup drafts verified by forward_n (up to 24 columns); NemoChonk: by verify_n
         else { fprintf(stderr, "unknown arg %s\n", a.c_str()); return 1; }
     }
     Text tx(argv[1]);
@@ -377,9 +379,10 @@ int main(int argc, char ** argv) {
     f.open(argv[1]);
     ModelConfig mc = load_config(f);
     if (mc.arch == Arch::NEMOCHONK) {
-        if (mtp_d < 0) mtp_d = 0;
-        if (mtp_d || check_n || batch || depth || !image.empty()) {
-            fprintf(stderr, "g9-gen: NemoChonk runs plain decode, batched prefill, --check-pf and --pp only\n");
+        // --mtp D|auto: the MTP block's drafts (--mtp-file, or found next to the model) and copies from the context, as g9-server
+        // (G9_LOOKUP=0: no copies); --lookup: the copies alone. Neither: plain decode, unless the MTP file records a depth
+        if (batch || depth || !image.empty() || !dflash.empty()) {
+            fprintf(stderr, "g9-gen: NemoChonk runs plain decode, --mtp, --lookup, --kv, --check-n, --check-pf and --pp (no --batch, --depth, --image, --dflash)\n");
             return 1;
         }
         NemoOptions no;
@@ -387,7 +390,21 @@ int main(int argc, char ** argv) {
         no.n_ubatch = fit_nemo_ubatch();   // G9_NEMO_UB
         try {
             vram_limit_from_env();
-            no.n_ctx = fit_nemo_ctx(f, mc.nemo, no.n_ubatch, std::max(n_ctx, need), true, argv[1]);
+            const bool want = mtp_d > 0 || mtp_d == -2;   // --mtp was given and is not 0
+            MtpSettings ms{};
+            FitNemoOpts fo;
+            fo.kv = no.kv_type = fit_nemo_kv(kv_arg);
+            if (mtp_d != 0) {
+                const MtpHead hd = resolve_nemo_mtp_head(argv[1], mc.nemo, mtp_file);
+                const bool batchy = check_n || check_pf_ || pp > 0;   // runs that take --mtp literally
+                fprintf(stderr, "g9-gen: %s\n", mtp_settings(hd, !hd.path.empty(), batchy && mtp_d < 0 && !want ? 0 : mtp_d, mtp_gap, draft_vocab, false, true, ms).c_str());
+                ms.depth = std::min(ms.depth, NEMO_SPEC_COLS - 1);
+                if (ms.depth > 0) fo.mtp_path = no.mtp_path = hd.path;
+            }
+            const bool copies = lookup || ((want || ms.depth > 0) && SpecCtl::envi("G9_LOOKUP", 1) != 0);
+            fo.spec_max = no.spec_max = check_n || copies || ms.depth > 0 ? NEMO_SPEC_COLS : 0;
+            fprintf(stderr, "g9-gen: %s KV cache, drafts: MTP %d, copies %s\n", fit_nemo_kv_name(fo.kv), ms.depth, copies ? "on" : "off");
+            no.n_ctx = fit_nemo_ctx(f, mc.nemo, no.n_ubatch, std::max(n_ctx, need), true, argv[1], fo);
             if (no.n_ctx < need) throw std::runtime_error("prompt + n (" + std::to_string(need) + " tokens) exceeds the model's context " + std::to_string(no.n_ctx));
             NemoChonk m(f, mc.nemo, no);
             int nd = 0;
@@ -401,6 +418,37 @@ int main(int argc, char ** argv) {
                 m.reset();
                 m.forward(toks.data(), (int) toks.size(), true, all.data());
                 return check_pf(la, all, V);
+            }
+            if (check_n) {   // decode() logits of every prompt position vs verify_n passes of every width with alternating partial commits
+                std::vector<std::vector<float>> la;
+                std::vector<float> row(V);
+                for (int32_t t : toks) { m.decode(t); m.logits_to_host(row.data()); la.push_back(row); }
+                const char * logit_hash = getenv("G9_LOGIT_HASH");
+                if (logit_hash && !strcmp(logit_hash, "1")) {   // as for Qwen below: one number for all decode() logits
+                    uint64_t h = 1469598103934665603ull;
+                    for (auto & r : la) for (float x : r) { uint32_t u; memcpy(&u, &x, 4); h = (h ^ u) * 1099511628211ull; }
+                    printf("decode logits: %zu rows, hash %016llx\n", la.size(), (unsigned long long) h);
+                }
+                m.reset();
+                const int NM = m.spec_max();
+                int it = 0, bad = 0, cols = 0;
+                double md = 0;
+                for (size_t s = 0; s < toks.size();) {
+                    const int n = (int) std::min<size_t>(NM - it % NM, toks.size() - s);   // NMAX, NMAX - 1, .. 1, NMAX, ..
+                    m.verify_n(&toks[s], n);
+                    for (int i = 0; i < n; ++i, ++cols) {
+                        m.verify_logits_to_host(i, row.data());
+                        const std::vector<float> & want_row = la[s + i];
+                        if (!memcmp(row.data(), want_row.data(), (size_t) V * sizeof(float))) continue;
+                        ++bad;
+                        for (int v = 0; v < V; ++v) md = std::max(md, (double) std::fabs(row[v] - want_row[v]));
+                    }
+                    const int a = (it++ & 1) ? std::max(1, n / 2) : n;
+                    m.commit_verify(a);
+                    s += a;
+                }
+                printf("check-n: %d of %d columns differ from decode() (max |diff| %.3g) -> %s\n", bad, cols, md, bad ? "FAIL" : "PASS");
+                return bad ? 1 : 0;
             }
             if (pp > 0) {
                 std::vector<int32_t> r(pp);
@@ -422,35 +470,99 @@ int main(int argc, char ** argv) {
             std::vector<float> lg(tkK > 0 ? 0 : V);
             std::vector<int32_t> ki(std::max(1, tkK));
             std::vector<float> kv(std::max(1, tkK));
-            auto sample_next = [&]() -> int32_t {
-                if (tkK == 1) { m.topk_to_host(1, ki.data(), kv.data()); return ki[0]; }
-                if (tkK > 1) { m.topk_to_host(tkK, ki.data(), kv.data()); return smp.sample_topk(ki.data(), kv.data(), tkK); }
-                m.logits_to_host(lg.data());
+            // the sampler's draw from the current logits, or (row >= 0) from that row of the last verify_n
+            auto pick = [&](int row = -1) -> int32_t {
+                if (tkK > 0) {
+                    if (row < 0) m.topk_to_host(tkK, ki.data(), kv.data()); else m.verify_topk_to_host(row, tkK, ki.data(), kv.data());
+                    return tkK == 1 ? ki[0] : smp.sample_topk(ki.data(), kv.data(), tkK);
+                }
+                if (row < 0) m.logits_to_host(lg.data()); else m.verify_logits_to_host(row, lg.data());
                 return smp.sample(lg.data());
             };
             auto t0 = clk::now();
             m.forward(toks.data(), (int) toks.size(), true);
             for (int32_t t : toks) smp.accept(t);
             smp.begin_reply();
-            int32_t tok = sample_next();
+            int32_t tok = pick();
             auto t1 = clk::now();
             if (!chat && !pfile) printf("%s", prompt.c_str());
             fflush(stdout);
             int n = 0;
-            for (; n < n_gen; ++n) {
+            auto emit = [&]() {   // tok joins the reply: false when it ends there
                 smp.accept(tok);
-                if (tx.is_eog(tok)) break;
+                if (tx.is_eog(tok)) return false;
                 printf("%s", tx.piece(tok).c_str());
                 fflush(stdout);
-                if (n + 1 >= n_gen) { ++n; break; }
-                m.decode(tok);
-                tok = sample_next();
+                return ++n < n_gen;
+            };
+            // a cycle as in g9-server's NemoEngine: the pending token and its drafts in one verify_n, a draft kept while it is the
+            // sampler's own draw, so the reply is plain decode's at any temperature
+            constexpr int LK_FIRST = 7, LK_WIDE = 24;   // NemoEngine's
+            LookupIndex ix, alt;
+            NgramStack stack;
+            LookupCtl lkc;
+            DraftStop stop;
+            stop.init(mtp_gap < 0 && !getenv("G9_MTP_GAP"));
+            if (copies) { ix.extend(toks); stack.begin_reply(toks); }
+            long lk_n = 0, lk_dr = 0, lk_acc = 0, mt_n = 0, mt_dr = 0, mt_acc = 0, plain = 0;
+            bool run = false, more = n_gen > 0 && emit();
+            uint32_t timed = 0;   // widths seen: a width's first pass captures its HIP graph and is not timed
+            while (more) {
+                int32_t t[NEMO_SPEC_COLS];
+                float lead[NEMO_SPEC_COLS];
+                t[0] = tok;
+                const auto ta = clk::now();
+                const int room = std::min(m.spec_max(), n_gen - n) - 1;
+                int nd = 0, lb = -1, a = 0;
+                bool lk = false;
+                if (copies && room > 0) {
+                    const int len_h = (int) ix.tok.size() + 1;
+                    int c = 0;
+                    const int len = stack.offer_stacked(ix, alt, [&](int i) { return i < len_h - 1 ? ix.tok[i] : tok; }, len_h, t + 1, room, c);
+                    if (!run || len < LK_WIDE) c = std::min(c, LK_FIRST);
+                    if (len > 0 && c > 0) { lb = LookupCtl::bucket(len); lk = lkc.pick(lb); nd = lk ? c : 0; }
+                }
+                if (!lk && ms.depth > 0 && room > 0) {
+                    const int got = m.mtp_draft(tok, std::min(room, ms.depth), t + 1, lead);
+                    for (int go = 2; nd < got && go == 2;) {
+                        go = stop.on ? stop.see(nd, lead[nd]) : lead[nd] >= ms.gap ? 2 : 1;
+                        nd += go > 0;
+                    }
+                }
+                if (nd == 0) {
+                    m.decode(tok);
+                    tok = pick();
+                    more = emit();
+                    ++plain;
+                } else {
+                    int32_t am[NEMO_SPEC_COLS];
+                    m.verify_n(t, nd + 1);
+                    if (tkK == 1) m.verify_argmax(am);
+                    for (;; ++a) {
+                        tok = tkK == 1 ? am[a] : pick(a);
+                        const bool held = a < nd && tok == t[a + 1];
+                        more = emit();
+                        if (!held || !more) break;
+                    }
+                    m.commit_verify(a + 1);
+                    if (lk) { ++lk_n; lk_dr += nd; lk_acc += a; } else { ++mt_n; mt_dr += nd; mt_acc += a; }
+                }
+                if (copies) {
+                    for (int i = 0; i <= a; ++i) ix.push(t[i]);
+                    stack.observe_tokens(t, a + 1);
+                }
+                run = lk && a == nd;
+                if (lb >= 0 && more && (timed >> nd & 1)) lkc.seen(lb, lk, a + 1, std::chrono::duration<double, std::milli>(clk::now() - ta).count());
+                timed |= 1u << nd;
             }
             auto t2 = clk::now();
             const double tp = std::chrono::duration<double>(t1 - t0).count();
             const double tg = std::chrono::duration<double>(t2 - t1).count();
             fprintf(stderr, "\n\nprefill %zu tokens %.2f s (%.1f tok/s)   decode %d tokens %.2f s (%.1f tok/s)\n",
                     toks.size(), tp, toks.size() / tp, n, tg, n / tg);
+            if (m.spec_max() > 1)
+                fprintf(stderr, "spec: %ld plain steps; copies %ld of %ld kept in %ld passes, MTP %ld of %ld in %ld (%.2f tokens a step)\n", plain, lk_acc, lk_dr, lk_n,
+                        mt_acc, mt_dr, mt_n, (double) n / std::max(1L, plain + lk_n + mt_n));
         } catch (const std::exception & e) { fprintf(stderr, "g9-gen: %s\n", e.what()); return 1; }
         return 0;
     }

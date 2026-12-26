@@ -26,6 +26,10 @@ struct MtpHead {
 // throws std::runtime_error when an explicit --mtp-file does not match the model
 MtpHead resolve_mtp_head(const std::string & model_path, const GGUFFile & f, const QwenConfig & c, const std::string & arg);
 
+// NemoChonk's MTP block (mtp-NemoChonk-*.gguf, blk.<n_layer>): the same choice of --mtp-file F, none and auto-pickup, except that a
+// model file never has a block of its own that is used without --mtp-file, and G9_TSPLIT means nothing. --mtp auto is depth 3
+MtpHead resolve_nemo_mtp_head(const std::string & model_path, const NemoChonkConfig & c, const std::string & arg);
+
 // the effective draft settings: explicit flag > environment > head file > the model's default > off. Returns the log line.
 // spec: run the speculation controller where the model has one (Qwen4). Off when the depth is a head file's: its
 // recorded depth / gap / draft vocab were tuned for that head (fixed depth 3 + gap 4 + vocab 65536 for the 12-07 Qwen4

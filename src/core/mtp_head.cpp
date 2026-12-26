@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <stdexcept>
 #include <vector>
 
@@ -46,11 +47,27 @@ static std::string mismatch(const std::string & path, const GGUFFile & f, const 
     return "";
 }
 
-static MtpHead resolve_file(const std::string & model_path, const GGUFFile & f, const QwenConfig & c, const std::string & arg) {
+// "" when the file is the MTP block of this NemoChonk model, else why not
+static std::string nemo_mismatch(const std::string & path, const NemoChonkConfig & c, MtpHead * h) {
+    GGUFFile m;
+    try { m.open(path); } catch (const std::exception & e) { return std::string("unreadable (") + e.what() + ")"; }
+    if (m.arch() != "nemochonk") return "architecture " + m.arch() + ", the model is nemochonk";
+    const int64_t ne = m.get_int(".embedding_length", -1);
+    if (ne != c.n_embd) return "n_embd " + std::to_string(ne) + ", the model has " + std::to_string(c.n_embd);
+    const std::string blk = "blk." + std::to_string(c.n_layer) + ".nextn.eh_proj.weight";
+    if (!m.find(blk)) return "no " + blk + " (not an MTP head for this model)";
+    h->depth = (int) m.get_int("ruby.mtp.depth", 0);
+    h->gap = (float) m.get_f("ruby.mtp.gap", 0.0);
+    return "";
+}
+
+using HeadCheck = std::function<std::string(const std::string & path, MtpHead * h)>;   // "": the file fits the model
+
+static MtpHead resolve_file(const std::string & model_path, const std::string & arg, bool tsplit, const HeadCheck & mismatch) {
     MtpHead h;
     if (arg == "none") { h.note = "--mtp-file none: no separate head"; return h; }
     if (!arg.empty()) {
-        const std::string why = mismatch(arg, f, c, &h);
+        const std::string why = mismatch(arg, &h);
         if (!why.empty()) throw std::runtime_error("--mtp-file " + arg + ": " + why + "; not loaded");
         h.path = arg;
         return h;
@@ -68,7 +85,7 @@ static MtpHead resolve_file(const std::string & model_path, const GGUFFile & f, 
     }
     if (cand.empty()) return h;
     std::sort(cand.begin(), cand.end());
-    if (const char * ts = getenv("G9_TSPLIT"); ts && *ts) {
+    if (const char * ts = getenv("G9_TSPLIT"); tsplit && ts && *ts) {
         h.note = "auto-pickup off under G9_TSPLIT (a separate head is not supported with tensor split): " + cand[0] +
                  (cand.size() > 1 ? " and others" : "") + " not loaded";
         return h;
@@ -77,7 +94,7 @@ static MtpHead resolve_file(const std::string & model_path, const GGUFFile & f, 
     MtpHead pick;
     for (const auto & p : cand) {
         MtpHead t;
-        const std::string why = mismatch(p, f, c, &t);
+        const std::string why = mismatch(p, &t);
         if (!why.empty()) { h.note += (h.note.empty() ? "" : "; ") + ("skipped " + p + ": " + why); continue; }
         ok.push_back(p);
         pick = t;
@@ -98,7 +115,7 @@ static MtpHead resolve_file(const std::string & model_path, const GGUFFile & f, 
 }
 
 MtpHead resolve_mtp_head(const std::string & model_path, const GGUFFile & f, const QwenConfig & c, const std::string & arg) {
-    MtpHead h = resolve_file(model_path, f, c, arg);
+    MtpHead h = resolve_file(model_path, arg, true, [&](const std::string & p, MtpHead * t) { return mismatch(p, f, c, t); });
     // Qwen3.8-27B (dense qwen35, 64 layers, n_embd 5120): gap 2 at depth >= 3. Measured on UD-IQ3_XXS, 5 prompts:
     // --mtp 3 with gap 2 beat every fixed depth on every prompt (+1.0 to +4.4 %), greedy text identical
     // --mtp auto there is depth 3 (with that gap), not 1: built-in head and the Q4_0 head file alike, one card, 150 W,
@@ -115,6 +132,12 @@ MtpHead resolve_mtp_head(const std::string & model_path, const GGUFFile & f, con
         h.depth = h.gap > 0 && (!getenv("G9_MTP_JOINT") || atoi(getenv("G9_MTP_JOINT")) != 0) ? 6 : 4;
         h.depth_up = true;
     }
+    return h;
+}
+
+MtpHead resolve_nemo_mtp_head(const std::string & model_path, const NemoChonkConfig & c, const std::string & arg) {
+    MtpHead h = resolve_file(model_path, arg, false, [&](const std::string & p, MtpHead * t) { return nemo_mismatch(p, c, t); });
+    h.def_depth = 3;
     return h;
 }
 

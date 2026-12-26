@@ -10,6 +10,8 @@
 
 namespace g9 {
 
+enum class KvQuantType;   // kv_rotor.h
+
 struct FitPlan {
     size_t weights = 0;        // repacked weights (and the MTP head when loaded)
     size_t per_token = 0;      // KV cache bytes per context token, one slot
@@ -100,22 +102,31 @@ FitPlan fit_flint(const GGUFFile & f, const FlintConfig & c, int n_ubatch, int c
 // n_cards 2: rank's half of the tensor split (G9_RSPLIT=a,b). The routed MXFP4 experts count only where G9_EXP_CACHE_PCT or
 // G9_EXP_CACHE_GB fixes their HBM2 pool; else they take what is left and the rest are read from pinned host memory (GTT), so
 // they never decide whether a context fits: fit_nemo_experts says what is left for them. No card needed (free / total 0).
-FitPlan fit_nemo_est(const GGUFFile & f, const NemoChonkConfig & c, int n_ubatch, int rank, int n_cards);
+// FitNemoOpts: the NemoOptions of the run that take memory. The default: f16 KV, no speculative decoding, no MTP block
+struct FitNemoOpts {
+    KvQuantType kv{};       // the K and V rows; the indexer's keys and the MTP block's own rows are counted as f16
+    int spec_max = 0;       // the widest verify_n (NemoOptions::spec_max; -1: as there)
+    std::string mtp_path;   // the MTP block's file, empty: none
+};
+FitPlan fit_nemo_est(const GGUFFile & f, const NemoChonkConfig & c, int n_ubatch, int rank, int n_cards, const FitNemoOpts & o = {});
+KvQuantType fit_nemo_kv(const std::string & arg);   // --kv (empty: G9_KV, else f16): f16, q8_0 or rotor4; throws on another name
+const char * fit_nemo_kv_name(KvQuantType t);
 int fit_nemo_ubatch();                         // the prefill chunk: G9_NEMO_UB, else NemoOptions::n_ubatch
 std::vector<int> fit_nemo_devs(int n_dev);     // the cards NemoChonk runs on: G9_RSPLIT=a[,b], else 0,1 with two visible cards, else 0
 // the cards of a NemoChonk run (as fit_qwen_cards; n_dev also picks one or two cards when G9_RSPLIT is not set)
-FitCards fit_nemo_cards(const GGUFFile & f, const NemoChonkConfig & c, int n_ubatch, int n_dev, const FitRoom & room);
+FitCards fit_nemo_cards(const GGUFFile & f, const NemoChonkConfig & c, int n_ubatch, int n_dev, const FitRoom & room, const FitNemoOpts & o = {});
 // where the routed experts go with a context of n_ctx. Every card holds its half of the same experts: the fullest card decides.
 struct FitNemoExperts {
-    int n_moe = 0, n_expert = 0;               // MoE layers, experts a layer
+    int n_moe = 0, n_expert = 0;               // MoE layers that share the HBM2 pool (the MTP block is one more), experts a layer
     int hbm = 0;                               // of n_expert: in HBM2
     size_t hbm_bytes = 0, gtt_bytes = 0;       // a card
     bool set = false;                          // G9_EXP_CACHE_PCT / G9_EXP_CACHE_GB: hbm_bytes is part of the plan's weights
     double pct() const { return n_expert ? 100.0 * hbm / n_expert : 0.0; }
 };
-FitNemoExperts fit_nemo_experts(const NemoChonkConfig & c, const FitCards & fc, int n_ctx);
+FitNemoExperts fit_nemo_experts(const NemoChonkConfig & c, const FitCards & fc, int n_ctx, const FitNemoOpts & o = {});
 // fit_ctx over fit_nemo_cards (the card with the least room decides); says where the experts go
-int fit_nemo_ctx(const GGUFFile & f, const NemoChonkConfig & c, int n_ubatch, int n_ctx, bool ctx_given, const std::string & model_path);
+int fit_nemo_ctx(const GGUFFile & f, const NemoChonkConfig & c, int n_ubatch, int n_ctx, bool ctx_given, const std::string & model_path,
+                 const FitNemoOpts & o = {});
 
 // The context to run with. ctx_given: the user passed --ctx (then too big is an error; the default is lowered to
 // what fits, with a note). Throws std::runtime_error with a readable message when nothing fits.
