@@ -2860,11 +2860,12 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
         specs.reserve((size_t) c.n_layer);
         for (int il = 0; il < c.n_layer; ++il)
             specs.push_back(ExpLayerSpec{il, {L(il, "ffn_gate_exps.weight"), L(il, "ffn_up_exps.weight"), L(il, "ffn_down_exps.weight")}});
-        size_t reserve = 768ULL << 20;   // prefill's GEMM slots and other buffers made on first use, and a margin
+        size_t reserve = 768ULL << 20, ckpt = 0;   // prefill's GEMM slots and other buffers made on first use, and a margin
         if (const int nv = fit_ckpt_vram(n_slots()); nv > 0) {   // g9-server's VRAM checkpoints, made as it runs (none under a split)
             size_t state = 0;
             for (const StateRegion & r : state_regions()) state += r.bytes;
-            reserve += state * (size_t) nv * (size_t) n_slots();
+            ckpt = state * (size_t) nv * (size_t) n_slots();
+            reserve += ckpt;
         }
         exp_cache_.load(f, w_, specs, cut, 0, reserve, true, nullptr, ts_ ? ts_->peer->ts_dev_ : -1);
         if (ts_) {
@@ -2874,6 +2875,8 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
             p.exp_cache_.load(f, p.w_, specs, cut, p.ts_rank_, reserve, true, &counts);
             G9_CK(hipSetDevice(ts_dev_));
         }
+        // elastic: an explicit G9_EXP_CACHE_PCT / _GB may have left less than the checkpoints and the first prefill will ask for
+        exp_elastic_fit(exp_elastic_keep() + ckpt, false);
     }
     reset();   // tensor split: after the peer and its worker exist (reset fans out to both halves)
 }
@@ -3045,7 +3048,7 @@ Qwen35::~Qwen35() {
 }
 
 void Qwen35::reset() {
-    if (ts_fan()) { ts_run([](Qwen35 & r) { r.reset(); }); return; }
+    if (ts_fan()) { ts_run([](Qwen35 & r) { r.reset(); }); exp_elastic_fit(exp_elastic_keep(), true); return; }
     if (split_) { G9_CK(hipStreamSynchronize(st_)); G9_CK(hipStreamSynchronize(alt_st_)); }
     zero_state(ssm_);
     zero_state(conv_);
@@ -3060,6 +3063,7 @@ void Qwen35::reset() {
     if (dst_) dst_->clear();
     kvh_reset();
     G9_CK(hipStreamSynchronize(st_));
+    if (!comm_) exp_elastic_fit(exp_elastic_keep(), true);
 }
 
 void Qwen35::norm_q8(const float * add, const float * w, int nt) {
@@ -4095,6 +4099,8 @@ void Qwen35::pf_split_edge() {
 }
 
 const float * Qwen35::prefill(const int32_t * toks, int n, bool mtp_pairs, float * all_logits) {
+    exp_elastic_fit(exp_elastic_keep(), false);   // before its buffers are made; does nothing on rank 1 or inside the fanned call
+    struct Made { bool & v; const bool on; ~Made() { if (on && !std::uncaught_exceptions()) v = true; } } made{exp_pf_, pm_ > 0 && n >= pf_min_};
     if (ts_fan()) {   // row split: both ranks meet between chunks for rank 0's yield_fn (pf_yield)
         const bool hand = rs_ && yield_fn != nullptr;
         return ts_run([=](Qwen35 & r) {
@@ -4182,6 +4188,7 @@ const float * Qwen35::prefill(const int32_t * toks, int n, bool mtp_pairs, float
 }
 
 const float * Qwen35::prefill_embd(const float * embd, int nx, int ny, bool mtp_pairs) {
+    exp_elastic_fit(exp_elastic_keep(), false);
     if (ts_fan()) return ts_run([=](Qwen35 & r) { return r.prefill_embd(embd, nx, ny, mtp_pairs); });
     const QwenConfig & c = c_;
     const int E = c.n_embd, n = nx * ny;
@@ -4274,6 +4281,66 @@ void Qwen35::exp_cache_step(int n_tokens) {
     ExpCache * peer_ec = ts_ && ts_->peer ? &ts_->peer->exp_cache_ : nullptr;
     hipStream_t peer_st = ts_ && ts_->peer ? ts_->peer->st_ : nullptr;
     exp_cache_.step(n_tokens, st_, peer_ec, peer_st);
+    // elastic: other programs, the vision encoder and buffers made on first use take memory between two resets too
+    if (exp_cache_.elastic() && (exp_tick_ += n_tokens) >= 64) { exp_tick_ = 0; exp_elastic_fit(exp_elastic_keep(), false); }
+}
+
+// ---- elastic expert cache (G9_EXP_ELASTIC=1). The pointer tables stay where they are, so decode graphs stay valid, and every
+// kernel that reads an expert runs on st_ (the GEMM's dequant queue never does), which shrink / reclaim wait for. What they do
+// not see is the reader's stream (card_shared). Row split: rank 0 moves the experts of both cards while rank 1's thread is
+// idle or waits in TsWorker::serve (inside off), as exp_cache_step.
+bool Qwen35::exp_elastic_ok() const { return exp_cache_.elastic() && !card_shared && !ts_rank_ && !(ts_ && ts_->inside); }
+
+size_t Qwen35::exp_cache_shrink(size_t bytes_needed) {
+    if (!exp_elastic_ok()) return 0;
+    Qwen35 * p = ts_ ? ts_->peer.get() : nullptr;
+    const size_t n = exp_cache_.shrink_hbm_by(bytes_needed, st_, p ? &p->exp_cache_ : nullptr, p ? p->st_ : nullptr);
+    exp_shed_ += n;
+    return n;
+}
+
+size_t Qwen35::exp_cache_reclaim(size_t bytes_available) {
+    if (!exp_elastic_ok()) return 0;
+    Qwen35 * p = ts_ ? ts_->peer.get() : nullptr;
+    const size_t n = exp_cache_.reclaim_hbm(bytes_available, st_, p ? &p->exp_cache_ : nullptr, p ? p->st_ : nullptr);
+    exp_shed_ -= std::min(exp_shed_, n);
+    return n;
+}
+
+// G9_EXP_ELASTIC_MIN_FREE_MB (default 256; 0: only explicit exp_cache_shrink / _reclaim calls move experts)
+static size_t exp_min_free() {
+    static const size_t v = [] {
+        const char * e = getenv("G9_EXP_ELASTIC_MIN_FREE_MB");
+        return (size_t) (e && *e ? std::max(0, atoi(e)) : 256) << 20;
+    }();
+    return v;
+}
+
+// until a first GEMM prefill has made its buffers, room for them as well (with the default margin: load()'s 768 MiB)
+size_t Qwen35::exp_elastic_keep() const { return exp_min_free() + (pm_ > 0 && !exp_pf_ ? (size_t) 512 << 20 : 0); }
+
+void Qwen35::exp_elastic_fit(size_t keep, bool grow) {
+    if (!exp_elastic_ok() || !exp_min_free()) return;
+    auto free_on = [](int dev) {
+        DevScope ds(dev);
+        size_t fr = 0, tot = 0;
+        G9_CK(hipMemGetInfo(&fr, &tot));
+        return fr;
+    };
+    size_t fr = free_on(exp_cache_.device());
+    if (ts_) fr = std::min(fr, free_on(ts_->peer->exp_cache_.device()));   // both cards move the same: the fuller one decides
+    if (fr < keep) {
+        const size_t n = exp_cache_shrink(keep - fr);
+        if (!exp_said_) {
+            exp_said_ = true;
+            fprintf(stderr, "exp_cache: %zu MiB of VRAM free, %zu MiB wanted: %zu MiB of experts%s moved to host memory (shown once; G9_EXP_STATS=1: totals on exit)\n",
+                    fr >> 20, keep >> 20, n >> 20, ts_ ? " a card" : "");
+        }
+        return;
+    }
+    // Only what shrinks took comes back: the rest of the free memory is what load() left for buffers still to be made. Not for
+    // less than 64 MiB (two chunks), so that a card at the limit does not move the same experts out and in.
+    if (grow && exp_shed_ && (pm_ <= 0 || exp_pf_) && fr - keep >= ((size_t) 64 << 20)) (void) exp_cache_reclaim(std::min(exp_shed_, fr - keep));
 }
 
 const float * Qwen35::decode(int token, const float * embd, const int * pos4in) {

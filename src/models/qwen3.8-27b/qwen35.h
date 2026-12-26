@@ -187,6 +187,14 @@ public:
     size_t reader_bytes() const { return scratch_b_ + ((size_t) 128 << 20); }   // what a reader allocates (measured, Qwen4 after full chunks: 1.25 GB, scratch_b_ 1.1 to 1.2)
     void set_cus(int n);                   // the stream runs on the card's first n CUs (0: all); waits for the old stream
     bool card_shared = false;              // another stream runs kernels: no kernel that needs all its blocks resident at once
+    // ---- elastic expert cache (Qwen4, G9_EXP_ELASTIC=1; else both do nothing and return 0). shrink: moves the coldest experts
+    // to GTT until at least bytes_needed of HBM2 came free on the card (row split: on each card); reclaim: brings the hottest
+    // ones back within bytes_available. Both return the bytes a card, wait for the stream and leave the decode graphs valid.
+    // Between steps, on the thread that runs the model. 0 too while the reader runs (card_shared) or inside a fanned-out call.
+    // reset(), prefill() and the decode steps call them by themselves to keep G9_EXP_ELASTIC_MIN_FREE_MB free. Room a caller
+    // shrank for must be in use before the next reset(): what is still free then goes back to the experts.
+    size_t exp_cache_shrink(size_t bytes_needed);
+    size_t exp_cache_reclaim(size_t bytes_available);
     // MTP verify for S slots in one pass (qwen4, one card): C tokens a slot (toks [S][C]), S * C <= VMAX columns. Column
     // g C + i is slots[g]'s token i: logits_n() / h_n() of it are forward_n's. Then one commit_col a slot (a of its C
     // tokens), in any order, before any other step.
@@ -523,6 +531,13 @@ private:
     Mv9Buf m9_, m9_alt_;                                         // scratch (m9_alt_: the other card's, layer split; swap_side)
     ExpCache exp_cache_;                                         // optional HBM2 + GTT MoE expert cache (G9_EXP_CACHE_*)
     void exp_cache_step(int n_tokens);
+    bool exp_elastic_ok() const;                                 // the experts may move now, and this is the rank that says so
+    size_t exp_elastic_keep() const;                             // HBM2 to keep free now
+    void exp_elastic_fit(size_t keep, bool grow);                // under `keep` free: shrink; grow: else reclaim what was shed
+    size_t exp_shed_ = 0;                                        // bytes a card that shrinks took and no reclaim brought back
+    int exp_tick_ = 0;                                           // decoded tokens since the last look at the free memory
+    bool exp_pf_ = false;                                        // a GEMM prefill ran: its buffers exist
+    bool exp_said_ = false;
     bool lm9_ = false;                                           // the lm head's rows are in lm9_pack's layout (row split)
     int m9_att_ = 0;                                             // the attention layer's matvecs already done: 1 q k v and the indexer's k, 2 its q
     void lm9_load(const Qwen35 * share);
