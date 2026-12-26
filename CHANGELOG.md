@@ -1,5 +1,26 @@
 # Changelog
 
+## v0.15 (`gfx900` / Vega 10 — NemoChonk MTP-3, Stacked N-Gram Lookup, RotorQuant 4-Bit KV & Elastic ExpCache)
+
+- **NemoChonk-Nano-95B native `blk.40` MTP-3 + HIP-graphed `verify_n` + GDP rollback (`src/models/nemochonk/nemochonk.{h,hip}`, `tools/g9-server.cpp`, `tools/g9-gen.cpp`, `src/core/mtp_head.{h,cpp}`):**
+  - Added bit-exact multi-column `verify_n` (up to 16 columns, HIP-graphed), exact zero-weight-read GDP conv/SSM state snapshot & rollback (`commit_verify`), deterministic score-ordered Sparse-MQA top-K past 2048 tokens, and automatic sidecar pickup of `mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf` (`59.1 MiB` dense + `816 MiB` MXFP4 experts/card sharing `ExpCache`, reusing base `token_embd`/`output.weight`).
+  - **Dual-MI25 verified parity & speed (`g9-nemo-spec-test` & `g9-server`, `G9_RSPLIT=0,1`):** **`0/127` bit-exact logit diffs** across random verify widths `1..16` (both `<2048` and `5,104`-token Sparse-MQA indexer path), **`0/256` token diffs**, **plain `40.6` → lookup `86.9` (`2.14×`) → MTP-3 `80.5` (`1.99×`) → MTP-3+lookup `114.8 tok/s` (`2.83×`)**, cold 5.1K prose **`35.0 → 46.7 tok/s` (`1.33×`)**, live `g9-server` `--mtp 0 == --mtp auto` bit-identical (`64.3 tok/s` cross-turn with `305/305` stacked lookup hits).
+- **Stacked zero-VRAM host-RAM n-gram lookup (`src/core/ngram_pool.h`, `src/core/spec_ctl.h`) & DSpark-style load-aware speculation (`src/core/dfl_ctl.h`):**
+  - Added shared `NgramModPool` (~16 MB rolling-hash pool with chaining) + dominance-gated `NgramMapK4v` (4-candidate `≥2×` dominance gate) stacked behind `LookupTrail` / `G9_LOOKUP_STRIP` (`G9_NGRAM_STACK=1`) and wired into `g9-server` for Qwen4, Muse Glimmer 1.5, and NemoChonk (`test_ngram_stack`: **327,187/327,187** pass, ASan/UBSan/TSan clean, `0.15 µs` lookup).
+  - Added `DflCtl::pick_for_load` & `GlDflCtl::pick_for_load` (`G9_DFL_LOAD_SCALE`) for load-aware multi-slot verification width scaling.
+- **Zero-spill `gfx900` RotorQuant/IsoQuant 4-bit & `q8_0` KV cache kernels (`src/kernels/kv_rotor.{h,hip}`, `tools/g9-kv-rotor-test.cpp`):**
+  - 52 wave64 `gfx900` kernels (`0` scratch, `0` VGPR spills) implementing 4-stage 64-dim `SO(4)` isoclinic quaternion rotations + 4-bit (`ROTOR4`, **3.56× smaller than FP16**) and `Q8_0` (**1.88× smaller**) KV caches with FP16 attention-sink (`n_sink=8`) + recent-window ring (`n_recent=64`) retention.
+  - **MI25 verified (`g9-kv-rotor-test`: 1,197/1,197 pass, `7.86e-7` vs fp64, 3.5–4.1× lower KL vs naive Q4):** `128K` single-KV-head decode attention speeds up **`2.09×` (`D=128`, `807.5 GB/s` f16-eq)** and **`2.14×` (`D=256`, `860.1 GB/s` f16-eq)**.
+  - **Wired into NemoChonk (`G9_KV=q8_0|rotor4`, `--kv`) & Muse Glimmer 1.5 mixed-precision global KV (`G9_GL_KV=q8_0|rotor4`, keeping SWA rings FP16):**
+    - NemoChonk 64K KV drops **`512 → 144.8 MiB/card`** (`0/127` bit-exact verify diffs under both `q8_0` and `rotor4`).
+    - Muse Glimmer 1.5 global KV saves up to **`7.0 GiB/card` (`14.0 GiB` total) at 4 slots × 196K**, `--check-n` **`0/24` diffs** (`f16`/`q8_0`/`rotor4`), `test_glimmer_state` **`graphs`/`slots`/`prefill`/`ckpt`/`archive` all PASS** (`130.9 tok/s` at 4 slots, `48/48` prefill top-1 match), max 1-slot ctx scales **`1.17M → 4.15M`** in `fit.cpp`.
+- **Elastic `ExpCache` + warm-start expert profiles + per-layer telemetry (`src/core/exp_cache.{h,hip}`, `src/core/exp_cache_plan.h`, `src/models/qwen3.8-27b/qwen35.hip`, `src/models/nemochonk/nemochonk.hip`):**
+  - Added checksummed atomic warm-start expert profiles (`G9_EXP_PROFILE`), skew-weighted per-layer `n_hbm` allocation (`G9_EXP_PROFILE_WEIGHT`), `G9_EXP_STATS=2` per-layer hit-rate table, and 16–32 MiB graph-safe elastic HBM2 chunks (`G9_EXP_ELASTIC=1`, `shrink_hbm_by`/`reclaim_hbm`).
+  - **Dual-MI25 verified:** `test_exp_cache_elastic` **PASS** on live MI25; Qwen4 forced elastic shrink (`112 MiB/card` moved to GTT in `11.3 ms`) produced **bit-identical 64-bit logit hash `31a9ee8727e6c275`** (`0/6` diffs); NemoChonk 64K warm-start profile jumped plain decode **`32.1 → 58.3 tok/s` (+81.6%, 100.00% HBM2 hits, 0 swaps)** with bit-identical output.
+- **Upstream `ruby-gfx906 v2.2.2` P0 fixes & `gfx900` ABBA auto-tuner (`tune/autotune.py`, `docs/dev/upstream-v2.2.2-audit.md`):**
+  - Ported router auth/body-bound validation (`55dfd45`, `28ae6a4`), full-argument interactive approval prompt (`0f5abab`), `G9_LOGIT_HASH=1` (`3ef283c`, `88f1d49`), and `CMAKE_HIP_ARCHITECTURES` precedence.
+  - Added thermal-guarded ABBA auto-tuner `tune/autotune.py` (`tests/test_autotune.py`: **51/51 pass**) and full `docs/env.md` reference for all v0.15 controls.
+
 ## v0.14 (`gfx900` / Vega 10 — NemoChonk-Nano-95B & HBM2/GTT ExpCache)
 
 - **NemoChonk-Nano-95B-A7B-Preview dual-MI25 engine (`arch "nemochonk"`, `G9_RSPLIT=0,1`):**
