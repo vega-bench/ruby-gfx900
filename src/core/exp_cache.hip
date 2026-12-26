@@ -67,13 +67,13 @@ static void check_pinned(size_t slab, int cards, bool elastic) {
              "(%.2f GiB free in the driver's GTT pool, by default half of the RAM for all cards and programs, less %.2f GiB kept for "
              "the runtime). Keep more experts in VRAM if the card has room (a higher G9_EXP_CACHE_PCT or G9_EXP_CACHE_GB, a smaller "
              "context), close other GPU programs, or enlarge the pool (kernel parameters amdgpu.gttsize, ttm.pages_limit)%s",
-             gib(need), cards > 1 ? " (both cards)" : "", gib((double) std::max(0ll, room - G9_PINNED_SPARE)), gib((double) room),
+             gib(need), cards == 2 ? " (both cards)" : cards > 2 ? (" (all " + std::to_string(cards) + " cards)").c_str() : "", gib((double) std::max(0ll, room - G9_PINNED_SPARE)), gib((double) room),
              gib((double) G9_PINNED_SPARE),
              elastic ? ". G9_EXP_ELASTIC keeps pinned room for the experts in VRAM too: G9_EXP_ELASTIC_GB limits it" : "");
     throw std::runtime_error(msg);
 }
 
-// The profile rank 0 placed its experts by (or none), for rank 1's load
+// The profile rank 0 placed its experts by (or none), for the other ranks' load
 static std::mutex g_lead_mu;
 static bool g_lead_ok = false;
 static ExpProfile g_lead_profile;
@@ -115,7 +115,7 @@ void ExpCache::print_stats() const {
 
 bool ExpCache::save_profile(const std::string & path) const {
     std::string why = "no expert cache";
-    if (peer_) why = "rank 1 counts no hits";
+    if (peer_) why = "only rank 0 counts hits";
     else if (active()) {
         ExpProfile p;
         for (const Layer & L : layers_) { p.layer_idx.push_back(L.layer_idx); p.score.push_back(L.score); }
@@ -131,12 +131,14 @@ uint32_t * ExpCache::hits_ptr(int layer_idx) const {
     return li >= 0 ? layers_[li].d_hits : nullptr;
 }
 
-void ExpCache::load(const GGUFFile & f, Weights & w, const std::vector<ExpLayerSpec> & specs,
-                    const std::function<TensorSlice(const TensorInfo &)> & slice, int part,
-                    size_t reserve_hbm, bool verbose, const std::vector<int> * force_n_hbm, int peer_dev) {
+void ExpCache::load_n(const GGUFFile & f, Weights & w, const std::vector<ExpLayerSpec> & specs,
+                      const std::function<TensorSlice(const TensorInfo &)> & slice, int part,
+                      size_t reserve_hbm, bool verbose, const std::vector<int> * force_n_hbm, const std::vector<int> & peer_devs, int n_parts) {
+    for (int d : peer_devs) if (d < 0) throw std::runtime_error("exp_cache: a peer card has no device number");
+    const int n_cards = 1 + (int) peer_devs.size();
     cfg_ = exp_cache_cfg();
     peer_ = force_n_hbm != nullptr;
-    paired_ = peer_dev >= 0;
+    n_peers_ = peer_devs.size();
     if (specs.empty()) return;
     auto t0 = std::chrono::steady_clock::now();
     G9_CK(hipGetDevice(&dev_));
@@ -179,9 +181,12 @@ void ExpCache::load(const GGUFFile & f, Weights & w, const std::vector<ExpLayerS
             if (mp.cut.dim >= 0) {
                 const int d = mp.cut.dim;
                 const int64_t C = mp.cut.chunk, blk = ggml_blck_size(orig.type);
-                if (d > 1 || C < 2 || C % 2 || orig.ne[d] % C || (d == 0 && (C / 2) % blk))
-                    throw std::runtime_error("exp_cache: cannot halve " + orig.name);
-                mp.sh.ne[d] = orig.ne[d] / 2;
+                if (n_parts < 1 || part < 0 || part >= n_parts || (n_cards > 1 && n_parts != n_cards))
+                    throw std::runtime_error("exp_cache: part " + std::to_string(part) + " of " + std::to_string(n_parts) + " of " + orig.name +
+                                             " asked for on " + std::to_string(n_cards) + " card(s)");
+                if (d > 1 || C < n_parts || C % n_parts || orig.ne[d] % C || (d == 0 && (C / n_parts) % blk))
+                    throw std::runtime_error("exp_cache: cannot cut " + orig.name + " into " + std::to_string(n_parts) + " equal parts");
+                mp.sh.ne[d] = orig.ne[d] / n_parts;
             }
             mp.L = weight_layout(mp.sh);
             if (mp.cut.dim == 1 && mp.cut.full && mp.sh.ne[1] > 64) {
@@ -191,7 +196,7 @@ void ExpCache::load(const GGUFFile & f, Weights & w, const std::vector<ExpLayerS
                      : F.row ? row_layout(mp.sh.type, mp.sh.ne[0], mp.sh.ne[1], nm)
                      : v4_layout(mp.sh.type, mp.sh.ne[0], mp.sh.ne[1], nm);
             }
-            if (mp.cut.dim == 1 && mp.cut.same) mp.L.cut = 2;
+            if (mp.cut.dim == 1 && mp.cut.same) mp.L.cut = n_parts;
             const int ne = (int) mp.L.n_mat;
             if (m == 0) lp.ne = ne;
             else if (ne != lp.ne) throw std::runtime_error("exp_cache: expert count mismatch in layer");
@@ -230,10 +235,10 @@ void ExpCache::load(const GGUFFile & f, Weights & w, const std::vector<ExpLayerS
             g_lead_ok = have_prof;
             g_lead_profile = have_prof ? prof : ExpProfile{};
         }
-        if (have_prof && prof.score.size() != preps.size()) throw std::runtime_error("exp_cache: the two cards have different layers");
+        if (have_prof && prof.score.size() != preps.size()) throw std::runtime_error("exp_cache: the cards of the row split have different layers");
     }
 
-    // Decide HBM2 budget across all layers, for the card with less free memory: auto_fit takes what is left beside reserve_hbm,
+    // Decide HBM2 budget across all layers, for the card with the least free memory: auto_fit takes what is left beside reserve_hbm,
     // an explicit _PCT / _GB what it asks for, or auto_fit's size when the card cannot hold that at all.
     size_t hbm_budget = total_all_bytes;
     const bool explicit_size = cfg_.pct >= 0.0 || cfg_.hbm_gb >= 0.0;
@@ -242,7 +247,7 @@ void ExpCache::load(const GGUFFile & f, Weights & w, const std::vector<ExpLayerS
     const size_t asked = hbm_budget;
     if (!force_n_hbm) {
         size_t free_b = hbm_free(dev_);
-        if (peer_dev >= 0) free_b = std::min(free_b, hbm_free(peer_dev));
+        for (int d : peer_devs) free_b = std::min(free_b, hbm_free(d));
         size_t keep = total_ptrs * sizeof(uint8_t *) + total_hits * sizeof(uint32_t) + (16ULL << 20);
         if (cfg_.elastic)
             for (const LayerPrep & lp : preps) keep += exp_chunk_slack(lp.ne, lp.slot_bytes, exp_chunk_slots(lp.slot_bytes));
@@ -250,7 +255,7 @@ void ExpCache::load(const GGUFFile & f, Weights & w, const std::vector<ExpLayerS
         if (hbm_budget > (explicit_size ? room : fit)) {
             if (explicit_size)
                 fprintf(stderr, "exp_cache: %s asks for %.2f GiB of experts in VRAM%s, but only %.2f GiB is free: using %.2f GiB\n",
-                        cfg_.pct >= 0.0 ? "G9_EXP_CACHE_PCT" : "G9_EXP_CACHE_GB", gib((double) hbm_budget), peer_dev >= 0 ? " a card" : "",
+                        cfg_.pct >= 0.0 ? "G9_EXP_CACHE_PCT" : "G9_EXP_CACHE_GB", gib((double) hbm_budget), n_cards > 1 ? " a card" : "",
                         gib((double) room), gib((double) fit));
             hbm_budget = fit;
         }
@@ -294,7 +299,7 @@ void ExpCache::load(const GGUFFile & f, Weights & w, const std::vector<ExpLayerS
         for (int m = 0; m < L.n_mats; ++m) L.mat_off[m] = lp.off[m];
         L.score.assign(L.ne, 0.0f);
         if (have_prof) L.score = prof.score[li];
-        if ((int) L.score.size() != L.ne) throw std::runtime_error("exp_cache: the two cards have different expert counts");
+        if ((int) L.score.size() != L.ne) throw std::runtime_error("exp_cache: the cards of the row split have different expert counts");
         L.per = n_per[li];
         L.s.place(exp_hot_order(L.score), n_hbm[li], L.per, spill[li]);
         L.gtt_off = gtt_total;
@@ -308,7 +313,7 @@ void ExpCache::load(const GGUFFile & f, Weights & w, const std::vector<ExpLayerS
     // Allocate pinned non-coherent mapped GTT slab (includes per-layer 1-slot spare areas for lossless swaps).
     const bool need_gtt = gtt_total > 0;
     if (need_gtt) {
-        check_pinned(gtt_total, peer_dev >= 0 ? 2 : 1, cfg_.elastic);   // rank 0 of a row split checks for both cards, before any packing
+        check_pinned(gtt_total, n_cards, cfg_.elastic);   // rank 0 of a row split checks for all cards, before any packing
         unsigned hflags = hipHostMallocMapped | hipHostMallocPortable;
 #ifdef hipHostMallocNonCoherent
         hflags |= hipHostMallocNonCoherent;
@@ -379,19 +384,19 @@ void ExpCache::load(const GGUFFile & f, Weights & w, const std::vector<ExpLayerS
                 const size_t rb = ggml_row_size(full.type, full.ne[0]);
                 const size_t orb = ggml_row_size(sh.type, sh.ne[0]);
                 const int64_t nmat = full.ne[2] * full.ne[3];
-                const int64_t half = mp.cut.chunk / 2;
+                const int64_t own = mp.cut.chunk / n_parts;   // rows or row elements kept of each chunk
                 cutbuf.resize(orb * (size_t) (sh.ne[1] * nmat));
                 uint8_t * o = cutbuf.data();
                 for (int64_t em = 0; em < nmat; ++em) {
                     const uint8_t * mp_src = src + (size_t) (em * full.ne[1]) * rb;
                     if (mp.cut.dim == 1) {
-                        for (int64_t c0 = 0; c0 < full.ne[1]; c0 += mp.cut.chunk, o += (size_t) half * rb)
-                            memcpy(o, mp_src + (size_t) (c0 + part * half) * rb, (size_t) half * rb);
+                        for (int64_t c0 = 0; c0 < full.ne[1]; c0 += mp.cut.chunk, o += (size_t) own * rb)
+                            memcpy(o, mp_src + (size_t) (c0 + part * own) * rb, (size_t) own * rb);
                     } else {
-                        const size_t hb = ggml_row_size(full.type, half);
+                        const size_t hb = ggml_row_size(full.type, own);
                         for (int64_t r = 0; r < full.ne[1]; ++r)
                             for (int64_t c0 = 0; c0 < full.ne[0]; c0 += mp.cut.chunk, o += hb)
-                                memcpy(o, mp_src + (size_t) r * rb + ggml_row_size(full.type, c0 + part * half), hb);
+                                memcpy(o, mp_src + (size_t) r * rb + ggml_row_size(full.type, c0 + part * own), hb);
                     }
                 }
                 src = cutbuf.data();
@@ -492,16 +497,26 @@ void ExpCache::apply_swaps(const std::vector<SwapReq> & swaps, hipStream_t st) {
     patch_ptrs(ops, st);
 }
 
-void ExpCache::collect_hits(hipStream_t st, ExpCache * peer, hipStream_t peer_st, float decay) {
+void ExpCache::check_peers(const std::vector<ExpCache *> & peers, const std::vector<hipStream_t> & peer_sts) const {
+    if (peers.size() != peer_sts.size()) throw std::runtime_error("exp_cache: every peer card needs its stream");
+    for (size_t i = 0; i < peers.size(); ++i)
+        if (!peers[i] || peers[i] == this || !peers[i]->active() || std::find(peers.begin(), peers.begin() + (std::ptrdiff_t) i, peers[i]) != peers.begin() + (std::ptrdiff_t) i)
+            throw std::runtime_error("exp_cache: the peers of a row split must be the other cards' loaded caches, each once");
+}
+
+// a two-card call's peer as a list: an absent or empty cache is no peer
+static std::vector<ExpCache *> one_peer(ExpCache * p) { return p && p->active() ? std::vector<ExpCache *>{p} : std::vector<ExpCache *>{}; }
+
+void ExpCache::collect_hits(hipStream_t st, const std::vector<ExpCache *> & peers, const std::vector<hipStream_t> & peer_sts, float decay) {
     {
         ScopedDev ds(dev_);
         G9_CK(hipMemcpyAsync(h_hits_.data(), hits_buf_.p, hits_buf_.n, hipMemcpyDeviceToHost, st));
         G9_CK(hipMemsetAsync(hits_buf_.p, 0, hits_buf_.n, st));
         G9_CK(hipStreamSynchronize(st));
     }
-    if (peer && peer->active()) {
-        ScopedDev ds(peer->dev_);
-        G9_CK(hipMemsetAsync(peer->hits_buf_.p, 0, peer->hits_buf_.n, peer_st));
+    for (size_t i = 0; i < peers.size(); ++i) {
+        ScopedDev ds(peers[i]->dev_);
+        G9_CK(hipMemsetAsync(peers[i]->hits_buf_.p, 0, peers[i]->hits_buf_.n, peer_sts[i]));
     }
     const uint32_t * h = h_hits_.data();
     for (Layer & L : layers_) {
@@ -535,16 +550,19 @@ void ExpCache::free_chunks(hipStream_t st) {
     }
 }
 
-ExpCache * ExpCache::elastic_peer(ExpCache * peer) const {
-    if (peer && !peer->active()) peer = nullptr;
-    if (peer_) throw std::runtime_error("exp_cache: resize the expert cache of a row split on rank 0, which passes rank 1");
-    if (paired_ && !peer) throw std::runtime_error("exp_cache: resizing the expert cache of a row split needs both cards");
-    if (!peer) return nullptr;
-    bool same = peer != this && peer->cfg_.elastic && peer->layers_.size() == layers_.size();
-    for (size_t li = 0; same && li < layers_.size(); ++li)
-        same = layers_[li].s.same(peer->layers_[li].s) && layers_[li].slot_bytes == peer->layers_[li].slot_bytes;
-    if (!same) throw std::runtime_error("exp_cache: the two cards of the row split do not hold the same experts");
-    return peer;
+void ExpCache::check_elastic_peers(const std::vector<ExpCache *> & peers, const std::vector<hipStream_t> & peer_sts) const {
+    if (peer_) throw std::runtime_error("exp_cache: resize the expert cache of a row split on rank 0, which passes the other ranks");
+    if (n_peers_ && peers.size() != n_peers_)
+        throw std::runtime_error("exp_cache: resizing the expert cache of a row split needs all " + std::to_string(1 + n_peers_) + " cards, not " +
+                                 std::to_string(1 + peers.size()));
+    check_peers(peers, peer_sts);
+    for (size_t i = 0; i < peers.size(); ++i) {
+        const ExpCache & p = *peers[i];
+        bool same = p.cfg_.elastic && p.layers_.size() == layers_.size();
+        for (size_t li = 0; same && li < layers_.size(); ++li)
+            same = layers_[li].s.same(p.layers_[li].s) && layers_[li].slot_bytes == p.layers_[li].slot_bytes;
+        if (!same) throw std::runtime_error("exp_cache: rank " + std::to_string(i + 1) + " of the row split does not hold the same experts as rank 0");
+    }
 }
 
 std::vector<ExpPlanLayer> ExpCache::plan_layers() const {
@@ -592,17 +610,22 @@ void ExpCache::promote_hottest(const std::vector<std::vector<int>> & sizes, cons
 }
 
 size_t ExpCache::shrink_hbm_by(size_t bytes_needed, hipStream_t st, ExpCache * peer, hipStream_t peer_st) {
+    const std::vector<ExpCache *> p = one_peer(peer);
+    return shrink_hbm_by_n(bytes_needed, st, p, std::vector<hipStream_t>(p.size(), peer_st));
+}
+
+size_t ExpCache::shrink_hbm_by_n(size_t bytes_needed, hipStream_t st, const std::vector<ExpCache *> & peers, const std::vector<hipStream_t> & peer_sts) {
     if (!elastic() || bytes_needed == 0) return 0;
-    peer = elastic_peer(peer);
+    check_elastic_peers(peers, peer_sts);
     const auto t0 = std::chrono::steady_clock::now();
-    collect_hits(st, peer, peer_st, 1.0f);   // what ran since the last step() counts too; step() does the decay
+    collect_hits(st, peers, peer_sts, 1.0f);   // what ran since the last step() counts too; step() does the decay
     size_t freed = 0;
     const std::vector<int> take = exp_plan_shrink(plan_layers(), bytes_needed, &freed);
     if (freed) {
         evict_coldest_to_gtt(take, *this, st);
-        if (peer) peer->evict_coldest_to_gtt(take, *this, peer_st);
+        for (size_t i = 0; i < peers.size(); ++i) peers[i]->evict_coldest_to_gtt(take, *this, peer_sts[i]);
         free_chunks(st);
-        if (peer) peer->free_chunks(peer_st);
+        for (size_t i = 0; i < peers.size(); ++i) peers[i]->free_chunks(peer_sts[i]);
         stat_freed_ += freed;
     }
     stat_elastic_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -622,30 +645,37 @@ static bool try_alloc(int dev, size_t bytes, DevBuf & b) {   // DevBuf::alloc en
 }
 
 size_t ExpCache::reclaim_hbm(size_t bytes_available, hipStream_t st, ExpCache * peer, hipStream_t peer_st) {
+    const std::vector<ExpCache *> p = one_peer(peer);
+    return reclaim_hbm_n(bytes_available, st, p, std::vector<hipStream_t>(p.size(), peer_st));
+}
+
+size_t ExpCache::reclaim_hbm_n(size_t bytes_available, hipStream_t st, const std::vector<ExpCache *> & peers, const std::vector<hipStream_t> & peer_sts) {
     if (!elastic()) return 0;
-    peer = elastic_peer(peer);
+    check_elastic_peers(peers, peer_sts);
     const size_t have = active_hbm_bytes();
     const size_t room = std::min(bytes_available, hbm_limit_ > have ? hbm_limit_ - have : 0);
     if (room < EXP_CHUNK_ALIGN || tot_hbm_exps_ == tot_exps_) return 0;
     const auto t0 = std::chrono::steady_clock::now();
-    collect_hits(st, peer, peer_st, 1.0f);
+    collect_hits(st, peers, peer_sts, 1.0f);
     size_t got = 0;
     std::vector<std::vector<int>> sizes(layers_.size());
     for (const ExpGrow & g : exp_plan_grow(plan_layers(), room)) {
         const size_t n = exp_chunk_bytes(g.slots, layers_[(size_t) g.li].slot_bytes);
-        DevBuf a, b;
-        if (!try_alloc(dev_, n, a) || (peer && !try_alloc(peer->dev_, n, b))) break;   // both cards or neither
-        add_chunk(layers_[(size_t) g.li], std::move(a), g.slots);
-        if (peer) peer->add_chunk(peer->layers_[(size_t) g.li], std::move(b), g.slots);
+        std::vector<DevBuf> b(1 + peers.size());   // every card or none: what a refused chunk already has is freed here
+        bool room_on_all = try_alloc(dev_, n, b[0]);
+        for (size_t i = 0; room_on_all && i < peers.size(); ++i) room_on_all = try_alloc(peers[i]->dev_, n, b[i + 1]);
+        if (!room_on_all) break;
+        add_chunk(layers_[(size_t) g.li], std::move(b[0]), g.slots);
+        for (size_t i = 0; i < peers.size(); ++i) peers[i]->add_chunk(peers[i]->layers_[(size_t) g.li], std::move(b[i + 1]), g.slots);
         sizes[(size_t) g.li].push_back(g.slots);
         got += n;
     }
     if (got) {
         promote_hottest(sizes, *this, st);
-        if (peer) peer->promote_hottest(sizes, *this, peer_st);
+        for (size_t i = 0; i < peers.size(); ++i) peers[i]->promote_hottest(sizes, *this, peer_sts[i]);
         // a replayed graph's first kernels must find the copies done
         { ScopedDev ds(dev_); G9_CK(hipStreamSynchronize(st)); }
-        if (peer) { ScopedDev ds(peer->dev_); G9_CK(hipStreamSynchronize(peer_st)); }
+        for (size_t i = 0; i < peers.size(); ++i) { ScopedDev ds(peers[i]->dev_); G9_CK(hipStreamSynchronize(peer_sts[i])); }
         stat_reclaimed_ += got;
     }
     stat_elastic_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -653,7 +683,16 @@ size_t ExpCache::reclaim_hbm(size_t bytes_available, hipStream_t st, ExpCache * 
 }
 
 void ExpCache::step(int n_tokens, hipStream_t st, ExpCache * peer, hipStream_t peer_st) {
+    const std::vector<ExpCache *> p = one_peer(peer);
+    step_n(n_tokens, st, p, std::vector<hipStream_t>(p.size(), peer_st));
+}
+
+void ExpCache::step_n(int n_tokens, hipStream_t st, const std::vector<ExpCache *> & peers, const std::vector<hipStream_t> & peer_sts) {
     if (!active() || n_tokens <= 0) return;
+    check_peers(peers, peer_sts);
+    if (n_peers_ && peers.size() != n_peers_ && !(n_peers_ == 1 && peers.empty()))   // two cards: rank 0 alone has always been let through
+        throw std::runtime_error("exp_cache: a step of a row split needs all " + std::to_string(1 + n_peers_) + " cards, not " +
+                                 std::to_string(1 + peers.size()));
     // nothing to swap when every expert is in HBM2 or every one in GTT: then only the statistics, a profile to write and the
     // next shrink_hbm_by() need the counters
     const bool can_swap = cfg_.promote_every > 0 && tot_hbm_exps_ > 0 && tot_hbm_exps_ < tot_exps_;
@@ -665,7 +704,7 @@ void ExpCache::step(int n_tokens, hipStream_t st, ExpCache * peer, hipStream_t p
     tok_acc_ = 0;
 
     const auto t0 = std::chrono::steady_clock::now();
-    collect_hits(st, peer, peer_st, 0.75f);
+    collect_hits(st, peers, peer_sts, 0.75f);
 
     struct Cand {
         int li, hot_e, cold_e;
@@ -719,7 +758,7 @@ void ExpCache::step(int n_tokens, hipStream_t st, ExpCache * peer, hipStream_t p
         }
 
         apply_swaps(swaps, st);
-        if (peer && peer->active()) peer->apply_swaps(swaps, peer_st);
+        for (size_t i = 0; i < peers.size(); ++i) peers[i]->apply_swaps(swaps, peer_sts[i]);
         stat_swaps_ += swaps.size();
     }
 
