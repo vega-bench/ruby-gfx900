@@ -1,4 +1,5 @@
-// Muse Glimmer 1.5 (arch "muse-glimmer") forward pass on one card or the two-card tensor split (G9_TSPLIT=a,b).
+// Muse Glimmer 1.5 (arch "muse-glimmer") forward pass on one card or a tensor split over two (G9_TSPLIT=a,b) or four
+// (G9_TSPLIT=a,b,c,d) cards.
 // The arithmetic is llama.cpp's src/models/muse-glimmer.cpp (the KLD reference); GlimmerConfig (config.h) has the block.
 //
 // Passes: decode (1 token), forward_n (1 .. NMAX tokens, not committed: speculative verify), prefill (chunks of
@@ -51,7 +52,7 @@
 //   G9_GL_ATTN_V2 (1)         decode / verify attention through k_gl_attn_v2: a K / V load serves 16 q heads of up to 4 columns, QK and
 //                             PV in packed fp16; at most 128 chunks a column unless G9_GL_NCH is set. 0: k_gl_attn (a column a block).
 //                             Either way forward_n == decode() bit for bit; the two kernels' logits differ in the last bits.
-//   G9_RS_P2P (2)             tensor split all-reduce buffers in the reading card's VRAM, written over P2P (tsplit.inc).
+//   G9_RS_P2P (2)             tensor split all-reduce buffers in the reading card's VRAM, written over P2P (tsplit.inc; four cards: comm_n.h).
 #pragma once
 #include <functional>
 #include <memory>
@@ -70,6 +71,7 @@ namespace g9 {
 class Gemm;
 struct GlTsGroup;
 struct GlTsComm;
+struct GlTsCommN;
 struct GlGraphs;
 
 // P2P all-reduce slot pointers for one sequence step (shared with fused DFlash-2 P2P kernels)
@@ -113,11 +115,15 @@ public:
     int n_past() const { return n_past_; }
     int pchunk() const { return pm_; }
     hipStream_t stream() const { return st_; }
-    bool tsplit() const { return comm_ != nullptr; }
+    bool tsplit() const { return ranks_ > 1; }
+    int n_ranks() const { return ranks_; }            // cards of the tensor split (1: one card)
     bool lm_split() const { return lm_split_; }
     int home_device() const { return dev_; }          // rank 0's card: the logits, taps and lm head live here
     int peer_device() const;                          // rank 1's card (-1 when not tensor-split)
+    std::vector<int> peer_devices() const;            // the cards of ranks 1 .. n_ranks() - 1
+    bool graphs_ok() const;                           // false: a split with two ranks on one card (or G9_COMM_HOST_SYNC), which has no decode graphs
     hipStream_t peer_stream() const;                  // rank 1's stream (null when not tensor-split)
+    // the hooks of the two-card split of DFlash-2 (more ranks: it runs whole on the home card, through lm_head_raw)
     void ts_sum_rank(int rank, float * x, size_t n, hipStream_t s);   // P2P all-reduce using Glimmer's GlTsComm
     GlTsSlot ts_next_slot(int rank);                                  // reserve next P2P slot for fused DFlash-2 kernels
     void ts_exec(const std::function<void()> & f0, const std::function<void()> & f1);   // run f0 on rank 0, f1 on rank 1
@@ -127,7 +133,7 @@ public:
     void lm_head_local_y(int rank, const uint32_t * ylg, int n, float * d_out, int64_t ld, hipStream_t st);
     bool lm_w4_ok() const { return all_w4_ && lm_ != nullptr; }
     const float * tap_buffer_rank(int rank) const;
-    void set_tap_both(bool on);                       // capture taps on rank 1 too (for tensor-split DFlash-2)
+    void set_tap_both(bool on);                       // capture taps on every rank (for tensor-split DFlash-2)
     void set_on_tap_rank(std::function<void(int rank, const float * rows, int n, int pos0)> fn);
     Gemm * gemm_ptr() { return gemm_.get(); }         // rank 0's prefill GEMM (on stream()); a drafter on this card may share it
 
@@ -150,9 +156,10 @@ public:
     int swa_rows() const { return W_; }
     KvQuantType kv_type() const { return kvq_; }   // of the global layers' rows
 
-    // ---- checkpoints (ckpt.h) of a state at n_past(): what a rewind cannot get back, the sliding-window rings. rank: this
-    // card's (1: the peer's, each region with its stream; empty without a tensor split)
-    // (with low-bit global rows also their fp16 window)
+    // ---- checkpoints (ckpt.h) of a state at n_past(): what a rewind cannot get back, the sliding-window rings. rank 0: this
+    // card's; 1: those of ALL the other cards, one after the other, each region with its stream (empty without a tensor split)
+    // (with low-bit global rows also their fp16 window). seq_regions(1, n) may be copied on peer_stream() alone (ConvArchive):
+    // it drains the streams of the ranks past 1, and the runtime orders a copy of another card's memory with the stream given.
     std::vector<StateRegion> state_regions(int rank) const;
     std::vector<StateRegion> seq_regions(int rank, int n) const;   // rows [0, n) of the global layers' K and V (chat resume)
     void set_restored(int n);         // the rings hold a checkpoint taken at length n again, the global layers rows [0, n)
@@ -205,9 +212,12 @@ public:
     std::function<void(int rank, const float * rows, int n, int pos0)> on_tap_rank;
 
 private:
-    struct RankArg { GlTsComm * comm; int rank, dev; };
+    struct RankArg { GlTsComm * comm; GlTsCommN * commn; int rank, n, dev; };
     Glimmer(const GGUFFile & f, const GlimmerConfig & c, const GlimmerOptions & o, const RankArg * peer_of);
     template <class F> auto ts_run(F f);
+    template <class F> void ts_each(F f);     // f(rank, its object) on every rank's thread
+    const Glimmer & at(int rank) const;       // rank's object
+    void load_ffn(const std::function<V4Layout(const TensorInfo &)> & layout_fn);
     bool ts_fan() const;
     void ts_sum(float * x, size_t n);
     void ts_sum_h(const void * x_in, float * out, size_t n);
@@ -249,12 +259,16 @@ private:
     std::unique_ptr<Gemm> gemm_;
     void * blas_ = nullptr;                   // rocblas_handle (prefill attention)
     int n_past_ = 0, last_n_ = 0, pm_ = 512, pf_min_ = 25;
-    // tensor split: rank 0 owns ts_ (the comm, rank 1's object, its worker); comm_ is set on both
+    // tensor split: rank 0 owns ts_ (the comm, the other ranks' objects, their workers); on every rank comm_ (two cards) or commn_ (more) is set
     std::unique_ptr<GlTsGroup> ts_;
     GlTsComm * comm_ = nullptr;
-    int rank_ = 0, dev_ = 0;
+    GlTsCommN * commn_ = nullptr;
+    DevBuf dseq_;                             // commn_: the all-reduce count before a graph's pass, on this card
+    int rank_ = 0, ranks_ = 1, dev_ = 0;
+    int ff_min_ = 0;                          // the narrowest rank's FFN width: what the ranks decide alike goes by it
+    DevBuf ffn_;                              // the FFN matrices when n_ff does not divide evenly (load_ffn)
     bool lm_split_ = false;
-    int64_t v_loc_ = 0, v_off_ = 0;           // this rank's lm_head rows (n_vocab / 2 under lm_split_) and vocab offset
+    int64_t v_loc_ = 0, v_off_ = 0;           // this rank's lm_head rows (n_vocab / n_ranks() under lm_split_) and vocab offset
 
     // KV: per layer K, V, the slots' one after the other; SWA layers a ring of W_ rows
     std::vector<DevBuf> kc_, vc_;
@@ -306,6 +320,7 @@ private:
     bool attn_f16_ = true, pf_f16_ = true, attn_dec_f16_ = true, attn_fa_ = true;
     DevBuf lmq8_;                             // lm_head_raw: q8_1 rows of its input
     int lmq8_rows_ = 0;
+    DevBuf lmraw_;                            // lm_head_raw on a rank past 0 of more than two: its part of the logits
     DevBuf w4y_, lmw4y_;                      // k_gl_w4 activations: the passes', lm_head_raw's (its own stream)
     DevBuf rope_inv_;                         // precomputed RoPE inv_freq [2][HD/2] (0: global, 1: swa)
     int w4min_ = 1, vgemm_ = 0;               // G9_GL_W4, G9_GL_VERIFY_GEMM

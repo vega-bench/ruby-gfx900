@@ -29,9 +29,11 @@ struct GlGraphs {
     }
 };
 GlGraphs * GlGraphs::own[16] = {};
-static std::mutex gl_own_mu;   // the two ranks ask at the same time
+static std::mutex gl_own_mu;   // the ranks ask at the same time
 
 bool Glimmer::graph_on() const { return gg_ && gg_->on; }
+// two ranks on one card (their kernels would wait for each other), or sums on the host: nothing to record
+bool Glimmer::graphs_ok() const { return !(comm_ && comm_->dev[0] == comm_->dev[1]) && !(commn_ && !commn_->c.graph_safe()); }
 DInt Glimmer::gd_p0(int p0) const { return graph_on() ? DInt::rel(0) : DInt(p0); }
 DInt Glimmer::gd_sb() const { return graph_on() ? DInt::rel(0) : DInt(ring_); }
 
@@ -48,15 +50,15 @@ static int gl_nch_up(int n, int cap) {
 
 bool Glimmer::graph_begin(int nt, int lm, const float * host, bool gemm, bool w4y_direct) {
     static const bool env = env_int("G9_GL_GRAPH", 1) != 0 && DGraphs::enabled();
-    // both ranks must decide alike (the order of the head and the ingest depends on it): only on what they share
+    // the ranks must decide alike (the order of the head and the ingest depends on it): only on what they share
     if (!env || !gr_on_ || gemm || host || nt > NMAX || !(lm == 2 || (lm == 1 && nt == 1)) || n_past_ < 64) return false;
-    if (dev_ < 0 || dev_ >= 16 || (comm_ && comm_->dev[0] == comm_->dev[1])) return false;
+    if (dev_ < 0 || dev_ >= 16 || !graphs_ok()) return false;
     if (!gg_) gg_ = std::make_unique<GlGraphs>();
     GlGraphs & G = *gg_;
     if (G.dev < 0) {
         std::lock_guard<std::mutex> l(gl_own_mu);
         if (GlGraphs::own[dev_]) {
-            if (comm_) throw std::runtime_error("glimmer: a second model on a card of the tensor split (G9_GL_GRAPH=0 runs both)");
+            if (tsplit()) throw std::runtime_error("glimmer: a second model on a card of the tensor split (G9_GL_GRAPH=0 runs both)");
             return false;
         }
         G.dev = dev_; GlGraphs::own[dev_] = &G;
@@ -79,6 +81,12 @@ bool Glimmer::graph_begin(int nt, int lm, const float * host, bool gemm, bool w4
         comm_->rel[rank_] = true;
         comm_->q0[rank_] = comm_->seq[rank_];
     }
+    if (commn_) {   // CommN reads the count through a pointer, not from g_gl_step
+        GlTsCommN::Rank & q = commn_->r[rank_];
+        q.rel = true;
+        q.q0 = q.seq;
+        CommN::set_seq(st_, dseq_.as<int>(), q.q0);
+    }
     k_gl_step<<<1, 1, 0, st_>>>(v);
     G.on = true;
     return true;
@@ -89,8 +97,8 @@ bool Glimmer::graph_begin(int nt, int lm, const float * host, bool gemm, bool w4
 void Glimmer::graph_run(const std::function<void()> & body) {
     GlGraphs & G = *gg_;
     GlGraphs::Seg & S = G.segs[G.key];
-    struct End { Glimmer & m; ~End() { m.gg_->on = false; if (m.comm_) m.comm_->rel[m.rank_] = false; } } end{*this};
-    uint32_t none = 0, & seq = comm_ ? comm_->seq[rank_] : none;
+    struct End { Glimmer & m; ~End() { m.gg_->on = false; if (m.comm_) m.comm_->rel[m.rank_] = false; if (m.commn_) m.commn_->r[m.rank_].rel = false; } } end{*this};
+    uint32_t none = 0, & seq = comm_ ? comm_->seq[rank_] : commn_ ? commn_->r[rank_].seq : none;
     const uint32_t a = seq;
     if (S.ready && !DGraphs::checking()) {
         G.dg.launch(G.key, st_, body);

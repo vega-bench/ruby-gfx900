@@ -2,6 +2,7 @@
 // x / (1 + exp(-x)), rope_norm theta = p * powf(powf(base, -2 / n_dims), i), tanh softcap) so the KLD gate measures the
 // kernels, not formula drift. Layer order from llama.cpp src/models/muse-glimmer.cpp (see GlimmerConfig in config.h).
 #include "glimmer.h"
+#include "comm_n.h"
 #include "gemm.h"
 #include "gl_w4.h"
 #include "mv.h"
@@ -710,6 +711,8 @@ k_gl_flash_attn(const __half * __restrict__ Q, const __half * __restrict__ K, co
     const int tk_wv = __builtin_amdgcn_readfirstlane(min(nt - 1, (r0 + wv * 16) / G));
     const int pos_wv = p0 + tk_wv;
     const int lo_wv  = swa > 0 ? max(0, pos_wv - swa + 1) : 0;
+    // G 8 / 4: a wave has the rows of 16 / G tokens, row b + 4 m the wave's token 4 m / G (scalars: no VGPR a row)
+    const int pos_we = G == 8 || G == 4 ? p0 + __builtin_amdgcn_readfirstlane(min(nt - 1, (r0 + wv * 16 + 15) / G)) : pos_wv;
 
     const int tk_first = r0 / G;
     const int tk_last  = min(nt - 1, (r0 + BR - 1) / G);
@@ -773,7 +776,7 @@ k_gl_flash_attn(const __half * __restrict__ Q, const __half * __restrict__ K, co
         }
 
         const int kc0 = k0 + 4 * a;
-        const bool full_valid = (G >= 16) && (k0 >= lo_wv) && (k0 + BC <= pos_wv + 1);
+        const bool full_valid = (G >= 4) && (k0 >= (G >= 16 ? lo_wv : swa > 0 ? max(0, pos_we - swa + 1) : 0)) && (k0 + BC <= pos_wv + 1);
         uint32_t p_lo[4], p_hi[4];
 #pragma unroll
         for (int m = 0; m < 4; ++m) {
@@ -783,6 +786,7 @@ k_gl_flash_attn(const __half * __restrict__ Q, const __half * __restrict__ K, co
             if (!full_valid) {
                 int lo, hi;
                 if constexpr (G >= 16) { lo = lo_wv; hi = pos_wv; }
+                else if constexpr (G >= 4) { hi = min(pos_we, pos_wv + 4 * m / G); lo = swa > 0 ? max(0, hi - swa + 1) : 0; }
                 else {
                     const int gr = min(rows_tot - 1, r0 + r_base + 4 * m);
                     hi = p0 + gr / G;
@@ -878,8 +882,8 @@ k_gl_flash_attn(const __half * __restrict__ Q, const __half * __restrict__ K, co
     }
 }
 
-// ---- split-K attention of decode / forward_n, v2 (G9_GL_ATTN_V2, G = 16 q heads a kv head) ----
-// One load of a K / V tile serves the 16 q heads of MR tokens (k_gl_attn: of one token, a column at a time).
+// ---- split-K attention of decode / forward_n, v2 (G9_GL_ATTN_V2, G = 16 q heads a kv head; 8 on a rank of a four-card split) ----
+// One load of a K / V tile serves the G q heads of a block's TB tokens (k_gl_attn: of one token, a column at a time).
 //
 // verify == decode, bit for bit: what a token computes depends on its own position only.
 //  - Chunks and key tiles sit at absolute positions: chunk j of a token is keys [j * CH, (j + 1) * CH), CH = gl_ch2(the token's own
@@ -891,6 +895,8 @@ k_gl_flash_attn(const __half * __restrict__ Q, const __half * __restrict__ K, co
 // Which grid row (blockIdx.y) a chunk is in does not matter: k_gl_comb adds the chunks that have keys, in order.
 __host__ __device__ __forceinline__ int gl_ch2(int R, int cap) { return ((R + cap - 1) / cap + 63) & ~63; }
 __host__ __device__ __forceinline__ int gl_lo(int p, int swa) { return swa > 0 && p >= swa ? p - swa + 1 : 0; }
+// rows (tokens) a lane holds in a block of TB tokens of G heads
+constexpr int gl_v2_rows(int G, int TB) { return TB * G > 16 ? TB * G / 16 : 1; }
 // chunks a token's keys are cut in at most. A window that slides over absolute chunks touches one more, a pass's later columns another
 __host__ __device__ __forceinline__ int gl_cap2(int nchmax, int swa) { return swa > 0 ? nchmax - 2 : nchmax; }
 
@@ -912,21 +918,24 @@ static __device__ __forceinline__ float gl_mix_hi(uint32_t h, float w, float acc
 #endif
 }
 
-// block (MR tokens, chunk, kv head), 256 threads: lane (a, h) = (tid % 16, tid / 16) has q head h of each token; in QK it takes
+// block (TB tokens, chunk, kv head), 256 threads: lane (a, h) = (tid % 16, tid / 16) has q head h of each token; in QK it takes
 // keys 4a .. 4a + 3 of the tile, in PV dims 8a .. 8a + 7. Writes k_gl_attn's part_ layout. LDS 6 MR + 4 KB.
+// A lane holds MR rows. G = 16: head h of the MR = TB tokens. G = 8: h = 8 (token group) + (head): lanes h < 8 have the first MR
+// tokens, h >= 8 the next MR (none when TB = 1: they load K and V for the others). A row's arithmetic does not depend on where it sits.
 // p0: the position of the pass's token 0 (token t is at p0 + t), lo0: the first key grid row 0 counts its chunks from, base: the ring's wrap.
-template <int MR>
+template <int G, int TB>
 static __device__ __forceinline__ void gl_attn_v2_body(const float * __restrict__ q, const __half * __restrict__ K, const __half * __restrict__ V,
         float * __restrict__ part, int p0, int lo0, int base, int W, int swa, int64_t kvrow, int Hq, int nt, int nch, int cap, float scale) {
-    constexpr int G = 16, BK = 64;
+    constexpr int BK = 64, MR = gl_v2_rows(G, TB);
+    static_assert(G == 16 || G == 8, "G");
     constexpr int UK = 8, UV = 4;   // iterations of the QK / PV loops unrolled together: 16 / 8 have more loads in flight than 128 VGPRs hold (spills)
     typedef uint32_t rowv __attribute__((ext_vector_type(MR)));
-    alignas(16) __shared__ uint32_t qs[HD / 2][G][MR];   // q * scale, dims (2i, 2i + 1)
-    alignas(16) __shared__ uint32_t ps[BK / 2][G][MR];   // the tile's exps, keys (2i, 2i + 1)
+    alignas(16) __shared__ uint32_t qs[HD / 2][16][MR];   // q * scale, dims (2i, 2i + 1)
+    alignas(16) __shared__ uint32_t ps[BK / 2][16][MR];   // the tile's exps, keys (2i, 2i + 1)
     __shared__ uint4 kv[256];                            // K [32 dims][64 keys], then V [16 keys][128 dims]
     const int tid = threadIdx.x, a = tid & 15, h = tid >> 4;
-    const int t0 = blockIdx.x * MR, c = blockIdx.y, kvh = blockIdx.z;
-    const int t1 = min(nt, t0 + MR) - 1;                 // the block's last token
+    const int t0 = blockIdx.x * TB, c = blockIdx.y, kvh = blockIdx.z;
+    const int t1 = min(nt, t0 + TB) - 1;                 // the block's last token
     const int kb = gl_lo(p0 + t0, swa), ke = p0 + t1 + 1;   // the keys of all its tokens
     const auto ch_of = [&](int tk) { return gl_ch2(p0 + tk + 1 - gl_lo(p0 + tk, swa), cap); };
     const int chs[2] = {ch_of(t0), ch_of(t1)};
@@ -938,11 +947,12 @@ static __device__ __forceinline__ void gl_attn_v2_body(const float * __restrict_
         sa[u] = max(s, kb & ~(BK - 1));
         sb[u] = min(s + chs[u], ke);
     }
-    const int64_t row0 = (int64_t) t0 * Hq + kvh * G + h;   // of token t0; the next token's: + Hq
+    const int tl = G == 16 ? t0 : t0 + (h >> 3) * MR;       // the lane's first token
+    const int64_t row0 = (int64_t) tl * Hq + kvh * G + (G == 16 ? h : h & 7);   // of token t0; the next token's: + Hq
     float2 * pm = (float2 *) (part + (int64_t) nt * Hq * nch * HD);
     if (sa[0] >= sb[0] && (nsw == 1 || sa[1] >= sb[1])) {   // no keys (a graph's grid is made for its largest position)
         if (a == 0)
-            for (int m = 0; m <= t1 - t0; ++m) pm[(row0 + m * Hq) * nch + c] = make_float2(-INFINITY, 0.0f);
+            for (int m = 0; m <= (G == 16 ? t1 - t0 : min(MR - 1, t1 - tl)); ++m) pm[(row0 + m * Hq) * nch + c] = make_float2(-INFINITY, 0.0f);
         return;
     }
 #pragma unroll
@@ -950,8 +960,9 @@ static __device__ __forceinline__ void gl_attn_v2_body(const float * __restrict_
 #pragma unroll
         for (int u = 0; u < 2; ++u) {
             const int i4 = tid + 256 * u, hq = i4 >> 5, d2 = 2 * (i4 & 31);
-            const bool on = t0 + m <= t1;
-            const float4 v = on ? ((const float4 *) (q + ((int64_t) (t0 + m) * Hq + kvh * G) * HD))[i4] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            const int tk = G == 16 ? t0 + m : t0 + (hq >> 3) * MR + m, ro = G == 16 ? i4 : i4 & 255;   // rows of G heads
+            const bool on = tk <= t1;
+            const float4 v = on ? ((const float4 *) (q + ((int64_t) tk * Hq + kvh * G) * HD))[ro] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             qs[d2][hq][m]     = __builtin_bit_cast(uint32_t, __floats2half2_rn(v.x * scale, v.y * scale));
             qs[d2 + 1][hq][m] = __builtin_bit_cast(uint32_t, __floats2half2_rn(v.z * scale, v.w * scale));
         }
@@ -1000,7 +1011,7 @@ static __device__ __forceinline__ void gl_attn_v2_body(const float * __restrict_
                 const uint2 * ks2 = (const uint2 *) kv;
                 uint32_t acc[2][MR] = {};
 #pragma clang loop unroll(disable)
-                for (int i0 = 0; i0 < 16; i0 += UK) {
+                for (int i0 = G != 16 && tl > t1 ? 16 : 0; i0 < 16; i0 += UK) {   // a lane without a token: nothing to add
 #pragma unroll
                     for (int i = i0; i < i0 + UK; ++i) {
                         const uint2 e = ks2[2 * i * 16 + a], o = ks2[(2 * i + 1) * 16 + a];
@@ -1021,13 +1032,13 @@ static __device__ __forceinline__ void gl_attn_v2_body(const float * __restrict_
             }
             // ---- online softmax. The tile's exps are relative to its own maximum: fp16 keeps their 11 bits however far the tile is
             // below the chunk's maximum (a long context's tail)
-            const bool all = nsw == 1 && t1 - t0 == MR - 1 && k0 >= gl_lo(p0 + t1, swa) && k0 + BK <= p0 + t0 + 1;   // nothing to mask
+            const bool all = nsw == 1 && t1 - t0 == TB - 1 && k0 >= gl_lo(p0 + t1, swa) && k0 + BK <= p0 + t0 + 1;   // nothing to mask
             float wt[MR];
 #pragma unroll
             for (int m = 0; m < MR; ++m) {
                 if (!all) {
-                    const int p = p0 + t0 + m, lo = gl_lo(p, swa);
-                    const bool on = t0 + m <= t1 && ch_of(t0 + m) == ch;
+                    const int p = p0 + tl + m, lo = gl_lo(p, swa);
+                    const bool on = tl + m <= t1 && ch_of(tl + m) == ch;
 #pragma unroll
                     for (int i = 0; i < 4; ++i) { const int k = k0 + 4 * a + i; if (!on || k < lo || k > p) s[m][i] = NONE; }
                 }
@@ -1059,7 +1070,7 @@ static __device__ __forceinline__ void gl_attn_v2_body(const float * __restrict_
                 if (ks0 + 16 < BK) cur = fetch_v(k0 + ks0 + 16);
                 else if (k0 + BK < k1) cur = fetch_k(k0 + BK, 0);
 #pragma clang loop unroll(disable)
-                for (int i0 = 0; i0 < 8; i0 += UV) {
+                for (int i0 = G != 16 && tl > t1 ? 8 : 0; i0 < 8; i0 += UV) {
 #pragma unroll
                     for (int i = i0; i < i0 + UV; ++i) {
                         const uint4 e = kv[2 * i * 16 + a], o = kv[(2 * i + 1) * 16 + a];
@@ -1084,7 +1095,7 @@ static __device__ __forceinline__ void gl_attn_v2_body(const float * __restrict_
     }
 #pragma unroll
     for (int m = 0; m < MR; ++m) {
-        if (t0 + m > t1) continue;
+        if (tl + m > t1) continue;
         const int64_t r = (row0 + m * Hq) * nch + c;
         const bool none = mx[m] < ISNONE;
         if (a == 0) pm[r] = make_float2(none ? -INFINITY : mx[m], l[m]);
@@ -1094,7 +1105,7 @@ static __device__ __forceinline__ void gl_attn_v2_body(const float * __restrict_
         pr[1] = make_float4(O[m][4], O[m][5], O[m][6], O[m][7]);
     }
 }
-template <int MR>
+template <int G, int TB>
 __global__ void __launch_bounds__(256)
 #ifdef __HIP_DEVICE_COMPILE__
 __attribute__((amdgpu_waves_per_eu(2)))
@@ -1103,10 +1114,11 @@ k_gl_attn_v2(const float * __restrict__ q, const __half * __restrict__ K, const 
         DInt p0_, DInt base_, int W, int swa, int64_t kvrow, int Hq, int nt, int nch, int cap, float scale) {
     const int p0 = p0_.get(dint_base(g_gl_step.p0)), base = base_.get(dint_base(g_gl_step.sb));
     // grid row 0 has the first chunk of the pass's first token
-    gl_attn_v2_body<MR>(q, K, V, part, p0, gl_lo(p0, swa), base, W, swa, kvrow, Hq, nt, nch, cap, scale);
+    gl_attn_v2_body<G, TB>(q, K, V, part, p0, gl_lo(p0, swa), base, W, swa, kvrow, Hq, nt, nch, cap, scale);
 }
-// decode_batch: token b (a block's one token: MR 1) attends to its own slot's K and V (kvslot halves apart) from its own position, over the
+// decode_batch: token b (a block's one token: TB 1) attends to its own slot's K and V (kvslot halves apart) from its own position, over the
 // chunks and in the arithmetic of a decode() there; its grid rows count from its own first chunk
+template <int G>
 __global__ void __launch_bounds__(256)
 #ifdef __HIP_DEVICE_COMPILE__
 __attribute__((amdgpu_waves_per_eu(2)))
@@ -1115,7 +1127,7 @@ k_gl_attn_batch(const float * __restrict__ q, const __half * __restrict__ K, con
         GlBatchMeta m, int64_t kvslot, int W, int swa, int64_t kvrow, int Hq, int nt, int nch, int cap, float scale) {
     const int b = blockIdx.x, p = m.pos[b];
     const int64_t so = (int64_t) m.slot[b] * kvslot;
-    gl_attn_v2_body<1>(q, K + so, V + so, part, p - b, gl_lo(p, swa), swa > 0 ? m.ring[b] : 0, W, swa, kvrow, Hq, nt, nch, cap, scale);
+    gl_attn_v2_body<G, 1>(q, K + so, V + so, part, p - b, gl_lo(p, swa), swa > 0 ? m.ring[b] : 0, W, swa, kvrow, Hq, nt, nch, cap, scale);
 }
 
 // ---- the global layers' K and V in low-bit rows (G9_GL_KV=q8_0 | rotor4; rows, rotation and fp16 window: kv_rotor.h) ----
@@ -1222,28 +1234,30 @@ __global__ void __launch_bounds__(HD) k_gl_qk_h_lb(const __half * __restrict__ q
 // up to three runs of tiles, the same order for every token: tile 0 of the window (the sinks), the low-bit rows, the window's ring. A tile
 // that holds window keys of some of a token's keys and low-bit ones of others is thus read once from each side, masked by the token's own
 // position, so what a token computes still does not depend on the block's other tokens (a run without keys of its own changes nothing).
-template <KvQuantType TY, int MR>
+template <KvQuantType TY, int G, int TB>
 static __device__ __forceinline__ void gl_attn_lb_body(const float * __restrict__ q, const GlLbKv kvp, float * __restrict__ part, int p0,
         int Hq, int Hkv, int nt, int nch, int cap, float scale) {
-    constexpr int G = 16, BK = 64;
+    constexpr int BK = 64, MR = gl_v2_rows(G, TB);
+    static_assert(G == 16 || G == 8, "G");
     constexpr int UK = 8, UV = 4;
     constexpr int RB = (int) kv_rotor_row_bytes(TY, HD);
     typedef uint32_t rowv __attribute__((ext_vector_type(MR)));
-    alignas(16) __shared__ uint32_t qs[HD / 2][G][MR];
-    alignas(16) __shared__ uint32_t ps[BK / 2][G][MR];
+    alignas(16) __shared__ uint32_t qs[HD / 2][16][MR];
+    alignas(16) __shared__ uint32_t ps[BK / 2][16][MR];
     __shared__ uint4 kv[256];
     const int tid = threadIdx.x, a = tid & 15, h = tid >> 4;
-    const int t0 = blockIdx.x * MR, c = blockIdx.y, kvh = blockIdx.z;
-    const int t1 = min(nt, t0 + MR) - 1, ke = p0 + t1 + 1;
+    const int t0 = blockIdx.x * TB, c = blockIdx.y, kvh = blockIdx.z;
+    const int t1 = min(nt, t0 + TB) - 1, ke = p0 + t1 + 1;
     const auto ch_of = [&](int tk) { return gl_ch2(p0 + tk + 1, cap); };
     const int chs[2] = {ch_of(t0), ch_of(t1)};
     const int nsw = chs[0] == chs[1] ? 1 : 2;
     const int sa[2] = {c * chs[0], c * chs[1]}, sb[2] = {min(sa[0] + chs[0], ke), min(sa[1] + chs[1], ke)};
-    const int64_t row0 = (int64_t) t0 * Hq + kvh * G + h;
+    const int tl = G == 16 ? t0 : t0 + (h >> 3) * MR;       // the lane's first token
+    const int64_t row0 = (int64_t) tl * Hq + kvh * G + (G == 16 ? h : h & 7);
     float2 * pm = (float2 *) (part + (int64_t) nt * Hq * nch * HD);
     if (sa[0] >= sb[0] && (nsw == 1 || sa[1] >= sb[1])) {
         if (a == 0)
-            for (int m = 0; m <= t1 - t0; ++m) pm[(row0 + m * Hq) * nch + c] = make_float2(-INFINITY, 0.0f);
+            for (int m = 0; m <= (G == 16 ? t1 - t0 : min(MR - 1, t1 - tl)); ++m) pm[(row0 + m * Hq) * nch + c] = make_float2(-INFINITY, 0.0f);
         return;
     }
 #pragma unroll
@@ -1251,8 +1265,9 @@ static __device__ __forceinline__ void gl_attn_lb_body(const float * __restrict_
 #pragma unroll
         for (int u = 0; u < 2; ++u) {
             const int i4 = tid + 256 * u, hq = i4 >> 5, d2 = 2 * (i4 & 31);
-            const bool on = t0 + m <= t1;
-            const float4 v = on ? ((const float4 *) (q + ((int64_t) (t0 + m) * Hq + kvh * G) * HD))[i4] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            const int tk = G == 16 ? t0 + m : t0 + (hq >> 3) * MR + m, ro = G == 16 ? i4 : i4 & 255;   // rows of G heads
+            const bool on = tk <= t1;
+            const float4 v = on ? ((const float4 *) (q + ((int64_t) tk * Hq + kvh * G) * HD))[ro] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             qs[d2][hq][m]     = __builtin_bit_cast(uint32_t, __floats2half2_rn(v.x * scale, v.y * scale));
             qs[d2 + 1][hq][m] = __builtin_bit_cast(uint32_t, __floats2half2_rn(v.z * scale, v.w * scale));
         }
@@ -1318,7 +1333,7 @@ static __device__ __forceinline__ void gl_attn_lb_body(const float * __restrict_
                 const uint2 * ks2 = (const uint2 *) kv;
                 uint32_t acc[2][MR] = {};
 #pragma clang loop unroll(disable)
-                for (int i0 = 0; i0 < 16; i0 += UK) {
+                for (int i0 = G != 16 && tl > t1 ? 16 : 0; i0 < 16; i0 += UK) {   // a lane without a token: nothing to add
 #pragma unroll
                     for (int i = i0; i < i0 + UK; ++i) {
                         const uint2 e = ks2[2 * i * 16 + a], o = ks2[(2 * i + 1) * 16 + a];
@@ -1338,13 +1353,13 @@ static __device__ __forceinline__ void gl_attn_lb_body(const float * __restrict_
                 __syncthreads();
             }
             // ---- online softmax
-            const bool all = nsw == 1 && t1 - t0 == MR - 1 && low(t) && t.k0 >= LB_SINK && t.k0 + BK <= r0;   // nothing to mask
+            const bool all = nsw == 1 && t1 - t0 == TB - 1 && low(t) && t.k0 >= LB_SINK && t.k0 + BK <= r0;   // nothing to mask
             float wt[MR];
 #pragma unroll
             for (int m = 0; m < MR; ++m) {
                 if (!all) {
-                    const int p = p0 + t0 + m, rc = recent(t0 + m);
-                    const bool on = t0 + m <= t1 && ch_of(t0 + m) == ch;
+                    const int p = p0 + tl + m, rc = recent(tl + m);
+                    const bool on = tl + m <= t1 && ch_of(tl + m) == ch;
 #pragma unroll
                     for (int i = 0; i < 4; ++i) {
                         const int k = t.k0 + 4 * a + i;
@@ -1380,7 +1395,7 @@ static __device__ __forceinline__ void gl_attn_lb_body(const float * __restrict_
                 if (ks0 + 16 < BK) cur = fetch_v(t, ks0 + 16);
                 else if (nx.run < 3) cur = fetch_k(nx, 0);
 #pragma clang loop unroll(disable)
-                for (int i0 = 0; i0 < 8; i0 += UV) {
+                for (int i0 = G != 16 && tl > t1 ? 8 : 0; i0 < 8; i0 += UV) {
 #pragma unroll
                     for (int i = i0; i < i0 + UV; ++i) {
                         const uint4 e = kv[2 * i * 16 + a], o = kv[(2 * i + 1) * 16 + a];
@@ -1409,7 +1424,7 @@ static __device__ __forceinline__ void gl_attn_lb_body(const float * __restrict_
     for (int m = 0; m < MR; ++m) gl_unrot8(O[m], a, kvh, kvp.seed);
 #pragma unroll
     for (int m = 0; m < MR; ++m) {
-        if (t0 + m > t1) continue;
+        if (tl + m > t1) continue;
         const int64_t r = (row0 + m * Hq) * nch + c;
         const bool none = mx[m] < ISNONE;
         if (a == 0) pm[r] = make_float2(none ? -INFINITY : mx[m], l[m]);
@@ -1419,16 +1434,16 @@ static __device__ __forceinline__ void gl_attn_lb_body(const float * __restrict_
         pr[1] = make_float4(O[m][4], O[m][5], O[m][6], O[m][7]);
     }
 }
-template <KvQuantType TY, int MR>
+template <KvQuantType TY, int G, int TB>
 __global__ void __launch_bounds__(256)
 #ifdef __HIP_DEVICE_COMPILE__
 __attribute__((amdgpu_waves_per_eu(2)))
 #endif
 k_gl_attn_lb(const float * __restrict__ q, GlLbKv kv, float * __restrict__ part, DInt p0_, int Hq, int Hkv, int nt, int nch, int cap, float scale) {
-    gl_attn_lb_body<TY, MR>(q, kv, part, p0_.get(dint_base(g_gl_step.p0)), Hq, Hkv, nt, nch, cap, scale);
+    gl_attn_lb_body<TY, G, TB>(q, kv, part, p0_.get(dint_base(g_gl_step.p0)), Hq, Hkv, nt, nch, cap, scale);
 }
 // decode_batch: token b with its own slot's rows (a slot's: kvslot bytes, its window's: wslot halves further) and position (k_gl_attn_batch)
-template <KvQuantType TY>
+template <KvQuantType TY, int G>
 __global__ void __launch_bounds__(256)
 #ifdef __HIP_DEVICE_COMPILE__
 __attribute__((amdgpu_waves_per_eu(2)))
@@ -1438,19 +1453,20 @@ k_gl_attn_lb_batch(const float * __restrict__ q, GlLbKv kv, float * __restrict__
     const int b = blockIdx.x;
     const int64_t s = m.slot[b];
     const GlLbKv own = {kv.k + s * kvslot, kv.v + s * kvslot, kv.kf + s * wslot, kv.vf + s * wslot, kv.seed};
-    gl_attn_lb_body<TY, 1>(q, own, part, m.pos[b] - b, Hq, Hkv, nt, nch, cap, scale);
+    gl_attn_lb_body<TY, G, 1>(q, own, part, m.pos[b] - b, Hq, Hkv, nt, nch, cap, scale);
 }
 
-// k_gl_flash_attn on such rows (G = 16). All of the chunk's own keys (Kc, Vc: its rows rotated, fp16) and the LB_RECENT before it are read as
+// k_gl_flash_attn on such rows (G = 16 or 8). All of the chunk's own keys (Kc, Vc: its rows rotated, fp16) and the LB_RECENT before it are read as
 // fp16, so its tokens see at least as many fp16 keys as decoded ones. Runs before the chunk goes to the cache: the ring still ends at p0
-template <KvQuantType TY>
+template <KvQuantType TY, int G>
 __global__ void __launch_bounds__(256)
 #ifdef __HIP_DEVICE_COMPILE__
 __attribute__((amdgpu_waves_per_eu(2)))
 #endif
 k_gl_flash_attn_lb(const __half * __restrict__ Q, GlLbKv kvp, const __half * __restrict__ Kc, const __half * __restrict__ Vc,
         const __half * __restrict__ fg_gate, int64_t fg_stride, int64_t gate_off, __half * __restrict__ ao_h, int nt, int p0, int Hq, int Hkv) {
-    constexpr int G = 16, BR = 64, BC = 64;
+    static_assert(G == 16 || G == 8, "G");
+    constexpr int BR = 64, BC = 64;
     constexpr int RB = (int) kv_rotor_row_bytes(TY, HD);
     __shared__ uint4 qs[HD / 2][16];
     __shared__ uint4 ps[BC / 2][16];
@@ -1478,6 +1494,8 @@ k_gl_flash_attn_lb(const __half * __restrict__ Q, GlLbKv kvp, const __half * __r
 
     const int r_base = wv * 16 + b;
     const int pos_wv = p0 + __builtin_amdgcn_readfirstlane(min(nt - 1, (r0 + wv * 16) / G));   // the wave's token (its 16 rows)
+    // G = 8: its first one; rows b + 4 m, m >= 2, are the next one's
+    const int pos_we = G == 16 ? pos_wv : p0 + __builtin_amdgcn_readfirstlane(min(nt - 1, (r0 + wv * 16 + 15) / G));
     const int k_end = p0 + min(nt - 1, (r0 + BR - 1) / G) + 1;
     // key k: the sinks and the last LB_RECENT before the chunk in the window, low-bit ones between, then the chunk's own
     const int rc = p0 - LB_RECENT, rb = p0 > 0 ? (p0 - 1) / LB_RING * LB_RING : 0, rs = Hkv * RB, ws = Hkv * HD;
@@ -1547,10 +1565,11 @@ k_gl_flash_attn_lb(const __half * __restrict__ Q, GlLbKv kvp, const __half * __r
             const float2 s23 = __half22float2(__builtin_bit_cast(__half2, acc_s[1][m]));
             float s0 = s01.x, s1 = s01.y, s2 = s23.x, s3 = s23.y;
             if (!full_valid) {
-                if (kc0     > pos_wv) s0 = -3e30f;
-                if (kc0 + 1 > pos_wv) s1 = -3e30f;
-                if (kc0 + 2 > pos_wv) s2 = -3e30f;
-                if (kc0 + 3 > pos_wv) s3 = -3e30f;
+                const int hi = G == 16 || m < 2 ? pos_wv : pos_we;
+                if (kc0     > hi) s0 = -3e30f;
+                if (kc0 + 1 > hi) s1 = -3e30f;
+                if (kc0 + 2 > hi) s2 = -3e30f;
+                if (kc0 + 3 > hi) s3 = -3e30f;
             }
             float mt = fmaxf(fmaxf(s0, s1), fmaxf(s2, s3));
 #pragma unroll
@@ -1994,45 +2013,62 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
 #else
     attn_fa_ = env_int("G9_GL_FA", 0) != 0;
 #endif
+    pm_ = std::max(NMAX + 1, env_int("G9_PCHUNK", o.prefill_chunk));
+    T_ = std::max(pm_, NMAX);
     const char * tse = getenv("G9_TSPLIT");
-    int b = -1;
+    std::vector<int> devs;   // the split's cards, rank by rank
     if (peer_of) {
-        comm_ = peer_of->comm; rank_ = peer_of->rank; dev_ = peer_of->dev;
+        comm_ = peer_of->comm; commn_ = peer_of->commn; rank_ = peer_of->rank; ranks_ = peer_of->n; dev_ = peer_of->dev;
         G9_CK(hipSetDevice(dev_));
     } else if (tse && *tse) {
-        int a = -1, nd = 0;
+        int nd = 0;
         G9_CK(hipGetDeviceCount(&nd));
-        if (sscanf(tse, "%d,%d", &a, &b) != 2 || a < 0 || b < 0 || a >= nd || b >= nd)
-            throw std::runtime_error("G9_TSPLIT=a,b (two visible cards; a,a: both halves on one card, for testing)");
+        // a,a: both halves on one card, for testing; more ranks than cards: G9_ALLOW_DUP_DEVS=1
+        devs = parse_card_list("G9_TSPLIT", tse, nd, std::count(tse, tse + strlen(tse), ',') == 1);
+        ranks_ = (int) devs.size();
+        (void) gl_rank_config(c0, 0, ranks_);   // refused before anything is allocated
         if (const char * sp = getenv("G9_SPLIT"); sp && *sp) throw std::runtime_error("G9_TSPLIT and G9_SPLIT exclude each other");
         if (const char * rs = getenv("G9_RSPLIT"); rs && *rs) throw std::runtime_error("glimmer: no row split (G9_RSPLIT); use G9_TSPLIT");
-        ts_ = std::make_unique<GlTsGroup>(a, b);
-        comm_ = &ts_->comm; rank_ = 0; dev_ = a;
-        G9_CK(hipSetDevice(a));
-        fprintf(stderr, "g9: glimmer tensor split: half of every layer on card %d and half on card %d\n", a, b);
+        ts_ = std::make_unique<GlTsGroup>(devs, std::min(GTS_FLOATS, (size_t) T_ * c0.n_embd));
+        comm_ = ts_->comm.get(); commn_ = ts_->commn.get(); rank_ = 0; dev_ = devs[0];
+        G9_CK(hipSetDevice(dev_));
+        if (ranks_ == 2) fprintf(stderr, "g9: glimmer tensor split: half of every layer on card %d and half on card %d\n", devs[0], devs[1]);
+        else {
+            std::string s;
+            for (int d : devs) s += (s.empty() ? "" : ", ") + std::to_string(d);
+            fprintf(stderr, "g9: glimmer tensor split: 1/%d of every layer on each of cards %s%s\n", ranks_, s.c_str(),
+                    commn_->c.host_sync() ? " (all-reduces on the host, for testing: slow, no decode graphs)" : "");
+            // DFlash-2's own split is for two ranks (it exchanges with one peer and knows two halves of the head): whole on the home card,
+            // with this object's lm_head_raw. It reads the setting when it is made, after the target
+            setenv("G9_DFL_TS", "0", 1);
+        }
         if (const char * e = getenv("G9_GL_W4"); e || getenv("G9_GL_VERIFY_GEMM"))
             fprintf(stderr, "g9: glimmer: G9_GL_W4=%d G9_GL_VERIFY_GEMM=%d\n", env_int("G9_GL_W4", 2), env_int("G9_GL_VERIFY_GEMM", 0));
     } else
         G9_CK(hipGetDevice(&dev_));
-    if (comm_) c_ = glimmer_ts_config(c0);
+    if (tsplit()) c_ = gl_rank_config(c0, rank_, ranks_);
+    const bool ff_own = tsplit() && !gl_ff_even(c0.n_ff, ranks_);
+    ff_min_ = ff_own ? gl_ff_cut(c0.n_ff, 0, ranks_).n : c_.n_ff;
     const GlimmerConfig & c = c_;
     o_.n_slots = std::max(1, std::min(MAX_SLOTS, o_.n_slots));
     ss_.assign(o_.n_slots, SlotState{});
     if (o_.n_ctx < 1 || o_.n_ctx > c.n_ctx_train) throw std::runtime_error("glimmer: n_ctx " + std::to_string(o_.n_ctx) + " (1 .. " +
                                                                            std::to_string(c.n_ctx_train) + ")");
-    // rank 1's half loads on the worker thread while rank 0 loads here
+    // the other ranks' parts load on their worker threads while rank 0 loads here
     if (ts_) {
-        ts_->worker = std::make_unique<GlTsWorker>(b);
         GlTsGroup * g = ts_.get();
-        const RankArg arg{comm_, 1, b};
-        g->worker->post([g, &f, c0, o, arg] { g->peer.reset(new Glimmer(f, c0, o, &arg)); });
+        for (int r = 1; r < ranks_; ++r) {
+            const RankArg arg{comm_, commn_, r, ranks_, devs[r]};
+            g->workers.push_back(std::make_unique<GlTsWorker>(devs[r]));
+            g->workers.back()->post([g, &f, c0, o, arg] { g->peers[arg.rank - 1].reset(new Glimmer(f, c0, o, &arg)); });
+        }
     }
     G9_CK(hipStreamCreateWithFlags(&st_, hipStreamNonBlocking));
     emb_ = &f.at("token_embd.weight");
     const bool tied = f.find("output.weight") == nullptr;
-    const int rk = comm_ ? rank_ : -1;
+    const int rk = tsplit() ? rank_ : -1, parts = std::max(2, ranks_);
     std::function<TensorSlice(const TensorInfo &)> cut;
-    if (comm_) cut = [&](const TensorInfo & t) { return glimmer_ts_slice(c0, t); };
+    if (tsplit()) cut = [&](const TensorInfo & t) { return glimmer_ts_slice(c0, t, parts); };
     std::function<V4Layout(const TensorInfo &)> lfn;
     if (use_v4) {
         // v4 layout for all Q4_K matrices: same VRAM bytes as ROW, 100% coalesced loads in k_gl_w4 and k_dq_q4kv4
@@ -2042,16 +2078,15 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
             return weight_layout(t);
         };
     }
-    w_.load(f, glimmer_is_mat, [&](const TensorInfo & t) { return glimmer_skip(t, rk, tied); }, true, cut, comm_ ? rank_ : 0, {}, lfn);
-    lm_split_ = (comm_ != nullptr) && !tied && glimmer_ts_lm_on() && (c0_.n_vocab % 2 == 0);
-    v_loc_ = lm_split_ ? c0_.n_vocab / 2 : c0_.n_vocab;
-    v_off_ = (lm_split_ && rank_ == 1) ? v_loc_ : 0;
+    w_.load(f, glimmer_is_mat, [&](const TensorInfo & t) { return glimmer_skip(t, rk, tied, parts) || (ff_own && gl_is_ffn(t.name)); }, true, cut, rank_, {}, lfn, parts);
+    if (ff_own) load_ffn(lfn);
+    lm_split_ = tsplit() && !tied && glimmer_ts_lm_on() && (c0_.n_vocab % ranks_ == 0);
+    v_loc_ = lm_split_ ? c0_.n_vocab / ranks_ : c0_.n_vocab;
+    v_off_ = lm_split_ ? rank_ * v_loc_ : 0;
     const bool has_lm = (rank_ == 0) || lm_split_;
     if (has_lm) lm_ = &w_.mat(tied ? "token_embd.weight" : "output.weight");
 
-    pm_ = std::max(NMAX + 1, env_int("G9_PCHUNK", o.prefill_chunk));
     pf_min_ = env_int("G9_PF_MIN", NMAX + 1);
-    T_ = std::max(pm_, NMAX);
     const int E = c.n_embd, F = c.n_ff, Hq = c.n_head, Hkv = c.n_head_kv;
     kvrow_ = (int64_t) Hkv * HD;
     // KV: global layers n_ctx rows; sliding-window layers a ring of a window + a pass (never more than n_ctx: it cannot wrap then);
@@ -2059,7 +2094,9 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
     W_ = std::min(o_.n_ctx, c.n_swa - 1 + T_);
     kc_.resize(c.n_layer); vc_.resize(c.n_layer);
     kvq_ = env_kv(o_.kv_type);
-    if (lowbit() && Hq != 16 * Hkv) throw std::runtime_error("glimmer: G9_GL_KV=" + std::string(kv_name(kvq_)) + " needs 16 q heads a kv head");
+    const bool gq = Hq == 16 * Hkv || (ranks_ > 2 && Hq == 8 * Hkv);   // what k_gl_attn_v2 and the low-bit kernels are made for
+    if (lowbit() && !gq) throw std::runtime_error("glimmer: G9_GL_KV=" + std::string(kv_name(kvq_)) + " needs 16 q heads a kv head (8 a card on a split over more than two), here " +
+                                                  std::to_string(Hq / Hkv));
     for (int il = 0; il < c.n_layer; ++il) {
         kc_[il].alloc((size_t) o_.n_slots * kv_bytes(il));
         vc_[il].alloc((size_t) o_.n_slots * kv_bytes(il));
@@ -2075,7 +2112,7 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
         if (rank_ == 0) {
             const double mb = (double) o_.n_slots * ng * 2 * o_.n_ctx * Hkv / 1048576.0;
             fprintf(stderr, "g9: glimmer: global layers' KV in %s rows: %.0f MB%s (f16: %.0f MB), fp16 windows %.1f MB\n", kv_name(kvq_),
-                    mb * kv_rotor_row_bytes(kvq_, HD), comm_ ? " a card" : "", mb * kv_rotor_row_bytes(KvQuantType::F16, HD), 2.0 * o_.n_slots * lbw_slot_ / 1048576.0);
+                    mb * kv_rotor_row_bytes(kvq_, HD), tsplit() ? " a card" : "", mb * kv_rotor_row_bytes(KvQuantType::F16, HD), 2.0 * o_.n_slots * lbw_slot_ / 1048576.0);
         }
     }
     const size_t T = pf_pad_rows(T_);   // rows a pass buffer holds: a pass's T_ at most, and its GEMMs' padding
@@ -2086,11 +2123,11 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
     k_.alloc(T * Hkv * HD * 4); v_.alloc(T * Hkv * HD * 4);
     fg_.alloc(T * F * 4); fu_.alloc(T * F * 4);
     if (has_lm) logits_.alloc((size_t) NMAX * v_loc_ * 4);
-    nchmax_ = env_int("G9_GL_NCH", comm_ ? 256 : 128);
+    nchmax_ = env_int("G9_GL_NCH", tsplit() ? 256 : 128);
     part_.alloc((size_t) NMAX * Hq * nchmax_ * (HD + 2) * 4);
-    // k_gl_attn_v2: fp16 QK, 16 q heads a kv head, a grid with room for a sliding window's extra chunks. 128 chunks unless G9_GL_NCH
+    // k_gl_attn_v2: fp16 QK, 16 (or 8) q heads a kv head, a grid with room for a sliding window's extra chunks. 128 chunks unless G9_GL_NCH
     // says otherwise: 512 waves a decode (2 a SIMD), and the partials k_gl_comb reads stay below the K / V they come from
-    attn_v2_ = env_int("G9_GL_ATTN_V2", 1) != 0 && attn_dec_f16_ && Hq == 16 * Hkv && nchmax_ >= 4;
+    attn_v2_ = env_int("G9_GL_ATTN_V2", 1) != 0 && attn_dec_f16_ && gq && nchmax_ >= 4;
     nch2_ = getenv("G9_GL_NCH") ? nchmax_ : std::min(nchmax_, 128);
     att_budget_ = (size_t) env_int("G9_GL_ATTN_MB", 256) << 20;
     G9_CK(hipHostMalloc((void **) &pin_, T * E * 4, hipHostMallocDefault));
@@ -2141,19 +2178,63 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
     GL_RB(rocblas_set_atomics_mode(h, rocblas_atomics_not_allowed));   // the same bits every run (and on both cards)
     blas_ = h;
     tap_of_.assign(c.n_layer, -1);
+    if (commn_ && graphs_ok()) {
+        dseq_.alloc(4);
+        commn_->r[rank_].d_seq = dseq_.as<int>();
+    }
     G9_CK(hipStreamSynchronize(st_));
     if (ts_) {
-        std::exception_ptr e = ts_->worker->wait();
-        if (e) std::rethrow_exception(e);
+        if (std::exception_ptr e = ts_->wait()) std::rethrow_exception(e);
         G9_CK(hipSetDevice(dev_));
-        batch1_ = ts_->peer->batch1_ = batch1_ && ts_->peer->batch1_;   // one decision: the ranks' all-reduces must pair up
+        for (auto & p : ts_->peers) batch1_ = batch1_ && p->batch1_;   // one decision: the ranks' all-reduces must pair up
+        for (auto & p : ts_->peers) p->batch1_ = batch1_;
     }
+}
+
+// The FFN matrices of a rank when the width does not divide over the ranks (gl_ff_cut), which Weights::load cannot cut: the same
+// layouts and packing, in a buffer of their own, under their names in w_
+void Glimmer::load_ffn(const std::function<V4Layout(const TensorInfo &)> & layout_fn) {
+    const GlFfCut k = gl_ff_cut(c0_.n_ff, rank_, ranks_);
+    struct Item { const TensorInfo * t; V4Layout L; size_t off; };
+    std::vector<Item> items;
+    size_t total = 0, stage = 0;
+    for (const TensorInfo & t : f_.tensors()) {
+        if (t.name.rfind("blk.", 0) != 0 || !gl_is_ffn(t.name)) continue;
+        const int d = t.ne[0] == c0_.n_ff ? 0 : 1;   // down: columns; gate, up: rows (load_glimmer checked the shapes)
+        if (d == 0 && 256 % ggml_blck_size(t.type)) throw std::runtime_error("tensor split: cannot cut " + t.name + " (" + ggml_type_name(t.type) + ")");
+        TensorInfo sh = t;
+        sh.ne[d] = k.n;
+        items.push_back({&t, layout_fn ? layout_fn(sh) : weight_layout(sh), total});
+        total += (items.back().L.bytes + 255) / 256 * 256 + 256;   // slack, as Weights::load: kernels may read past a partial superblock
+        stage = std::max(stage, items.back().L.bytes);
+    }
+    ffn_.alloc(total);
+    uint8_t * h = nullptr;
+    G9_CK(hipHostMalloc((void **) &h, stage, hipHostMallocDefault));
+    std::vector<uint8_t> cut;
+    for (const Item & it : items) {
+        const TensorInfo & t = *it.t;
+        const uint8_t * src = f_.data(t);
+        const size_t rb = t.row_bytes();
+        if (t.ne[0] == c0_.n_ff) {
+            const size_t cb = ggml_row_size(t.type, k.n), o = ggml_row_size(t.type, k.off);
+            cut.resize((size_t) t.ne[1] * cb);
+            for (int64_t r = 0; r < t.ne[1]; ++r) memcpy(cut.data() + (size_t) r * cb, src + (size_t) r * rb + o, cb);
+            src = cut.data();
+        } else src += (size_t) k.off * rb;
+        v4_pack(it.L, src, h);
+        uint8_t * d = ffn_.as<uint8_t>() + it.off;
+        G9_CK(hipMemcpy(d, h, it.L.bytes, hipMemcpyHostToDevice));
+        w_.add_mat(t.name, DevMat{it.L, d});
+    }
+    G9_CK(hipHostFree(h));
+    fprintf(stderr, "g9: glimmer: rank %d: feed-forward columns %d .. %d of %d, %.2f GB\n", rank_, k.off, k.off + k.n - 1, c0_.n_ff, total / 1e9);
 }
 
 Glimmer::~Glimmer() {
     if (st_) (void) hipStreamSynchronize(st_);
     gg_.reset();   // the graphs, before what they point to
-    ts_.reset();   // rank 1 (its worker joined first)
+    ts_.reset();   // the other ranks (their workers joined first)
     if (blas_) (void) rocblas_destroy_handle((rocblas_handle) blas_);
     gemm_.reset();
     if (pin_) (void) hipHostFree(pin_);
@@ -2169,26 +2250,29 @@ Glimmer::~Glimmer() {
 
 bool Glimmer::ts_fan() const { return ts_ && !ts_->inside; }
 
+const Glimmer & Glimmer::at(int rank) const { return rank > 0 && ts_ && rank < ranks_ ? *ts_->peers[rank - 1] : *this; }
+
 template <class F> auto Glimmer::ts_run(F f) {
     GlTsGroup & g = *ts_;
     G9_CK(hipSetDevice(dev_));   // the caller may be a new thread
-    struct Join {
-        GlTsGroup & g;
-        int uncaught = std::uncaught_exceptions();
-        ~Join() {
-            std::exception_ptr e = g.worker->wait();
-            g.inside = false;
-            if (e && std::uncaught_exceptions() == uncaught) {   // only rank 1 failed: the ranks differ now
-                try { std::rethrow_exception(e); } catch (const std::exception & x) { fprintf(stderr, "g9: glimmer tensor split: card 2: %s\n", x.what()); }
-                abort();
-            }
-            g.comm.check();
-        }
-    } join{g};
+    GlTsJoin join{g, "tensor split", true};
     g.inside = true;
-    Glimmer * p = g.peer.get();
-    g.worker->post([f, p] { f(*p); });
+    for (int r = 1; r < ranks_; ++r) {
+        Glimmer * p = g.peers[r - 1].get();
+        g.workers[r - 1]->post([f, p] { f(*p); });
+    }
     return f(*this);
+}
+
+template <class F> void Glimmer::ts_each(F f) {
+    GlTsGroup & g = *ts_;
+    G9_CK(hipSetDevice(dev_));
+    GlTsJoin join{g, "tensor split"};
+    for (int r = 1; r < ranks_; ++r) {
+        Glimmer * p = g.peers[r - 1].get();
+        g.workers[r - 1]->post([&f, p, r] { f(r, *p); });
+    }
+    f(0, *this);
 }
 
 void Glimmer::set_graphs(bool on) {
@@ -2198,20 +2282,25 @@ void Glimmer::set_graphs(bool on) {
 
 void Glimmer::ts_sum(float * x, size_t n) {
     if (comm_) comm_->sum(rank_, x, n, st_);
+    else if (commn_) commn_->sum(rank_, x, n, st_);
 }
 
 void Glimmer::ts_sum_h(const void * x_in, float * out, size_t n) {
     if (comm_) comm_->sum_h(rank_, (const __half *) x_in, out, n, st_);
+    else if (commn_) commn_->sum_h(rank_, (const __half *) x_in, out, n, st_);
 }
 
-int Glimmer::peer_device() const { return ts_ ? ts_->peer->dev_ : -1; }
-hipStream_t Glimmer::peer_stream() const { return ts_ ? ts_->peer->st_ : nullptr; }
+int Glimmer::peer_device() const { return ts_ ? at(1).dev_ : -1; }
+std::vector<int> Glimmer::peer_devices() const { return ts_ ? std::vector<int>(ts_->devs.begin() + 1, ts_->devs.end()) : std::vector<int>{}; }
+hipStream_t Glimmer::peer_stream() const { return ts_ ? at(1).st_ : nullptr; }
 
 void Glimmer::ts_sum_rank(int rank, float * x, size_t n, hipStream_t s) {
     if (comm_) comm_->sum(rank, x, n, s);
+    else if (commn_) commn_->sum(rank, x, n, s);
 }
 
 GlTsSlot Glimmer::ts_next_slot(int rank) {
+    if (commn_) throw std::runtime_error("glimmer: ts_next_slot is the two-card split's");
     return comm_ ? comm_->next_slot(rank) : GlTsSlot{};
 }
 
@@ -2219,34 +2308,14 @@ void Glimmer::ts_exec(const std::function<void()> & f0, const std::function<void
     if (!ts_) { f0(); return; }
     GlTsGroup & g = *ts_;
     G9_CK(hipSetDevice(dev_));
-    struct Join {
-        GlTsGroup & g;
-        int uncaught = std::uncaught_exceptions();
-        ~Join() {
-            std::exception_ptr e = g.worker->wait();
-            if (e && std::uncaught_exceptions() == uncaught) {
-                try { std::rethrow_exception(e); } catch (const std::exception & x) { fprintf(stderr, "g9: glimmer ts_exec card 2: %s\n", x.what()); }
-                abort();
-            }
-            g.comm.check();
-        }
-    } join{g};
-    g.worker->post(f1);
+    GlTsJoin join{g, "ts_exec"};
+    g.workers[0]->post(f1);
     f0();
 }
 
-int64_t Glimmer::lm_local_vocab(int rank) const {
-    if (rank == 1 && ts_) return ts_->peer->v_loc_;
-    return v_loc_;
-}
-int64_t Glimmer::lm_vocab_off(int rank) const {
-    if (rank == 1 && ts_) return ts_->peer->v_off_;
-    return v_off_;
-}
-const float * Glimmer::tap_buffer_rank(int rank) const {
-    if (rank == 1 && ts_) return ts_->peer->tapb_.as<float>();
-    return tapb_.as<float>();
-}
+int64_t Glimmer::lm_local_vocab(int rank) const { return at(rank).v_loc_; }
+int64_t Glimmer::lm_vocab_off(int rank) const { return at(rank).v_off_; }
+const float * Glimmer::tap_buffer_rank(int rank) const { return at(rank).tapb_.as<float>(); }
 void Glimmer::set_tap_enabled(bool on) {
     if (ts_fan()) { ts_run([on](Glimmer & r) { r.set_tap_enabled(on); }); return; }
     tap_on_ = on;
@@ -2254,7 +2323,7 @@ void Glimmer::set_tap_enabled(bool on) {
 void Glimmer::set_tap_both(bool on) {
     if (ts_fan()) { ts_run([on](Glimmer & r) { r.set_tap_both(on); }); return; }
     tap_both_ = on;
-    if (rank_ == 1 && on && !taps_.empty() && tapb_.n == 0)
+    if (rank_ != 0 && on && !taps_.empty() && tapb_.n == 0)
         tapb_.alloc((size_t) T_ * taps_.size() * c_.n_embd * 4);
 }
 void Glimmer::set_on_tap_rank(std::function<void(int rank, const float * rows, int n, int pos0)> fn) {
@@ -2305,13 +2374,12 @@ int Glimmer::swa_ring(int p0, int nt, int & sbase) const {   // -> the pass's wr
 }
 
 std::vector<StateRegion> Glimmer::state_regions(int rank) const {
-    if (rank == 1) {
-        if (!ts_) return {};
-        auto r = ts_->peer->state_regions(0);
-        for (auto & x : r) x.s = ts_->peer->st_;
+    std::vector<StateRegion> r;
+    if (rank != 0) {   // 1: all the other ranks'
+        if (ts_ && rank == 1)
+            for (auto & p : ts_->peers) for (StateRegion x : p->state_regions(0)) { x.s = p->st_; r.push_back(x); }
         return r;
     }
-    std::vector<StateRegion> r;
     for (int il = 0; il < c_.n_layer; ++il)
         if (c_.is_swa[il]) { r.push_back({Kc(il), kv_bytes(il)}); r.push_back({Vc(il), kv_bytes(il)}); }
     if (lowbit()) r.push_back({lbw_.as<char>() + slot_ * lbw_slot_, lbw_slot_});
@@ -2319,8 +2387,15 @@ std::vector<StateRegion> Glimmer::state_regions(int rank) const {
 }
 
 std::vector<StateRegion> Glimmer::seq_regions(int rank, int n) const {
-    if (rank == 1) return ts_ ? ts_->peer->seq_regions(0, n) : std::vector<StateRegion>{};
     std::vector<StateRegion> r;
+    if (rank != 0) {
+        if (ts_ && rank == 1)
+            for (auto & p : ts_->peers) {
+                if (p->rank_ > 1) G9_CK(hipStreamSynchronize(p->st_));   // ConvArchive copies on rank 1's stream only
+                for (StateRegion x : p->seq_regions(0, n)) { x.s = p->st_; r.push_back(x); }
+            }
+        return r;
+    }
     for (int il = 0; il < c_.n_layer; ++il)
         if (!c_.is_swa[il]) for (void * b : {Kc(il), Vc(il)}) r.push_back({b, (size_t) n * row_bytes(il)});
     return r;
@@ -2475,6 +2550,20 @@ int Glimmer::dec_nch(int nt, int p0, int swa) const {
     return nch;
 }
 
+// q heads a kv head and tokens a block of the v2 kernels, as constants for nt columns; any block size gives the same bits
+template <class F> static void gl_with_g(int G, F f) {
+    if (G == 8) f(std::integral_constant<int, 8>{}); else f(std::integral_constant<int, 16>{});
+}
+template <int MAX8 = 8, class F> static void gl_with_block(int G, int nt, F f) {
+    gl_with_g(G, [&](auto g) {
+        if (nt == 1) f(g, std::integral_constant<int, 1>{});
+        else if (nt == 2) f(g, std::integral_constant<int, 2>{});
+        else if constexpr (decltype(g)::value == 8) {
+            if (nt <= 4) f(g, std::integral_constant<int, 4>{}); else f(g, std::integral_constant<int, MAX8>{});
+        } else f(g, std::integral_constant<int, 4>{});
+    });
+}
+
 void Glimmer::attn_dec(int il, int nt, int p0, bool w4y_direct) {
     const GlimmerConfig & c = c_;
     const int swa = c.is_swa[il] ? c.n_swa : 0, G = c.n_head / c.n_head_kv;
@@ -2519,14 +2608,15 @@ void Glimmer::attn_dec(int il, int nt, int p0, bool w4y_direct) {
         return;
     }
     if (attn_v2_) {
-        const int MR = nt >= 3 ? 4 : nt, cap = gl_cap2(nch2_, swa);   // tokens a block; any split gives the same bits
-        const dim3 g2((nt + MR - 1) / MR, nch, c.n_head_kv);
-        if (bat) k_gl_attn_batch<<<grid, 256, 0, st_>>>(q_.as<float>(), K, Vv, part, bat_, kvs, W_, swa, kvrow_, c.n_head, nt, nch, cap, c.attn_scale);
-        else switch (MR) {
-            case 1:  k_gl_attn_v2<1><<<g2, 256, 0, st_>>>(q_.as<float>(), K, Vv, part, dp0, base, W_, swa, kvrow_, c.n_head, nt, nch, cap, c.attn_scale); break;
-            case 2:  k_gl_attn_v2<2><<<g2, 256, 0, st_>>>(q_.as<float>(), K, Vv, part, dp0, base, W_, swa, kvrow_, c.n_head, nt, nch, cap, c.attn_scale); break;
-            default: k_gl_attn_v2<4><<<g2, 256, 0, st_>>>(q_.as<float>(), K, Vv, part, dp0, base, W_, swa, kvrow_, c.n_head, nt, nch, cap, c.attn_scale); break;
-        }
+        const int cap = gl_cap2(nch2_, swa);
+        if (bat) gl_with_g(G, [&](auto g) {
+            k_gl_attn_batch<decltype(g)::value><<<grid, 256, 0, st_>>>(q_.as<float>(), K, Vv, part, bat_, kvs, W_, swa, kvrow_, c.n_head, nt, nch, cap, c.attn_scale);
+        });
+        else gl_with_block(G, nt, [&](auto g, auto tb) {
+            constexpr int TB = decltype(tb)::value;
+            const dim3 g2((nt + TB - 1) / TB, nch, c.n_head_kv);
+            k_gl_attn_v2<decltype(g)::value, TB><<<g2, 256, 0, st_>>>(q_.as<float>(), K, Vv, part, dp0, base, W_, swa, kvrow_, c.n_head, nt, nch, cap, c.attn_scale);
+        });
     } else if (attn_dec_f16_) launch_dec(std::true_type{},  std::integral_constant<int, 0>{});
     else                      launch_dec(std::false_type{}, std::integral_constant<int, 0>{});
     attn_comb(0, nt, nch, w4y_direct);
@@ -2571,14 +2661,13 @@ void Glimmer::attn_lb(int il, int nt, int p0, bool w4y_direct) {
         const DInt dp0 = gd_p0(p0 + r);
         gl_with_kv(kvq_, [&](auto ty) {
             constexpr KvQuantType TY = decltype(ty)::value;
-            const int MR = n >= 3 ? 4 : n;   // as k_gl_attn_v2
-            const dim3 g2((n + MR - 1) / MR, nch, Hkv);
-            if (bat) k_gl_attn_lb_batch<TY><<<dim3(n, nch, Hkv), 256, 0, st_>>>(q, kv, part, bat_, (int64_t) kv_bytes(il), (int64_t) (lbw_slot_ / 2), Hq, Hkv, n, nch, cap, c.attn_scale);
-            else switch (MR) {
-                case 1:  k_gl_attn_lb<TY, 1><<<g2, 256, 0, st_>>>(q, kv, part, dp0, Hq, Hkv, n, nch, cap, c.attn_scale); break;
-                case 2:  k_gl_attn_lb<TY, 2><<<g2, 256, 0, st_>>>(q, kv, part, dp0, Hq, Hkv, n, nch, cap, c.attn_scale); break;
-                default: k_gl_attn_lb<TY, 4><<<g2, 256, 0, st_>>>(q, kv, part, dp0, Hq, Hkv, n, nch, cap, c.attn_scale); break;
-            }
+            if (bat) gl_with_g(Hq / Hkv, [&](auto g) {
+                k_gl_attn_lb_batch<TY, decltype(g)::value><<<dim3(n, nch, Hkv), 256, 0, st_>>>(q, kv, part, bat_, (int64_t) kv_bytes(il), (int64_t) (lbw_slot_ / 2), Hq, Hkv, n, nch, cap, c.attn_scale);
+            });
+            else gl_with_block<4>(Hq / Hkv, n, [&](auto g, auto tb) {   // as k_gl_attn_v2 (8 heads: blocks of 8 tokens would spill)
+                constexpr int TB = decltype(tb)::value;
+                k_gl_attn_lb<TY, decltype(g)::value, TB><<<dim3((n + TB - 1) / TB, nch, Hkv), 256, 0, st_>>>(q, kv, part, dp0, Hq, Hkv, n, nch, cap, c.attn_scale);
+            });
         });
         attn_comb(r, n, nch, w4y_direct);
     }
@@ -2591,10 +2680,11 @@ void Glimmer::attn_pf_lb(int il, int nt, int p0, int64_t fg_stride, int64_t gate
     own.type = KvQuantType::F16; own.kf = own.vf = nullptr;
     own.k = lbk_.as<uint8_t>(); own.v = lbv_.as<uint8_t>();
     kv_rotor_store_f32(st_, own, k_.as<float>(), v_.as<float>(), nt, 0);
-    gl_with_kv(kvq_, [&](auto ty) {
-        k_gl_flash_attn_lb<decltype(ty)::value><<<dim3((unsigned) ((16 * nt + 63) / 64), (unsigned) c_.n_head_kv), 256, 0, st_>>>(q_.as<__half>(), gl_lb_rows(k),
+    const int G = c_.n_head / c_.n_head_kv;
+    gl_with_kv(kvq_, [&](auto ty) { gl_with_g(G, [&](auto g) {
+        k_gl_flash_attn_lb<decltype(ty)::value, decltype(g)::value><<<dim3((unsigned) ((G * nt + 63) / 64), (unsigned) c_.n_head_kv), 256, 0, st_>>>(q_.as<__half>(), gl_lb_rows(k),
             lbk_.as<__half>(), lbv_.as<__half>(), fg_.as<__half>(), fg_stride, gate_off, ao_.as<__half>(), nt, p0, c_.n_head, c_.n_head_kv);
-    });
+    }); });
     kv_rotor_store_f32(st_, k, k_.as<float>(), v_.as<float>(), nt, p0);
 }
 
@@ -2735,8 +2825,8 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16, bool w4y_dir
             attn_pf_h(il, nt, p0, q_.p, fg_.p, ntot, nq + 2 * nk, ao_.p);
         }
         gemm_->run_h(Wo, ao_.p, fg_.p, ntg);
-        if (comm_) {
-            if (!comm_->sum_mix_h<1>(rank_, nt, E, xres_[cur_].as<float>(), fg_.as<__half>(), V(il, "post_attention_norm.weight"), c.post_eps,
+        if (tsplit()) {
+            if (!comm_ || !comm_->sum_mix_h<1>(rank_, nt, E, xres_[cur_].as<float>(), fg_.as<__half>(), V(il, "post_attention_norm.weight"), c.post_eps,
                     xres_[cur_ ^ 1].as<float>(), V(il, "ffn_norm.weight"), c.eps, xn_.p, nullptr, st_)) {
                 ts_sum_h(fg_.p, t_.as<float>(), (size_t) nt * E);
                 launch_mix<1, false, true, false>(nt, E, xres_[cur_].as<float>(), t_.p, V(il, "post_attention_norm.weight"), c.post_eps,
@@ -2762,8 +2852,8 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16, bool w4y_dir
             gemm_->run_h(Wfd, fu_.p, fg_.p, ntg);
         }
         const float * wn_next = last ? w_.vec("output_norm.weight") : V(il + 1, "attn_norm.weight");
-        if (comm_) {
-            const bool fused = last
+        if (tsplit()) {
+            const bool fused = !comm_ ? false : last
                 ? comm_->sum_mix_h<2>(rank_, nt, E, xres_[cur_].as<float>(), fg_.as<__half>(), V(il, "post_ffw_norm.weight"), c.post_eps,
                     xres_[cur_ ^ 1].as<float>(), wn_next, c.eps, xn_.p, (gl_q8_1 *) q8_.p, st_)
                 : comm_->sum_mix_h<1>(rank_, nt, E, xres_[cur_].as<float>(), fg_.as<__half>(), V(il, "post_ffw_norm.weight"), c.post_eps,
@@ -2973,7 +3063,7 @@ const float * Glimmer::pass_head(int nt, int lm, float * host, bool w4y_ready) {
         k_gl_softcap<<<(unsigned) ((m * V + 255) / 256), 256, 0, st_>>>(lg, m * V, c_.logit_scale, c_.softcap);
         if (host) {
             if (lm_split_) {
-                // Stage into a per-rank host buffer first so rank 0 and rank 1 never DMA concurrently into overlapping
+                // Stage into a per-rank host buffer first so the ranks never DMA concurrently into overlapping
                 // 4 KiB pages of the same pageable destination array (v_loc_ * 4 = 404096 B is not page-aligned).
                 std::vector<float> tmp((size_t) m * V);
                 G9_CK(hipMemcpyAsync(tmp.data(), lg, (size_t) m * V * 4, hipMemcpyDeviceToHost, st_));
@@ -2996,7 +3086,7 @@ const float * Glimmer::pass(const float * rows, int nt, int lm, float * host) {
     if (p0 + nt > o_.n_ctx) throw std::runtime_error("glimmer: context full (" + std::to_string(o_.n_ctx) + " tokens)");
     const bool gemm = nt > NMAX || (vgemm_ > 0 && nt >= vgemm_);   // prefill chunks; G9_GL_VERIFY_GEMM: verify too (attention stays attn_dec)
     const bool pf_f16 = pf_f16_ && gemm && nt > NMAX && !Gemm::int8_path(M(0, "attn_q.weight")) &&
-                        (int64_t) (c.n_head + c.n_head_kv) * HD <= c.n_ff && c.n_embd <= 2 * c.n_ff;
+                        (int64_t) (c.n_head + c.n_head_kv) * HD <= ff_min_ && c.n_embd <= 2 * ff_min_;   // alike on all ranks
     // direct w4y packing: every producer writes k_gl_w4's records directly (skips q8_1 and all 208 k_gl_w4y launches/pass)
     // note: lm == 1 with nt > 1 (short prefill < pf_min_) only computes logits for row nt - 1, so keep q8_ on the last layer there
     const bool w4y_direct = !gemm && all_w4_ && w4min_ > 0 && nt >= w4min_ && nt <= GLW4_NT && !(lm == 1 && nt > 1);
@@ -3030,7 +3120,7 @@ const float * Glimmer::pass(const float * rows, int nt, int lm, float * host) {
         if (on_tap_rank) on_tap_rank(rank_, tapb_.as<float>(), nt, p0);
         else if (rank_ == 0 && on_tap) on_tap(tapb_.as<float>(), nt, p0);
     };
-    if (gr) {   // the layers and the head are the graph; the drafter's ingest comes after it (on both ranks)
+    if (gr) {   // the layers and the head are the graph; the drafter's ingest comes after it (on every rank)
         const float * lg = nullptr;
         graph_run([&] { layers(); lg = pass_head(nt, lm, nullptr, w4y_direct); });
         taps();
@@ -3172,19 +3262,20 @@ void Glimmer::row_to_host(const float * row, float * out) const {
     if (lm_split_ && ts_ && !ts_->inside) {
         const int row_idx = (int) ((row - logits_.as<float>()) / v_loc_);
         GlTsGroup & g = *ts_;
-        Glimmer * p = g.peer.get();
-        std::vector<float> tmp1((size_t) p->v_loc_);
-        float * dst1 = tmp1.data();
-        g.worker->post([p, row_idx, dst1] {
-            G9_CK(hipMemcpyAsync(dst1, p->logits_n(row_idx), (size_t) p->v_loc_ * 4, hipMemcpyDeviceToHost, p->st_));
-            G9_CK(hipStreamSynchronize(p->st_));
-        });
+        std::vector<std::vector<float>> tmp(ranks_ - 1, std::vector<float>((size_t) v_loc_));   // not into out from several cards at once: pass_head
+        for (int r = 1; r < ranks_; ++r) {
+            const Glimmer * p = g.peers[r - 1].get();
+            float * dst = tmp[r - 1].data();
+            g.workers[r - 1]->post([p, row_idx, dst] {
+                G9_CK(hipMemcpyAsync(dst, p->logits_n(row_idx), (size_t) p->v_loc_ * 4, hipMemcpyDeviceToHost, p->st_));
+                G9_CK(hipStreamSynchronize(p->st_));
+            });
+        }
         G9_CK(hipSetDevice(dev_));
         G9_CK(hipMemcpyAsync(out + v_off_, logits_n(row_idx), (size_t) v_loc_ * 4, hipMemcpyDeviceToHost, st_));
         G9_CK(hipStreamSynchronize(st_));
-        std::exception_ptr e = g.worker->wait();
-        if (e) std::rethrow_exception(e);
-        memcpy(out + p->v_off_, tmp1.data(), (size_t) p->v_loc_ * 4);
+        if (std::exception_ptr e = g.wait()) std::rethrow_exception(e);
+        for (int r = 1; r < ranks_; ++r) memcpy(out + at(r).v_off_, tmp[r - 1].data(), (size_t) v_loc_ * 4);
         return;
     }
     G9_CK(hipMemcpyAsync(out, row, (size_t) v_loc_ * 4, hipMemcpyDeviceToHost, st_));
@@ -3205,11 +3296,14 @@ void Glimmer::argmax_local(int n, int32_t * ids, float * vals) {
 void Glimmer::argmax_rows(int n, int32_t * ids) {
     if (n < 1 || n > NMAX) throw std::runtime_error("glimmer: argmax_rows of 1 .. 24 rows");
     if (lm_split_ && ts_fan()) {
-        int32_t id0[NMAX], id1[NMAX];
-        float v0[NMAX], v1[NMAX];
-        ts_exec([&] { argmax_local(n, id0, v0); }, [&] { ts_->peer->argmax_local(n, id1, v1); });
-        for (int i = 0; i < n; ++i)
-            ids[i] = (v1[i] > v0[i] || (v1[i] == v0[i] && id1[i] < id0[i])) ? id1[i] : id0[i];
+        int32_t id[G9_MAX_CARDS][NMAX];
+        float v[G9_MAX_CARDS][NMAX];
+        ts_each([&](int r, Glimmer & g) { g.argmax_local(n, id[r], v[r]); });
+        for (int i = 0; i < n; ++i) {
+            int b = 0;
+            for (int r = 1; r < ranks_; ++r) if (v[r][i] > v[b][i] || (v[r][i] == v[b][i] && id[r][i] < id[b][i])) b = r;
+            ids[i] = id[b][i];
+        }
         return;
     }
     argmax_local(n, ids, nullptr);
@@ -3249,17 +3343,20 @@ void Glimmer::topk_rows(const float * src, int nrows, int K, int32_t * ids, floa
     }
     if (lm_split_ && ts_fan() && src >= logits_.as<float>() && src < logits_.as<float>() + (size_t) NMAX * v_loc_) {
         const int row0 = (int) ((src - logits_.as<float>()) / v_loc_);
-        int32_t i0[NMAX * 64], i1[NMAX * 64];
-        float v0[NMAX * 64], v1[NMAX * 64];
-        ts_exec([&] { topk_local(logits_n(row0), nrows, K, i0, v0); },
-                [&] { ts_->peer->topk_local(ts_->peer->logits_n(row0), nrows, K, i1, v1); });
-        for (int r = 0; r < nrows; ++r) {
-            int a = 0, b = 0;
-            const int base = r * K;
+        const size_t m = (size_t) nrows * K;
+        std::vector<int32_t> id(ranks_ * m);
+        std::vector<float> v(ranks_ * m);
+        ts_each([&](int r, Glimmer & g) { g.topk_local(g.logits_n(row0), nrows, K, id.data() + r * m, v.data() + r * m); });
+        for (int row = 0; row < nrows; ++row) {   // merge the ranks' lists, each largest first
+            size_t at[G9_MAX_CARDS];
+            for (int r = 0; r < ranks_; ++r) at[r] = r * m + (size_t) row * K;
+            const auto left = [&](int r) { return at[r] < r * m + (size_t) (row + 1) * K; };
             for (int k = 0; k < K; ++k) {
-                const bool pick0 = b >= K || (a < K && (v0[base + a] > v1[base + b] || (v0[base + a] == v1[base + b] && i0[base + a] < i1[base + b])));
-                if (pick0) { ids[base + k] = i0[base + a]; vals[base + k] = v0[base + a]; ++a; }
-                else       { ids[base + k] = i1[base + b]; vals[base + k] = v1[base + b]; ++b; }
+                int b = 0;
+                while (!left(b)) ++b;
+                for (int r = b + 1; r < ranks_; ++r)
+                    if (left(r) && !(v[at[b]] > v[at[r]] || (v[at[b]] == v[at[r]] && id[at[b]] < id[at[r]]))) b = r;
+                ids[row * K + k] = id[at[b]]; vals[row * K + k] = v[at[b]]; ++at[b];
             }
         }
         return;
@@ -3270,9 +3367,9 @@ void Glimmer::topk_rows(const float * src, int nrows, int K, int32_t * ids, floa
 void Glimmer::topk_to_host(int K, int32_t * ids, float * vals) { topk_rows(logits_.as<float>(), 1, K, ids, vals); }
 
 void Glimmer::lm_head_local(int rank, const float * d_h, const void * hq8, int n, float * d_out, int64_t ld, hipStream_t st) {
-    if (rank == 1) {
-        if (!ts_) throw std::runtime_error("glimmer: lm_head_local rank 1 without tsplit");
-        ts_->peer->lm_head_local(0, d_h, hq8, n, d_out, ld, st);
+    if (rank > 0) {
+        if (!ts_ || rank >= ranks_) throw std::runtime_error("glimmer: lm_head_local: no rank " + std::to_string(rank));
+        ts_->peers[rank - 1]->lm_head_local(0, d_h, hq8, n, d_out, ld, st);
         return;
     }
     if (!lm_) throw std::runtime_error("glimmer: lm_head_local on a rank without the lm head");
@@ -3295,9 +3392,9 @@ void Glimmer::lm_head_local(int rank, const float * d_h, const void * hq8, int n
 }
 
 void Glimmer::lm_head_local_y(int rank, const uint32_t * ylg, int n, float * d_out, int64_t ld, hipStream_t st) {
-    if (rank == 1) {
-        if (!ts_) throw std::runtime_error("glimmer: lm_head_local_y rank 1 without tsplit");
-        ts_->peer->lm_head_local_y(0, ylg, n, d_out, ld, st);
+    if (rank > 0) {
+        if (!ts_ || rank >= ranks_) throw std::runtime_error("glimmer: lm_head_local_y: no rank " + std::to_string(rank));
+        ts_->peers[rank - 1]->lm_head_local_y(0, ylg, n, d_out, ld, st);
         return;
     }
     if (!lm_) throw std::runtime_error("glimmer: lm_head_local_y on a rank without the lm head");
@@ -3319,36 +3416,44 @@ void Glimmer::lm_head_raw(const float * d_h, const void * hq8, int n, float * d_
         return;
     }
     // fallback when lm_head is tensor-split but a single-card caller (e.g. non-split DFlash-2) asks for full [n][V] on card 0:
-    // run both halves in parallel and copy rank 1's half into d_out + v_loc_.
+    // run the ranks' parts in parallel and copy those of the ranks past 0 into d_out + v_off_.
     if (!hq8) {
         if (n > lmq8_rows_) { lmq8_.alloc((size_t) n * q8_bytes(E)); lmq8_rows_ = n; }
         quantize_q8_1(d_h, lmq8_.p, E, n, st);
         hq8 = lmq8_.p;
     }
-    Glimmer * p = ts_->peer.get();
     const size_t qbytes = (size_t) n * q8_bytes(E);
-    hipEvent_t ev0 = nullptr, ev1 = nullptr;
-    G9_CK(hipEventCreateWithFlags(&ev0, hipEventDisableTiming));
-    G9_CK(hipEventRecord(ev0, st));
-    ts_exec(
-        [&] { lm_head_local(0, d_h, hq8, n, d_out, ld, st); },
-        [&] {
-            G9_CK(hipSetDevice(p->dev_));
-            G9_CK(hipStreamWaitEvent(p->st_, ev0, 0));
-            if (n > p->lmq8_rows_) { p->lmq8_.alloc(qbytes); p->lmq8_rows_ = n; }
-            G9_CK(hipMemcpyPeerAsync(p->lmq8_.p, p->dev_, hq8, dev_, qbytes, p->st_));
-            p->lm_head_local(0, nullptr, p->lmq8_.p, n, p->logits_.as<float>(), p->v_loc_, p->st_);
-            G9_CK(hipEventCreateWithFlags(&ev1, hipEventDisableTiming));
-            G9_CK(hipEventRecord(ev1, p->st_));
+    const float * part[G9_MAX_CARDS] = {};
+    hipEvent_t ev[G9_MAX_CARDS] = {};   // [0]: hq8 is there; [r]: rank r's part is
+    G9_CK(hipEventCreateWithFlags(&ev[0], hipEventDisableTiming));
+    G9_CK(hipEventRecord(ev[0], st));
+    ts_each([&](int r, Glimmer & p) {
+        if (r == 0) { lm_head_local(0, d_h, hq8, n, d_out, ld, st); return; }
+        G9_CK(hipSetDevice(p.dev_));
+        G9_CK(hipStreamWaitEvent(p.st_, ev[0], 0));
+        if (n > p.lmq8_rows_) { p.lmq8_.alloc(qbytes); p.lmq8_rows_ = n; }
+        G9_CK(hipMemcpyPeerAsync(p.lmq8_.p, p.dev_, hq8, dev_, qbytes, p.st_));
+        float * out = p.logits_.as<float>();
+        if (ranks_ > 2) {   // the drafter's only way there: the target's last logits stay
+            const size_t need = (size_t) std::max(n, NMAX) * p.v_loc_ * 4;
+            if (p.lmraw_.n < need) p.lmraw_.alloc(need);
+            out = p.lmraw_.as<float>();
         }
-    );
+        p.lm_head_local(0, nullptr, p.lmq8_.p, n, out, p.v_loc_, p.st_);
+        part[r] = out;
+        G9_CK(hipEventCreateWithFlags(&ev[r], hipEventDisableTiming));
+        G9_CK(hipEventRecord(ev[r], p.st_));
+    });
     G9_CK(hipSetDevice(dev_));
-    G9_CK(hipStreamWaitEvent(st, ev1, 0));
-    G9_CK(hipMemcpy2DAsync(d_out + v_loc_, (size_t) ld * 4, p->logits_.p, (size_t) p->v_loc_ * 4,
-                           (size_t) p->v_loc_ * 4, n, hipMemcpyDefault, st));
-    G9_CK(hipEventDestroy(ev0));
-    G9_CK(hipSetDevice(p->dev_));
-    G9_CK(hipEventDestroy(ev1));
+    for (int r = 1; r < ranks_; ++r) {
+        const Glimmer & p = at(r);
+        G9_CK(hipStreamWaitEvent(st, ev[r], 0));
+        G9_CK(hipMemcpy2DAsync(d_out + p.v_off_, (size_t) ld * 4, part[r], (size_t) p.v_loc_ * 4, (size_t) p.v_loc_ * 4, n, hipMemcpyDefault, st));
+    }
+    for (int r = 0; r < ranks_; ++r) {
+        G9_CK(hipSetDevice(at(r).dev_));
+        G9_CK(hipEventDestroy(ev[r]));
+    }
     G9_CK(hipSetDevice(dev_));
 }
 

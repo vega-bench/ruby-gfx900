@@ -1,13 +1,17 @@
 // Muse Glimmer 1.5 on the GPU: the sliding-window ring, decode / verify graphs, DFlash-2 draft graphs, checkpoints. All by bits.
 //
-//   test_glimmer_state MODEL.gguf [DFLASH.gguf] [--n LEN (6500)] [--only PART[:DEPTH,..]] [--widths 1,2,..]     (G9_TSPLIT=0,1 or one card, as g9-gen)
+//   test_glimmer_state MODEL.gguf [DFLASH.gguf] [--n LEN (6500)] [--only PART[:DEPTH,..]] [--widths 1,2,..]     (G9_TSPLIT=0,1 or 0,1,2,3 or one card, as g9-gen)
 //
-// --only: one part (graphs, slots, prefill, rewind, ckpt, archive, draft), and of graphs / slots / prefill / ckpt / draft some depths (--widths: the columns of graphs): everything in one run heats two
+// Four ranks on two cards: G9_ALLOW_DUP_DEVS=1 G9_TSPLIT=0,1,0,1. The sums then go through the host (comm_n.h's host-sync mode): the same bits
+// as four cards, much slower, and no decode graphs, so "graphs on = off" is a repeat there and says so.
+//
+// --only: one part (mirror, graphs, slots, prefill, rewind, ckpt, archive, draft), and of graphs / slots / prefill / ckpt / draft some depths (--widths: the columns of graphs): everything in one run heats two
 // air-cooled cards past 80 C HBM (a prefill of 3000 tokens alone reaches 76), so on a shared bench machine each part is a run of
 // its own, the deep ones with G9_PCHUNK=256 (a ring of 2303 rows wraps sooner than one of 3071).
 //
 // The CMake target test_glimmer_state (G9_GLIMMER_TESTS); it needs a card and the model. A comparison a run leaves out says SKIP and why:
 // "ok" always has a number of rows behind it.
+//   mirror:   (a split) the residual stream of every rank after a prefill, decodes and verifies: the same bits on all of them
 //   graphs:   decode() and forward_n() of several widths at depths below, across and past the ring's wrap: graphs on = off
 //   slots:    four sequences at four depths, one of them crossing the ring's wrap, decode_batch of 1 .. 4 of them in changing orders =
 //             each one alone by decode(), and what decode() gives after it; ms a step of 1, 2, 3 and 4 slots
@@ -117,7 +121,8 @@ int main(int argc, char ** argv) {
         else m.on_tap = [&](const float * rows, int n, int p) { dft->ingest(dc, rows, n, p); };
         dft->alloc_ctx(dc);
     }
-    printf("%s, %s: window ring of %d rows, %d tokens\n", argv[1], m.tsplit() ? "tensor split" : "one card", W, LEN);
+    printf("%s, %s: window ring of %d rows, %d tokens%s\n", argv[1], m.tsplit() ? ("tensor split over " + std::to_string(m.n_ranks()) + " ranks").c_str() : "one card",
+           W, LEN, m.graphs_ok() ? "" : ", no decode graphs (two ranks on a card, or sums on the host)");
 
     auto rewind = [&](int n) { m.set_n_past(n); if (dft) DFlash2Drafter::trim(dc, n); };
     auto dec = [&](int at, int n) {   // n decodes of T[at ..]
@@ -134,6 +139,36 @@ int main(int argc, char ** argv) {
     };
     auto diff = [&](const Rows & a, const Rows & b) { int d = a.size() != b.size(); for (size_t i = 0; i < std::min(a.size(), b.size()); ++i) d += memcmp(a[i].data(), b[i].data(), (size_t) V * 4) != 0; return d; };
 
+    // ---- the ranks hold the same residual stream: the last layers' inputs carry every sum before them
+    if (part("mirror") && m.tsplit()) {
+        const std::vector<int> was = m.tap_layers();
+        const int nl = m.cfg().n_layer;
+        if (was.empty()) m.set_tap_layers({0, 1, nl / 2, nl - 1});
+        m.set_tap_both(true);
+        std::vector<int> devs = m.peer_devices();
+        devs.insert(devs.begin(), m.home_device());
+        int bad = 0, n_rows = 0;
+        auto same = [&] {
+            const size_t row = m.tap_layers().size() * (size_t) m.n_embd(), n = m.tap_rows() * row;
+            std::vector<uint32_t> a(n), b(n);
+            for (size_t r = 0; r < devs.size(); ++r) {
+                G9_CK(hipSetDevice(devs[r]));
+                G9_CK(hipDeviceSynchronize());
+                G9_CK(hipMemcpy((r ? b : a).data(), m.tap_buffer_rank((int) r), n * 4, hipMemcpyDeviceToHost));
+                for (int k = 0; r && k < m.tap_rows(); ++k, ++n_rows) bad += memcmp(&a[k * row], &b[k * row], row * 4) != 0;
+            }
+            G9_CK(hipSetDevice(m.home_device()));
+        };
+        m.reset(); dc.reset();
+        cool(); m.prefill(T.data(), 600); same();                          // fp16 sums
+        for (int i = 0; i < 4; ++i) { m.decode(T[600 + i]); same(); }      // fp32 sums, plain and by graph
+        for (int n : {2, 5, 16, 24}) for (int k = 0; k < 3; ++k) { m.forward_n(&T[604], n); same(); rewind(604); }
+        m.set_tap_both(dft && dft->tsplit());
+        if (was.empty()) m.set_tap_layers({});
+        check(n_rows > 0 && bad == 0, "the residual stream of ranks 1 .. " + std::to_string(devs.size() - 1) + " = rank 0's, by bits (" + std::to_string(bad) + " of " +
+              std::to_string(n_rows) + " rows differ)");
+        m.reset(); dc.reset();
+    } else if (only == "mirror") skip("mirror: one card");
     // ---- graphs and the rewind by the ring, at depths around the wrap
     if (part("graphs")) {
     int bad_g = 0, bad_v = 0, bad_c = 0, rows_g = 0, n_wrap = 0;
@@ -176,7 +211,8 @@ int main(int argc, char ** argv) {
     rows(bad_v, cmp_v, "verify of the widths: graphs on = off", none);
     rows(bad_c, cmp_c, "verify columns = decode, " + std::to_string(cmp_past) + " rows past the ring's wrap", n_depth ? "no width above 1" : none);
     check(n_depth > 0, std::to_string(n_depth) + " depths run");
-    check(getenv("G9_GRAPH") || getenv("G9_GL_GRAPH") || (cap > 0 && rep > 0), std::to_string(cap) + " graphs captured, " + std::to_string(rep) + " replays, " + std::to_string(rows_g) + " rows");
+    if (!m.graphs_ok()) skip("graphs captured and replayed: this split has none, graphs on = off compared plain passes");
+    else check(getenv("G9_GRAPH") || getenv("G9_GL_GRAPH") || (cap > 0 && rep > 0), std::to_string(cap) + " graphs captured, " + std::to_string(rep) + " replays, " + std::to_string(rows_g) + " rows");
     if (n_depth) check(okr, "min_rewind() and rewind_floor() at " + std::to_string(n_depth) + " depths, " + std::to_string(n_wrap) + " past the wrap");
     }
     if (part("slots")) {
@@ -346,7 +382,7 @@ int main(int argc, char ** argv) {
         // ---- the archive: conversation A, then B over it, then A again
         if (part("archive")) {
         const int n = W + 100;
-        const int ranks = m.tsplit() ? 2 : 1;
+        const int ranks = m.tsplit() ? 2 : 1;   // archives, as g9-server: the home card's, and all the other cards' on rank 1's stream
         std::unique_ptr<ConvArchive> ar[2];
         std::vector<StateRegion> own[2] = {{regs.begin(), regs.begin() + n0}, {regs.begin() + n0, regs.end()}};
         hipStream_t st[2] = {m.stream(), m.peer_stream()};
@@ -375,6 +411,7 @@ int main(int argc, char ** argv) {
     }
     // ---- draft graphs
     if (dft && part("draft")) {
+        if (!dft->tsplit() && m.lm_split()) skip("draft graphs: a whole drafter with a split lm head has none, graphs on = off compares plain drafts");
         int bad = 0, nd = 0;
         double ms[2] = {0, 0};
         m.reset(); dc.reset();

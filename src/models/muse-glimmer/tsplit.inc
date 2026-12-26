@@ -1,4 +1,9 @@
-// Two-card tensor split for Glimmer (G9_TSPLIT=a,b), included by glimmer.hip (inside namespace g9).
+// Tensor split for Glimmer over two cards (G9_TSPLIT=a,b) or more (a,b,c,d), included by glimmer.hip (inside namespace g9).
+//
+// More than two cards (the end of this file, GlTsCommN): the same scheme, each rank with 1 / N of the q heads and a worker thread a
+// rank past 0. Fewer KV heads than ranks: neighbours hold a copy of the same one (TensorSlice::rep). The FFN is cut in whole ggml
+// super-blocks, so ranks may differ by one (gl_ff_cut). The sums go through CommN (core/comm_n.h: a butterfly, the same bits on all
+// ranks), followed by the one-card norm kernels; the fused kernels below exchange with one peer and are the two-card split's.
 //
 // The same scheme as qwen3.8-27b/tsplit.inc (Qwen35's), cut down to what a dense attention model needs: two Glimmer
 // objects ("ranks"), each a half-width copy (glimmer_ts_config / glimmer_ts_slice, tsplit_cut.h). The residual stream,
@@ -610,22 +615,117 @@ private:
     std::thread th_;   // last: starts after the members above exist
 };
 
-// what rank 0 owns. Destroyed cleanly: stop worker, drain & destroy peer on card 1, drain card 0, then free comm
-struct GlTsGroup {
-    GlTsComm comm;
-    std::unique_ptr<Glimmer> peer;
-    std::unique_ptr<GlTsWorker> worker;
-    bool inside = false;   // a fanned-out call is running: its inner calls (prefill -> pass ..) stay local
-    GlTsGroup(int a, int b) : comm(a, b) {}
-    ~GlTsGroup() {
-        worker.reset();
-        int prev = -1;
-        (void) hipGetDevice(&prev);
-        (void) hipSetDevice(comm.dev[1]);
-        (void) hipDeviceSynchronize();
-        peer.reset();
-        (void) hipSetDevice(comm.dev[0]);
-        (void) hipDeviceSynchronize();
-        if (prev >= 0 && prev != comm.dev[0]) (void) hipSetDevice(prev);
+// the all-reduces of more than two ranks. A rank's count goes up by one a sum, on every rank alike
+struct GlTsCommN {
+    CommN c;
+    size_t cap;   // floats a call at most
+    struct alignas(64) Rank {
+        uint32_t seq = 0;
+        // a decode graph is being launched or recorded: its sums take their numbers as offsets from q0, the count at the pass's start,
+        // which the card reads at d_seq (Glimmer::dseq_)
+        uint32_t q0 = 0;
+        bool rel = false;
+        const int * d_seq = nullptr;
+    } r[G9_MAX_CARDS];
+    GlTsCommN(const std::vector<int> & devs, size_t max_floats) : c(devs, max_floats), cap(max_floats) {}
+    // f(offset, elements, number, d_seq) for each call a sum of n elements takes
+    template <class F> void calls(int k, size_t n, F f) {
+        Rank & q = r[k];
+        for (size_t o = 0; o < n; o += cap) {
+            const uint32_t s = ++q.seq;
+            f(o, (int) std::min(cap, n - o), q.rel ? s - q.q0 : s, q.rel ? q.d_seq : nullptr);
+        }
+    }
+    void sum(int k, float * x, size_t n, hipStream_t st) {
+        calls(k, n, [&](size_t o, int m, uint32_t s, const int * d) { c.allreduce_f32(k, st, x + o, m, s, d); });
+    }
+    void sum_h(int k, const __half * x_in, float * out, size_t n, hipStream_t st) {
+        calls(k, n, [&](size_t o, int m, uint32_t s, const int * d) { c.allreduce_f16(k, st, x_in + o, out + o, m, s, d); });
+    }
+    void check() const {
+        if (const int e = c.check_err()) {
+            fprintf(stderr, "g9: glimmer tensor split: an all-reduce timed out waiting for another card (sum %d): the ranks diverged\n", e);
+            abort();
+        }
     }
 };
+
+// what rank 0 owns. Destroyed cleanly: stop the workers, drain & destroy each peer on its card, drain card 0, then free the comm
+struct GlTsGroup {
+    const std::vector<int> devs;                          // rank by rank
+    std::unique_ptr<GlTsComm> comm;                       // two ranks
+    std::unique_ptr<GlTsCommN> commn;                     // more
+    std::vector<std::unique_ptr<Glimmer>> peers;          // [rank - 1]
+    std::vector<std::unique_ptr<GlTsWorker>> workers;     // [rank - 1]
+    bool inside = false;   // a fanned-out call is running: its inner calls (prefill -> pass ..) stay local
+    GlTsGroup(const std::vector<int> & d, size_t max_floats) : devs(d), peers(d.size() - 1) {
+        if (d.size() == 2) comm = std::make_unique<GlTsComm>(d[0], d[1]);
+        else commn = std::make_unique<GlTsCommN>(d, max_floats);
+    }
+    ~GlTsGroup() {
+        workers.clear();
+        int prev = -1;
+        (void) hipGetDevice(&prev);
+        for (size_t k = 0; k < peers.size(); ++k) {
+            (void) hipSetDevice(devs[k + 1]);
+            (void) hipDeviceSynchronize();
+            peers[k].reset();
+        }
+        (void) hipSetDevice(devs[0]);
+        (void) hipDeviceSynchronize();
+        if (prev >= 0 && prev != devs[0]) (void) hipSetDevice(prev);
+    }
+    void check() const { if (comm) comm->check(); else commn->check(); }
+    // waits for every worker; the first exception by rank (null: none) and its rank
+    std::exception_ptr wait(int * rank = nullptr) {
+        std::exception_ptr e;
+        for (size_t k = 0; k < workers.size(); ++k)
+            if (std::exception_ptr x = workers[k]->wait(); x && !e) { e = x; if (rank) *rank = (int) k + 1; }
+        return e;
+    }
+};
+
+// at the end of a call that ran on the workers too: waits for them. A rank past 0 that failed alone has left the ranks different
+struct GlTsJoin {
+    GlTsGroup & g;
+    const char * what;
+    bool run = false;   // of ts_run
+    int uncaught = std::uncaught_exceptions();
+    ~GlTsJoin() {
+        int k = 0;
+        std::exception_ptr e = g.wait(&k);
+        if (run) g.inside = false;
+        if (e && std::uncaught_exceptions() == uncaught) {
+            try { std::rethrow_exception(e); } catch (const std::exception & x) { fprintf(stderr, "g9: glimmer %s: card %d: %s\n", what, k + 1, x.what()); }
+            abort();
+        }
+        g.check();
+    }
+};
+
+// rank's part [off, off + n) of the FFN width: whole super-blocks of 256, the last ranks one more where they do not divide (19968 over
+// four: 19, 19, 20, 20 blocks. The home card has the drafter, the taps and the vision tower to hold too)
+struct GlFfCut { int off, n; };
+static GlFfCut gl_ff_cut(int n_ff, int rank, int n_ranks) {
+    const int b = n_ff / 256, q = b / n_ranks, big = n_ranks - b % n_ranks;   // ranks from `big` on: q + 1
+    return {(rank * q + std::max(0, rank - big)) * 256, (q + (rank >= big ? 1 : 0)) * 256};
+}
+// an even cut is Weights::load's (glimmer_ts_slice); two cards take no other
+static bool gl_ff_even(int n_ff, int n_ranks) { return n_ranks < 3 || n_ff % (256 * n_ranks) == 0; }
+static bool gl_is_ffn(const std::string & name) {
+    for (const char * s : {".ffn_gate.weight", ".ffn_up.weight", ".ffn_down.weight"}) {
+        const size_t n = strlen(s);
+        if (name.size() > n && !name.compare(name.size() - n, n, s)) return true;
+    }
+    return false;
+}
+// a rank's config
+static GlimmerConfig gl_rank_config(const GlimmerConfig & c0, int rank, int n_ranks) {
+    if (gl_ff_even(c0.n_ff, n_ranks)) return glimmer_ts_config(c0, n_ranks);
+    if (c0.n_ff / 256 < n_ranks) throw std::runtime_error("tensor split: feed-forward width " + std::to_string(c0.n_ff) + " over " + std::to_string(n_ranks) + " cards");
+    GlimmerConfig c = c0;
+    c.n_ff = 256 * n_ranks;   // the heads as any split's
+    c = glimmer_ts_config(c, n_ranks);
+    c.n_ff = gl_ff_cut(c0.n_ff, rank, n_ranks).n;
+    return c;
+}
