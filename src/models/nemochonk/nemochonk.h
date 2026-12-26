@@ -3,6 +3,7 @@
 #pragma once
 #include <hip/hip_runtime.h>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -18,7 +19,14 @@ bool nemochonk_is_mat(const TensorInfo & t);
 struct NemoOptions {
     int n_ctx = 16384;
     int n_ubatch = 128;
+    // Speculative decoding. mtp_path: a GGUF holding the MTP block (mtp-NemoChonk-*.gguf, blk.<n_layer>); its token_embd and
+    // output.weight are not loaded, the model's own are used. spec_max: the widest verify_n() (1 .. NEMO_SPEC_COLS); 0: none and
+    // no memory for it; -1: NEMO_SPEC_COLS with an MTP block, else 0 (prompt lookup alone: set it)
+    std::string mtp_path;
+    int spec_max = -1;
 };
+
+constexpr int NEMO_SPEC_COLS = 16;
 
 struct NemoCard;
 
@@ -42,6 +50,28 @@ public:
     void logits_to_host(float * out) const;   // n_vocab floats, synchronous
     void topk_to_host(int K, int32_t * ids, float * vals) const;
     void print_stats() const;
+
+    // ---- Speculative decoding: every number is decode()'s bit for bit, whatever the width and whatever was rejected before.
+    //   verify_n(t, K)     t[0] the committed last token (what decode() would get), t[1 .. K - 1] drafts: one pass over K columns
+    //   verify_*(..)       row i: decode()'s logits after t[0 .. i]
+    //   commit_verify(a)   keep t[0 .. a - 1] (1 <= a <= K): KV / indexer rows by position, GDP states recomputed for a < K. Then
+    //                      n_past() has moved by a, and logits_to_host() / topk_to_host() read row a - 1
+    // Between verify_n and commit_verify nothing else may run (reset() may).
+    int spec_max() const { return vmax_; }
+    void verify_n(const int32_t * tokens, int K);
+    void verify_argmax(int32_t * ids, float * lead = nullptr) const;   // K values each; lead: the best logit minus the next one
+    void verify_logits_to_host(int row, float * out) const;            // n_vocab floats
+    void verify_topk_to_host(int row, int k, int32_t * ids, float * vals) const;
+    void commit_verify(int n_accept);
+
+    // The MTP block. Row p of its KV cache is made of (token p + 1, the trunk's state at p). decode(), forward() and
+    // commit_verify() keep the rows of committed tokens up to date, so a caller only drafts.
+    bool has_mtp() const { return mtp_ != nullptr; }
+    // drafts for the tokens after tok (sampled, not run yet), each from the one before: how many (depth, less at the end of the
+    // context). lead (may be null): the best logit minus the next one, what DraftStop::see() and a --mtp-gap take
+    int mtp_draft(int32_t tok, int depth, int32_t * out, float * lead);
+    // rows pos0 .. pos0 + n - 1 (n <= the prefill chunk): next[i] = token pos0 + i + 1, h[r] = card r's n rows of n_embd floats
+    void mtp_ingest(int pos0, const int32_t * next, const float * const * h, int n);
 
 private:
     const GGUFFile & f_;
@@ -67,6 +97,19 @@ private:
     std::unique_ptr<ExpState> exp_;
     struct PfScratch;                             // reusable host buffers of forward_chunk
     std::unique_ptr<PfScratch> pf_;
+    int vmax_ = 0;                                // widest verify_n
+    std::vector<int32_t> vf_tok_;                 // the tokens of a verify_n that is not committed yet
+    int logits_row_ = -1;                         // the row of the last verify the current logits are (-1: NemoCard::logits)
+    void * h_top_[2] = {nullptr, nullptr};        // mapped: top-2 parts of verify_n's rows, then of an MTP draft
+    struct Mtp;                                   // host state of the MTP block
+    std::unique_ptr<Mtp> mtp_;
+    void no_verify(const char * what) const;      // throws between verify_n and commit_verify
+    void mtp_feed(const int32_t * tokens, int n, bool batched);   // n tokens were committed; their streams are still on the cards
+    void row_to_host(int row, float * out) const;
+    void topk_row(int row, int k, int32_t * ids, float * vals) const;
+    void top2_rows(int row0, int n, int32_t * ids, float * lead) const;
+    // one step of both cards: rec's kernels, captured once a key and replayed (DGraphs), d_pos = pos
+    void launch_step(uint64_t key, int pos, const std::function<void(NemoCard &)> & rec);
     void maybe_promote(bool force_stats = false);
     void sync_all() const;
     void forward_chunk(const int32_t * tokens, int T, bool need_logits, float * all_logits);
