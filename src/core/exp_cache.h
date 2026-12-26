@@ -1,6 +1,10 @@
 // Bundled MoE expert cache: hot experts in HBM2, cold experts in mapped non-coherent pinned GTT (zero-copy PCIe reads).
 // Each cached DevMat carries a fixed-address HBM2 pointer table (`DevMat::exps`) updated in-place between decode steps,
 // keeping HIP decode graphs (dgraph.hip) 100% valid across promotions/evictions.
+//
+// G9_EXP_PROFILE=<path>: the experts' use is kept from run to run, so the hottest ones start in HBM2 and layers get HBM2 by need.
+// G9_EXP_ELASTIC=1: the HBM2 part is many small allocations instead of one slab, and shrink_hbm_by() / reclaim_hbm() trade them
+// against other buffers (a growing KV cache) between steps. The pointer tables stay where they are, so graphs stay valid here too.
 #pragma once
 #include <hip/hip_runtime.h>
 #include <cstddef>
@@ -9,23 +13,14 @@
 #include <string>
 #include <vector>
 #include "device.h"
+#include "exp_cache_plan.h"
 #include "gguf_file.h"
 #include "model.h"
 #include "mv.h"
 
 namespace g9 {
 
-struct ExpCacheCfg {
-    double pct = -1.0;        // G9_EXP_CACHE_PCT (0..100): explicit % of experts/layer kept in HBM2
-    double hbm_gb = -1.0;     // G9_EXP_CACHE_GB: explicit per-card GiB budget for HBM2 expert slab
-    bool auto_fit = false;    // G9_EXP_CACHE=1|auto: fill the free HBM2 with experts; G9_EXP_CACHE=0|off: no cache, whatever _PCT / _GB say
-    int promote_every = 16;   // G9_EXP_PROMOTE: decode tokens between LFU promotion checks (0 = static)
-    int max_swaps = 16;       // G9_EXP_MAX_SWAPS: max expert swaps per promotion cycle across all layers
-    bool stats = false;       // G9_EXP_STATS=1: log hit rate and swap stats on destruction
-    bool enabled() const { return pct >= 0.0 || hbm_gb >= 0.0 || auto_fit; }
-};
-
-ExpCacheCfg exp_cache_cfg();
+ExpCacheCfg exp_cache_cfg();   // from the environment (exp_cache_plan.h)
 
 // Per-layer specification passed to ExpCache::load: M matrices (e.g. gate/up/down for Qwen4, up/down for NemoChonk)
 // sharing the same expert count NE.
@@ -51,6 +46,7 @@ public:
     // `reserve_hbm`: bytes to leave free in HBM2 for what is allocated later: VRAM checkpoints, prefill scratch, margin (auto_fit).
     // Row split: rank 0 passes `peer_dev`, the other card, so that the HBM2 count fits both cards and the pinned pool both
     // GTT slabs; rank 1 then takes rank 0's per-layer counts as `force_n_hbm`. Both cards must hold all else by then.
+    // Rank 1 places the experts by the profile rank 0 read, not by the file (another process may replace it in between).
     // Throws std::runtime_error when the pool of pinned memory has no room for the GTT slab.
     void load(const GGUFFile & f, Weights & w, const std::vector<ExpLayerSpec> & specs,
               const std::function<TensorSlice(const TensorInfo &)> & slice, int part,
@@ -60,10 +56,16 @@ public:
     int device() const { return dev_; }
     std::vector<int> hbm_counts() const {
         std::vector<int> r; r.reserve(layers_.size());
-        for (const Layer & L : layers_) r.push_back(L.n_hbm);
+        for (const Layer & L : layers_) r.push_back(L.s.n_hbm);
         return r;
     }
-    size_t hbm_bytes() const { return hbm_slab_.n + ptrs_buf_.n + hits_buf_.n; }
+    size_t hbm_bytes() const { return active_hbm_bytes() + ptrs_buf_.n + hits_buf_.n; }
+    size_t active_hbm_bytes() const {   // allocated for experts now
+        size_t n = hbm_slab_.n;
+        for (const Layer & L : layers_) for (const DevBuf & b : L.bufs) n += b.n;
+        return n;
+    }
+    bool elastic() const { return cfg_.elastic && active(); }
     size_t gtt_bytes() const { return gtt_bytes_; }
     int total_hbm_experts() const { return tot_hbm_exps_; }
     int total_experts() const { return tot_exps_; }
@@ -75,6 +77,21 @@ public:
     // and executes symmetric HBM2 <-> GTT swaps on `*this` (and `*peer` if dual-card G9_RSPLIT).
     void step(int n_tokens, hipStream_t st, ExpCache * peer = nullptr, hipStream_t peer_st = nullptr);
 
+    // Elastic HBM2 (G9_EXP_ELASTIC=1; else both do nothing and return 0). Call on rank 0 between steps, with the peer of a row
+    // split: both cards then move the same experts and free or allocate the same bytes. No other stream may be reading the
+    // experts (a prefill on a reader's stream). Both wait for `st` / `peer_st`.
+    //
+    // shrink_hbm_by: moves the coldest experts to GTT and frees at least `bytes_needed` on each card with hipFree. Returns the
+    // bytes freed on each: less than asked when every chunk that has GTT room is gone.
+    // reclaim_hbm: allocates chunks within `bytes_available` (of each card's free memory) and brings the hottest experts of GTT
+    // back. Never past an explicit G9_EXP_CACHE_PCT / _GB. Returns the bytes allocated on each; a refused hipMalloc ends it early.
+    size_t shrink_hbm_by(size_t bytes_needed, hipStream_t st, ExpCache * peer = nullptr, hipStream_t peer_st = nullptr);
+    size_t reclaim_hbm(size_t bytes_available, hipStream_t st, ExpCache * peer = nullptr, hipStream_t peer_st = nullptr);
+
+    // Writes the current scores as a profile (rank 0; exp_cache_plan.h has the format), atomically. false: not written, and a
+    // line on stderr says why. The destructor calls it for G9_EXP_PROFILE once lookups were counted (G9_EXP_PROFILE_SAVE=0: never).
+    bool save_profile(const std::string & path) const;
+
     void print_stats() const;
 
 private:
@@ -82,17 +99,17 @@ private:
         int layer_idx = 0;
         int ne = 0;                        // experts per layer (e.g. 256 or 512)
         int n_mats = 0;                    // matrices bundled per expert (2 or 3)
-        int n_hbm = 0;                     // experts resident in HBM2
-        int n_gtt = 0;                     // experts resident in GTT
-        int spare_gslot = -1;              // per-layer spare GTT slot index (n_gtt) for lossless swaps
         size_t slot_bytes = 0;             // aligned bundle size of one expert (with 256B tail slack)
         size_t mat_off[4] = {};            // byte offset of matrix m inside an expert bundle
-        size_t hbm_off = 0;                // byte offset of this layer's HBM2 slots inside hbm_slab_
         size_t gtt_off = 0;                // byte offset of this layer's GTT slots inside gtt_slab_
         const uint8_t ** d_ptrs[4] = {};   // [ne] device pointer table per matrix m
         uint32_t * d_hits = nullptr;       // [ne] device hit counter array
-        std::vector<int> loc;              // loc[e] >= 0: HBM2 slot index; loc[e] < 0: -(gtt_slot + 1)
+        ExpSlots s;                        // which slot each expert is in
+        std::vector<uint8_t *> hslot;      // [n_hbm] device address of each HBM2 slot
+        std::vector<DevBuf> bufs;          // elastic: the allocation of each of s.chunks (else empty: hbm_slab_)
+        int per = 0;                       // elastic: slots of a full chunk
         std::vector<float> score;          // decaying LFU score per expert (rank 0)
+        uint64_t lookups = 0, hits = 0, swaps = 0;   // rank 0
     };
 
     struct SwapReq {
@@ -102,13 +119,25 @@ private:
     };
 
     void apply_swaps(const std::vector<SwapReq> & swaps, hipStream_t st);
+    // reads and clears the hit counters into h_hits_, the scores and the statistics (the peer's are cleared: the same hits)
+    void collect_hits(hipStream_t st, ExpCache * peer, hipStream_t peer_st, float decay);
+    ExpCache * elastic_peer(ExpCache * peer) const;   // the active peer or null; throws when the two cards do not match
+    std::vector<ExpPlanLayer> plan_layers() const;
+    // launch the copies and pointer updates of a shrink (each layer's last take[li] chunks) or of a growth (chunk sizes a layer,
+    // already allocated), choosing by rank 0's scores
+    void evict_coldest_to_gtt(const std::vector<int> & take, const ExpCache & lead, hipStream_t st);
+    void promote_hottest(const std::vector<std::vector<int>> & sizes, const ExpCache & lead, hipStream_t st);
+    void copy_moves(const Layer & L, const std::vector<ExpMove> & mv, std::vector<ExpPatchOp> & ops, hipStream_t st);
+    void add_chunk(Layer & L, DevBuf && b, int slots);
+    void free_chunks(hipStream_t st);      // waits for st, then frees every allocation behind s.chunks
 
     ExpCacheCfg cfg_{};
     int dev_ = -1;
     bool peer_ = false;                    // rank 1 of a row split: rank 0 counts the hits and picks the swaps
+    bool paired_ = false;                  // rank 0 of a row split
     std::vector<Layer> layers_;
     std::vector<int> layer_map_;           // layer_idx -> index in layers_ (-1 if absent)
-    DevBuf hbm_slab_;
+    DevBuf hbm_slab_;                      // not elastic: every HBM2 slot
     DevBuf ptrs_buf_;
     DevBuf hits_buf_;
     uint8_t * gtt_host_ = nullptr;         // host pointer to pinned mapped GTT slab
@@ -121,6 +150,9 @@ private:
     uint64_t stat_hits_ = 0;
     uint64_t stat_swaps_ = 0;
     double stat_promote_ms_ = 0.0;
+    size_t hbm_limit_ = 0;                 // elastic: expert bytes reclaim_hbm may reach
+    size_t stat_freed_ = 0, stat_reclaimed_ = 0;   // elastic: bytes in all
+    double stat_elastic_ms_ = 0.0;
     std::vector<uint32_t> h_hits_;         // host scratch for reading d_hits
 };
 
