@@ -25,16 +25,19 @@
 // get alone. --mtp is refused. --mmproj (still images, any --slots): the rows
 // enter at ordinary sequential positions after the input norm (Inkling::forward_rows); a span is reused whole (its
 // image SHA-256 and row count) or recomputed.
-// Muse Glimmer 1.5 files (arch muse-glimmer) run on GlimmerEngine, or with --slots N (2 .. 8) on GlimmerSlots (g9-server-glimmer.inc), one card or both
-// (G9_TSPLIT=a,b), prompts rendered by src/text/glimmer_chat (no Jinja; tool calls in ATEM XML, reasoning_effort / Claude
+// Muse Glimmer 1.5 files (arch muse-glimmer) run on GlimmerEngine, or with --slots N (2 .. 8) on GlimmerSlots (g9-server-glimmer.inc), one card or a
+// tensor split (G9_TSPLIT=a,b[,...]), prompts rendered by src/text/glimmer_chat (no Jinja; tool calls in ATEM XML, reasoning_effort / Claude
 // Code's output_config.effort, defer_loading tools left out of the system prompt), lossless speculative decoding from prompt
 // lookups (G9_LOOKUP_STRIP) and the DFlash-2 drafter (--dflash-file F, or an --mtp-file of architecture dflash; --dflash-n-max
 // N, default 15; --mtp 0: off), images through the ViT-G/14 encoder of a muse-glimmer-1.5 --mmproj (on
 // the home card with G9_VISION_GPU, the default of a gfx900 build, else on the CPU).
-// NemoChonk files (arch nemochonk) run on NemoEngine: one slot, one card or two (G9_RSPLIT=a,b), text only, --kv f16, q8_0 or
+// NemoChonk files (arch nemochonk) run on NemoEngine: one slot, one card or several (G9_RSPLIT=a,b[,...]), text only, --kv f16, q8_0 or
 // rotor4 (or G9_KV). Lossless speculative decoding, greedy and sampled: copies from the context and from earlier replies
 // (G9_LOOKUP_STRIP, G9_NGRAM_STACK), else drafts of the MTP block in --mtp-file or in the one mtp-*.gguf next to the model
 // (--mtp auto, the default: 3 a cycle; --mtp 0: no drafts of either kind).
+// --cards LIST (or G9_CARDS): replicas of the model behind one server, each request on one of them (class Cards). a,b: a whole model on
+// each card (Qwen). 'a,b;c,d': a model split over the cards of each group (Qwen4 and NemoChonk: G9_RSPLIT, Muse Glimmer and Qwen3.8-27B:
+// G9_TSPLIT; the group takes the variable's place). --slots N: N in all, shared out over the replicas.
 #include "httplib.h"
 #include <nlohmann/json.hpp>
 #include "chat.h"
@@ -56,6 +59,7 @@
 #include "g9-api.h"
 #include "json-schema-to-grammar.h"
 #include "fit.h"
+#include "cards.h"
 #include "mtp_head.h"
 #include "spec_ctl.h"
 #include "ngram_pool.h"
@@ -376,6 +380,7 @@ struct GenEngine {
     virtual int n_embd() const = 0;
     virtual bool kv_host() const { return false; }
     virtual json slots_json(int id_offset = 0) const { (void) id_offset; return json::array(); }
+    virtual json replicas_json() const { return json::array(); }   // --cards with groups of cards: which cards each replica has
     // run one request: on_text(text so far, final) as text arrives (in the calling thread); it returns false to cancel
     virtual GenOut generate(const std::vector<int32_t> & T, const GenReq & r, const std::function<bool(const std::string &, bool)> & on_text) = 0;
 };
@@ -453,7 +458,23 @@ static FILE * spec_trace() {
 }
 
 // live prompt-read gauges for /metrics (ruby_prefill_*), a state a slot: g9-server-gauge.h
-static g9gauge::Prefill g_pf;
+// Engine adds its replica's first slot itself (pf_off_). Muse Glimmer's engines count from 0: behind the router, theirs is that of the card
+// the reading thread runs on, the replica's home card (set_base, at load).
+struct PrefillGauge : g9gauge::Prefill {
+    void set_base(int dev, int base) { if (dev >= 0 && dev < N) { base_[dev] = base; any_ = true; } }
+    void begin(int slot, int left, int from) { Prefill::begin(at(slot), left, from); }
+    void mark(int slot, int n_past) { Prefill::mark(at(slot), n_past); }
+    void end(int slot) { Prefill::end(at(slot)); }
+private:
+    static constexpr int N = 64;
+    int at(int slot) const {
+        int d = -1;
+        return any_ && slot >= 0 && hipGetDevice(&d) == hipSuccess && d >= 0 && d < N ? slot + base_[d] : slot;
+    }
+    int base_[N] = {};
+    bool any_ = false;
+};
+static PrefillGauge g_pf;
 
 class Engine : public GenEngine {
 public:
@@ -507,7 +528,7 @@ public:
         m_->yield_fn = [this, share](bool in_chunk) { if (in_chunk) gone_mid(m_->slot()); else gone_edge(m_->slot(), *m_); if (share) breathe(in_chunk); };
         m_->yield_want = [this, share] { gone_mid(m_->slot()); return share && !decoding().empty(); };
         m_->chunk_done = [this] { mark_read(m_->slot(), m_->n_past()); g_pf.mark(pf_off_ + m_->slot(), m_->n_past()); };
-        // a row / tensor split (no yield_fn there; G9_SPLIT_CANCEL): the same check at a chunk's start, both cards stop there
+        // a row / tensor split (no yield_fn there; G9_SPLIT_CANCEL): the same check at a chunk's start, every card stops there
         m_->split_stop = [this] { const int s = m_->slot(); return s >= 0 && S_[s].job && S_[s].job->gone(); };
         m_->split_edge = [this] { gone_edge(m_->slot(), *m_); };
         open_reader(o);
@@ -882,7 +903,7 @@ private:
             }
             while (a < e) {
                 // Unlike GEMM prefill, this loop does not call the chunk-boundary yield hook.
-                // Both row-split ranks have finished the preceding forward, commit and MTP calls.
+                // All row-split ranks have finished the preceding forward, commit and MTP calls.
                 if (m.rsplit()) gone_edge(s, m);
                 const int n = std::min(NM, e - a);
                 m.forward_n(&T[a], n);
@@ -1910,26 +1931,100 @@ public:
     }
 };
 
-// Inkling 2 Mini: one sequence, requests in turn (the HTTP thread runs its request under the lock)
-// --cards A,B (or G9_CARDS): the whole model on each card, an Engine a card with its share of the slots, and this router in
+static std::string card_list(const std::vector<int> & devs) {   // "0,1"
+    std::string s;
+    for (int d : devs) s += (s.empty() ? "" : ",") + std::to_string(d);
+    return s;
+}
+
+// The split variables while replicas over several cards are sized and made, one after the other: use() gives them one replica's cards,
+// and they are what the user set again when this goes. The fit check and the model constructors read them, nothing after that does.
+// "" is no split everywhere. They are set to that instead of being taken out, and all of them at once, before the first replica: the
+// threads of a replica that is already made may call getenv, and must not see glibc's array of variables move.
+class SplitEnv {
+public:
+    SplitEnv() {
+        for (int i = 0; i < N; ++i) {
+            const char * e = getenv(VARS[i]);
+            had_[i] = e != nullptr;
+            if (e) old_[i] = e;
+            setenv(VARS[i], "", 1);
+        }
+    }
+    ~SplitEnv() { for (int i = 0; i < N; ++i) if (had_[i]) setenv(VARS[i], old_[i].c_str(), 1); else unsetenv(VARS[i]); }
+    SplitEnv(const SplitEnv &) = delete;
+    SplitEnv & operator=(const SplitEnv &) = delete;
+    void use(const char * var, const std::vector<int> & devs) {   // var null: one card, no split
+        for (const char * v : VARS) setenv(v, var && !strcmp(v, var) ? card_list(devs).c_str() : "", 1);
+    }
+    static const char * set() {   // a split variable that is set, else null
+        for (const char * v : VARS) if (const char * e = getenv(v); e && *e) return v;
+        return nullptr;
+    }
+private:
+    static constexpr int N = 3;
+    static constexpr const char * VARS[N] = {"G9_SPLIT", "G9_TSPLIT", "G9_RSPLIT"};
+    bool had_[N] = {};
+    std::string old_[N];
+};
+
+// The replicas of --cards: a group of cards each, and the variable that splits the model over a group (null: one card each)
+struct Replicas {
+    std::vector<std::vector<int>> groups;
+    const char * var = nullptr, * kind = "one card";
+    bool multi() const { return var != nullptr; }
+    // a group's variable: NemoChonk takes a list of one card too, the others run on the current card then
+    const char * var_of(size_t i, Arch a) const { return groups[i].size() > 1 || a == Arch::NEMOCHONK ? var : nullptr; }
+    std::vector<int> all() const {
+        std::vector<int> r;
+        for (const auto & g : groups) r.insert(r.end(), g.begin(), g.end());
+        return r;
+    }
+};
+
+// the cards the model runs on under the split variables; none: the current one
+static std::vector<int> split_cards(Arch a) {
+    const auto set = [](const char * v) { const char * e = getenv(v); return e && *e ? e : nullptr; };
+    if (a == Arch::NEMOCHONK) {
+        int nd = 0;
+        G9_CK(hipGetDeviceCount(&nd));
+        return fit_nemo_devs(nd);
+    }
+    if (a != Arch::QWEN35 && a != Arch::GLIMMER) return {};
+    if (const char * e = set("G9_TSPLIT")) return parse_card_list("G9_TSPLIT", e, 0, true);
+    if (a == Arch::GLIMMER) return {};
+    if (const char * e = set("G9_RSPLIT")) return parse_card_list("G9_RSPLIT", e, 0, true);
+    if (const char * e = set("G9_SPLIT")) return parse_pipeline_spec(e, 0, true).devs;
+    return {};
+}
+
+// --cards A,B (or G9_CARDS): the whole model on each card, an engine a card with its share of the slots, and this router in
 // front. A request runs on one card from start to end, so its reply is that card's reply. It goes to the card where it
 // is expected to finish first: the tokens left to read there (a card that ran this conversation's last turn keeps it), plus a charge
 // for every request the card already runs, plus a large one when all its slots are taken.
+// --cards 'A,B;C,D': the same with a group of cards for each card, the model split over the group's.
 class Cards : public GenEngine {
 public:
-    Cards(const std::string & path, int n_ctx, int mtp_d, const std::string & mtp_file, bool kv_q8, int n_slots, int bmax, const std::vector<int> & devs) {
+    // makes the engine of replica i; base: its first slot in /metrics
+    using Make = std::function<std::unique_ptr<GenEngine>(size_t i, int base)>;
+    // per: slots a replica; env: with groups of several cards, else null
+    Cards(const std::string & path, const Replicas & rep, Arch arch, int n_ctx, int per, SplitEnv * env, const Make & make)
+        : rep_(rep), per_(per), n_ctx_(n_ctx) {
         tx = std::make_unique<Text>(path);
-        const int n = (int) devs.size(), per = (n_slots + n - 1) / n;
+        const int n = (int) rep.groups.size();
         chat_resume_mb /= n;
-        for (int d : devs) {
-            fprintf(stderr, "g9-server: card %d: the whole model, %d slots\n", d, per);
+        for (int i = 0; i < n; ++i) {
+            const std::vector<int> & g = rep.groups[i];
+            if (rep.multi()) {
+                fprintf(stderr, "g9-server: replica %d of %d: card%s %s%s%s, %d slot%s\n", i, n, g.size() > 1 ? "s" : "", card_list(g).c_str(),
+                        g.size() > 1 ? ", " : "", g.size() > 1 ? rep.kind : "", per, per > 1 ? "s" : "");
+                env->use(rep.var_of(i, arch), g);
+            } else fprintf(stderr, "g9-server: card %d: the whole model, %d slots\n", g[0], per);
+            G9_CK(hipSetDevice(g[0]));
             C_.emplace_back();
-            C_.back().dev = d;
-            C_.back().e = std::make_unique<Engine>(path, n_ctx, mtp_d, mtp_file, kv_q8, per, std::min(bmax, per), d);
-            C_.back().e->set_slot_base(per * ((int) C_.size() - 1));
+            C_.back().e = make(i, per * i);
         }
-        per_ = per;
-        G9_CK(hipSetDevice(devs[0]));
+        G9_CK(hipSetDevice(rep.groups[0][0]));
     }
     int n_slots() const override { return per_ * (int) C_.size(); }
     int n_embd() const override { return C_[0].e->n_embd(); }
@@ -1937,10 +2032,25 @@ public:
     json slots_json(int id_offset = 0) const override {
         json arr = json::array();
         int off = id_offset;
-        for (const auto & c : C_) {
-            for (auto & item : c.e->slots_json(off)) arr.push_back(std::move(item));
-            off += c.e->n_slots();
+        for (size_t i = 0; i < C_.size(); ++i) {
+            json one = C_[i].e->slots_json(off);
+            if (rep_.multi()) {
+                if (one.empty()) {   // NemoChonk's engine keeps no counters
+                    std::lock_guard<std::mutex> lk(mu_);
+                    one.push_back(json{{"id", off}, {"n_ctx", n_ctx_}, {"is_processing", C_[i].run > 0}});
+                }
+                for (auto & item : one) { item["replica"] = i; item["cards"] = rep_.groups[i]; }
+            }
+            for (auto & item : one) arr.push_back(std::move(item));
+            off += C_[i].e->n_slots();
         }
+        return arr;
+    }
+    json replicas_json() const override {
+        json arr = json::array();
+        if (rep_.multi())
+            for (size_t i = 0; i < C_.size(); ++i)
+                arr.push_back(json{{"id", i}, {"cards", rep_.groups[i]}, {"split", rep_.groups[i].size() > 1 ? rep_.kind : "one card"}, {"slots", per_}});
         return arr;
     }
     GenOut generate(const std::vector<int32_t> & T, const GenReq & r, const std::function<bool(const std::string &, bool)> & on_text) override {
@@ -1954,12 +2064,20 @@ public:
             h.push_back(T);
             while ((int) h.size() > std::max(1, per_)) h.pop_front();
         }
-        struct Done { Cards & o; int c; ~Done() { std::lock_guard<std::mutex> lk(o.mu_); --o.C_[c].run; } } done{*this, c};
+        struct Done {
+            Cards & o; int c, dev = 0;
+            Done(Cards & o_, int c_) : o(o_), c(c_) { (void) hipGetDevice(&dev); }
+            ~Done() {
+                (void) hipSetDevice(dev);   // an engine that runs in this HTTP thread leaves its own card current, and the thread serves /metrics too
+                std::lock_guard<std::mutex> lk(o.mu_);
+                --o.C_[c].run;
+            }
+        } done(*this, c);
         return C_[c].e->generate(T, r, on_text);
     }
 
 private:
-    struct Card { int dev = 0, run = 0; std::unique_ptr<Engine> e; std::deque<std::vector<int32_t>> hist; };
+    struct Card { int run = 0; std::unique_ptr<GenEngine> e; std::deque<std::vector<int32_t>> hist; };
     // T continues (or repeats, up to a tenth of it) the prompt P. The state is recurrent: a shorter shared start reuses nothing
     static bool extends(const std::vector<int32_t> & T, const std::vector<int32_t> & P) {
         size_t L = 0;
@@ -1979,11 +2097,13 @@ private:
         }
         return best;
     }
-    int per_ = 1;
-    std::mutex mu_;        // run, hist
+    const Replicas rep_;
+    int per_ = 1, n_ctx_ = 0;
+    mutable std::mutex mu_;        // run, hist
     std::vector<Card> C_;
 };
 
+// Inkling 2 Mini: one sequence, requests in turn (the HTTP thread runs its request under the lock)
 class InkEngine : public GenEngine {
 public:
     InkEngine(const std::string & path, int n_ctx, bool kv_q8, int dev = 0) : n_ctx_(n_ctx), dev_(dev) {
@@ -2482,7 +2602,7 @@ private:
     std::mutex mu_;
 };
 
-// NemoChonk-Nano-95B (arch "nemochonk"): single-slot engine with dual-MI25 trunk tensor-split, bundled MXFP4 HBM2/GTT
+// NemoChonk-Nano-95B (arch "nemochonk"): single-slot engine, one card or a trunk tensor-split over several, bundled MXFP4 HBM2/GTT
 // ExpCache + dynamic LFU promotion, batched prefill (Gemm + grouped B=8 pk_vperm), and HIP-graphed decode. Lossless speculative
 // decoding (--mtp 0: off): drafts copied from the context and from earlier replies (NgramStack, G9_LOOKUP=0: none) or, without a
 // match, made by the MTP block (--mtp-file, or found next to the model), all checked by NemoChonk::verify_n.
@@ -2524,7 +2644,7 @@ public:
         m.decode(w[0]);
         int32_t id = 0;
         float v = 0;
-        m.topk_to_host(1, &id, &v);   // waits for both cards
+        m.topk_to_host(1, &id, &v);   // waits for every card
         for (const int K : {mtp_d_ + 1, LK_FIRST + 1, m.spec_max()}) {
             if (K < 2 || K > std::min(m.spec_max(), n) || m.n_past() + K > n_ctx_) continue;
             int32_t t[NEMO_SPEC_COLS];
@@ -3261,16 +3381,9 @@ static int ink_card(const std::string & cards_arg) {
     for (const char * v : {"G9_SPLIT", "G9_TSPLIT", "G9_RSPLIT"})
         if (const char * x = getenv(v); x && *x) fprintf(stderr, "g9-server: Inkling runs on one card: %s=%s is not used\n", v, x);
     if (cards_arg.empty()) return 0;
-    std::vector<int> c;
-    for (size_t i = 0; i < cards_arg.size();) {
-        size_t k = cards_arg.find(',', i);
-        if (k == std::string::npos) k = cards_arg.size();
-        c.push_back(std::stoi(cards_arg.substr(i, k - i)));
-        i = k + 1;
-    }
     int nd = 0;
     G9_CK(hipGetDeviceCount(&nd));
-    for (int d : c) if (d < 0 || d >= nd) throw std::runtime_error("--cards " + cards_arg + ": no card " + std::to_string(d));
+    const std::vector<int> c = Replicas{parse_replica_groups(cards_arg.c_str(), nd)}.all();
     if (c.size() > 1) fprintf(stderr, "g9-server: Inkling runs on one card: --cards %s, card %d used (--slots for several chats)\n", cards_arg.c_str(), c[0]);
     return c[0];
 }
@@ -3290,6 +3403,7 @@ int main(int argc, char ** argv) {
                         "                 [--kv q8_0|rotor4] [--api-key KEY | --api-key-file F] [--slots N] [--batch-max B] [--mmproj F]\n"
                         "                 [--draft-vocab N] [--mtp-gap G] [--edit-checkpoint] [--sys-checkpoint] [--chat-resume MB]\n"
                         "                 [--dflash-file F] [--dflash-n-max N]   (Muse Glimmer: DFlash-2 drafts)\n"
+                        "                 [--cards A,B | 'A,B;C,D']   (replicas: a model a card, or a model split over each group)\n"
                         "                 [--video-fps F] [--video-max-frames N] [--video-dir D]\n"
                         "                 [--embed EMB.gguf] [--rerank RERANK.gguf] [--embed-ctx N]\n"
                         "                 [--temp T] [--top-p P] [--top-k K] [--min-p P] [--presence-penalty P]\n"
@@ -3368,8 +3482,10 @@ int main(int argc, char ** argv) {
     bool small_schema_room = false, tool_checkpoint = false;
     bool vision_prefix = false;
     Arch arch = Arch::QWEN35;
-    std::vector<int> cards;
-    int ink_dev = 0;   // Inkling's card (ink_card)
+    Replicas rep;                         // --cards
+    std::unique_ptr<SplitEnv> split_env;   // groups of several cards: until the engines (and the vision tower) are made
+    int per = 1;                          // slots a replica
+    int ink_dev = 0;                      // Inkling's card (ink_card)
     try {   // check the model fits before loading it; the default context shrinks to what fits
         vram_limit_from_env();
         GGUFFile ff;
@@ -3385,9 +3501,48 @@ int main(int argc, char ** argv) {
                         mc.qwen.n_layer == 32 && (mc.qwen.n_embd == 2560 || mc.qwen.n_embd == 4096);
         if (arch != Arch::QWEN35 && arch != Arch::INKLING && arch != Arch::GLIMMER && arch != Arch::FLINT && arch != Arch::NEMOCHONK) throw std::runtime_error("unsupported architecture");
         if (kv_arg == "rotor4" && arch != Arch::NEMOCHONK) fprintf(stderr, "g9-server: --kv rotor4 is NemoChonk's: ignored\n");
+        // --cards: Qwen takes a list of single cards; every model that can be split takes groups of several ('0,1;2,3')
+        if (!cards_arg.empty() && (arch == Arch::QWEN35 || ((arch == Arch::GLIMMER || arch == Arch::NEMOCHONK) && cards_arg.find(';') != std::string::npos))) {
+            int nd = 0;
+            G9_CK(hipGetDeviceCount(&nd));
+            rep.groups = parse_replica_groups(cards_arg.c_str(), nd);
+            const auto by_size = [](const std::vector<int> & a, const std::vector<int> & b) { return a.size() < b.size(); };
+            const std::vector<int> & big = *std::max_element(rep.groups.begin(), rep.groups.end(), by_size);
+            const size_t most = big.size(), least = std::min_element(rep.groups.begin(), rep.groups.end(), by_size)->size();
+            const char * user = SplitEnv::set();
+            if (most > 1) {
+                if (arch == Arch::GLIMMER && least < 2)
+                    throw std::runtime_error("--cards " + cards_arg + ": Muse Glimmer: every replica needs two cards or more");
+                const bool row = arch == Arch::NEMOCHONK || mc.qwen.qwen4;
+                rep.var = row ? "G9_RSPLIT" : "G9_TSPLIT";
+                rep.kind = arch == Arch::QWEN35 && row ? "row split" : "tensor split";
+                if (user) fprintf(stderr, "g9-server: --cards %s names the cards of each replica: %s=%s is not used\n", cards_arg.c_str(), user, getenv(user));
+                split_env = std::make_unique<SplitEnv>();
+                split_env->use(rep.var, big);   // the MTP head is picked for all replicas below: one that a split takes
+            } else if (arch != Arch::QWEN35) rep.groups.clear();   // '0;1' is 0,1: see the notes below
+            else if (rep.groups.size() > 1 && user)
+                throw std::runtime_error("--cards " + cards_arg + " puts the whole model on each card: not with " + user + "=" + getenv(user) +
+                                         " (a model split over each group of cards: --cards '0,1;2,3')");
+        }
+        const int n_rep = std::max(1, (int) rep.groups.size());
+        const auto share_slots = [&] { per = (n_slots + n_rep - 1) / n_rep; };
+        // the context every replica has room for: fit(i) sizes replica i (the first one last) and lowers n_ctx
+        const auto fit_replicas = [&](const std::function<void(size_t)> & fit) {
+            for (int i = n_rep; i-- > 0;) {
+                if (rep.multi()) {
+                    fprintf(stderr, "fit: replica %d, card%s %s:\n", i, rep.groups[i].size() > 1 ? "s" : "", card_list(rep.groups[i]).c_str());
+                    split_env->use(rep.var_of(i, arch), rep.groups[i]);
+                }
+                if (rep.groups.size() > 1 || (rep.groups.size() == 1 && rep.groups[0][0])) G9_CK(hipSetDevice(rep.groups[i][0]));
+                fit(i);
+            }
+        };
         if (arch == Arch::GLIMMER) {
-            if (n_slots > Glimmer::MAX_SLOTS) { fprintf(stderr, "g9-server: Muse Glimmer: --slots %d at most\n", Glimmer::MAX_SLOTS); n_slots = Glimmer::MAX_SLOTS; }
-            if (!cards_arg.empty()) fprintf(stderr, "g9-server: Muse Glimmer: --cards is not used (G9_TSPLIT=a,b splits it over two cards)\n");
+            const int most = Glimmer::MAX_SLOTS * n_rep;
+            if (n_slots > most) { fprintf(stderr, "g9-server: Muse Glimmer: --slots %d at most\n", most); n_slots = most; }
+            share_slots();
+            if (!cards_arg.empty() && !rep.multi())
+                fprintf(stderr, "g9-server: Muse Glimmer: --cards %s is not used (G9_TSPLIT=a,b splits it over two cards, --cards 'a,b;c,d' runs a split model on each pair)\n", cards_arg.c_str());
             // the drafter: --dflash-file / --dflash / G9_DFLASH, else an --mtp-file whose general.architecture is dflash
             if (dflash_path.empty() && !mtp_file.empty() && mtp_file != "none") {
                 GGUFFile df;
@@ -3401,26 +3556,29 @@ int main(int argc, char ** argv) {
             struct stat sd;
             if (!dflash_path.empty()) {
                 if (stat(dflash_path.c_str(), &sd) != 0) throw std::runtime_error("cannot read the DFlash-2 drafter " + dflash_path);
-                fit_extra = (size_t) sd.st_size + DFlash2Drafter::scratch_bytes(mc.glim.n_vocab) + n_slots * DFlash2Ctx::bytes() + ((size_t) 64 << 20);   // a context a slot
+                fit_extra = (size_t) sd.st_size + DFlash2Drafter::scratch_bytes(mc.glim.n_vocab) + per * DFlash2Ctx::bytes() + ((size_t) 64 << 20);   // a context a slot
             }
             const int chunk = getenv("G9_PCHUNK") ? std::max(Glimmer::NMAX + 1, atoi(getenv("G9_PCHUNK"))) : GlimmerOptions().prefill_chunk;
-            const auto fit = [&] { return fit_glimmer_ctx(ff, mc.glim, chunk, dflash_path.empty() ? 0 : dfl2::NTAP, n_ctx, ctx_given, n_slots, argv[1]); };
-            // --mmproj: room for the vision tower on the home card, which is made after the engine (GlimmerImages). It encodes on
+            const auto fit = [&] { return fit_glimmer_ctx(ff, mc.glim, chunk, dflash_path.empty() ? 0 : dfl2::NTAP, n_ctx, ctx_given, per, argv[1]); };
+            // --mmproj: room for the vision tower on the (first replica's) home card, which is made after the engine (GlimmerImages). It encodes on
             // the CPU when the card has none, so where a --ctx (or the model) fits only without that room, it goes without
             const char * ts = getenv("G9_TSPLIT");
             const size_t vis_room = !mmproj.empty() && GlimmerImages::want_gpu(ts && *ts ? atoi(ts) : 0) && GlimmerImages::is_glimmer(mmproj)
                                   ? glimmer_vision_gpu_need_bytes(mmproj, glimmer_image_max_tokens()) : 0;
-            fit_extra += vis_room;
-            try {
-                n_ctx = fit();
-                if (vis_room) fprintf(stderr, "fit: %.1f GB of that kept for the vision tower on the home card (G9_VISION_GPU=0: images on the CPU)\n", vis_room / 1e9);
-            } catch (const std::exception &) {
-                if (!vis_room) throw;
-                fit_extra -= vis_room;
-                n_ctx = fit();   // throws when it does not fit either way
-                fprintf(stderr, "g9-server: Muse Glimmer: no room for the vision tower (%.1f GB) beside --ctx %d: images will be encoded on the CPU, slowly. "
-                                "A smaller --ctx puts it on the card\n", vis_room / 1e9, n_ctx);
-            }
+            fit_replicas([&](size_t i) {
+                if (i > 0) { n_ctx = fit(); return; }
+                fit_extra += vis_room;
+                try {
+                    n_ctx = fit();
+                    if (vis_room) fprintf(stderr, "fit: %.1f GB of that kept for the vision tower on the home card (G9_VISION_GPU=0: images on the CPU)\n", vis_room / 1e9);
+                } catch (const std::exception &) {
+                    if (!vis_room) throw;
+                    fit_extra -= vis_room;
+                    n_ctx = fit();   // throws when it does not fit either way
+                    fprintf(stderr, "g9-server: Muse Glimmer: no room for the vision tower (%.1f GB) beside --ctx %d: images will be encoded on the CPU, slowly. "
+                                    "A smaller --ctx puts it on the card\n", vis_room / 1e9, n_ctx);
+                }
+            });
             mtp_d = dflash_path.empty() ? 0 : dfl_n_max;   // the log line's "mtp": DFlash-2 drafts a cycle
         }
         if (arch == Arch::FLINT) {
@@ -3436,8 +3594,10 @@ int main(int argc, char ** argv) {
                                       FlintEngine::flint_ckpt_vram(), FlintEngine::flint_swa_keep()), n_ctx, ctx_given, 1, argv[1]);
         }
         if (arch == Arch::NEMOCHONK) {
-            if (n_slots > 1) fprintf(stderr, "g9-server: NemoChonk: one slot\n");
-            n_slots = 1;
+            if (n_slots > n_rep) fprintf(stderr, "g9-server: NemoChonk: one slot%s\n", n_rep > 1 ? " a replica" : "");
+            n_slots = n_rep;
+            if (!cards_arg.empty() && !rep.multi())
+                fprintf(stderr, "g9-server: NemoChonk: --cards %s is not used (G9_RSPLIT=a,b[,...] picks its cards, --cards 'a,b;c,d' runs a split model on each pair)\n", cards_arg.c_str());
             nemo.kv = fit_nemo_kv(kv_arg);   // --kv, else G9_KV
             // drafts: on unless --mtp 0. Copies need no MTP block; with one, --mtp auto (the default) is depth 3 or its file's
             if (mtp_d != 0) {
@@ -3454,7 +3614,7 @@ int main(int argc, char ** argv) {
             fprintf(stderr, "g9-server: NemoChonk: %s KV cache, drafts: %s\n", fit_nemo_kv_name(nemo.kv),
                     !nemo.spec_max ? "off" : !mtp_d ? "copies only" : NemoEngine::lookup_on() ? "copies, else the MTP block's" : "the MTP block's");
             if (!ctx_given) n_ctx = NemoOptions().n_ctx;
-            n_ctx = fit_nemo_ctx(ff, mc.nemo, fit_nemo_ubatch(), n_ctx, ctx_given, argv[1], nemo);
+            fit_replicas([&](size_t) { n_ctx = fit_nemo_ctx(ff, mc.nemo, fit_nemo_ubatch(), n_ctx, ctx_given, argv[1], nemo); });
         }
         if (arch == Arch::INKLING) {
             ink_dev = ink_card(cards_arg);
@@ -3490,54 +3650,48 @@ int main(int argc, char ** argv) {
             setenv("G9_KV_SLOTS", "4096", 0);   // host KV: a smaller VRAM block cache a slot (the fit and the model read it)
         if (mc.arch == Arch::QWEN35)
         {
-            for (size_t i = 0; i < cards_arg.size();) {
-                size_t k = cards_arg.find(',', i);
-                if (k == std::string::npos) k = cards_arg.size();
-                cards.push_back(std::stoi(cards_arg.substr(i, k - i)));
-                i = k + 1;
-            }
-            int nd = 0;
-            G9_CK(hipGetDeviceCount(&nd));
-            for (size_t i = 0; i < cards.size(); ++i) {
-                if (cards[i] < 0 || cards[i] >= nd) throw std::runtime_error("--cards " + cards_arg + ": no card " + std::to_string(cards[i]));
-                for (size_t k = 0; k < i; ++k) if (cards[k] == cards[i]) throw std::runtime_error("--cards " + cards_arg + ": a card twice");
-            }
-            if (cards.size() > 1 && (getenv("G9_SPLIT") || getenv("G9_TSPLIT")))
-                throw std::runtime_error("--cards puts the whole model on each card: not with G9_SPLIT or G9_TSPLIT");
-            if (cards.empty()) cards.push_back(0);
-            const int per = (n_slots + (int) cards.size() - 1) / (int) cards.size();
-            for (size_t i = cards.size(); i-- > 0;) {   // the context every card has room for
-                if (cards.size() > 1 || cards[0]) G9_CK(hipSetDevice(cards[i]));
+            share_slots();
+            fit_replicas([&](size_t) {
                 struct stat sd;
                 if (!dflash_path.empty() && stat(dflash_path.c_str(), &sd) == 0) fit_extra = DFlash2::vram_bytes((size_t) sd.st_size, per);
                 n_ctx = fit_qwen_ctx(ff, mc.qwen, mtp_d > 0, kv_q8, ckpt_vram_per_slot(per), mtp_file, n_ctx, ctx_given, per, argv[1]);
-            }
+            });
         }
     } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
     std::unique_ptr<GenEngine> engp;
     try {
-        if (arch == Arch::QWEN35 && cards.size() > 1) engp = std::make_unique<Cards>(argv[1], n_ctx, mtp_d, mtp_file, kv_q8, n_slots, bmax, cards);
-        else
-        if (arch == Arch::GLIMMER && n_slots > 1) engp = std::make_unique<GlimmerSlots>(argv[1], n_ctx, dflash_path, dfl_n_max, n_slots);
+        if (rep.groups.size() > 1)
+            engp = std::make_unique<Cards>(argv[1], rep, arch, n_ctx, per, split_env.get(), [&](size_t i, int base) -> std::unique_ptr<GenEngine> {
+                const int home = rep.groups[i][0];
+                if (arch == Arch::NEMOCHONK) return std::make_unique<NemoEngine>(argv[1], n_ctx, nemo, mtp_d);
+                if (arch == Arch::GLIMMER) {
+                    g_pf.set_base(home, base);
+                    if (per > 1) return std::make_unique<GlimmerSlots>(argv[1], n_ctx, dflash_path, dfl_n_max, per);
+                    return std::make_unique<GlimmerEngine>(argv[1], n_ctx, dflash_path, dfl_n_max);
+                }
+                auto e = std::make_unique<Engine>(argv[1], n_ctx, mtp_d, mtp_file, kv_q8, per, std::min(bmax, per), home);
+                e->set_slot_base(base);
+                return e;
+            });
+        else if (arch == Arch::GLIMMER && n_slots > 1) engp = std::make_unique<GlimmerSlots>(argv[1], n_ctx, dflash_path, dfl_n_max, n_slots);
         else if (arch == Arch::GLIMMER) engp = std::make_unique<GlimmerEngine>(argv[1], n_ctx, dflash_path, dfl_n_max);
         else if (arch == Arch::INKLING && n_slots > 1) engp = std::make_unique<InkSlots>(argv[1], n_ctx, kv_q8, n_slots, ink_dev);
         else if (arch == Arch::INKLING) engp = std::make_unique<InkEngine>(argv[1], n_ctx, kv_q8, ink_dev);
         else if (arch == Arch::FLINT) engp = std::make_unique<FlintEngine>(argv[1], n_ctx, ink_dev);
         else if (arch == Arch::NEMOCHONK) engp = std::make_unique<NemoEngine>(argv[1], n_ctx, nemo, mtp_d);
-        else engp = std::make_unique<Engine>(argv[1], n_ctx, mtp_d, mtp_file, kv_q8, n_slots, bmax, cards.empty() ? 0 : cards[0]);
+        else engp = std::make_unique<Engine>(argv[1], n_ctx, mtp_d, mtp_file, kv_q8, n_slots, bmax, rep.groups.empty() ? 0 : rep.groups[0][0]);
+        // every card in use, a line each; one card: the current one
+        const std::vector<int> used = rep.groups.size() > 1 ? rep.all() : split_cards(arch);
+        if (used.empty()) print_vram_use("g9-server"); else print_vram_use("g9-server", used);
     } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
     GenEngine & eng = *engp;
-    if (arch == Arch::NEMOCHONK) {   // one card or two, not always the current one
-        int nd = 0;
-        G9_CK(hipGetDeviceCount(&nd));
-        print_vram_use("g9-server", fit_nemo_devs(nd));
-    } else print_vram_use("g9-server");
     Text & tx = *eng.tx;
     const bool ink_chat = tx.inkling_chat();   // Inkling-family reply blocks and reasoning_effort (Text::inkling_parse)
     std::unique_ptr<Vision> vis;   // --mmproj: image input; encoding is serialised (one mtmd context)
     std::mutex vis_mu;
     const bool glim = arch == Arch::GLIMMER;
     std::unique_ptr<GlimmerImages> gvis;   // Muse Glimmer --mmproj: its own encoder (GlimmerVisionEncoder, CPU or card), not mtmd
+    if (split_env) split_env->use(rep.var_of(0, arch), rep.groups[0]);   // the vision tower goes on the first replica's cards
     if (!mmproj.empty() && glim) {
         if (!GlimmerImages::is_glimmer(mmproj)) {
             fprintf(stderr, "g9-server: --mmproj %s: projector type \"%s\", not muse-glimmer-1.5\n", mmproj.c_str(),
@@ -3546,6 +3700,7 @@ int main(int argc, char ** argv) {
         }
         try { gvis = std::make_unique<GlimmerImages>(mmproj); } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
     } else if (!mmproj.empty()) vis = std::make_unique<Vision>(mmproj, tx);
+    split_env.reset();
     // Muse Glimmer's system prompt has "Current date: D.": fixed at start (G9_GL_DATE: another date, "" none), so a cached
     // prompt is not lost at midnight
     std::string glim_date;
@@ -3683,6 +3838,7 @@ int main(int argc, char ** argv) {
         json j = {{"object", "list"}, {"data", json::array({m})}, {"has_more", false}, {"first_id", alias}, {"last_id", alias}};
         if (vis) j["data"][0]["meta"] = video_meta(*vis, video_def);   // --mmproj only: what media it reads
         if (gvis) j["data"][0]["meta"] = json{{"vision", true}, {"video", false}};
+        if (json r = eng.replicas_json(); !r.empty()) j["data"][0]["meta"]["replicas"] = std::move(r);   // --cards 'a,b;c,d'
         rag.model_entries(j["data"]);
         res.set_content(j.dump(), "application/json");
     });
@@ -4059,7 +4215,7 @@ int main(int argc, char ** argv) {
             if (sys_checkpoint && !ink_chat) g.sys_end = sys_boundary(in, not_listed, p.toks);
             // Only a long system prompt followed by a short first question. Reuse the existing snapshot
             // pool and retain the normal end checkpoint. Never split the image prefill itself.
-            if (vision_prefix && cards.size() == 1 && think_set && !think && re.is_null() && schema.is_null() &&
+            if (vision_prefix && rep.groups.size() <= 1 && think_set && !think && re.is_null() && schema.is_null() &&
                 in.tools.empty() && in.messages.size() == 2 && in.messages[0].role == "system" &&
                 in.messages[1].role == "user" && p.toks.size() >= 256) {
                 const int cut = sys_boundary(in, not_listed, p.toks);
@@ -4556,6 +4712,11 @@ int main(int argc, char ** argv) {
         });
     });
     fprintf(stderr, "g9-server: %s on http://%s:%d (ctx %d a slot, %d slots, mtp %d)\n", alias.c_str(), host.c_str(), port, n_ctx, eng.n_slots(), mtp_d);
+    if (rep.multi()) {
+        std::string l;
+        for (size_t i = 0; i < rep.groups.size(); ++i) l += (i ? "; " : "") + std::to_string(i) + " on " + card_list(rep.groups[i]);
+        fprintf(stderr, "g9-server: %zu replicas, a request runs on one of them: %s\n", rep.groups.size(), l.c_str());
+    }
     // httplib sets SO_REUSEPORT only (Linux): a restart could not bind over the last server's TIME_WAIT connections,
     // and two servers could share one port. SO_REUSEADDR: rebind after a restart, a live listener still blocks it.
     svr.set_socket_options([](auto s) { int one = 1; setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *) &one, sizeof one); });

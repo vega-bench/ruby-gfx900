@@ -13,6 +13,7 @@
 #include "nemochonk.h"
 #include "text.h"
 #include "fit.h"
+#include "cards.h"
 #include "mtp_head.h"
 #include "spec_ctl.h"
 #include "ngram_pool.h"
@@ -66,6 +67,19 @@ static int check_pf(const std::vector<std::vector<float>> & la, const std::vecto
     return ok ? 0 : 1;
 }
 
+// the cards of the split variable that is set (Muse Glimmer: G9_TSPLIT only); none: one card, the current one
+static std::vector<int> split_cards(bool glimmer) {
+    const auto set = [](const char * v) { const char * e = getenv(v); return e && *e ? e : nullptr; };
+    if (const char * e = set("G9_TSPLIT")) return parse_card_list("G9_TSPLIT", e, 0, true);
+    if (glimmer) return {};
+    if (const char * e = set("G9_RSPLIT")) return parse_card_list("G9_RSPLIT", e, 0, true);
+    if (const char * e = set("G9_SPLIT")) return parse_pipeline_spec(e, 0, true).devs;
+    return {};
+}
+static void print_vram(const std::vector<int> & devs) {   // a line for each card in use
+    if (devs.empty()) print_vram_use("g9-gen"); else print_vram_use("g9-gen", devs);
+}
+
 // the tokens after the latest earlier occurrence of the last k (4 .. 2) tokens of h, at most nmax (prompt lookup)
 static int glimmer_lookup(const std::vector<int32_t> & h, int32_t * out, int nmax) {
     const int n = (int) h.size();
@@ -101,6 +115,7 @@ static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const 
         }
         go.n_ctx = fit_glimmer_ctx(f, gc, go.prefill_chunk, dflash.empty() ? 0 : dfl2::NTAP, go.n_ctx, true, 1, path);
         Glimmer m(f, gc, go);
+        const std::vector<int> devs = split_cards(true);
         G9_CK(hipSetDevice(m.home_device()));
         std::unique_ptr<DFlash2Drafter> dft;
         DFlash2Ctx dctx;
@@ -109,7 +124,8 @@ static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const 
             DFlash2Target tg;
             tg.embed = DFlash2Target::embed_from(f, f.at("token_embd.weight"));
             tg.lm_head = [&m](const float * h, const void * hq8, int rows, float * lg, int64_t ld, hipStream_t st) { m.lm_head_raw(h, hq8, rows, lg, ld, st); };
-            if (m.tsplit() && m.lm_split()) {
+            // the drafter splits over two cards at most; with more it runs on the home card and takes the target's lm head whole (lm_head_raw)
+            if (m.tsplit() && m.lm_split() && devs.size() == 2) {
                 tg.peer.dev0 = m.home_device();
                 tg.peer.dev1 = m.peer_device();
                 tg.peer.st1 = m.peer_stream();
@@ -140,7 +156,7 @@ static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const 
                 m.on_tap = [&](const float * rows, int n, int pos0) { if (!defer_tap) dft->ingest(dctx, rows, n, pos0); };
             fprintf(stderr, "g9-gen: DFlash-2 drafter %s, up to %d drafts a cycle%s\n", dflash.c_str(), op.n_max, dft->tsplit() ? " (tensor-split)" : "");
         }
-        print_vram_use("g9-gen");
+        print_vram(devs);
         const int V = m.n_vocab();
         if (pp > 0) {   // prefill bench: random tokens, a warm-up then 2 timed runs
             std::vector<int32_t> r(pp);
@@ -841,7 +857,7 @@ int main(int argc, char ** argv) {
     o.dflash_path = dflash;
     try {
     Qwen35 m(f, mc.qwen, o);
-    print_vram_use("g9-gen");
+    print_vram(split_cards(false));
     if (!image.empty()) {   // image + text prompt: vision encoder (mtmd, CPU), our prefill_embd, plain decode
         if (mmproj.empty()) { fprintf(stderr, "g9-gen: --image needs --mmproj\n"); return 1; }
         Vision vis(mmproj, tx);
