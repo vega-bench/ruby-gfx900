@@ -10,6 +10,7 @@
 #include "config.h"
 #include "device.h"
 #include "gguf_file.h"
+#include "kv_rotor.h"
 #include "model.h"
 
 namespace g9 {
@@ -24,6 +25,7 @@ struct NemoOptions {
     // no memory for it; -1: NEMO_SPEC_COLS with an MTP block, else 0 (prompt lookup alone: set it)
     std::string mtp_path;
     int spec_max = -1;
+    KvQuantType kv_type = KvQuantType::F16;   // F16 (default), Q8_0 (1.88x smaller), ROTOR4 (3.56x smaller + FP16 sink/recent)
 };
 
 constexpr int NEMO_SPEC_COLS = 16;
