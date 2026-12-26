@@ -1,14 +1,14 @@
-// Two-card tensor split (G9_TSPLIT=a,b), included by qwen35.hip (inside namespace g9).
+// The tensor split over n = 2 .. G9_MAX_CARDS cards (G9_TSPLIT=a,b[,..]), included by qwen35.hip (inside namespace g9).
 //
-// Two Qwen35 instances ("ranks"), one a card, each a half-width copy of the model: half the attention heads, half the
-// GDN heads, half of every FFN / expert hidden width (llama.cpp -sm tensor's cut). Norms, hc mixers, PLE, the router and
-// the QSA indexer are mirrored. Only each block's output (t_, nt x n_embd floats) is partial: ts_sum adds the two halves
-// after every token mixer and every FFN. Rank 0 is the object the tools hold; it runs every call on the caller's thread
-// while a worker thread runs the same call on rank 1.
+// n Qwen35 instances ("ranks"), one a card, each a narrower copy of the model: 1 / n of the attention heads, of the GDN heads and of
+// every FFN / expert hidden width (llama.cpp -sm tensor's cut; tsplit_cut.h). Fewer KV heads than ranks: neighbouring ranks hold a
+// copy of one. Norms, hc mixers, PLE, the router and the QSA indexer are mirrored. Only each block's output (t_, nt x n_embd floats)
+// is partial: ts_sum adds the ranks' parts after every token mixer and every FFN. Rank 0 is the object the tools hold; it runs every
+// call on the caller's thread while a worker thread a rank runs the same call on the others.
 //
-// The all-reduce goes through pinned host memory (as llama.cpp's internal one): no peer copies, which segfault on a
-// box with a 16 GB BAR on one card. One kernel a rank writes its half, raises a flag, spins for the peer's flag, adds.
-// Both ranks add the same two fp32 numbers, so their results are bit-identical and the mirrored state cannot drift.
+// Two ranks: the all-reduce below goes through pinned host memory or P2P (rs_p2p.inc). One kernel a rank writes its half, raises a flag,
+// spins for the peer's flag, adds. Both ranks add the same two fp32 numbers, so their results are bit-identical and the mirrored state
+// cannot drift. More ranks: CommN (comm_n.h), whose sums are the same bits on every rank too.
 
 constexpr int TS_NB = 8;                        // blocks of the all-reduce kernel (each with its own flag)
 constexpr int TS_FS = 16;                       // ints between flags (a cache line)
@@ -217,7 +217,11 @@ template <bool H, bool ADD> __global__ void __launch_bounds__(256) k_ts_xch(floa
 // the pinned buffers of the all-reduce: per rank 2 slots (a rank is at most one sum ahead of its peer) and their flags. The kernels take slot
 // 0's pointers and the sequence number (QInt: a decode graph's comes from the device), whose low bit is the slot
 struct TsComm {
-    int dev[2] = {0, 1};
+    int n = 2;                            // ranks
+    int dev[G9_MAX_CARDS] = {0, 1};
+    // more than two ranks: every sum is CommN's (seq counts them), and none of the two-rank buffers below exist
+    static constexpr size_t CN_FLOATS = (size_t) 1 << 20;   // floats a call (4 MiB)
+    std::unique_ptr<CommN> many;
     float * buf[2] = {};      // host pointers: 2 slots of TS_FLOATS a rank
     int * flags = nullptr;    // [rank][slot][TS_NB] x TS_FS
     int * err = nullptr;
@@ -226,22 +230,22 @@ struct TsComm {
     int * dfl[2][2] = {};     // [card of rank r][flags of rank q], slot 0 (rs_p2p.inc may move rank q's into the other card's VRAM)
     int * derr[2] = {};
     unsigned long long limit[2] = {};
-    uint32_t seq[2] = {0, 0};
+    uint32_t seq[G9_MAX_CARDS] = {};
     // the row split's FFN kernel (qwen4_rsplit.inc): its own buffers, flags and sequence. [card of rank r][buffer of rank q]
     static constexpr size_t RS_INTS = (size_t) 1 << 18, RS_FLAGS = (size_t) 2 * 64 * TS_FS;
     int * rbuf[2] = {}, * rflg[2] = {}, * rb[2][2] = {}, * rf[2][2] = {};
-    uint32_t seq2[2] = {0, 0};
+    uint32_t seq2[G9_MAX_CARDS] = {};
     float * stg[2] = {};      // join through the copy engine: per rank [its packed half][the other half], TS_FLOATS each
     static constexpr size_t FLAG_INTS = (size_t) 2 * 2 * TS_NB * TS_FS;
     // long sums (k_ts_suml): per rank 2 slots of TSL_FLOATS and of a flag a piece; their own sequence. G9_TS_LONG: blocks of the kernel (0: off)
     static constexpr size_t LF_INTS = TSL_FLAGS;
     float * lbuf[2] = {}, * lb[2][2] = {};
     int * lflg[2] = {}, * lf[2][2] = {};
-    uint32_t seq3[2] = {0, 0};
+    uint32_t seq3[G9_MAX_CARDS] = {};
     // a decode graph's pass (qwen4_graph.inc): rank r's numbers count from these, its seq, seq2, seq3 at the pass's start, which are in its card's Q4Step
-    bool dg[2] = {};
-    uint32_t q0[2][3] = {};
-    bool nog[2] = {};   // set by what has no graph form (join: its slot is in host pointers): the pass may run, not be captured
+    bool dg[G9_MAX_CARDS] = {};
+    uint32_t q0[G9_MAX_CARDS][3] = {};
+    bool nog[G9_MAX_CARDS] = {};   // set by what has no graph form (join: its slot is in host pointers): the pass may run, not be captured
     template <int Q4Step::*N> QInt<N> sq(int r, uint32_t q) const {
         const int k = N == &Q4Step::seq ? 0 : N == &Q4Step::seq2 ? 1 : 2;
         return dg[r] ? DInt::rel((int) (q - q0[r][k])) : DInt((int) q);
@@ -262,8 +266,13 @@ struct TsComm {
     void p2p_init();
     void p2p_free();
 
-    TsComm(int a, int b) {
-        dev[0] = a; dev[1] = b;
+    explicit TsComm(const std::vector<int> & devs) : n((int) devs.size()) {
+        std::copy(devs.begin(), devs.end(), dev);
+        if (n > 2) {
+            many = std::make_unique<CommN>(devs, CN_FLOATS);
+            G9_CK(hipSetDevice(dev[0]));
+            return;
+        }
         const unsigned fl = hipHostMallocCoherent | hipHostMallocPortable | hipHostMallocMapped;
         for (int r = 0; r < 2; ++r) {
             G9_CK(hipHostMalloc((void **) &rbuf[r], RS_INTS * 4, fl));
@@ -322,8 +331,13 @@ struct TsComm {
                                                    sq<&Q4Step::seq3>(r, q), derr[r], limit[r]);
         }
     }
-    // half: cross as fp16 (long sums only)
+    // half: cross as fp16 (long sums of two ranks only)
     void sum(int r, float * x, size_t n, hipStream_t s, bool half = false) {
+        if (many) {
+            if (dg[r]) nog[r] = true;   // plain launches with the host's count: not captured
+            for (size_t o = 0; o < n; o += CN_FLOATS) many->allreduce_f32(r, s, x + o, (int) std::min(CN_FLOATS, n - o), ++seq[r]);
+            return;
+        }
         if (spt[r] && n == spt[r]) {
             const size_t own = spo[r], oth = n - own;
             xch(r, x + (r ? 0 : own), oth, x + (r ? oth : 0), own, s, half, true);
@@ -361,26 +375,30 @@ struct TsComm {
     }
     void join(int r, const void * src, int64_t ss, void * dst, int64_t ds, int w, int n, hipStream_t s);   // qwen4_rsplit.inc
     // G9_SPLIT_CANCEL: a fanned prefill's chunk-start handshake (Qwen35::pf_split_edge), host memory only. Each rank counts the
-    // chunk starts it reaches (pf_t[r]); rank 1 posts its count in pf_arr and waits for rank 0's word pf_dec = count << 1 | stop.
-    // Reset by ts_run before it posts a job (rank 1 idle); PF_CLOSED: the other rank left its call by a throw (no wait hangs).
+    // chunk starts it reaches (pf_t[r]); rank r > 0 posts its count in pf_arr[r] and waits for rank 0's word pf_dec = count << 1 | stop.
+    // Reset by ts_run before it posts a job (the other ranks idle); PF_CLOSED: that rank left its call by a throw (no wait hangs).
     static constexpr int PF_CLOSED = INT_MAX;
-    int pf_t[2] = {0, 0};
-    std::atomic<int> pf_arr{0}, pf_dec{0};
-    void pf_reset() { pf_t[0] = pf_t[1] = 0; pf_arr.store(0, std::memory_order_relaxed); pf_dec.store(0, std::memory_order_relaxed); }
+    int pf_t[G9_MAX_CARDS] = {};
+    std::atomic<int> pf_arr[G9_MAX_CARDS] = {}, pf_dec{0};
+    void pf_reset() {
+        for (int r = 0; r < n; ++r) { pf_t[r] = 0; pf_arr[r].store(0, std::memory_order_relaxed); }
+        pf_dec.store(0, std::memory_order_relaxed);
+    }
     void check() const {
-        if (*(volatile int *) err) {
-            fprintf(stderr, "g9: tensor split: an all-reduce waited 30 s for the other card (sum %d): the two ranks diverged\n", *err);
-            // what each rank's host thread has queued (the other thread may still run: a snapshot). Equal counts: a card is stuck or a
-            // buffer is wrong; unequal: one host thread stopped, or took another path
-            fprintf(stderr, "g9: queued by rank 0 / rank 1: sums and joins %u / %u, ffn %u / %u, long sums %u / %u; chunk starts %d / %d\n",
-                    seq[0], seq[1], seq2[0], seq2[1], seq3[0], seq3[1], pf_t[0], pf_t[1]);
-            abort();
-        }
+        const int e = many ? many->check_err() : *(volatile int *) err;
+        if (!e) return;
+        if (many) fprintf(stderr, "g9: tensor split: an all-reduce waited too long for the other cards (sum %d): the ranks diverged\n", e);
+        else fprintf(stderr, "g9: tensor split: an all-reduce waited 30 s for the other card (sum %d): the two ranks diverged\n", e);
+        // what each rank's host thread has queued (the other threads may still run: a snapshot). Equal counts: a card is stuck or a
+        // buffer is wrong; unequal: one host thread stopped, or took another path
+        for (int r = 0; r < n; ++r)
+            fprintf(stderr, "g9: queued by rank %d: sums and joins %u, ffn %u, long sums %u; chunk starts %d\n", r, seq[r], seq2[r], seq3[r], pf_t[r]);
+        abort();
     }
 };
 #include "rs_p2p.inc"   // G9_RS_P2P
 
-// rank 1's host thread: one job at a time
+// the host thread of a rank past 0: one job at a time
 class TsWorker {
 public:
     explicit TsWorker(int dev, bool bal = false) : bal_(bal), th_([this, dev] { loop(dev); }) {}
@@ -521,23 +539,36 @@ static TensorSlice rs_slice(const QwenConfig & c, const TensorInfo & t) {
     return s;
 }
 
-// what rank 0 owns. Destroyed cleanly: stop worker, drain & destroy peer on card 1, drain card 0, then free comm
+// what rank 0 owns. Destroyed cleanly: stop the workers, drain & destroy the other ranks on their cards, drain card 0, then free comm
 struct TsGroup {
     TsComm comm;
-    std::unique_ptr<Qwen35> peer;
-    std::unique_ptr<TsWorker> worker;
+    std::vector<std::unique_ptr<Qwen35>> ranks;       // ranks 1 .. n - 1
+    std::vector<std::unique_ptr<TsWorker>> workers;   // and their threads
+    Qwen35 * peer = nullptr;       // rank 1 and its thread: the row split's other card
+    TsWorker * worker = nullptr;
     bool inside = false;   // a fanned-out call is running: its inner calls (prefill -> forward_n -> ..) stay local
-    bool met = false;      // G9_SPLIT_CANCEL (tensor split): rank 1 waits at a prefill chunk's start (its thread queues nothing; rank 0 may use its stream)
-    uint64_t job = 0;      // its ticket (TsWorker::post)
-    TsGroup(int a, int b) : comm(a, b) {}
+    bool met = false;      // G9_SPLIT_CANCEL (tensor split): the other ranks wait at a prefill chunk's start (their threads queue nothing; rank 0 may use their streams)
+    std::array<uint64_t, G9_MAX_CARDS> job{};   // the workers' tickets of it (TsWorker::post)
+    explicit TsGroup(const std::vector<int> & devs) : comm(devs) {}
+    void close() {
+        worker = nullptr;
+        workers.clear();
+        peer = nullptr;
+        for (size_t k = 0; k < ranks.size(); ++k) {   // all drained before the first goes: a rank's last kernels may wait for another's
+            (void) hipSetDevice(comm.dev[k + 1]);
+            (void) hipDeviceSynchronize();
+        }
+        for (size_t k = 0; k < ranks.size(); ++k) {
+            (void) hipSetDevice(comm.dev[k + 1]);
+            ranks[k].reset();
+        }
+        ranks.clear();
+        (void) hipSetDevice(comm.dev[0]);
+    }
     ~TsGroup() {
-        worker.reset();
         int prev = -1;
         (void) hipGetDevice(&prev);
-        (void) hipSetDevice(comm.dev[1]);
-        (void) hipDeviceSynchronize();
-        peer.reset();
-        (void) hipSetDevice(comm.dev[0]);
+        close();
         (void) hipDeviceSynchronize();
         if (prev >= 0 && prev != comm.dev[0]) (void) hipSetDevice(prev);
     }

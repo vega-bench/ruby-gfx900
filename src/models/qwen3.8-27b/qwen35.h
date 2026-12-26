@@ -101,9 +101,10 @@ public:
     // the K (1..64) largest logits, ids and values, largest first (equal values: lower id first), synchronous
     void topk_to_host(int K, int32_t * ids, float * vals);
     hipStream_t stream() const { return st_; }
-    // two-card layer split (G9_SPLIT=far,home:K): layers [0, K) on card far, the rest and the head on card home; 0: one card
-    int split() const { return split_; }
-    // two-card tensor split (G9_TSPLIT=a,b; tsplit.inc): this object is card a's half and drives card b's. 0 / 1 rank
+    // layer split over 2 to G9_MAX_CARDS cards (G9_SPLIT=d0,d1,..,home[:c1,c2,..]): layers [0, c1) on card d0, [c1, c2) on d1, .., the
+    // rest and the head on card home. c1; 0: one card
+    int split() const { return cuts_.empty() ? 0 : cuts_[0]; }
+    // tensor split (G9_TSPLIT=a,b[,..]; tsplit.inc): this object is card a's part and drives the other cards'
     bool tsplit() const { return ts_ != nullptr; }
     bool rsplit() const { return rs_; }
 
@@ -214,7 +215,7 @@ private:
     struct TsRankArg { TsComm * comm; int rank, dev; bool rs; };
     Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o, const TsRankArg * peer_of);
     std::unique_ptr<TsGroup> ts_;
-    TsGroup * ts_home_ = nullptr;          // rank 1: rank 0's group (its worker thread runs rank 1's calls; pf_yield)
+    TsGroup * ts_home_ = nullptr;          // a rank past 0: rank 0's group (its worker threads run their calls; pf_yield)
     bool pf_hand_ = false;                 // row split: the running fanned prefill meets rank 0's yield_fn between chunks (pf_yield)
     TsComm * comm_ = nullptr;
     int ts_rank_ = 0, ts_dev_ = 0;
@@ -264,9 +265,9 @@ private:
     void rs_row(bool mtp, int64_t off, float * out) const;     // this card's half of a row -> its places in out
     bool q4_attn_cols(int il, int nt, int pbase, bool r8);     // forward_n's dense attention, all columns in one launch
     bool ts_fan() const;                   // a public call to run on both ranks
-    template <class F> auto ts_run(F f);   // f(rank 1) on the worker thread, f(*this) here
-    void ts_sum(float * x, size_t n);      // the two ranks' partial block outputs, added (no-op without tensor split)
-    const float * ts_h(const float * h, size_t n);   // the MTP head's input: rank 0's rows, on both ranks
+    template <class F> auto ts_run(F f);   // f(rank r) on rank r's worker thread, f(*this) here
+    void ts_sum(float * x, size_t n);      // the ranks' partial block outputs, added (no-op without tensor split)
+    const float * ts_h(const float * h, size_t n);   // the MTP head's input: rank 0's rows, on every rank
     void rs_mtp_tag(const float * h);                // qwen4_rsmtph.inc (G9_RS_MTP_H): rank 0 tags h's engine buffer before a fanned mtp()
     const float * rs_mtp_hin(const float * h, size_t n);   // q4_mtp's h: this rank's own copy when tagged, else ts_h
     DevBuf ts_hin_;
@@ -327,7 +328,7 @@ private:
     int pos_off_ = 0;                      // RoPE position - KV row (images)
     const int * img_pos_ = nullptr;        // device, 4 ints a token: per-token M-RoPE positions of the current chunk (prefill_embd)
     DevBuf posb_;                          // img_pos_ storage
-    void set_img_pos(const void * host, size_t bytes);   // upload a chunk's positions (both cards on a layer split)
+    void set_img_pos(const void * host, size_t bytes);   // upload a chunk's positions (every stage's card on a layer split)
 
     // per layer state
     std::vector<DevBuf> kv_k_, kv_v_;      // f16 [n_ctx][n_head_kv][head_dim], attention layers
@@ -381,10 +382,11 @@ private:
     std::set<int> moe_checked_;            // the layers G9_MOE_CHECK has checked
     struct SlotState {                     // a parked slot's sequence state (the current slot's lives in the members)
         std::vector<DevBuf> kv_k, kv_v, ssm, conv;
-        DevBuf hpend, cl, alt_cl;          // alt_cl: layer split, the far card's commit table
+        DevBuf hpend, cl;
+        std::vector<DevBuf> stage_cl, stage_pool;   // layer split: the other stages' commit tables; every stage's pool_pos
         int n_past = 0, pos_off = 0;
         // qwen4: the PLE conv history (+ its half) and token history, the QSA indexer cache, the image pool positions
-        DevBuf pconv, pool_pos, pool_pos_alt;
+        DevBuf pconv, pool_pos;
         int pcp = 0;
         std::vector<int32_t> ptok;
         std::vector<DevBuf> ik, ip;
@@ -404,30 +406,54 @@ private:
     int build_commit_table(const std::vector<DevBuf> & ssm, const std::vector<DevBuf> & conv, DevBuf & cl, int lo = 0, int hi = 1 << 30);
     int nr_home_ = 0;                      // recurrent layers in cl_ (all of them on one card)
 
-    // ---- two-card layer split. One object drives both cards: every scratch buffer in reg_ has a copy on each card and
-    // swap_side() exchanges them (with the stream and the GEMM) at the split layer; weights and per-layer state live on the
-    // card that runs the layer. The head card (home) is the current one between calls, so stream() and every device
+    // ---- layer split over N = 2 .. G9_MAX_CARDS stages. One object drives all of them: stage s runs layers [cuts_[s - 1], cuts_[s]) (from
+    // 0, to n_layer) on its card; the last stage, home, also has the head and the MTP block. Every scratch buffer in reg_ has a copy a
+    // stage: the members are the active stage's set (with the stream and the GEMM), Stage holds the others', go_to() exchanges them.
+    // Weights and per-layer state live on the card that runs the layer. Home is active between calls, so stream() and every device
     // pointer the callers read are home's. The residual crosses through pinned host memory (no peer copies).
-    int split_ = 0, dev_far_ = -1, dev_home_ = -1;
-    bool far_ = false;                     // the far card's buffers are swapped in
-    Weights wf_;                           // the far card's layers
+    // Two stages may be on one card (G9_ALLOW_DUP_DEVS=1, testing): each still has its own stream and buffers.
+    struct Stage {
+        int dev = -1, lo = 0, hi = 0;      // its card and layers
+        Weights w;                         // its layers' weights (home's are w_); this and the next five: empty while it is active
+        hipStream_t st = nullptr;
+        std::unique_ptr<Gemm> gemm;
+        std::vector<DevBuf> reg;           // its copies of reg_
+        DevBuf pool_pos;                   // .. of q4_pool_pos_
+        Mv9Buf m9;
+        int nr = 0;                        // recurrent layers in its commit table (stage_cl_)
+        float * xfer = nullptr;            // pinned: the residual rows on their way to the next stage
+        hipEvent_t ev_out = nullptr, ev_in = nullptr;   // they are in xfer (this card's event) / read from it (the next card's)
+    };
+    std::vector<std::unique_ptr<Stage>> stages_;   // empty: no layer split
+    std::vector<int> cuts_;
+    int stage_ = 0, home_ = 0;             // the active stage; the last one
+    // != 0: a layer split, and the layer where the residual leaves the active stage: `split_ && il == split_` in a pass over the layers is
+    // a hop. On home, which no hop leaves, the last cut: il < split_ is another stage's layer
+    int split_ = 0, dev_home_ = -1;
+    bool far_ = false;                     // the active stage is not home
+    Weights wf_;                           // the active stage's weights when it is not home, else empty
     std::vector<DevBuf *> reg_;
-    std::vector<DevBuf> alt_;              // the other card's copies of reg_
-    hipStream_t alt_st_ = nullptr;
-    std::unique_ptr<Gemm> alt_gemm_;
-    DevBuf alt_cl_;                        // the far card's commit table
-    int nr_far_ = 0;
-    float * xfer_ = nullptr;               // pinned: the residual rows of a hop
-    hipEvent_t ev_far_ = nullptr, ev_home_ = nullptr;
-    int owner(int il) const { return split_ && il < split_ ? dev_far_ : dev_home_; }
-    void swap_side();
-    void go_far() { if (split_ && !far_) swap_side(); }
-    void go_home() { if (split_ && far_) swap_side(); }
-    hipStream_t far_st() const { return far_ ? st_ : alt_st_; }
-    hipStream_t lst(int il) const { return !split_ || (owner(il) == dev_far_) == far_ ? st_ : alt_st_; }   // layer il's card's stream
-    void sync_both() { G9_CK(hipStreamSynchronize(st_)); if (split_) G9_CK(hipStreamSynchronize(alt_st_)); }   // the far card's stream, whichever side is active
-    void hop(DevBuf & b, size_t bytes);    // on the far side: b's first bytes to home's b, home becomes current
+    std::vector<DevBuf> stage_cl_;         // the current slot's commit tables of the stages before home (home's: cl_)
+    int stage_of(int il) const { int s = 0; while (s < home_ && il >= cuts_[s]) ++s; return s; }
+    int owner(int il) const { return split_ ? stages_[stage_of(il)]->dev : dev_home_; }
+    hipStream_t stage_st(int s) const { return s == stage_ ? st_ : stages_[s]->st; }
+    void go_to(int s);
+    void go_far() { if (split_) go_to(0); }        // the first layers' stage (the PLE layer's too)
+    void go_home() { if (split_) go_to(home_); }
+    void swap_side() { go_to(far_ ? home_ : 0); }  // between the first stage and home (qwen4_qsa.inc, qwen4_vision.inc: `side`)
+    template <class F> void each_stage(F f) {      // f() with every stage active in turn, the active one first; it is active again after
+        const int at = stage_;
+        f();
+        for (int s = 0; s < (int) stages_.size(); ++s) if (s != at) { go_to(s); f(); }
+        if (split_) go_to(at);
+    }
+    hipStream_t far_st() const { return stage_st(0); }
+    hipStream_t lst(int il) const { return split_ ? stage_st(stage_of(il)) : st_; }   // layer il's card's stream
+    void sync_both() { G9_CK(hipStreamSynchronize(st_)); for (auto & s : stages_) if (s->st) G9_CK(hipStreamSynchronize(s->st)); }   // every stage's
+    void hop(DevBuf & b, size_t bytes);    // b's first bytes to the next stage's b, which becomes the active one
     void hop_x(const float * pend, int nt); // qwen35: add the pending FFN output, hop xres_
+    void mid_pool_positions(int nt);       // qwen4 images, in a stage between the first and home: this pass's rows in its q4_pool_pos_
+    void mid_kvh_reset();                  // host KV: kvh_reset() for the scratch of those stages
     void zero_state(std::vector<DevBuf> & v);   // per-layer buffers on their cards (stream-ordered on one card)
 
     // ---- qwen4exp (QwenConfig::qwen4): qwen4.inc (kernels), qwen4_host.inc (these). DRAFT: one slot, dense QSA (phase 1)
@@ -480,7 +506,6 @@ private:
     void ple_commit(const int32_t * toks, int a, int col = 0);   // conv history + token history after a committed tokens (pn_ from column col)
     const float * q4_prefill_image(const float * embd, int nx, int ny, bool mtp_pairs);
     void q4_record_pool_positions(int pbase, int nt);
-    DevBuf q4_pool_pos_alt_;   // layer split: the other card's copy (swap_side swaps them)
     DevBuf q4_pool_pos_;   // position of each QSA pool’s first KV row; allocated on first image
     void qsa_index(int il, int nt, int pbase, bool defer);       // indexer cache: raw + pooled keys (phase 2 groundwork)
     std::unique_ptr<GGUFFile> pf_;                               // the file holding per_layer_token_embd (null: the model file)
@@ -528,9 +553,11 @@ private:
     int * kflag_ = nullptr;                                      // pinned copy of kst_
     int kstep_ = 0, hc_ = 0;                                     // host KV: step counter; rows [0, hc_) are in host RAM
     // gfx900 (mv_gfx900.hip; empty on other targets)
-    Mv9Buf m9_, m9_alt_;                                         // scratch (m9_alt_: the other card's, layer split; swap_side)
+    Mv9Buf m9_;                                                  // scratch (layer split: the active stage's)
     ExpCache exp_cache_;                                         // optional HBM2 + GTT MoE expert cache (G9_EXP_CACHE_*)
     void exp_cache_step(int n_tokens);
+    struct ExpPeers { std::vector<ExpCache *> ec; std::vector<hipStream_t> st; };
+    ExpPeers exp_peers() const;                                  // row split: ranks 1 .. n - 1's caches and streams
     bool exp_elastic_ok() const;                                 // the experts may move now, and this is the rank that says so
     size_t exp_elastic_keep() const;                             // HBM2 to keep free now
     void exp_elastic_fit(size_t keep, bool grow);                // under `keep` free: shrink; grow: else reclaim what was shed
