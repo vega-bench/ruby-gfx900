@@ -686,6 +686,48 @@ def check_router(tmp):
     log = R.text()
     res("unloading a (least recently used" in log, "router.log", "says what it unloaded and why")
 
+    reg["models"]["guarded"] = dict(reg["models"]["a"], min_available_mib=2**50)
+    single_path = os.path.join(tmp, "single.json")
+    with open(single_path, "w") as f:
+        json.dump(reg, f)
+    R = RouterRun(tmp, single_path, mdir, "32,32", dict(env, API_KEY="", RUBY_SINGLE_RESIDENT="1"),
+                  server_bin=fake, tag="single")
+    try:
+        def status():
+            return jget(http("GET", R.url + "/ruby/status")[1])
+
+        R.chat("a")
+        st, _ = R.chat("guarded")
+        res(st == 503 and R.models()["a"]["state"] == "ready", "router.headroom", "kept a")
+        got = {}
+        stream = threading.Thread(target=lambda: got.update(stream=R.chat("a", stream=True)))
+        stream.start()
+        deadline = time.monotonic() + 5
+        while not R.models()["a"]["inflight"] and time.monotonic() < deadline:
+            time.sleep(0.05)
+        switch = threading.Thread(target=lambda: got.update(reply=R.chat("b")))
+        switch.start()
+        phases = set()
+        while switch.is_alive():
+            phases.add((status()["switch"] or {}).get("phase"))
+            switch.join(0.05)
+        stream.join()
+        m = R.models()
+        res("draining" in phases and "loading" in phases and "[DONE]" in got["stream"][1]
+            and got["reply"][0] == 200 and m["a"]["state"] == "unloaded" and m["b"]["state"] == "ready",
+            "router.single", "stream drained before switching between two models that fit together")
+        st, _ = R.chat("huge")
+        res(st == 507 and R.models()["b"]["state"] == "ready", "router.single-fit", "kept b")
+        st, _ = R.chat("broken")
+        last = status()["last_switch"]
+        res(st == 503 and last["outcome"] == "restored" and last["source"] == "b" and last["target"] == "broken"
+            and R.models()["b"]["state"] == "ready", "router.restore", "failed request, b restored")
+        st, _ = R.chat("broken")
+        res(st == 503 and status()["last_switch"]["outcome"] == "failed" and R.models()["b"]["state"] == "ready",
+            "router.single-cooldown", "no second eviction during cooldown")
+    finally:
+        R.stop()
+
     R = RouterRun(tmp, rpath, mdir, "32,32", dict(env, API_KEY=""), server_bin=fake, tag="fake2")
     try:
         hips = {}

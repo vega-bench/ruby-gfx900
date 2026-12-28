@@ -22,12 +22,14 @@ g9-server's own fit check still runs on every load.
 Settings (env): API_KEY (clients must send "Authorization: Bearer KEY" or "x-api-key: KEY"), RUBY_BACKEND_PORT
 (first backend port, default 39100), RUBY_LOAD_TIMEOUT (s, default 900), RUBY_QUEUE_TIMEOUT (s a request waits for
 busy models to free the cards, default 600), RUBY_REQUEST_TIMEOUT (s of silence from a backend, default 3600),
+RUBY_SINGLE_RESIDENT (one worker at a time, default off; see docs/single-resident.md),
 RUBY_LOG_DIR (backend logs, default /tmp/ruby-serve), RUBY_DEFAULT_MODEL.
 """
 import http.client
 import http.server
 import json
 import os
+from pathlib import Path
 import shlex
 import signal
 import socket
@@ -423,6 +425,113 @@ class Router:
                 "models": {n: b.info() for n, b in self.backends.items()}, "default": self.default}
 
 
+def available_mib():
+    """Conservative Linux headroom, including a visible cgroup v2 memory cap."""
+    try:
+        available = int(Path("/proc/meminfo").read_text().split("MemAvailable:")[1].split()[0]) // 1024
+        root = Path("/sys/fs/cgroup")
+        if (root / "cgroup.controllers").exists():
+            relative = Path("/proc/self/cgroup").read_text().split("0::", 1)[1].splitlines()[0].lstrip("/")
+            group = root / relative
+            if ".." in group.parts or not group.is_dir():
+                return 0
+            while group != root.parent:
+                limit = group / "memory.max"
+                if limit.exists() and (cap := limit.read_text().strip()) != "max":
+                    used = int((group / "memory.current").read_text())
+                    available = min(available, (int(cap) - used) // 2**20)
+                group = group.parent
+        return max(0, available)
+    except (OSError, ValueError, IndexError):
+        return 0
+
+
+class SingleResidentRouter(Router):
+    """Serialize transitions, never inference or release. A failed switch never reroutes the request."""
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.transition = threading.Lock()
+        self.current = self.last = None
+        for b in self.backends.values():
+            limit = b.entry.get("min_available_mib", 0)
+            if type(limit) is not int or limit < 0:
+                raise ValueError("invalid min_available_mib for " + b.name)
+
+    def status(self):
+        with self.cond:
+            return dict(super().status(), switch=self.current, last_switch=self.last)
+
+    def unload(self, name, wait_s=60):
+        start = time.monotonic()
+        if not self.transition.acquire(timeout=wait_s):
+            raise LoadError("switch in progress", 409)
+        try:
+            return super().unload(name, max(0, wait_s - (time.monotonic() - start)))
+        finally:
+            self.transition.release()
+
+    def check_memory(self, b):
+        limit = b.entry.get("min_available_mib", 0)
+        if limit and available_mib() < limit:
+            raise LoadError("insufficient host memory headroom")
+
+    def acquire(self, name):
+        start = time.monotonic()
+        if not self.transition.acquire(timeout=self.queue_timeout):
+            raise LoadError("switch queue timeout")
+        try:
+            with self.cond:
+                target = self.backends[name]
+                for b in self.backends.values():
+                    if b.state == "ready" and b.proc.poll() is not None:
+                        b.state, b.cards, b.proc = "unloaded", [], None
+                if target.state == "ready":
+                    target.inflight += 1
+                    target.last_used = time.time()
+                    return target
+                source = next((b.name for b in self.backends.values()
+                               if b.state == "ready"), None)
+                self.current = dict(source=source, target=name, phase="checking")
+            return self._switch(target, source, start)
+        finally:
+            self.transition.release()
+
+    def _switch(self, target, source, start):
+        name = target.name
+        outcome = "failed"
+        try:
+            if target.state == "failed" and time.time() - target.failed_at < 10:
+                raise LoadError("worker cooling down after failed start")
+            if not self.could_ever_fit(target):
+                raise LoadError("model does not fit these cards", 507)
+            self.check_memory(target)
+            if source:
+                self.current = dict(self.current, phase="draining")
+                super().unload(source, max(0, self.queue_timeout - (time.monotonic() - start)))
+            self.current = dict(self.current, phase="loading")
+            try:
+                self.check_memory(target)
+                result = super().acquire(name)
+            except LoadError:
+                if source:
+                    self.current = dict(self.current, phase="restoring")
+                    try:
+                        self.check_memory(self.backends[source])
+                        self.release(super().acquire(source))
+                        outcome = "restored"
+                    except LoadError:
+                        log("could not restore " + source)
+                raise
+            outcome = "ready"
+            return result
+        finally:
+            with self.cond:
+                self.last = dict(source=source, target=name, outcome=outcome,
+                                 seconds=round(time.monotonic() - start, 3))
+                self.current = None
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "ruby-serve/1"
@@ -689,7 +798,8 @@ def serve(a):
     if kf:
         with open(kf) as f:
             key = f.read().strip()
-    R = Router(reg, mdir, cards, a.server_bin, os.environ.get("RUBY_LOG_DIR", "/tmp/ruby-serve"), a.idle_unload * 60)
+    router = SingleResidentRouter if ruby.switch("RUBY_SINGLE_RESIDENT", False) else Router
+    R = router(reg, mdir, cards, a.server_bin, os.environ.get("RUBY_LOG_DIR", "/tmp/ruby-serve"), a.idle_unload * 60)
     Handler.router, Handler.api_key = R, key or None
     Handler.request_timeout = float(os.environ.get("RUBY_REQUEST_TIMEOUT", "3600"))
     srv = Server((a.host, a.port), Handler)
