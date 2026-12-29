@@ -111,6 +111,6 @@ Only three unticked `#117` items have no overlap with `#124` Section 3:
 - [x] Post **Draft 1** reply to `@urani-dev` in Discussion `#59` (coordinate `G9_GL_TS_LM` + `G9_DFL_TS`).
 - [x] Post **Draft 2** check-in comment on Issue `#124` ("Coming in 2.2.5").
 - [x] Push `pr/glimmer-ts-lm-head` and open PR `#128` (`G9_GL_TS_LM=1`, off by default).
-- [ ] Prep stacked `pr/glimmer-dflash-ts` (`G9_DFL_TS=1`, off by default) on top of `#128`.
+- [x] Prep stacked `pr/glimmer-dflash-ts` (`bd1ddc5`, `G9_DFL_TS=1`, off by default) on top of `#128` — `gfx906` compile & CPU tests passing; ready to push/open as Draft PR on approval.
 - [ ] Run `v2.2.4` `ruby plan` 16 GB MI25 validation + post-`#92` Inkling IQ3_S speed check.
 - [ ] Watch Dec 31 `@randomdreft` `#121` MI50 + 12K `g9-kld` results, `#126` resolution for NemoChonk two-card, and `@glock2how`'s return for `#116` SpillMoe/`exp_cache`.
