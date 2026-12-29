@@ -73,6 +73,7 @@
 #include <cctype>
 #include <cstdlib>
 #include <atomic>
+#include <csignal>
 #include <sys/stat.h>
 #include <condition_variable>
 #include <deque>
@@ -5033,6 +5034,27 @@ int main(int argc, char ** argv) {
     // httplib sets SO_REUSEPORT only (Linux): a restart could not bind over the last server's TIME_WAIT connections,
     // and two servers could share one port. SO_REUSEADDR: rebind after a restart, a live listener still blocks it.
     svr.set_socket_options([](auto s) { int one = 1; setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *) &one, sizeof one); });
+    // The router sends SIGTERM on eviction. Let httplib drain and destroy
+    // the staged model normally instead of exiting with live GPU mappings.
+    const char * stage = getenv("G9_NEMO_HOST_STAGE");
+    if (arch == Arch::NEMOCHONK && stage && atoi(stage)) {
+        static_assert(std::atomic<bool>::is_always_lock_free);
+        static std::atomic<bool> stopping{false};
+        std::atomic<bool> done{false};
+        const auto previous = std::signal(SIGTERM, [](int) { stopping.store(true); });
+        if (previous == SIG_ERR) return 1;
+        std::thread shutdown([&] {
+            while (!done.load()) {
+                if (stopping.load() && svr.is_running()) { svr.stop(); break; }
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+        });
+        const bool ok = svr.listen(host, port);
+        done.store(true);
+        shutdown.join();
+        std::signal(SIGTERM, previous);
+        return ok ? 0 : 1;
+    }
     if (!svr.listen(host, port)) { fprintf(stderr, "g9-server: cannot listen on %s:%d\n", host.c_str(), port); return 1; }
     return 0;
 }
