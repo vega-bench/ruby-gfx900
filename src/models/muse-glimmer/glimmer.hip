@@ -2191,6 +2191,7 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
         G9_CK(hipSetDevice(dev_));
         for (auto & p : ts_->peers) batch1_ = batch1_ && p->batch1_;   // one decision: the ranks' all-reduces must pair up
         for (auto & p : ts_->peers) p->batch1_ = batch1_;
+        for (auto & p : ts_->peers) p->lm_p2p_ = can_p2p(dev_, p->dev_);
     }
 }
 
@@ -2245,6 +2246,8 @@ Glimmer::~Glimmer() {
     if (amax_val_h_) (void) hipHostFree(amax_val_h_);
     if (tkv_h_) (void) hipHostFree(tkv_h_);
     if (tki_h_) (void) hipHostFree(tki_h_);
+    if (lmq8_h_) (void) hipHostFree(lmq8_h_);
+    if (lmraw_h_) (void) hipHostFree(lmraw_h_);
     if (pin_ev_) (void) hipEventDestroy(pin_ev_);
     if (st_) (void) hipStreamDestroy(st_);
 }
@@ -3505,6 +3508,7 @@ void Glimmer::lm_head_raw(const float * d_h, const void * hq8, int n, float * d_
         lm_head_local(0, d_h, hq8, n, d_out, ld, st);
         return;
     }
+    G9_CK(hipSetDevice(dev_));
     // fallback when lm_head is tensor-split but a single-card caller (e.g. non-split DFlash-2) asks for full [n][V] on card 0:
     // run the ranks' parts in parallel and copy those of the ranks past 0 into d_out + v_off_.
     if (!hq8) {
@@ -3513,32 +3517,61 @@ void Glimmer::lm_head_raw(const float * d_h, const void * hq8, int n, float * d_
         hq8 = lmq8_.p;
     }
     const size_t qbytes = (size_t) n * q8_bytes(E);
+    bool need_host = false;
+    for (int r = 1; r < ranks_; ++r) if (!at(r).lm_p2p_) { need_host = true; break; }
+    if (need_host) {
+        if (lmq8_h_cap_ < qbytes) {
+            G9_CK(hipStreamSynchronize(st));
+            if (lmq8_h_) { (void) hipHostFree(lmq8_h_); lmq8_h_ = nullptr; lmq8_h_cap_ = 0; }
+            const size_t cap = std::max(qbytes, (size_t) NMAX * q8_bytes(E));
+            G9_CK(hipHostMalloc(&lmq8_h_, cap, hipHostMallocPortable));
+            lmq8_h_cap_ = cap;
+        }
+        for (int r = 1; r < ranks_; ++r) {
+            Glimmer & p = *ts_->peers[r - 1];
+            if (p.lm_p2p_) continue;
+            const size_t pbytes = (size_t) n * p.v_loc_ * 4;
+            if (p.lmraw_h_cap_ < pbytes) {
+                G9_CK(hipStreamSynchronize(st));
+                G9_CK(hipSetDevice(p.dev_));
+                G9_CK(hipStreamSynchronize(p.st_));
+                G9_CK(hipSetDevice(dev_));
+                if (p.lmraw_h_) { (void) hipHostFree(p.lmraw_h_); p.lmraw_h_ = nullptr; p.lmraw_h_cap_ = 0; }
+                const size_t cap = std::max(pbytes, (size_t) NMAX * p.v_loc_ * 4);
+                G9_CK(hipHostMalloc((void **) &p.lmraw_h_, cap, hipHostMallocPortable));
+                p.lmraw_h_cap_ = cap;
+            }
+        }
+        G9_CK(hipMemcpyAsync(lmq8_h_, hq8, qbytes, hipMemcpyDeviceToHost, st));
+    }
     const float * part[G9_MAX_CARDS] = {};
     hipEvent_t ev[G9_MAX_CARDS] = {};   // [0]: hq8 is there; [r]: rank r's part is
-    G9_CK(hipEventCreateWithFlags(&ev[0], hipEventDisableTiming));
+    G9_CK(hipEventCreateWithFlags(&ev[0], hipEventDisableTiming | hipEventReleaseToSystem));
     G9_CK(hipEventRecord(ev[0], st));
     ts_each([&](int r, Glimmer & p) {
         if (r == 0) { lm_head_local(0, d_h, hq8, n, d_out, ld, st); return; }
         G9_CK(hipSetDevice(p.dev_));
         G9_CK(hipStreamWaitEvent(p.st_, ev[0], 0));
         if (n > p.lmq8_rows_) { p.lmq8_.alloc(qbytes); p.lmq8_rows_ = n; }
-        G9_CK(hipMemcpyPeerAsync(p.lmq8_.p, p.dev_, hq8, dev_, qbytes, p.st_));
-        float * out = p.logits_.as<float>();
-        if (ranks_ > 2) {   // the drafter's only way there: the target's last logits stay
-            const size_t need = (size_t) std::max(n, NMAX) * p.v_loc_ * 4;
-            if (p.lmraw_.n < need) p.lmraw_.alloc(need);
-            out = p.lmraw_.as<float>();
-        }
+        if (p.lm_p2p_) G9_CK(hipMemcpyPeerAsync(p.lmq8_.p, p.dev_, hq8, dev_, qbytes, p.st_));
+        else G9_CK(hipMemcpyAsync(p.lmq8_.p, lmq8_h_, qbytes, hipMemcpyHostToDevice, p.st_));
+        const size_t need = (size_t) std::max(n, NMAX) * p.v_loc_ * 4;
+        if (p.lmraw_.n < need) p.lmraw_.alloc(need);
+        float * out = p.lmraw_.as<float>();
         p.lm_head_local(0, nullptr, p.lmq8_.p, n, out, p.v_loc_, p.st_);
         part[r] = out;
-        G9_CK(hipEventCreateWithFlags(&ev[r], hipEventDisableTiming));
+        if (!p.lm_p2p_) G9_CK(hipMemcpyAsync(p.lmraw_h_, out, (size_t) n * p.v_loc_ * 4, hipMemcpyDeviceToHost, p.st_));
+        G9_CK(hipEventCreateWithFlags(&ev[r], hipEventDisableTiming | hipEventReleaseToSystem));
         G9_CK(hipEventRecord(ev[r], p.st_));
     });
     G9_CK(hipSetDevice(dev_));
     for (int r = 1; r < ranks_; ++r) {
         const Glimmer & p = at(r);
         G9_CK(hipStreamWaitEvent(st, ev[r], 0));
-        G9_CK(hipMemcpy2DAsync(d_out + p.v_off_, (size_t) ld * 4, part[r], (size_t) p.v_loc_ * 4, (size_t) p.v_loc_ * 4, n, hipMemcpyDefault, st));
+        if (p.lm_p2p_)
+            G9_CK(hipMemcpy2DAsync(d_out + p.v_off_, (size_t) ld * 4, part[r], (size_t) p.v_loc_ * 4, (size_t) p.v_loc_ * 4, n, hipMemcpyDefault, st));
+        else
+            G9_CK(hipMemcpy2DAsync(d_out + p.v_off_, (size_t) ld * 4, p.lmraw_h_, (size_t) p.v_loc_ * 4, (size_t) p.v_loc_ * 4, n, hipMemcpyHostToDevice, st));
     }
     for (int r = 0; r < ranks_; ++r) {
         G9_CK(hipSetDevice(at(r).dev_));

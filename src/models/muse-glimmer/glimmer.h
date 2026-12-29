@@ -339,7 +339,12 @@ private:
     bool attn_f16_ = true, pf_f16_ = true, attn_dec_f16_ = true, attn_fa_ = true;
     DevBuf lmq8_;                             // lm_head_raw: q8_1 rows of its input
     int lmq8_rows_ = 0;
-    DevBuf lmraw_;                            // lm_head_raw on a rank past 0 of more than two: its part of the logits
+    DevBuf lmraw_;                            // lm_head_raw on a rank past 0: its part of the logits (never clobbers logits_)
+    bool lm_p2p_ = false;                     // rank > 0: bidirectional P2P with rank 0 (else lm_head_raw stages via host RAM)
+    void * lmq8_h_ = nullptr;                 // rank 0 pinned staging for lm_head_raw input when any peer lacks P2P
+    size_t lmq8_h_cap_ = 0;
+    float * lmraw_h_ = nullptr;               // rank > 0 pinned staging for lm_head_raw logits when lacking P2P
+    size_t lmraw_h_cap_ = 0;
     DevBuf w4y_, lmw4y_;                      // k_gl_w4 activations: the passes', lm_head_raw's (its own stream)
     DevBuf rope_inv_;                         // precomputed RoPE inv_freq [2][HD/2] (0: global, 1: swa)
     int w4min_ = 1, vgemm_ = 0;               // G9_GL_W4, G9_GL_VERIFY_GEMM

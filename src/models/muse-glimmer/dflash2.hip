@@ -1374,9 +1374,13 @@ void DFlash2Drafter::init_rank(const GGUFFile & f, const DFlash2Host & h) {
     cand_.alloc((size_t) P * NSEG * TOP * 4 * 2); cval_.alloc((size_t) P * NSEG * TOP * 4 * 2);
     if (rank_ == 0) {
         lat_.alloc((size_t) P * sizeof(LatticeRow)); gate_.alloc((size_t) T * RK * 4);
-        if (ts_) { cand_peer_.alloc((size_t) P * TOP * 4); cval_peer_.alloc((size_t) P * TOP * 4); }
+        if (ts_) {
+            cand_peer_.alloc((size_t) P * TOP * 4); cval_peer_.alloc((size_t) P * TOP * 4);
+            G9_CK(hipEventCreateWithFlags(&ev_tap_, hipEventDisableTiming | hipEventReleaseToSystem));
+        }
     } else {
-        G9_CK(hipEventCreateWithFlags(&ev_r1_, hipEventDisableTiming));
+        G9_CK(hipEventCreateWithFlags(&ev_r1_, hipEventDisableTiming | hipEventReleaseToSystem));
+        G9_CK(hipEventCreateWithFlags(&ev_tap_h2d_, hipEventDisableTiming | hipEventReleaseToSystem));
     }
     {
         static_assert(ING % 16 == 0, "ING");
@@ -1440,6 +1444,7 @@ DFlash2Drafter::DFlash2Drafter(const std::string & path, int64_t n_vocab, DFlash
         dev_ = tgt_.peer.dev0;
         nh_ = NH / 2; nkv_ = NKV / 2; f_ = F / 2;
         v_loc_ = tgt_.peer.v_loc0; v_off_ = 0;
+        p2p_ = can_p2p(dev_, tgt_.peer.dev1);
     } else {
         v_loc_ = n_vocab; v_off_ = 0;
     }
@@ -1448,6 +1453,10 @@ DFlash2Drafter::DFlash2Drafter(const std::string & path, int64_t n_vocab, DFlash
         PeerInit pi{&f, &spec_, &h, 1, tgt_.peer.dev1};
         peer_.reset(new DFlash2Drafter(pi, tgt_, tgt_.peer.st1, opt_));
         G9_CK(hipSetDevice(dev_));
+        if (!p2p_) {
+            G9_CK(hipHostMalloc((void **) &cand_h_, (size_t) P * TOP * 4, hipHostMallocPortable));
+            G9_CK(hipHostMalloc((void **) &cval_h_, (size_t) P * TOP * 4, hipHostMallocPortable));
+        }
     }
     if (const char * e = getenv("G9_DFL_PROF"); e && atoi(e) > 0) {
         prof_ = std::make_unique<Prof>();
@@ -1458,7 +1467,8 @@ DFlash2Drafter::DFlash2Drafter(const std::string & path, int64_t n_vocab, DFlash
     fprintf(stderr, "dflash2: %s: %.2f GiB on card %d%s (Q4_K %.2f, conv / selector_hidden %.3f, selector tables %.3f), taps at target layers %d %d %d %d %d, mask %d; "
                     "Q4_K products %s%s\n",
             path.c_str(), weight_bytes() / 1073741824.0, dev_,
-            ts_ ? (" + " + std::to_string((int) (peer_->weight_bytes() / 1048576)) + " MiB on card " + std::to_string(peer_->dev_) + " [tensor-split]").c_str() : "",
+            ts_ ? (" + " + std::to_string((int) (peer_->weight_bytes() / 1048576)) + " MiB on card " + std::to_string(peer_->dev_) +
+                   (p2p_ ? " [tensor-split]" : " [tensor-split, host-staged]")).c_str() : "",
             q4_.n / 1073741824.0, sm_arena_.n / 1073741824.0, sel_.n / 1073741824.0, spec_.taps[0],
             spec_.taps[1], spec_.taps[2], spec_.taps[3], spec_.taps[4], spec_.mask_token,
             w4_ ? "on k_gl_w4 (one weight pass a draft, q/k/v and gate/up fused)"
@@ -1467,9 +1477,17 @@ DFlash2Drafter::DFlash2Drafter(const std::string & path, int64_t n_vocab, DFlash
 }
 
 DFlash2Drafter::~DFlash2Drafter() {
+    if (peer_) { (void) hipSetDevice(peer_->dev_); if (peer_->st_) (void) hipStreamSynchronize(peer_->st_); }
+    (void) hipSetDevice(dev_);
+    if (st_) (void) hipStreamSynchronize(st_);
     peer_.reset();
     gg_.reset();
     if (ev_r1_) { (void) hipSetDevice(dev_); (void) hipEventDestroy(ev_r1_); }
+    if (ev_tap_) { (void) hipSetDevice(dev_); (void) hipEventDestroy(ev_tap_); }
+    if (ev_tap_h2d_) { (void) hipSetDevice(dev_); (void) hipEventDestroy(ev_tap_h2d_); }
+    if (cand_h_) (void) hipHostFree(cand_h_);
+    if (cval_h_) (void) hipHostFree(cval_h_);
+    if (tap_copy_h_) (void) hipHostFree(tap_copy_h_);
     if (erow_h_) (void) hipHostFree(erow_h_);
     if (lat_h_) (void) hipHostFree(lat_h_);
 }
@@ -1749,9 +1767,35 @@ void DFlash2Drafter::ingest(DFlash2Ctx & c, const float * taps, int n, int pos0)
         taps1 = tgt_.peer.tap_buffer_rank(1) + at / 4;
     } else {
         const size_t bytes = (size_t) n * TW * 4;
-        G9_CK(hipSetDevice(peer_->dev_));
-        if (peer_->tap_copy_.n < bytes) peer_->tap_copy_.alloc(bytes);
-        G9_CK(hipMemcpyAsync(peer_->tap_copy_.p, taps, bytes, hipMemcpyDefault, peer_->st_));
+        G9_CK(hipSetDevice(dev_));
+        if (p2p_) {
+            G9_CK(hipEventRecord(ev_tap_, st_));
+            G9_CK(hipSetDevice(peer_->dev_));
+            G9_CK(hipStreamWaitEvent(peer_->st_, ev_tap_, 0));
+            if (peer_->tap_copy_.n < bytes) peer_->tap_copy_.alloc(bytes);
+            G9_CK(hipMemcpyPeerAsync(peer_->tap_copy_.p, peer_->dev_, taps, dev_, bytes, peer_->st_));
+        } else {
+            if (tap_copy_h_cap_ < bytes) {
+                G9_CK(hipStreamSynchronize(st_));
+                G9_CK(hipSetDevice(peer_->dev_));
+                G9_CK(hipStreamSynchronize(peer_->st_));
+                G9_CK(hipSetDevice(dev_));
+                tap_h2d_pending_ = false;
+                if (tap_copy_h_) { (void) hipHostFree(tap_copy_h_); tap_copy_h_ = nullptr; tap_copy_h_cap_ = 0; }
+                G9_CK(hipHostMalloc((void **) &tap_copy_h_, bytes, hipHostMallocPortable));
+                tap_copy_h_cap_ = bytes;
+            } else if (tap_h2d_pending_) {
+                G9_CK(hipStreamWaitEvent(st_, peer_->ev_tap_h2d_, 0));
+            }
+            G9_CK(hipMemcpyAsync(tap_copy_h_, taps, bytes, hipMemcpyDeviceToHost, st_));
+            G9_CK(hipEventRecord(ev_tap_, st_));
+            G9_CK(hipSetDevice(peer_->dev_));
+            G9_CK(hipStreamWaitEvent(peer_->st_, ev_tap_, 0));
+            if (peer_->tap_copy_.n < bytes) peer_->tap_copy_.alloc(bytes);
+            G9_CK(hipMemcpyAsync(peer_->tap_copy_.p, tap_copy_h_, bytes, hipMemcpyHostToDevice, peer_->st_));
+            G9_CK(hipEventRecord(peer_->ev_tap_h2d_, peer_->st_));
+            tap_h2d_pending_ = true;
+        }
         taps1 = peer_->tap_copy_.as<float>();
         G9_CK(hipSetDevice(dev_));
     }
@@ -1955,8 +1999,14 @@ void DFlash2Drafter::draft_queue(DFlash2Ctx & c, int32_t id_last, int pos, int n
             }
         }
         if (dr.rank_ == 1) {
-            G9_CK(hipMemcpyAsync(cand_peer_.p, dr.cand_.p, (size_t) nh * TOP * 4, hipMemcpyDefault, dr.st_));
-            G9_CK(hipMemcpyAsync(cval_peer_.p, dr.cval_.p, (size_t) nh * TOP * 4, hipMemcpyDefault, dr.st_));
+            const size_t nbytes = (size_t) nh * TOP * 4;
+            if (p2p_) {
+                G9_CK(hipMemcpyPeerAsync(cand_peer_.p, dev_, dr.cand_.p, dr.dev_, nbytes, dr.st_));
+                G9_CK(hipMemcpyPeerAsync(cval_peer_.p, dev_, dr.cval_.p, dr.dev_, nbytes, dr.st_));
+            } else {
+                G9_CK(hipMemcpyAsync(cand_h_, dr.cand_.p, nbytes, hipMemcpyDeviceToHost, dr.st_));
+                G9_CK(hipMemcpyAsync(cval_h_, dr.cval_.p, nbytes, hipMemcpyDeviceToHost, dr.st_));
+            }
             G9_CK(hipEventRecord(dr.ev_r1_, dr.st_));
         }
         dr.pmark(Prof::TOPK);
@@ -1966,6 +2016,11 @@ void DFlash2Drafter::draft_queue(DFlash2Ctx & c, int32_t id_last, int pos, int n
         tgt_.peer.ts_exec([&] { run_body(*this, c.ring); }, [&] { run_body(*peer_, c.ring1); });
         G9_CK(hipSetDevice(dev_));
         G9_CK(hipStreamWaitEvent(st_, peer_->ev_r1_, 0));
+        if (!p2p_) {
+            const size_t nbytes = (size_t) nh * TOP * 4;
+            G9_CK(hipMemcpyAsync(cand_peer_.p, cand_h_, nbytes, hipMemcpyHostToDevice, st_));
+            G9_CK(hipMemcpyAsync(cval_peer_.p, cval_h_, nbytes, hipMemcpyHostToDevice, st_));
+        }
         k_topk_merge<<<nh, 2 * TOP, 0, st_>>>(cand_.as<int>(), cval_.as<float>(), cand_peer_.as<int>(), cval_peer_.as<float>());
     } else {
         run_body(*this, c.ring);

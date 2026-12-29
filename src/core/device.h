@@ -192,4 +192,29 @@ CopyProbe make_probe_result(const DeviceScope & sc, double gibs_per_s, const std
 size_t device_free_bytes();
 size_t device_total_bytes();
 
+// True iff two distinct cards have bidirectional peer access (and G9_RS_P2P != 0).
+// Direct cross-GPU copies (hipMemcpyPeerAsync / hipMemcpyDefault) fault on ROCm when
+// only one card can reach the other's VRAM (e.g. asymmetric BAR size), so require both
+// directions before allowing direct copies; otherwise callers stage through pinned host RAM.
+inline bool can_p2p(int dev_a, int dev_b) {
+    if (dev_a < 0 || dev_b < 0 || dev_a == dev_b) return false;
+    const char * e = getenv("G9_RS_P2P");
+    if (e && *e && atoi(e) <= 0) return false;
+    int can0 = 0, can1 = 0;
+    if (hipDeviceCanAccessPeer(&can0, dev_a, dev_b) != hipSuccess || !can0) { (void) hipGetLastError(); return false; }
+    if (hipDeviceCanAccessPeer(&can1, dev_b, dev_a) != hipSuccess || !can1) { (void) hipGetLastError(); return false; }
+    int prev = -1;
+    (void) hipGetDevice(&prev);
+    bool ok = true;
+    const int d[2] = {dev_a, dev_b};
+    for (int i = 0; i < 2; ++i) {
+        if (hipSetDevice(d[i]) != hipSuccess) { (void) hipGetLastError(); ok = false; break; }
+        const hipError_t err = hipDeviceEnablePeerAccess(d[i ^ 1], 0);
+        (void) hipGetLastError();
+        if (err != hipSuccess && err != hipErrorPeerAccessAlreadyEnabled) { ok = false; break; }
+    }
+    if (prev >= 0) (void) hipSetDevice(prev);
+    return ok;
+}
+
 } // namespace g9

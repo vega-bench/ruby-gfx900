@@ -397,12 +397,20 @@ private:
     hipStream_t st_;
     Gemm * gemm_ = nullptr;
     bool ts_ = false;
+    bool p2p_ = false;                      // rank 0: bidirectional P2P with peer (else stage through pinned host RAM)
     int rank_ = 0, dev_ = 0;
     int nh_ = dfl2::NH, nkv_ = dfl2::NKV, f_ = dfl2::F;
     int64_t v_loc_ = 0, v_off_ = 0;
     std::unique_ptr<DFlash2Drafter> peer_;
     hipEvent_t ev_r1_ = nullptr;
+    hipEvent_t ev_tap_ = nullptr;           // rank 0: signals taps / tap_copy_h_ ready for rank 1
+    hipEvent_t ev_tap_h2d_ = nullptr;       // rank 1: signals tap_copy_h_ upload finished
+    bool tap_h2d_pending_ = false;
     DevBuf tap_copy_;                       // rank 1 fallback if caller passes a non-mirrored taps pointer
+    float * tap_copy_h_ = nullptr;          // rank 0 pinned staging for non-mirrored taps when !p2p_
+    size_t tap_copy_h_cap_ = 0;
+    int * cand_h_ = nullptr;                // rank 0 pinned staging for rank 1 top-K merge when !p2p_
+    float * cval_h_ = nullptr;
     std::unique_ptr<Weights> w_;            // the F32 vectors (norms)
     std::map<std::string, DevMat> qm_;      // the Q4_K matrices, v4 layout (load_q4k)
     DevBuf q4_;                             // their arena
