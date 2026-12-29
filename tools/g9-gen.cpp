@@ -279,7 +279,7 @@ static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const 
                 double t_draft = 0;
                 if (nd == 0 && dft && room > 0 && dctx.hi == m.n_past()) {
                     const auto ta = clk::now();
-                    nd = dft->draft(dctx, pend, m.n_past(), dd, conf);
+                    nd = std::min(room, dft->draft(dctx, pend, m.n_past(), dd, conf, room));
                     t_draft = std::chrono::duration<double, std::milli>(clk::now() - ta).count();
                     dfl_ms += t_draft;
                     nd = ctl.pick(conf, std::min(room, nd));

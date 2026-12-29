@@ -10,6 +10,7 @@
 #include <mutex>
 #include <string>
 #include <vector>
+#include "g9-server-guard.h"
 
 namespace g9gauge {
 
@@ -29,6 +30,7 @@ public:
     }
     // chunk boundary: the slot's position is now n_past. The rate is the last chunk's: its tokens over its time.
     void mark(int slot, int n_past, double t = now_s()) {
+        g9guard::beat();
         std::lock_guard<std::mutex> lk(mu_);
         if (slot < 0 || slot >= (int) s_.size() || !s_[slot].on) return;
         S & x = s_[slot];

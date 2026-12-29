@@ -482,7 +482,10 @@ private:
     }
 
     statement_ptr parse_unary_expression() {
-        if (is(token::unary_operator)) {
+        // After a keyword such as 'else', the lexer sees an identifier and
+        // classifies the following sign as binary. Here an operand is required.
+        if (is(token::unary_operator) ||
+                (is(token::additive_binary_operator) && (peek().value == "-" || peek().value == "+"))) {
             depth_guard guard(*this);
             size_t start_pos = current;
             auto op = next();

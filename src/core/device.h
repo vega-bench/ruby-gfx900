@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -113,6 +114,80 @@ struct DevBuf {
     void release() { if (p) (void) hipFree(p); p = nullptr; n = 0; }
     template <class T> T * as() const { return (T *) p; }
 };
+
+// Device capability record: the single place that says what this engine can execute on the device it runs on. Readers:
+// the weight guard in model.cpp, the fit planner in fit.cpp and tools/g9-device. It never branches on a model
+// architecture name, and the instruction-level fields are filled only for a device arch this engine characterises. A
+// record that could not be read carries the reason: an upload or a fit plan fails rather than assuming compatibility.
+#ifndef G9_KERNEL_TARGET
+#define G9_KERNEL_TARGET "gfx906"   // CMake sets this from CMAKE_HIP_ARCHITECTURES; the fallback is the same value
+#endif
+constexpr int kG9KernelLanes = 64;   // the wavefront width the v4 layout and the kernel exchanges assume
+
+struct DeviceCaps {
+    int index = -1;                     // the device described; -1 when the record is unavailable
+    std::string error;                  // why it is unavailable; empty when it is
+    std::string name;                   // as the driver reports it
+    std::string bdf;                    // PCI bus id, lower case, as the driver reports it
+    std::string arch;                   // "gfx906"
+    std::string target;                 // the arch plus the feature modes the driver stated, e.g. "gfx906:sramecc+:xnack-"
+    bool sramecc_reported = false, xnack_reported = false;   // a mode the driver did not state is unknown, not off
+    bool sramecc = false, xnack = false;
+    int lanes = 0;                      // wavefront width
+    int lds_group_kib = 0;              // shared memory one workgroup may take
+    int units = 0;                      // compute units
+    long long clock_mhz = 0;
+    size_t memory_bytes = 0;            // total on the card, as the driver reports it
+    double bandwidth_peak_gibs = 0;     // from the reported memory clock and bus width; 0 when not reported
+    double bandwidth_measured_gibs = 0; // unset until a read-bandwidth probe measures it (ticket 9)
+    std::string matrix = "none";        // matrix/tensor instructions: none on gfx906 (no MFMA, no rocWMMA)
+    std::string dot4 = "absent";        // v_dot4_i32_i8: available, with the toolchain-emission caveat on gfx906
+    std::string byte_perm;              // v_perm_b32 on gfx906 (HIP __byte_perm spills to scratch)
+    std::string shuffle;                // ds_bpermute, what __shfl_xor lowers to
+    bool found() const { return index >= 0; }
+};
+
+// The two HIP entry points a device scope needs. Injecting them lets the restore path be tested with a failure that
+// cannot be produced on healthy hardware; production passes no hooks and uses the real calls.
+struct HipHooks {
+    std::function<hipError_t(int *)> get;
+    std::function<hipError_t(int)> set;
+};
+
+// Selects one device so the calls in its scope run there, then restores the caller's device. ok is false unless the
+// device named was selected, so a failed selection never leaves another card's answers in the result. Call restore()
+// before reading restore_error: the destructor only calls it as a fallback.
+struct DeviceScope {
+    int dev = -1, prev = -1;
+    bool ok = false, holding = false;
+    const HipHooks * hooks = nullptr;
+    std::string what, error, restore_error;
+    DeviceScope(int dev, const char * what, const HipHooks * hooks = nullptr);   // NOLINT: one-argument on purpose
+    void restore();                              // checked; sets restore_error when the caller's device cannot be put back
+    ~DeviceScope();
+    DeviceScope(const DeviceScope &) = delete;
+    DeviceScope & operator=(const DeviceScope &) = delete;
+};
+
+int device_visible_count();                   // HIP device count, -1 when the driver cannot be asked
+DeviceCaps device_caps(int dev = -1);         // by value; a failed read is retried and never kept as authority
+std::string device_caps_line(int dev = -1);   // one line describing one device
+bool device_kernel_compatible(const std::string & arch, int lanes, std::string & why);   // the rule on its own
+bool kernels_match_device(int dev, std::string & why);   // false when the record is unavailable as well as unfit
+bool kernels_match_device(std::string & why);            // on the device this thread is on
+
+struct MemBytes { size_t free_b = 0, total_b = 0; std::string error; };
+MemBytes device_memory(int dev, const HipHooks * hooks = nullptr);   // live on the named device (-1: this thread's)
+
+struct CopyProbe {
+    double gibs_per_s = 0;                    // device-to-device copy: every byte is read and written
+    int dev = -1, prev = -1;
+    std::string error, restore_error;
+};
+CopyProbe device_measure_copy(int dev, size_t mib, const HipHooks * hooks = nullptr);   // probes dev, then restores the caller's device
+// the two result shapes, assembled after the scope has restored: a primary failure and a lost device are kept apart
+MemBytes make_memory_result(const DeviceScope & sc, const std::string & primary_error, size_t free_b, size_t total_b);
+CopyProbe make_probe_result(const DeviceScope & sc, double gibs_per_s, const std::string & primary_error);
 
 size_t device_free_bytes();
 size_t device_total_bytes();

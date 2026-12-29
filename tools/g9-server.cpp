@@ -57,6 +57,7 @@
 #include "img_ident.h"
 #include "vision.h"
 #include "g9-stream.h"
+#include "g9-server-guard.h"
 #include "g9-rag.h"   // --embed / --rerank (embeddings and reranking, off by default)
 #include "g9-api.h"
 #include "json-schema-to-grammar.h"
@@ -205,9 +206,14 @@ static std::vector<int32_t> lookup_strip(const Text & tx, const std::vector<int3
     std::vector<int32_t> alt;
     static const int on = getenv("G9_LOOKUP_STRIP") ? atoi(getenv("G9_LOOKUP_STRIP")) : 2;
     if (!on || T.size() < 16) return alt;
+    static const std::vector<std::string> pc = [&] {
+        std::vector<std::string> v(tx.n_vocab());
+        for (int i = 0; i < (int) v.size(); ++i) v[i] = tx.piece(i);
+        return v;
+    }();
     std::string s;
     s.reserve(T.size() * 4);
-    for (int32_t t : T) if (t >= 0) s += tx.piece(t); else if (s.empty() || s.back() != '\n') s += '\n';   // an image's rows (negative ids) end a numbered run
+    for (int32_t t : T) if (t >= 0) s += t < (int32_t) pc.size() ? pc[t] : tx.piece(t); else if (s.empty() || s.back() != '\n') s += '\n';   // an image's rows (negative ids) end a numbered run
     static const char * arrow = "\xe2\x86\x92";   // U+2192
     if (on < 2 && s.find(arrow) == std::string::npos && s.find('\t') == std::string::npos) return alt;
     auto put = [&](const std::string & seg) {
@@ -782,9 +788,9 @@ private:
     // t if the grammar allows it, else the sampler's pick among the allowed tokens
     int32_t constrain(Slot & S, int32_t t, const float * row) {
         if (S.smp->allowed(t) || S.smp->release_if_cut(t)) return t;
-        std::vector<int32_t> ki; std::vector<float> kv;
-        const int n = allowed_row(S, row, ki, kv);
-        return n ? S.smp->sample_topk(ki.data(), kv.data(), n) : t;
+        std::vector<float> lg(m_->n_vocab());
+        m_->row_to_host(row, lg.data());
+        return S.smp->sample_allowed(lg.data(), t);
     }
     // what slot S's sampler needs of n logits rows (device, n_vocab apart), for draw()
     struct Rows {
@@ -2349,9 +2355,7 @@ public:
                 if (r.ink_call >= 0 && (y == r.ink_text || (y == r.ink_think && thought))) y = r.ink_call;
                 if (y == r.ink_think) thought = true;
                 if (!smp.allowed(y)) {   // the grammar refuses it: the sampler's pick among the allowed tokens
-                    int32_t ki[64]; float kv[64];
-                    const int n = smp.topk_allowed(lg.data(), 64, ki, kv);
-                    if (n) y = smp.sample_topk(ki, kv, n);
+                    y = smp.sample_allowed(lg.data(), y);
                 }
                 smp.accept(y);
                 if (tx->is_eog(y)) { out.finish = "stop"; break; }
@@ -2540,11 +2544,7 @@ public:
             // the sampler's token for a logits row (the tool grammar's pick when it refuses the plain one)
             auto pick = [&]() {
                 int32_t y = smp.sample(lg.data());
-                if (!smp.allowed(y)) {
-                    int32_t ki[64]; float kv[64];
-                    const int n = smp.topk_allowed(lg.data(), 64, ki, kv);
-                    if (n) y = smp.sample_topk(ki, kv, n);
-                }
+                if (!smp.allowed(y)) y = smp.sample_allowed(lg.data(), y);
                 return y;
             };
             // the reply takes token y (picked on lg): false when it ends there (out.finish set)
@@ -2807,11 +2807,7 @@ public:
                 }
                 if (row < 0) m.logits_to_host(lg.data()); else m.verify_logits_to_host(row, lg.data());
                 int32_t y = smp.sample(lg.data());
-                if (!smp.allowed(y)) {
-                    int32_t ai[64]; float av[64];
-                    const int cnt = smp.topk_allowed(lg.data(), 64, ai, av);
-                    if (cnt) y = smp.sample_topk(ai, av, cnt);
-                }
+                if (!smp.allowed(y)) y = smp.sample_allowed(lg.data(), y);
                 return y;
             };
 
@@ -3212,9 +3208,7 @@ private:
         if (y == r.ink_think) S.thought = true;
         if (!S.smp->allowed(y)) {   // the grammar refuses it: the sampler's pick among the allowed tokens
             if (S.tkK > 0) m_->logits_to_host(lg.data(), b);
-            int32_t ai[64]; float av[64];
-            const int n = S.smp->topk_allowed(lg.data(), 64, ai, av);
-            if (n) y = S.smp->sample_topk(ai, av, n);
+            y = S.smp->sample_allowed(lg.data(), y);
         }
         S.smp->accept(y);
         return y;
@@ -3361,9 +3355,7 @@ private:
         if (y == r.ink_think) S.thought = true;
         if (!S.smp->allowed(y)) {
             m_->logits_to_host(lg.data(), 0);
-            int32_t ai[64]; float av[64];
-            const int n = S.smp->topk_allowed(lg.data(), 64, ai, av);
-            if (n) y = S.smp->sample_topk(ai, av, n);
+            y = S.smp->sample_allowed(lg.data(), y);
         }
         S.smp->accept(y);
         return y;
@@ -3478,14 +3470,21 @@ struct Metrics {
 static Metrics g_met;
 static GenOut gen_counted(GenEngine & eng, const std::vector<int32_t> & T, const GenReq & r,
                           const std::function<bool(const std::string &, bool)> & on_text) {
-    struct In { In() { ++g_met.inflight; } ~In() { --g_met.inflight; } } in;
+    struct In { In() { g9guard::beat(); ++g_met.inflight; } ~In() { --g_met.inflight; } } in;
+    const g9guard::Running run(r.gone);
     try {
-        GenOut o = eng.generate(T, r, on_text);
+        GenOut o = eng.generate(T, r, [&](const std::string & t, bool fin) { g9guard::beat(); return on_text(t, fin); });
+        if (g9guard::ended && o.finish == "cancelled") throw std::runtime_error("ended");
         std::lock_guard<std::mutex> lk(g_met.mu);
         ++g_met.req_ok; g_met.n_prompt += o.n_prompt - o.n_reused; g_met.n_reused += o.n_reused; g_met.n_gen += o.n_gen;
         g_met.t_prompt += o.t_prompt; g_met.t_gen += o.t_gen;
         return o;
-    } catch (...) { std::lock_guard<std::mutex> lk(g_met.mu); ++g_met.req_err; throw; }
+    } catch (...) {
+        { std::lock_guard<std::mutex> lk(g_met.mu); ++g_met.req_err; }
+        if (!g9guard::ended) throw;
+        if (r.gone) r.gone->store(false);   // the server ended it, the client is still there: it gets the error
+        throw std::runtime_error("the server is stopping; the reply is not complete");
+    }
 }
 
 static std::string rand_id(const char * pre) {
@@ -3529,7 +3528,7 @@ static Reply run_whole(GenEngine & eng, const Prep & p, const httplib::Request *
     guard.step(r.o.text, true, p.parse);
     r.msg = guard.prev;
     r.msg.role = "assistant";
-    if ((r.o.finish == "stop" && guard.unfinished_call()) || cut_in_call(guard, r.o.finish)) { r.msg.tool_calls.clear(); r.msg.content = r.o.text; }
+    if ((r.o.finish == "stop" && guard.unfinished_call()) || cut_in_call(guard, r.o.finish)) { r.msg.tool_calls.clear(); r.msg.content = text_after_thinking(r.o.text, r.msg); }
     return r;
 }
 // streamed: each delta to on_diff (false: the client is gone, the request is cancelled); guard holds what was sent
@@ -3971,8 +3970,10 @@ int main(int argc, char ** argv) {
     };
 
     httplib::Server svr;
+    if (!staged_nemo) g9guard::install();
+    httplib::Server::HandlerWithResponse auth;
     if (!api_key.empty())   // every route but /health needs "Authorization: Bearer KEY" or "x-api-key: KEY" (compared in constant time)
-        svr.set_pre_routing_handler([&](const httplib::Request & rq, httplib::Response & res) {
+        auth = [&](const httplib::Request & rq, httplib::Response & res) {
             if (rq.path == "/health") return httplib::Server::HandlerResponse::Unhandled;
             auto same = [](const std::string & h, const std::string & want) {
                 unsigned diff = (unsigned) (h.size() ^ want.size());
@@ -3990,9 +3991,36 @@ int main(int argc, char ** argv) {
                                 "application/json");
             }
             return httplib::Server::HandlerResponse::Handled;
-        });
+        };
     else if (host != "127.0.0.1" && host != "localhost" && host != "::1")
         fprintf(stderr, "g9-server: warning: listening on %s with no --api-key; anyone who can reach this port can use it\n", host.c_str());
+    // full, stuck, stopping: g9-server-guard.h
+    const int queue_max = g9guard::env_int("G9_QUEUE_MAX", 256), stall_s = g9guard::env_int("G9_HEALTH_STALL", 300);
+    const int places_max = queue_max ? eng.n_slots() + queue_max : 0;
+    svr.set_pre_routing_handler([&](const httplib::Request & rq, httplib::Response & res) {
+        using R = httplib::Server::HandlerResponse;
+        if (auth && auth(rq, res) == R::Handled) return R::Handled;
+        const bool stop = g9guard::stopping || stopping.load();
+        if (rq.path == "/health" || (!stop && !g9api::generates(rq.method, rq.path))) return R::Unhandled;
+        if (!stop && g9guard::enter(places_max)) return R::Unhandled;
+        const std::string m = stop ? "the server is stopping" : "the server is busy: " + std::to_string(queue_max) + " requests are already waiting; try again shortly";
+        res.set_header("Retry-After", "5");
+        const char a = api_of(rq.path);
+        if (a == 'l') ollama_err(res, 503, m);
+        else if (a == 'a') anth_err(res, stop ? 503 : 529, m, "overloaded_error");
+        else oai_err(res, stop ? 503 : 429, m, stop ? "server_error" : "rate_limit_error");
+        return R::Handled;
+    });
+    svr.set_post_routing_handler([](const httplib::Request &, httplib::Response & res) {
+        if (!g9guard::holds) return;
+        if (!res.content_provider_) { g9guard::leave(); return; }   // the answer is ready; a stream keeps its place to the end
+        res.content_provider_resource_releaser_ = [old = std::move(res.content_provider_resource_releaser_)](bool ok) { if (old) old(ok); g9guard::leave(); };
+    });
+    if (places_max)   // a thread for every request that may wait, and some for /health, /metrics and the rest
+        svr.new_task_queue = [places_max] {
+            const size_t n = CPPHTTPLIB_THREAD_POOL_COUNT;
+            return new httplib::ThreadPool(n, std::max(n * 4, (size_t) places_max + 32));
+        };
     rag.routes(svr);   // /v1/embeddings, /v1/rerank: 501 "not enabled" without --embed / --rerank
     // unknown paths: 404 in the path's API format
     svr.set_error_handler([&](const httplib::Request & rq, httplib::Response & res) {
@@ -4014,7 +4042,12 @@ int main(int argc, char ** argv) {
         else oai_err(res, 500, m, "server_error");
     });
     svr.Get("/", [](const httplib::Request &, httplib::Response & res) { res.set_content("{\"status\":\"ok\"}", "application/json"); });
-    svr.Get("/health", [](const httplib::Request &, httplib::Response & res) { res.set_content("{\"status\":\"ok\"}", "application/json"); });
+    svr.Get("/health", [stall_s](const httplib::Request &, httplib::Response & res) {
+        const bool stop = g9guard::stopping || stopping.load();
+        const int s = g9guard::stalled_s(g_met.inflight.load(), stall_s);
+        if (stop || s) res.status = 503;
+        res.set_content((stop ? json{{"status", "stopping"}} : s ? json{{"status", "stuck"}, {"seconds", s}} : json{{"status", "ok"}}).dump(), "application/json");
+    });
     svr.Get("/slots", [&](const httplib::Request &, httplib::Response & res) {
         res.set_content(eng.slots_json().dump(), "application/json");
     });
@@ -4547,7 +4580,7 @@ int main(int argc, char ** argv) {
         const bool ic = ink_chat;
         p.parse = [pp, ic, ink_tools](const std::string & text, bool partial) {
             if (ic) return Text::inkling_parse(text, ink_tools, partial);
-            return common_chat_parse(common_chat_input(text), partial, *pp);
+            return drop_lone_think_tag(common_chat_parse(common_chat_input(text), partial, *pp));
         };
         // Inkling: where its last consumed <|end_message|> ends, so the final step never re-sends the delimiter
         if (ink_chat) p.consumed = [ink_tools](const std::string & text) { size_t e; Text::inkling_parse(text, ink_tools, false, &e); return e; };
@@ -4602,7 +4635,7 @@ int main(int argc, char ** argv) {
         if (auto e = parse_body(rq, body); !e.empty()) { oai_err(res, 400, e); return; }
         Prep p;
         const auto gone = std::make_shared<std::atomic<bool>>(false);
-        try { const auto watch = watch_client(rq, gone); p = prepare(body, gone); }
+        try { const auto watch = watch_client(rq, gone); g9api::check_chat_options(body); p = prepare(body, gone); }
         catch (const ReadGone &) { client_left(res); return; }
         catch (const std::exception & e) { oai_err(res, 400, e.what()); return; }
         if (too_long(p)) { oai_too_long(res, p); return; }
@@ -5045,6 +5078,7 @@ int main(int argc, char ** argv) {
     // httplib sets SO_REUSEPORT only (Linux): a restart could not bind over the last server's TIME_WAIT connections,
     // and two servers could share one port. SO_REUSEADDR: rebind after a restart, a live listener still blocks it.
     svr.set_socket_options([](auto s) { int one = 1; setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *) &one, sizeof one); });
+    g9guard::serving = true;
     // The router sends SIGTERM on eviction. Let httplib drain and destroy
     // the staged model normally instead of exiting with live GPU mappings.
     if (staged_nemo) {

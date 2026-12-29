@@ -3,8 +3,10 @@
 // below. Every text of a pass shares the matmuls: tokens of all texts are stacked into one [T][n_embd] batch.
 #include "embed.h"
 #include "gemm.h"
+#include "fit.h"
 #include <hip/hip_fp16.h>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -173,6 +175,7 @@ EmbedModel::EmbedModel(const std::string & path, int max_tokens) : path_(path), 
         for (int r = 0; r < c_.n_cls_out; ++r) embed_row(f_, cls, r, cls_.data() + (size_t) r * c_.n_embd);
     }
     gemm_ = std::make_unique<Gemm>(st_);
+    run({std::vector<int32_t>((size_t) std::min(max_t_, 2048), 0)});   // a pass of ordinary size has its scratch before the chat model is fitted
     fprintf(stderr, "g9: %s: %s, weights %.0f MiB, up to %d tokens a text, loaded in %.1f s\n", path.c_str(), c_.summary().c_str(),
             w_.bytes() / 1048576.0, max_t_, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
 }
@@ -184,9 +187,30 @@ EmbedModel::~EmbedModel() {
     if (st_) (void) hipStreamDestroy(st_);
 }
 
+size_t EmbedModel::row_bytes() const {
+    const EmbedConfig & c = c_;
+    const size_t E = c.n_embd, Q = (size_t) c.n_head * c.head_dim, KV = (size_t) c.n_head_kv * c.head_dim;
+    return 3 * E * 4 + std::max(2 * Q + 3 * KV, 2 * (size_t) c.n_ff) * 4 + 8;
+}
+
+// The chat model beside this one was given the rest of the card, and an allocation that fails ends the server. So a pass that needs
+// more scratch than is free is not started: this buffer's growth, the matrix multiplies' own (fp16 rows), and 256 MB left over.
+// What is free now can be the chat model's: part of its buffers come with its first long prompt. So growth also stays within what the
+// memory check left over (fit_left); before 2.2.4 a long text could take that part, and the next long chat ended the server.
+static std::atomic<size_t> grown{0};   // by all embedding models since that check
+
+bool EmbedModel::room(int T) const {
+    if (T <= cap_) return true;
+    if (fit_left != SIZE_MAX && grown + (size_t) (T - cap_) * (row_bytes() + row_bytes() / 2) > fit_left) return false;
+    size_t f = 0, t = 0;
+    G9_CK(hipMemGetInfo(&f, &t));
+    return f + (size_t) cap_ * row_bytes() >= (size_t) T * (row_bytes() + row_bytes() / 2) + ((size_t) 256 << 20);
+}
+
 void EmbedModel::ensure(int T) {
     if (T <= cap_) return;
-    const int n = std::max(T, std::min(max_t_, std::max(256, 2 * cap_)));   // grow in steps: fewer reallocations
+    int n = std::max(T, std::min(max_t_, std::max(256, 2 * cap_)));   // grow in steps: fewer reallocations
+    if (n > T && !room(n)) n = T;
     const EmbedConfig & c = c_;
     const int64_t E = c.n_embd, Q = (int64_t) c.n_head * c.head_dim, KV = (int64_t) c.n_head_kv * c.head_dim;
     const int64_t attn = 2 * Q + 2 * KV + KV, ffn = 2 * (int64_t) c.n_ff;   // q, ao, k, v, kh + vh (halves) | gate, up
@@ -197,6 +221,7 @@ void EmbedModel::ensure(int T) {
     pos_.alloc((size_t) n * 4);
     idx_.alloc((size_t) n * 4);
     pool_.alloc((size_t) n * E * 4);
+    if (fit_left != SIZE_MAX) grown += (size_t) (n - cap_) * (row_bytes() + row_bytes() / 2);
     cap_ = n;
 }
 
@@ -215,7 +240,10 @@ std::vector<std::vector<float>> EmbedModel::run(const std::vector<std::vector<in
     size_t g0 = 0;
     int nt = 0;
     for (size_t i = 0; i <= seqs.size(); ++i) {
-        if (i == seqs.size() || nt + (int) seqs[i].size() > max_t_) {
+        if (i < seqs.size() && !room((int) seqs[i].size()))
+            throw std::runtime_error("input " + std::to_string(i) + " is " + std::to_string(seqs[i].size()) + " tokens: the card has no memory left for a pass that long beside the chat model "
+                                     "(a smaller --ctx leaves more)");
+        if (i == seqs.size() || nt + (int) seqs[i].size() > max_t_ || !room(nt + (int) seqs[i].size())) {
             if (!grp.empty()) forward(grp, out.data() + g0);
             grp.clear(); g0 = i; nt = 0;
             if (i == seqs.size()) break;

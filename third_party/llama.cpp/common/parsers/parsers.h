@@ -39,6 +39,17 @@ std::string common_chat_template_generation_prompt_impl(
     const std::optional<json> & tools_override = std::nullopt,
     const std::optional<json> & additional_context = std::nullopt);
 
+// g9: common_chat_template_generation_prompt_impl given `rendered`, the render of these inputs and overrides: when the
+// inputs ask for the generation prompt and continue nothing, that render is the one with it, so only the one without
+// it is made (a long conversation was rendered three times a request, now twice)
+std::string common_chat_template_generation_prompt_given(
+    const common_chat_template & tmpl,
+    const autoparser::generation_params & inputs,
+    const std::string & rendered,
+    const std::optional<json> & messages_override = std::nullopt,
+    const std::optional<json> & tools_override = std::nullopt,
+    const std::optional<json> & additional_context = std::nullopt);
+
 bool is_lfm2_template(const std::string & src);
 
 bool is_inkling2_template(const std::string & src);

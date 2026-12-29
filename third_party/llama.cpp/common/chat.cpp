@@ -1163,6 +1163,27 @@ std::string common_chat_template_generation_prompt_impl(
     return gen_prompt.substr(prefix_len);
 }
 
+std::string common_chat_template_generation_prompt_given(
+    const common_chat_template & tmpl,
+    const autoparser::generation_params & inputs,
+    const std::string & rendered,
+    const std::optional<json> & messages_override,
+    const std::optional<json> & tools_override,
+    const std::optional<json> & additional_context) {
+    if (!inputs.add_generation_prompt || inputs.continue_final_message != COMMON_CHAT_CONTINUATION_NONE) {
+        return common_chat_template_generation_prompt_impl(tmpl, inputs, messages_override, tools_override, additional_context);
+    }
+    autoparser::generation_params params = inputs;
+    params.add_generation_prompt = false;
+    const std::string no_gen_prompt = common_chat_template_direct_apply_impl(tmpl, params, messages_override, tools_override, additional_context).str();
+    size_t prefix_len = 0;
+    const size_t min_size = std::min(no_gen_prompt.size(), rendered.size());
+    while (prefix_len < min_size && no_gen_prompt[prefix_len] == rendered[prefix_len]) {
+        prefix_len++;
+    }
+    return rendered.substr(prefix_len);
+}
+
 std::string common_chat_template_generation_prompt(
     const common_chat_template & tmpl,
     const autoparser::generation_params & inputs) {

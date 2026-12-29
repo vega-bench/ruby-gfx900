@@ -89,6 +89,7 @@ FitCards fit_qwen_cards(const GGUFFile & f, const QwenConfig & c, bool load_mtp,
 
 // fit_ctx over fit_qwen_cards with the cards' own free memory: the card with the least room decides. A layer split without
 // cuts writes those it picked back into G9_SPLIT (0,1,2:15,30) for the model constructor.
+extern size_t fit_left;    // VRAM the last fit found free beyond what the model will need at its context (SIZE_MAX: no fit was made); embed.hip grows into it
 extern size_t fit_extra;   // VRAM fit_qwen_ctx keeps free on one card for what is loaded beside the model (the DFlash2 drafter)
 int fit_qwen_ctx(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool kv_q8, int ckpt_per_slot, const std::string & mtp_path,
                  int n_ctx, bool ctx_given, int n_slots, const std::string & model_path);

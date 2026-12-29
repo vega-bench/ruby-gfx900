@@ -428,8 +428,7 @@ public:
                             gr = false;
                             fprintf(stderr, "g9-server: Muse Glimmer: a parameter value holds the format's own markup: grammar off for this reply\n");
                         } else {
-                            int32_t ai[64]; float av[64];
-                            if (const int n = smp.topk_allowed(lg.data(), 64, ai, av)) y = smp.sample_topk(ai, av, n);
+                            y = smp.sample_allowed(lg.data(), y);
                         }
                     }
                     if (lp && !ends(y)) out.lps.push_back(token_logprob(lg.data(), V, y, r.logprobs));
@@ -1241,8 +1240,7 @@ private:
                     S.gr = false;
                     fprintf(stderr, "g9-server: Muse Glimmer: a parameter value holds the format's own markup: grammar off for this reply\n");
                 } else {
-                    int32_t ai[64]; float av[64];
-                    if (const int n = S.smp->topk_allowed(lg_.data(), 64, ai, av)) y = S.smp->sample_topk(ai, av, n);
+                    y = S.smp->sample_allowed(lg_.data(), y);
                 }
             }
             if (S.lp && !ends(S, y)) S.job->out.lps.push_back(token_logprob(lg_.data(), (int) lg_.size(), y, S.job->r.logprobs));

@@ -257,6 +257,7 @@ bool ckpt_split_host() {
 
 int fit_ckpt_vram(int n_slots) { return ckpt_split_host() ? 0 : ckpt_vram_per_slot(n_slots); }
 
+size_t fit_left = SIZE_MAX;
 size_t fit_extra = 0;
 
 // ---- the cards of a run (one card, or those of a split) and what each holds
@@ -1024,8 +1025,10 @@ static int fit_ctx_hints(const FitPlan & p, int n_ctx, bool ctx_given, int n_slo
                 gb(p.weights), gb(p.fixed + (size_t) n_slots * p.per_slot), (p.per_token + p.per_token_all) / 1024.0, ctx,
                 n_slots > 1 ? " x slots" : "", gb(p.need(ctx, n_slots)), gb(p.free), mx);
     };
-    if (p.need(n_ctx, n_slots) <= p.free) { summary(n_ctx); return n_ctx; }
+    const auto left = [&](int ctx) { const size_t n = p.need(ctx, n_slots); fit_left = p.free > n ? p.free - n : 0; };
+    if (p.need(n_ctx, n_slots) <= p.free) { summary(n_ctx); left(n_ctx); return n_ctx; }
     if (!ctx_given) {
+        left(mx);
         summary(mx);
         fprintf(stderr, "fit: --ctx %d does not fit in %.1f GB free; using --ctx %d (the most that fits%s)\n", n_ctx, gb(p.free), mx,
                 n_slots > 1 ? ", per slot" : "");
