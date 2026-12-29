@@ -1961,6 +1961,9 @@ struct NemoCard {
         if (ev_ids) (void) hipEventDestroy(ev_ids);
         if (st) (void) hipStreamDestroy(st);
         if (hbm_pool) (void) hipFree(hbm_pool);
+        // Separate the large expert pool unmap from the scratch and
+        // weight arenas. Keep the staged path on its owning device.
+        if (cold_store && hbm_pool) std::this_thread::sleep_for(std::chrono::milliseconds(250));
         if (transfer) (void) hipHostFree(transfer);
         if (gtt_host && !cold_store) (void) hipHostFree(gtt_host);
     }
@@ -2838,8 +2841,12 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
     // was asked, and the slots what is left of the room. None when every trunk expert is in HBM2
     if (staged) {
         const size_t scratch = (size_t) c_.n_expert * slab_b;
-        if (room <= scratch) throw std::runtime_error("Nemo: no headroom for staging");
-        hbm_budget = std::min(hbm_budget, room - scratch);
+        // Reserve space for late runtime allocations on both ranks, even
+        // with an explicit expert budget. min_free precedes warm-up.
+        constexpr size_t reserve = size_t{2} << 30;
+        if (min_free <= reserve || min_free - reserve <= scratch)
+            throw std::runtime_error("Nemo: no headroom for staging");
+        hbm_budget = std::min(hbm_budget, min_free - reserve - scratch);
     }
     int stage_slots = 0;
     if (!staged && vmax_ > 1 && env_on("G9_NEMO_STAGE_GTT", true) && std::min(hbm_budget, total_exp_b) < total_exp_b && vmax_ * c_.n_expert_used <= 256) {
@@ -2954,6 +2961,8 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
             C.gtt_host = C.cold_store.get();
             C.cold_device.alloc((size_t) c_.n_expert * slab_b);
             C.gtt_dev = C.cold_device.as<uint8_t>();
+            G9_CK(hipMemsetAsync(C.gtt_dev, 0, C.cold_device.n, C.st));
+            G9_CK(hipStreamSynchronize(C.st));
             const size_t bytes = C.batch * slab_b;
             G9_CK(hipHostMalloc(&C.transfer, bytes + (size_t) NEMO_SPEC_COLS * c_.n_expert_used * sizeof(int),
                                 hipHostMallocMapped | hipHostMallocPortable));
@@ -3004,7 +3013,15 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
                     repack_mxfp4_slice(raw_u + (size_t) e * raw_u_mat, c_.moe_latent, row0, 0, c_.moe_latent, ff_loc, dst);
                     repack_mxfp4_slice(raw_d + (size_t) e * raw_d_mat, ff_full, 0, k0, ff_loc, c_.moe_latent, dst + up_b);
                 }
-                G9_CK(hipMemcpy(C.hbm_slot_ptr(m, first), buf, (size_t) count * slab_b, hipMemcpyHostToDevice));
+                if (C.transfer) {
+                    // Use the owning rank's stream for the initial upload
+                    // as well as decode. Fence before CPU reuse of buf.
+                    G9_CK(hipMemcpyAsync(C.hbm_slot_ptr(m, first), buf, (size_t) count * slab_b,
+                                         hipMemcpyHostToDevice, C.st));
+                    G9_CK(hipStreamSynchronize(C.st));
+                } else {
+                    G9_CK(hipMemcpy(C.hbm_slot_ptr(m, first), buf, (size_t) count * slab_b, hipMemcpyHostToDevice));
+                }
                 first += count;
             }
             if (h_m < c_.n_expert) {
@@ -3027,8 +3044,15 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
     for (int r = 0; r < n_cards_; ++r) {
         ScopedDev sd(devs_[r]);
         NemoCard & C = *card_[r];
-        G9_CK(hipMemcpy(C.d_up_ptrs.p, up_ptrs[r].data(), up_ptrs[r].size() * sizeof(uint8_t *), hipMemcpyHostToDevice));
-        G9_CK(hipMemcpy(C.d_dn_ptrs.p, dn_ptrs[r].data(), dn_ptrs[r].size() * sizeof(uint8_t *), hipMemcpyHostToDevice));
+        if (C.transfer) {
+            // Retain the host tables until both copies have completed.
+            G9_CK(hipMemcpyAsync(C.d_up_ptrs.p, up_ptrs[r].data(), up_ptrs[r].size() * sizeof(uint8_t *), hipMemcpyHostToDevice, C.st));
+            G9_CK(hipMemcpyAsync(C.d_dn_ptrs.p, dn_ptrs[r].data(), dn_ptrs[r].size() * sizeof(uint8_t *), hipMemcpyHostToDevice, C.st));
+            G9_CK(hipStreamSynchronize(C.st));
+        } else {
+            G9_CK(hipMemcpy(C.d_up_ptrs.p, up_ptrs[r].data(), up_ptrs[r].size() * sizeof(uint8_t *), hipMemcpyHostToDevice));
+            G9_CK(hipMemcpy(C.d_dn_ptrs.p, dn_ptrs[r].data(), dn_ptrs[r].size() * sizeof(uint8_t *), hipMemcpyHostToDevice));
+        }
     }
     const double t_exp = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_exp0).count();
     const std::string h_str = (h_min < h_max ? std::to_string(h_min) + ".." : std::string()) + std::to_string(h_max);
@@ -3082,7 +3106,20 @@ NemoChonk::~NemoChonk() {
         catch (const std::exception & e) { fprintf(stderr, "nemochonk: drain failed: %s\n", e.what()); }
     }
     pool_.reset();
-    for (int r = 0; r < n_cards_; ++r) card_[r].reset();
+    for (int r = 0; r < n_cards_; ++r) {
+        if (!card_[r] || !card_[r]->cold_store) {
+            card_[r].reset();
+            continue;
+        }
+        // Keep the owning device current through member destruction too.
+        int prev = 0;
+        const bool restore = hipGetDevice(&prev) == hipSuccess && prev != card_[r]->dev;
+        if (restore) (void) hipSetDevice(card_[r]->dev);
+        card_[r].reset();
+        // Let deferred driver work from one rank settle before the next.
+        if (restore) (void) hipSetDevice(prev);
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
     comm_.reset();   // after the streams its kernels ran on
     if (h_emb_pin_) (void) hipHostFree(h_emb_pin_);
     for (int r = 0; r < 2; ++r) {
