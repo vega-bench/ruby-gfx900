@@ -686,6 +686,135 @@ def check_router(tmp):
     log = R.text()
     res("unloading a (least recently used" in log, "router.log", "says what it unloaded and why")
 
+    # Unit-test available_mib() parsing (host, cgroup v2 hierarchy, --cgroupns=host, hybrid lines, safety)
+    # and SingleResidentRouter slow-restore cooldown refresh without sleeping.
+    sys.path.insert(0, os.path.join(ROOT, "scripts"))
+    try:
+        from ruby_router import LoadError as RouterLoadError, SingleResidentRouter, available_mib
+    finally:
+        sys.path.pop(0)
+    mem_dir = os.path.join(tmp, "mem_unit")
+    os.makedirs(mem_dir, exist_ok=True)
+    meminfo = os.path.join(mem_dir, "meminfo")
+    cg_proc = os.path.join(mem_dir, "cgroup")
+    cg_root = os.path.join(mem_dir, "sys_cg")
+    open(meminfo, "w").write("MemTotal:       32768000 kB\nMemAvailable:   10240000 kB\n")
+    res(available_mib(meminfo, cg_proc, cg_root) == 10000, "router.mem-host", "plain MemAvailable")
+    os.makedirs(os.path.join(cg_root, "slice", "leaf"), exist_ok=True)
+    open(os.path.join(cg_root, "cgroup.controllers"), "w").write("memory\n")
+    open(os.path.join(cg_root, "memory.max"), "w").write("max\n")
+    open(os.path.join(cg_root, "slice", "memory.max"), "w").write(str(4096 * 2**20) + "\n")
+    open(os.path.join(cg_root, "slice", "memory.current"), "w").write(str(1024 * 2**20) + "\n")
+    open(os.path.join(cg_root, "slice", "leaf", "memory.max"), "w").write(str(8192 * 2**20) + "\n")
+    open(os.path.join(cg_root, "slice", "leaf", "memory.current"), "w").write(str(512 * 2**20) + "\n")
+    open(cg_proc, "w").write("12:memory:/ignored0::/bad\n0::/slice/leaf\n")
+    res(available_mib(meminfo, cg_proc, cg_root) == 3072, "router.mem-cgroup-v2", "hybrid lines + parent cgroup cap")
+    open(os.path.join(cg_root, "memory.max"), "w").write(str(6000 * 2**20) + "\n")
+    open(os.path.join(cg_root, "memory.current"), "w").write(str(2000 * 2**20) + "\n")
+    open(cg_proc, "w").write("0::/system.slice/docker-abc.scope\n")
+    res(available_mib(meminfo, cg_proc, cg_root) == 4000, "router.mem-cgroupns-host", "falls back to cgroup root")
+    open(cg_proc, "w").write("0::/../../etc\n")
+    res(available_mib(meminfo, cg_proc, cg_root) == 0, "router.mem-traversal", "rejects .. path")
+    res(available_mib(os.path.join(mem_dir, "missing"), cg_proc, cg_root) == 0, "router.mem-missing", "missing meminfo -> 0")
+
+    bad_reg = {"models": {"a": dict(reg["models"]["a"], min_available_mib=-1)}}
+    try:
+        SingleResidentRouter(bad_reg, mdir, [{"index": 0, "label": "32G", "vram": 32 * 2**30}], fake, os.path.join(tmp, "bad_log"))
+        bad_died = False
+    except SystemExit as e:
+        bad_died = e.code == 1
+    res(bad_died, "router.single-bad-mib", "invalid min_available_mib exits via ruby.die")
+
+    # Slow restore (>10 s) must refresh target.failed_at so an immediate retry still hits cooldown.
+    slow_reg = {"models": {"a": dict(reg["models"]["a"]), "b": dict(reg["models"]["b"])}}
+    sr = SingleResidentRouter(slow_reg, mdir, [{"index": 0, "label": "32G", "vram": 32 * 2**30}], fake, os.path.join(tmp, "slow_log"))
+    a_b, b_b = sr.backends["a"], sr.backends["b"]
+    a_b.state, a_b.cards, a_b.need = "ready", [0], 10.0
+    unloads = []
+    from unittest.mock import patch
+    from ruby_router import Router as BaseRouter
+
+    def fake_unload(self, name, wait_s=60):
+        unloads.append(name)
+        self.backends[name].state = "unloaded"
+        return True
+
+    def fake_acquire(self, name):
+        b = self.backends[name]
+        if name == "b":
+            b.state, b.error, b.failed_at = "failed", "boom", time.time() - 15
+            raise RouterLoadError("b failed to load: boom")
+        b.state, b.inflight = "ready", 1
+        return b
+
+    with patch.object(BaseRouter, "unload", fake_unload), patch.object(BaseRouter, "acquire", fake_acquire):
+        try:
+            sr.acquire("b")
+            first_err = ""
+        except RouterLoadError as e:
+            first_err = str(e)
+        last_after_restore = sr.status()["last_switch"]
+        try:
+            sr.acquire("b")
+            second_err = ""
+        except RouterLoadError as e:
+            second_err = str(e)
+    res("boom" in first_err and "boom" in second_err and unloads == ["a"]
+        and last_after_restore["outcome"] == "restored" and sr.status()["last_switch"] == last_after_restore
+        and a_b.state == "ready",
+        "router.single-cooldown-slow-restore", "refreshed cooldown after >10s restore without re-evicting source")
+
+    reg["models"]["guarded"] = dict(reg["models"]["a"], min_available_mib=2**50)
+    if os.path.exists("/proc/meminfo"):
+        reg["models"]["guarded_ok"] = dict(reg["models"]["a"], min_available_mib=1)
+    single_path = os.path.join(tmp, "single.json")
+    with open(single_path, "w") as f:
+        json.dump(reg, f)
+    R = RouterRun(tmp, single_path, mdir, "32,32", dict(env, API_KEY="", RUBY_SINGLE_RESIDENT="1"),
+                  server_bin=fake, tag="single")
+    try:
+        def status():
+            return jget(http("GET", R.url + "/ruby/status")[1])
+
+        R.chat("a")
+        st, _ = R.chat("guarded")
+        res(st == 503 and status()["last_switch"]["outcome"] == "restored" and R.models()["a"]["state"] == "ready",
+            "router.headroom", "refused guarded, restored a")
+        if "guarded_ok" in reg["models"]:
+            st, _ = R.chat("guarded_ok")
+            res(st == 200 and R.models()["guarded_ok"]["state"] == "ready" and R.models()["a"]["state"] == "unloaded",
+                "router.headroom-ok", "loaded guarded_ok with min_available_mib=1")
+            R.chat("a")
+        got = {}
+        stream = threading.Thread(target=lambda: got.update(stream=R.chat("a", stream=True)))
+        stream.start()
+        deadline = time.monotonic() + 5
+        while not R.models()["a"]["inflight"] and time.monotonic() < deadline:
+            time.sleep(0.05)
+        switch = threading.Thread(target=lambda: got.update(reply=R.chat("b")))
+        switch.start()
+        phases = set()
+        while switch.is_alive():
+            phases.add((status()["switch"] or {}).get("phase"))
+            switch.join(0.05)
+        stream.join()
+        m = R.models()
+        res("draining" in phases and "loading" in phases and "[DONE]" in got["stream"][1]
+            and got["reply"][0] == 200 and m["a"]["state"] == "unloaded" and m["b"]["state"] == "ready",
+            "router.single", "stream drained before switching between two models that fit together")
+        st, _ = R.chat("huge")
+        res(st == 507 and R.models()["b"]["state"] == "ready", "router.single-fit", "kept b")
+        st, _ = R.chat("broken")
+        last = status()["last_switch"]
+        res(st == 503 and last["outcome"] == "restored" and last["source"] == "b" and last["target"] == "broken"
+            and R.models()["b"]["state"] == "ready", "router.restore", "failed request, b restored")
+        st, body = R.chat("broken")
+        res(st == 503 and "failed to load" in body and status()["last_switch"] == last
+            and R.models()["b"]["state"] == "ready",
+            "router.single-cooldown", "no second eviction during cooldown; preserves error and last_switch")
+    finally:
+        R.stop()
+
     R = RouterRun(tmp, rpath, mdir, "32,32", dict(env, API_KEY=""), server_bin=fake, tag="fake2")
     try:
         hips = {}
