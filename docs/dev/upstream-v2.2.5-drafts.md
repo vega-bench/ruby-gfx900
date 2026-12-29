@@ -1,7 +1,7 @@
 # Upstream `v2.2.5`: drafts & posted record
 
 Coordination comments and PR descriptions for `G0ldd1/ruby-gfx906` following `v2.2.4` (`26383db`, 2026-12-28), Issue `#124`, and Discussion `#59`.
-- **Posted 2026-12-29:** PR `#128` (`pr/glimmer-ts-lm-head`), Discussion `#59` reply (`discussioncomment-20871220`), Issue `#124` check-in (`issuecomment-8185689808`).
+- **Posted 2026-12-29:** PR `#128` (`pr/glimmer-ts-lm-head`), Draft PR `#129` (`pr/glimmer-dflash-ts`, stacked on `#128`), Discussion `#59` reply (`discussioncomment-20871220`), Issue `#124` check-in (`issuecomment-8185689808`).
 
 ---
 
