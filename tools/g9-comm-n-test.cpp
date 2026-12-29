@@ -341,6 +341,52 @@ static void test_timeout(const std::vector<int> & devs, int mode, const std::str
     verdict(e == 1 && ms < 5000, tag + s);
 }
 
+// startup exchange probe (probe_gpu_link): healthy coherent host memory passes and leaves buffer zeroed;
+// disconnected buffers time out cleanly without hanging
+static void test_link_probe(int nd) {
+    unsetenv("G9_RS_PROBE");
+    verdict(ts_probe_enabled(), "probe: G9_RS_PROBE default on");
+    setenv("G9_RS_PROBE", "0", 1);
+    verdict(!ts_probe_enabled(), "probe: G9_RS_PROBE=0 off");
+    setenv("G9_RS_PROBE", "1", 1);
+    verdict(ts_probe_enabled(), "probe: G9_RS_PROBE=1 on");
+    unsetenv("G9_RS_PROBE");
+    if (nd < 2) return;
+    const unsigned fl = hipHostMallocCoherent | hipHostMallocPortable | hipHostMallocMapped;
+    uint32_t * ha = nullptr, * hb = nullptr;
+    G9_CK(hipHostMalloc((void **) &ha, 512, fl));
+    G9_CK(hipHostMalloc((void **) &hb, 512, fl));
+    memset(ha, 0x55, 512);
+    memset(hb, 0x55, 512);
+    void * da0 = nullptr, * da1 = nullptr, * db1 = nullptr;
+    G9_CK(hipSetDevice(0)); G9_CK(hipHostGetDevicePointer(&da0, ha, 0));
+    G9_CK(hipSetDevice(1)); G9_CK(hipHostGetDevicePointer(&da1, ha, 0)); G9_CK(hipHostGetDevicePointer(&db1, hb, 0));
+
+    const LinkProbeResult p01 = probe_gpu_link(0, 1, da0, da1, 256, 2000);
+    bool z01 = true;
+    for (int i = 0; i < 64; ++i) if (ha[i] != 0u) z01 = false;
+    char msg[160];
+    snprintf(msg, sizeof msg, "probe: host 0 -> 1 passes (%.1f us) and restores zeros", p01.us);
+    verdict(p01.ok && p01.code == 0 && z01, msg);
+
+    const LinkProbeResult p10 = probe_gpu_link(1, 0, da1, da0, 256, 2000);
+    bool z10 = true;
+    for (int i = 0; i < 64; ++i) if (ha[i] != 0u) z10 = false;
+    snprintf(msg, sizeof msg, "probe: host 1 -> 0 passes (%.1f us) and restores zeros", p10.us);
+    verdict(p10.ok && p10.code == 0 && z10, msg);
+
+    // Disjoint buffers simulate a silently dropped cross-card write (e.g. broken cross-root-port P2P)
+    const auto t0 = std::chrono::steady_clock::now();
+    const LinkProbeResult bad = probe_gpu_link(0, 1, da0, db1, 256, 200);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    snprintf(msg, sizeof msg, "probe: disjoint buffer times out cleanly (code %d, %.0f ms, %s)", bad.code, ms, bad.detail.c_str());
+    verdict(!bad.ok && bad.code == 1 && ms >= 100 && ms < 2000, msg);
+
+    G9_CK(hipHostFree(ha));
+    G9_CK(hipHostFree(hb));
+    G9_CK(hipSetDevice(0));
+}
+
 int main(int argc, char ** argv) {
     bool do_bench = true;
     int only = 0;
@@ -352,6 +398,7 @@ int main(int argc, char ** argv) {
     int nd = 0;
     if (hipGetDeviceCount(&nd) != hipSuccess || nd < 1) { fprintf(stderr, "g9-comm-n-test: no HIP device\n"); return 2; }
     printf("%d card(s)\n", nd);
+    test_link_probe(nd);
     std::string gpu, virt;
     for (int N : {2, 3, 4, 6, 8}) {
         if (only && N != only) continue;

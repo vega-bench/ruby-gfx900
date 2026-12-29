@@ -431,6 +431,18 @@ struct GlTsComm {
             limit[r] = (unsigned long long) (khz > 0 ? khz : 100000) * 1000ull * 30ull;   // 30 s
         }
         p2p_init();
+        if (dev[0] != dev[1] && ts_probe_enabled()) {
+            for (int q = 0; q < 2; ++q) {
+                if (p2p[q]) continue;
+                const LinkProbeResult pr = probe_gpu_link(dev[q], dev[q ^ 1], dbuf[q][q], dbuf[q ^ 1][q], 2 * GTS_FLOATS * 4);
+                if (!pr.ok) {
+                    const int dw = dev[q], dr = dev[q ^ 1];
+                    release();
+                    (void) hipSetDevice(prev);
+                    throw std::runtime_error(ts_host_probe_error(dw, dr, pr.detail));
+                }
+            }
+        }
         G9_CK(hipSetDevice(prev));
     }
     void p2p_init() {
@@ -472,6 +484,16 @@ struct GlTsComm {
             }
             G9_CK(hipMemset(p, 0, nb + nf));   // flags start at 0, as the host ones
             G9_CK(hipDeviceSynchronize());
+            if (w != h && ts_probe_enabled()) {
+                const LinkProbeResult pr = probe_gpu_link(w, h, p, p, nb + nf);
+                if (!pr.ok) {
+                    fprintf(stderr, "g9: glimmer G9_RS_P2P: startup probe failed for rank %d (card %d -> card %d, %s): %s — falling back to host memory\n",
+                            q, w, h, kind, pr.detail.c_str());
+                    (void) hipSetDevice(h);
+                    (void) hipFree(p);
+                    continue;
+                }
+            }
             p2p_mem[q] = p; p2p[q] = true;
             for (int r = 0; r < 2; ++r) {   // the same address on both cards (the writer maps the holder's memory at its addresses)
                 dbuf[r][q] = (float *) p;
@@ -484,16 +506,17 @@ struct GlTsComm {
             fprintf(stderr, "g9: glimmer G9_RS_P2P=%d: %s (can-access-peer %d->%d %d, %d->%d %d)\n", want,
                     p2p[0] && p2p[1] ? "symmetric" : p2p[0] || p2p[1] ? "one way" : "host memory", dev[0], dev[1], can[0], dev[1], dev[0], can[1]);
     }
-    ~GlTsComm() {
+    void release() {
         int prev = 0;
         (void) hipGetDevice(&prev);
         for (int q = 0; q < 2; ++q)
-            if (p2p_mem[q]) { (void) hipSetDevice(dev[q ^ 1]); (void) hipFree(p2p_mem[q]); }
+            if (p2p_mem[q]) { (void) hipSetDevice(dev[q ^ 1]); (void) hipFree(p2p_mem[q]); p2p_mem[q] = nullptr; }
         (void) hipSetDevice(prev);   // the Glimmer destructor goes on with rank 0's card
-        for (int r = 0; r < 2; ++r) if (buf[r]) (void) hipHostFree(buf[r]);
-        if (flags) (void) hipHostFree(flags);
-        if (err) (void) hipHostFree(err);
+        for (int r = 0; r < 2; ++r) if (buf[r]) { (void) hipHostFree(buf[r]); buf[r] = nullptr; }
+        if (flags) { (void) hipHostFree(flags); flags = nullptr; }
+        if (err) { (void) hipHostFree(err); err = nullptr; }
     }
+    ~GlTsComm() { release(); }
     // rank r's partial x[0, n) plus the other rank's, in place, on stream s of rank r's card
     void sum(int r, float * x, size_t n, hipStream_t s) {
         for (size_t o = 0; o < n; o += GTS_FLOATS) {

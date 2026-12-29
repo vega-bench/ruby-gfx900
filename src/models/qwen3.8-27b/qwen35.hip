@@ -2591,15 +2591,18 @@ __global__ void __launch_bounds__(256) k_router_gemm_s7(const float * __restrict
 // Per-card fast-fail flag for two-card split waits (qwen4_mixn.inc, tsplit.inc, qwen4_rsplit.inc): once any wait hits
 // G9_WAIT_LIMIT, subsequent waits on that card bail out in L2 without spinning another 30 s per piece or layer.
 __device__ unsigned g9_ts_fail = 0;
+__device__ unsigned g9_ts_cnt = 0;
 static __device__ __forceinline__ bool ts_failed() {
     return __hip_atomic_load(&g9_ts_fail, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != 0u;
 }
 static __device__ __forceinline__ void ts_trip_seq(int * err, int seq) {
     if (!__hip_atomic_exchange(&g9_ts_fail, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT))
-        *(volatile int *) err = seq;
+        __hip_atomic_store(err, seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
 }
 static __device__ __forceinline__ void ts_trip_cnt(int * err) {
-    atomicAdd(err, 1);
+    // Agent-scope counter in VRAM + plain release store to host err: no PCIe host atomics required.
+    const unsigned n = __hip_atomic_fetch_add(&g9_ts_cnt, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+    __hip_atomic_store(err, (int) n, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
     __hip_atomic_store(&g9_ts_fail, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
 }
 
