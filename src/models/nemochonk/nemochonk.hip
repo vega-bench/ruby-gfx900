@@ -15,6 +15,7 @@
 //     window of the first and the latest tokens (kv_rotor.h)
 
 #include "nemochonk.h"
+#include "nemo_stage_budget.h"
 #include "comm_n.h"
 #include "dgraph.h"
 #include "exp_cache_plan.h"
@@ -1902,6 +1903,41 @@ struct NemoCard {
     uint8_t * hbm_pool = nullptr;
     uint8_t * gtt_host = nullptr;
     uint8_t * gtt_dev = nullptr;
+    // Optional cold store in ordinary RAM. Each rank reuses one layer of
+    // device slots. The static pointer tables never contain host addresses.
+    std::unique_ptr<uint8_t[]> cold_store;
+    DevBuf cold_device;
+    std::vector<int> cold_slot;
+    int cold_width = 0;
+    static constexpr int batch = 16;
+    uint8_t * transfer = nullptr;
+    int * routed = nullptr;
+
+    void stage_selected(int m, const int * ids, int count) {
+        if (!cold_store || !has_cold[m]) return;
+        // Validate the entire route before queuing any copies.
+        for (int i = 0; i < count; ++i)
+            if (ids[i] < 0 || ids[i] >= cold_width) throw std::runtime_error("Nemo: invalid expert id");
+        uint8_t seen[512] = {};   // checked by the constructor
+        int pending = 0;
+        for (int i = 0; i < count; ++i) {
+            const int e = ids[i];
+            if (seen[e]) continue;
+            seen[e] = 1;
+            const int slot = cold_slot[(size_t) m * cold_width + e];
+            if (slot < 0) continue;
+            if (pending == batch) {
+                G9_CK(hipStreamSynchronize(st));
+                pending = 0;
+            }
+            uint8_t * src = transfer + (size_t) pending++ * slab_bytes;
+            std::memcpy(src, gtt_slot_host(m, slot), slab_bytes);
+            G9_CK(hipMemcpyAsync(gtt_slot_dev(m, slot), src, slab_bytes, hipMemcpyHostToDevice, st));
+        }
+        // Keep the transfer buffer valid until DMA has consumed it.
+        if (pending) G9_CK(hipStreamSynchronize(st));
+    }
+
     DevBuf d_up_ptrs;
     DevBuf d_dn_ptrs;
     DevBuf d_hits;
@@ -1928,7 +1964,11 @@ struct NemoCard {
         if (ev_ids) (void) hipEventDestroy(ev_ids);
         if (st) (void) hipStreamDestroy(st);
         if (hbm_pool) (void) hipFree(hbm_pool);
-        if (gtt_host) (void) hipHostFree(gtt_host);
+        // Separate the large expert pool unmap from the scratch and
+        // weight arenas. Keep the staged path on its owning device.
+        if (cold_store && hbm_pool) std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        if (transfer) (void) hipHostFree(transfer);
+        if (gtt_host && !cold_store) (void) hipHostFree(gtt_host);
     }
 
     uint8_t * hbm_slot_ptr(int m, int slot) const {
@@ -1938,7 +1978,7 @@ struct NemoCard {
         return gtt_host + (gtt_off[m] + slot) * slab_bytes;
     }
     uint8_t * gtt_slot_dev(int m, int slot) const {
-        return gtt_dev + (gtt_off[m] + slot) * slab_bytes;
+        return gtt_dev + ((cold_store ? 0 : gtt_off[m]) + slot) * slab_bytes;
     }
 };
 
@@ -2069,6 +2109,13 @@ static void rec_moe(NemoCard & C, const NemoChonkConfig & c, const NemoCard::Lay
     const uint8_t * const * up_tbl = C.d_up_ptrs.as<const uint8_t *>() + (size_t) m * c.n_expert;
     const uint8_t * const * dn_tbl = C.d_dn_ptrs.as<const uint8_t *>() + (size_t) m * c.n_expert;
     const int * ids = B.ids;
+    if (C.cold_store && C.has_cold[m]) {
+        if ((size_t) T * ku > (size_t) NEMO_SPEC_COLS * c.n_expert_used)
+            throw std::runtime_error("Nemo: too many routed ids");
+        G9_CK(hipMemcpyAsync(C.routed, ids, (size_t) T * ku * sizeof(int), hipMemcpyDeviceToHost, st));
+        G9_CK(hipStreamSynchronize(st));
+        C.stage_selected(m, C.routed, T * ku);
+    }
     if (T > 1 && C.stage_slots > 0 && C.has_cold[m]) {   // a column's experts all differ: at most T * ku / 2 have several items
         k_nemo_stage_cold<<<dim3(STAGE_PARTS, std::min(C.stage_slots, T * ku / 2)), 256, 0, st>>>(
             up_tbl, ids, T * ku, C.hbm_pool, C.hbm_bytes, C.stage_pool.as<uint8_t>(), C.slab_bytes, C.up_bytes,
@@ -2782,6 +2829,9 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
     const size_t dn_b = mx4_mat_bytes(ff_loc, c_.moe_latent);
     const size_t slab_b = up_b + dn_b;
     const size_t total_exp_b = (size_t) n_pool * c_.n_expert * slab_b;
+    const bool staged = env_on("G9_NEMO_HOST_STAGE", false);
+    if (staged && (!comm_ || !comm_->host_sync()))
+        throw std::runtime_error("Nemo host staging requires a host-synchronized split, e.g. G9_RSPLIT=0,1 G9_COMM_HOST_SYNC=1");
     size_t hbm_budget = env_bytes_pct(min_free, total_exp_b);
     const size_t room = min_free > EXP_MARGIN ? min_free - EXP_MARGIN : 0;
     if (comm_ && !(n_cards_ == 2 && comm_->graph_safe())) {   // G9_EXP_CACHE_PCT / _GB may ask for more than the cards have (two cards or one: as asked)
@@ -2792,8 +2842,12 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
     }
     // verify_n's staging slots come out of the experts' room, so the margin stays whole. With G9_EXP_CACHE_PCT / _GB the experts get what
     // was asked, and the slots what is left of the room. None when every trunk expert is in HBM2
+    if (staged) {
+        hbm_budget = nemo_stage_budget(min_free, hbm_budget, total_exp_b,
+                                       (size_t) c_.n_expert * slab_b, n_pool < n_moe);
+    }
     int stage_slots = 0;
-    if (vmax_ > 1 && env_on("G9_NEMO_STAGE_GTT", true) && std::min(hbm_budget, total_exp_b) < total_exp_b && vmax_ * c_.n_expert_used <= 256) {
+    if (!staged && vmax_ > 1 && env_on("G9_NEMO_STAGE_GTT", true) && std::min(hbm_budget, total_exp_b) < total_exp_b && vmax_ * c_.n_expert_used <= 256) {
         const size_t want = std::min<size_t>({(size_t) STAGE_SLOTS, (size_t) (vmax_ * c_.n_expert_used / 2), STAGE_BYTES / slab_b});
         auto given = [](const char * n) { const char * e = getenv(n); return e && *e; };
         if (given("G9_EXP_CACHE_PCT") || given("G9_EXP_CACHE_GB"))
@@ -2808,6 +2862,7 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
     exp_ = std::make_unique<ExpState>();
     ExpState & X = *exp_;
     X.cfg = exp_cache_cfg_from(getenv);
+    if (staged) X.cfg.promote_every = 0;  // immutable slot assignment
     X.n_moe = n_moe;
     X.n_exp = c_.n_expert;
     X.layer_idx = card_[0]->moe_layer;
@@ -2895,7 +2950,22 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
             G9_CK(hipMemset(C.stage_cnt.p, 0, C.stage_cnt.n));
         }
         if (X.n_hot > 0) G9_CK(hipMalloc(&C.hbm_pool, X.n_hot * slab_b));
-        if (gtt_slabs > 0) {
+        if (staged && gtt_slabs > 0) {
+            C.cold_width = c_.n_expert;
+            C.cold_slot = X.slot_of;
+            for (size_t i = 0; i < X.in_hbm.size(); ++i)
+                if (X.in_hbm[i]) C.cold_slot[i] = -1;
+            C.cold_store.reset(new uint8_t[gtt_slabs * slab_b]);
+            C.gtt_host = C.cold_store.get();
+            C.cold_device.alloc((size_t) c_.n_expert * slab_b);
+            C.gtt_dev = C.cold_device.as<uint8_t>();
+            G9_CK(hipMemsetAsync(C.gtt_dev, 0, C.cold_device.n, C.st));
+            G9_CK(hipStreamSynchronize(C.st));
+            const size_t bytes = C.batch * slab_b;
+            G9_CK(hipHostMalloc(&C.transfer, bytes + (size_t) NEMO_SPEC_COLS * c_.n_expert_used * sizeof(int),
+                                hipHostMallocDefault));
+            C.routed = reinterpret_cast<int *>(C.transfer + bytes);
+        } else if (gtt_slabs > 0) {
             G9_CK(hipHostMalloc(&C.gtt_host, gtt_slabs * slab_b, hipHostMallocMapped | hipHostMallocPortable | hipHostMallocNonCoherent));
             G9_CK(hipHostGetDevicePointer((void **) &C.gtt_dev, C.gtt_host, 0));
         }
@@ -2904,7 +2974,7 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
     const auto h_mm = std::minmax_element(X.n_hbm.begin(), X.n_hbm.begin() + n_pool);
     const int h_min = *h_mm.first, h_max = *h_mm.second;
     const size_t stage_bytes = (size_t) std::max(1, h_max) * slab_b;
-    std::vector<uint8_t> stage(stage_bytes);
+    std::vector<uint8_t> stage(staged && gtt_slabs ? 0 : stage_bytes);
     std::vector<uint8_t *> up_ptrs[G9_MAX_CARDS], dn_ptrs[G9_MAX_CARDS];
     for (int r = 0; r < n_cards_; ++r) {
         up_ptrs[r].resize((size_t) n_moe * c_.n_expert);
@@ -2929,15 +2999,28 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
             NemoCard & C = *card_[r];
             const int row0 = r * ff_loc;
             const int k0 = r * ff_loc;
-            if (h_m > 0) {
+            // Avoid large pageable uploads during initial repacking too.
+            // The blocking copy completes before the next batch reuses the slab buffer.
+            for (int first = 0; first < h_m; ) {
+                const int count = C.transfer ? std::min(C.batch, h_m - first) : h_m;
+                uint8_t * buf = C.transfer ? C.transfer : stage.data();
 #pragma omp parallel for schedule(static)
-                for (int i = 0; i < h_m; ++i) {
-                    const int e = ord[i];
-                    uint8_t * dst = stage.data() + (size_t) i * slab_b;
+                for (int i = 0; i < count; ++i) {
+                    const int e = ord[first + i];
+                    uint8_t * dst = buf + (size_t) i * slab_b;
                     repack_mxfp4_slice(raw_u + (size_t) e * raw_u_mat, c_.moe_latent, row0, 0, c_.moe_latent, ff_loc, dst);
                     repack_mxfp4_slice(raw_d + (size_t) e * raw_d_mat, ff_full, 0, k0, ff_loc, c_.moe_latent, dst + up_b);
                 }
-                G9_CK(hipMemcpy(C.hbm_slot_ptr(m, 0), stage.data(), (size_t) h_m * slab_b, hipMemcpyHostToDevice));
+                if (C.transfer) {
+                    // Use the owning rank's stream for the initial upload
+                    // as well as decode. Fence before CPU reuse of buf.
+                    G9_CK(hipMemcpyAsync(C.hbm_slot_ptr(m, first), buf, (size_t) count * slab_b,
+                                         hipMemcpyHostToDevice, C.st));
+                    G9_CK(hipStreamSynchronize(C.st));
+                } else {
+                    G9_CK(hipMemcpy(C.hbm_slot_ptr(m, first), buf, (size_t) count * slab_b, hipMemcpyHostToDevice));
+                }
+                first += count;
             }
             if (h_m < c_.n_expert) {
 #pragma omp parallel for schedule(static)
@@ -2959,8 +3042,15 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
     for (int r = 0; r < n_cards_; ++r) {
         ScopedDev sd(devs_[r]);
         NemoCard & C = *card_[r];
-        G9_CK(hipMemcpy(C.d_up_ptrs.p, up_ptrs[r].data(), up_ptrs[r].size() * sizeof(uint8_t *), hipMemcpyHostToDevice));
-        G9_CK(hipMemcpy(C.d_dn_ptrs.p, dn_ptrs[r].data(), dn_ptrs[r].size() * sizeof(uint8_t *), hipMemcpyHostToDevice));
+        if (C.transfer) {
+            // Retain the host tables until both copies have completed.
+            G9_CK(hipMemcpyAsync(C.d_up_ptrs.p, up_ptrs[r].data(), up_ptrs[r].size() * sizeof(uint8_t *), hipMemcpyHostToDevice, C.st));
+            G9_CK(hipMemcpyAsync(C.d_dn_ptrs.p, dn_ptrs[r].data(), dn_ptrs[r].size() * sizeof(uint8_t *), hipMemcpyHostToDevice, C.st));
+            G9_CK(hipStreamSynchronize(C.st));
+        } else {
+            G9_CK(hipMemcpy(C.d_up_ptrs.p, up_ptrs[r].data(), up_ptrs[r].size() * sizeof(uint8_t *), hipMemcpyHostToDevice));
+            G9_CK(hipMemcpy(C.d_dn_ptrs.p, dn_ptrs[r].data(), dn_ptrs[r].size() * sizeof(uint8_t *), hipMemcpyHostToDevice));
+        }
     }
     const double t_exp = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_exp0).count();
     const std::string h_str = (h_min < h_max ? std::to_string(h_min) + ".." : std::string()) + std::to_string(h_max);
@@ -2969,10 +3059,10 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
         fprintf(stderr, "nemochonk: MXFP4 ExpCache %s/%d experts/layer in HBM2 (%.1f%%), 0.00 GiB GTT, %.2f GiB HBM2/card, repacked in %.1f s (no swaps, mv9=%d, graph=%d)\n",
                 h_str.c_str(), c_.n_expert, hot_pct, hot_gib, t_exp, use_mv9_env ? 1 : 0, graphs_on() ? 1 : 0);
     else
-        fprintf(stderr, "nemochonk: MXFP4 ExpCache %s/%d experts/layer in HBM2 (%.1f%%), %.2f GiB HBM2 + %.2f GiB GTT/card, repacked in %.1f s (promote=%d, max_swaps=%d, mv9=%d, graph=%d)\n",
+        fprintf(stderr, "nemochonk: MXFP4 ExpCache %s/%d experts/layer in HBM2 (%.1f%%), %.2f GiB HBM2 + %.2f GiB %s/card, repacked in %.1f s (promote=%d, max_swaps=%d, mv9=%d, graph=%d)\n",
                 h_str.c_str(), c_.n_expert, hot_pct, hot_gib,
                 (double) (gtt_slabs * slab_b) / (double) (1ULL << 30),
-                t_exp, X.cfg.promote_every, X.cfg.max_swaps, use_mv9_env ? 1 : 0, graphs_on() ? 1 : 0);
+                staged ? "host staged" : "GTT", t_exp, X.cfg.promote_every, X.cfg.max_swaps, use_mv9_env ? 1 : 0, graphs_on() ? 1 : 0);
     if (have_prof)
         fprintf(stderr, "nemochonk: warm start: the hottest experts of %s are in HBM2 (%s)\n", X.cfg.profile.c_str(),
                 weighted ? "slots a layer by its need" : "the same number a layer");
@@ -3009,8 +3099,25 @@ NemoChonk::~NemoChonk() {
         } catch (const std::exception & e) { fprintf(stderr, "nemochonk: the last expert counts are lost: %s\n", e.what()); }
         if (exp_->saves() && exp_->total_hits + exp_->total_misses > 0) exp_->save();
     }
+    if (card_[0] && card_[0]->cold_store) {
+        try { sync_all(); }
+        catch (const std::exception & e) { fprintf(stderr, "nemochonk: drain failed: %s\n", e.what()); }
+    }
     pool_.reset();
-    for (int r = 0; r < n_cards_; ++r) card_[r].reset();
+    for (int r = 0; r < n_cards_; ++r) {
+        if (!card_[r] || !card_[r]->cold_store) {
+            card_[r].reset();
+            continue;
+        }
+        // Keep the owning device current through member destruction too.
+        int prev = 0;
+        const bool restore = hipGetDevice(&prev) == hipSuccess && prev != card_[r]->dev;
+        if (restore) (void) hipSetDevice(card_[r]->dev);
+        card_[r].reset();
+        // Let deferred driver work from one rank settle before the next.
+        if (restore) (void) hipSetDevice(prev);
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
     comm_.reset();   // after the streams its kernels ran on
     if (h_emb_pin_) (void) hipHostFree(h_emb_pin_);
     for (int r = 0; r < 2; ++r) {
@@ -3658,6 +3765,7 @@ void NemoChonk::forward_chunk(const int32_t * tokens, int T, bool need_logits, f
             // 3. Grouped MXFP4 up + down on all cards in parallel
             each_card([&](NemoCard & C) {
                 hipStream_t st = C.st;
+                C.stage_selected(m, h_ids, T * c_.n_expert_used);
                 G9_CK(hipMemcpyAsync(C.pf_grps.p, h_grps.data(), (size_t) n_grp * sizeof(NemoExpGrp), hipMemcpyHostToDevice, st));
                 const uint8_t * const * up_tbl = C.d_up_ptrs.as<const uint8_t *>() + (size_t) m * c_.n_expert;
                 const uint8_t * const * dn_tbl = C.d_dn_ptrs.as<const uint8_t *>() + (size_t) m * c_.n_expert;

@@ -73,6 +73,7 @@
 #include <cctype>
 #include <cstdlib>
 #include <atomic>
+#include <csignal>
 #include <sys/stat.h>
 #include <condition_variable>
 #include <deque>
@@ -3692,6 +3693,9 @@ int main(int argc, char ** argv) {
     try { rag.load(); } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
     bool small_schema_room = false, tool_checkpoint = false;
     bool vision_prefix = false;
+    static_assert(std::atomic<bool>::is_always_lock_free);
+    static std::atomic<bool> stopping{false};
+    bool staged_nemo = false;
     Arch arch = Arch::QWEN35;
     Replicas rep;                         // --cards
     std::unique_ptr<SplitEnv> split_env;   // groups of several cards: until the engines (and the vision tower) are made
@@ -3805,6 +3809,12 @@ int main(int argc, char ** argv) {
                                       FlintEngine::flint_ckpt_vram(), FlintEngine::flint_swa_keep()), n_ctx, ctx_given, 1, argv[1]);
         }
         if (arch == Arch::NEMOCHONK) {
+            const char * stage = getenv("G9_NEMO_HOST_STAGE");
+            staged_nemo = stage && atoi(stage);
+            // Keep the handler installed through engine destruction, even
+            // when a second SIGTERM arrives while the ranks are draining.
+            if (staged_nemo && std::signal(SIGTERM, [](int) { stopping.store(true); }) == SIG_ERR)
+                throw std::runtime_error("cannot install staged Nemo SIGTERM handler");
             if (n_slots > n_rep) fprintf(stderr, "g9-server: NemoChonk: one slot%s\n", n_rep > 1 ? " a replica" : "");
             n_slots = n_rep;
             if (!cards_arg.empty() && !rep.multi())
@@ -3869,6 +3879,7 @@ int main(int argc, char ** argv) {
             });
         }
     } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
+    if (stopping.load()) return 0;
     std::unique_ptr<GenEngine> engp;
     try {
         if (rep.groups.size() > 1)
@@ -3895,6 +3906,7 @@ int main(int argc, char ** argv) {
         const std::vector<int> used = rep.groups.size() > 1 ? rep.all() : split_cards(arch);
         if (used.empty()) print_vram_use("g9-server"); else print_vram_use("g9-server", used);
     } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
+    if (stopping.load()) return 0;
     GenEngine & eng = *engp;
     Text & tx = *eng.tx;
     const bool ink_chat = tx.inkling_chat();   // Inkling-family reply blocks and reasoning_effort (Text::inkling_parse)
@@ -5033,6 +5045,22 @@ int main(int argc, char ** argv) {
     // httplib sets SO_REUSEPORT only (Linux): a restart could not bind over the last server's TIME_WAIT connections,
     // and two servers could share one port. SO_REUSEADDR: rebind after a restart, a live listener still blocks it.
     svr.set_socket_options([](auto s) { int one = 1; setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *) &one, sizeof one); });
+    // The router sends SIGTERM on eviction. Let httplib drain and destroy
+    // the staged model normally instead of exiting with live GPU mappings.
+    if (staged_nemo) {
+        std::atomic<bool> done{false};
+        std::thread shutdown([&] {
+            while (!done.load()) {
+                if (stopping.load() && svr.is_running()) { svr.stop(); break; }
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+        });
+        const bool ok = svr.listen(host, port);
+        done.store(true);
+        shutdown.join();
+        if (!ok) fprintf(stderr, "g9-server: cannot listen on %s:%d\n", host.c_str(), port);
+        return ok ? 0 : 1;
+    }
     if (!svr.listen(host, port)) { fprintf(stderr, "g9-server: cannot listen on %s:%d\n", host.c_str(), port); return 1; }
     return 0;
 }
