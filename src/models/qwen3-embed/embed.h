@@ -57,6 +57,8 @@ public:
 
 private:
     void ensure(int T);
+    bool room(int T) const;   // the card has the scratch for a pass of T tokens
+    size_t row_bytes() const;
     void forward(const std::vector<const std::vector<int32_t> *> & seqs, std::vector<float> * out);   // out[s] for seqs[s]
 
     std::string path_;

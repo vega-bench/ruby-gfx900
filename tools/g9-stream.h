@@ -171,13 +171,14 @@ struct StreamGuard {
         return s.compare(e, 8, "[/THINK]") == 0 ? e + 8 - i : 0;
     }
 
-    // is there anything besides white space and closing tags from `from` on?
+    // is there anything besides white space, closing tags and a lone opening tag from `from` on?
     static bool has_text(const std::string & s, size_t from) {
         size_t i = from;
         while (i < s.size()) {
             if (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n') { ++i; continue; }
             if (const size_t n = think_tag(s, i)) { i += n; continue; }
             if (s.compare(i, 12, "</tool_call>") == 0) { i += 12; continue; }
+            if (s.compare(i, std::string::npos, "[THINK]") == 0 || s.compare(i, std::string::npos, "<think>") == 0) return false;   // cut right after the tag
             return true;
         }
         return false;
@@ -224,6 +225,25 @@ struct StreamGuard {
         return false;
     }
 };
+
+// The reply's text without its thinking, for a whole reply whose half-written call goes back as text: the client has the
+// thinking in its own field already.
+inline std::string text_after_thinking(const std::string & text, const common_chat_msg & msg) {
+    if (msg.reasoning_content.empty()) return text;
+    for (const char * t : {"[/THINK]", "</think>"}) {
+        const size_t p = text.find(t);
+        if (p == std::string::npos) continue;
+        const size_t b = text.find_first_not_of(" \t\r\n", p + strlen(t));
+        return b == std::string::npos ? "" : text.substr(b);
+    }
+    return text;
+}
+
+// A reply cut right after the tag that opens its thinking: the parser gives the tag as the answer.
+inline common_chat_msg drop_lone_think_tag(common_chat_msg m) {
+    if (m.tool_calls.empty() && (m.content == "[THINK]" || m.content == "<think>")) m.content.clear();
+    return m;
+}
 
 // G9_CUT_CALL (default 1): a reply that reached max_tokens inside a tool call ends as "length" (OpenAI finish_reason,
 // Anthropic stop_reason max_tokens, Ollama done_reason), and the half-written call is not given as a call: whole replies

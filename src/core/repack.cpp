@@ -1,4 +1,5 @@
 #include "repack.h"
+#include <algorithm>
 #include <stdexcept>
 #include <string>
 #include <cstring>
@@ -58,10 +59,10 @@ V4Layout row_layout(ggml_type t, int64_t K, int64_t N, int64_t n_mat) {
     return L;
 }
 
-ggml_type gdn_ab_raw(ggml_type t, const std::string & name, int64_t N, int64_t n_mat) {
-    if (N > 64 || n_mat != 1 || t == GGML_TYPE_Q8_0 || getenv("G9_NO_FUSE")) return GGML_TYPE_COUNT;
+ggml_type gdn_ab_raw(ggml_type t, const std::string & name, int64_t N, int64_t n_mat, bool f32) {
+    if (N > 64 || n_mat != 1 || (t == GGML_TYPE_Q8_0 && !f32) || getenv("G9_NO_FUSE")) return GGML_TYPE_COUNT;
     if (name.find("ssm_alpha") == std::string::npos && name.find("ssm_beta") == std::string::npos) return GGML_TYPE_COUNT;
-    return t == GGML_TYPE_BF16 ? GGML_TYPE_BF16 : GGML_TYPE_F32;
+    return t == GGML_TYPE_BF16 && !f32 ? GGML_TYPE_BF16 : GGML_TYPE_F32;
 }
 
 bool r4_type(ggml_type t) { return t == GGML_TYPE_IQ3_XXS || t == GGML_TYPE_IQ3_S || t == GGML_TYPE_IQ2_XXS || t == GGML_TYPE_IQ2_XS || t == GGML_TYPE_IQ2_S; }
@@ -236,7 +237,10 @@ void v4_pack(const V4Layout & L, const uint8_t * src, uint8_t * dst) {
     }
     if (L.row) { memcpy(dst, src, L.bytes); return; }
     const size_t rb = (size_t) (L.K / L.blck) * L.bs;   // ggml_row_size
-    memset(dst, 0, L.bytes);
+    // every word of a full group is written below: only the missing rows of the last group (and the odd bytes of a row) need zeros
+    if (rb % 4) memset(dst, 0, L.bytes);
+    else if (L.N % 64)
+        for (int64_t m = 0; m < L.n_mat; ++m) memset(dst + (size_t) m * L.mat_bytes + (size_t) (L.n_rg - 1) * L.rg_bytes, 0, L.rg_bytes);
     #pragma omp parallel for collapse(2) schedule(static)
     for (int64_t m = 0; m < L.n_mat; ++m) {
         for (int64_t r = 0; r < L.N; ++r) {
@@ -249,6 +253,27 @@ void v4_pack(const V4Layout & L, const uint8_t * src, uint8_t * dst) {
                 }
         }
     }
+}
+
+std::vector<PackPiece> v4_pieces(const V4Layout & L, size_t limit) {
+    std::vector<PackPiece> r;
+    const size_t rb = (size_t) (L.K / L.blck) * L.bs, unit = L.row ? L.row_bytes : L.rg_bytes;   // file bytes a row; packed bytes a row (group)
+    if (L.r11 || L.bytes <= limit || !unit) { r.push_back({L, 0, 0}); return r; }
+    auto add = [&](int64_t m, int64_t nm, int64_t row, int64_t n) {
+        PackPiece p{L, ((size_t) m * L.N + row) * rb, (size_t) m * L.mat_bytes + (size_t) (L.row ? row : row / 64) * unit};
+        p.L.n_mat = nm; p.L.N = n; p.L.n_rg = (n + 63) / 64;
+        p.L.mat_bytes = (size_t) (L.row ? n : p.L.n_rg) * unit;
+        p.L.bytes = p.L.mat_bytes * nm;
+        r.push_back(p);
+    };
+    if (L.n_mat > 1) {
+        const int64_t k = std::max<int64_t>(1, (int64_t) (limit / L.mat_bytes));
+        for (int64_t m = 0; m < L.n_mat; m += k) add(m, std::min(k, L.n_mat - m), 0, L.N);
+    } else {
+        const int64_t k = std::max<int64_t>(1, (int64_t) (limit / unit)) * (L.row ? 1 : 64);
+        for (int64_t n = 0; n < L.N; n += k) add(0, 1, n, std::min(k, L.N - n));
+    }
+    return r;
 }
 
 void v4_unpack(const V4Layout & L, const uint8_t * src, uint8_t * dst) {

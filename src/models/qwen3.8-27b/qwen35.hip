@@ -958,7 +958,9 @@ __global__ void __launch_bounds__(256) k_gdn_pf_pre2(int nt, const block_q8_1 * 
 // busy). blockIdx.y: 0 alpha / beta, 1 the q / k vectors (a wave a vector: lane ln has channels ln and ln + 64, so the
 // l2norm sums are pre2's step 3 as they were), 2 / 3 the two halves of the v channels. Every output is pre2's sum in
 // pre2's order (bit-identical). The block holding token nt - 1 writes the new window of its channels.
-template <int SV, int TQ>
+// AB (G9_GDN_PRE3_AB, opt-in on gfx900 until measured): part 0 stages the block's q8_1 rows in LDS and reads each
+// alpha / beta weight row once for TQ tokens, using g9_sdot4 so it compiles on both gfx900 and gfx906.
+template <int SV, int TQ, bool AB = false>
 __global__ void __launch_bounds__(256) k_gdn_pf_pre3(int nt, const block_q8_1 * __restrict__ xq, const uint8_t * __restrict__ wa,
         const uint8_t * __restrict__ wb, int nbE, int64_t rowb, const float * __restrict__ dt, const float * __restrict__ sa,
         const float * __restrict__ qkv, int conv_dim, const float * __restrict__ sin, const float * __restrict__ cw, int KC, int key_dim,
@@ -997,7 +999,47 @@ __global__ void __launch_bounds__(256) k_gdn_pf_pre3(int nt, const block_q8_1 * 
             }
     };
     if (part == 0) {   // 1. alpha (d even) / beta (d odd) of head d / 2, every token of the block
-        for (int j = 0; j < ntq; ++j) {
+        if constexpr (AB) {
+            __shared__ int xl[AB ? TQ * 64 * 9 : 1];   // the block's q8_1 rows (nbE <= 64 blocks of 9 ints)
+            const int * src = (const int *) (xq + (int64_t) tk0 * nbE);
+            for (int i = t; i < ntq * nbE * 9; i += 256) xl[i] = src[i];
+            __syncthreads();
+            for (int d = wv; d < 2 * H; d += 4) {
+                const int h = d / 2;
+                float p[TQ];
+#pragma unroll
+                for (int j = 0; j < TQ; ++j) p[j] = 0.0f;
+                if (ln < nbE) {
+                    const uint8_t * w = (d & 1 ? wb : wa) + (int64_t) h * rowb + (int64_t) ln * 34;
+                    __half_raw hr; hr.x = *(const uint16_t *) w;
+                    const float d8_0 = __half2float(__half(hr));
+                    int wq[8];
+#pragma unroll
+                    for (int k = 0; k < 8; ++k) wq[k] = *(const int *) (w + 2 + 4 * k);
+#pragma unroll
+                    for (int j = 0; j < TQ; ++j)
+                        if (j < ntq) {
+                            const block_q8_1 & xb = *(const block_q8_1 *) (xl + (j * nbE + ln) * 9);
+                            int sumi = 0;
+#pragma unroll
+                            for (int k = 0; k < 8; ++k) sumi = g9_sdot4(wq[k], *(const int *) (xb.qs + 4 * k), sumi, false);
+                            p[j] = d8_0 * __low2float(xb.ds) * (float) sumi;
+                        }
+                }
+#pragma unroll
+                for (int o = 32; o > 0; o >>= 1)
+#pragma unroll
+                    for (int j = 0; j < TQ; ++j) p[j] += __shfl_xor(p[j], o, 64);
+                if (ln < TQ && ln < ntq) {   // lane j writes token j's value
+                    float pj = p[0];
+#pragma unroll
+                    for (int j = 1; j < TQ; ++j) if (ln == j) pj = p[j];
+                    float * g = gs + ((int64_t) (tk0 + ln) * H + h) * 2;
+                    if (!(d & 1)) { const float x = pj + dt[h]; const float sp = x > 20.0f ? x : log1pf(expf(x)); g[0] = sp * sa[h]; }
+                    else g[1] = 1.0f / (1.0f + expf(-pj));
+                }
+            }
+        } else for (int j = 0; j < ntq; ++j) {
             const int tk = tk0 + j;
             for (int d = wv; d < 2 * H; d += 4) {
                 const int h = d / 2;
@@ -1192,6 +1234,85 @@ __global__ void __launch_bounds__(TB) k_gdn_pf_scan_c(int nt, float * __restrict
         }
     }
     if (Verify || !save) return;
+    float * row = S + ((int64_t) h * SV + col) * SV;
+#pragma unroll
+    for (int r = 0; r < RPL; ++r) row[r * LPC + lc] = m[r];
+}
+
+// G9_GDN_SCAN2 (opt-in on gfx900 until measured): k_gdn_pf_scan_c<128, 256, 8, true> in fewer instructions (same bits).
+static __device__ __forceinline__ float row16_sum_f(float v) {
+    v = v + __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x128, 0xF, 0xF, true));
+    v = v + __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x124, 0xF, 0xF, true));
+    v = v + __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x122, 0xF, 0xF, true));
+    v = v + __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x121, 0xF, 0xF, true));
+    return v;
+}
+template <int SV, int TB, int TC>
+__global__ void __launch_bounds__(TB) k_gdn_pf_scan_c2(int nt, float * __restrict__ S, const float * __restrict__ qs,
+        const float * __restrict__ ks, const float * __restrict__ vs, const float * __restrict__ gs, float * __restrict__ so,
+        int Hk, int H, float scale) {
+    constexpr int LPC = 16, RPL = SV / LPC, CPP = TB / LPC, NKQ = TC * SV / TB;
+    static_assert(TC * SV % TB == 0 && TC * CPP <= TB && 2 * TC <= TB && RPL == 8, "scan_c2 staging");
+    __shared__ __attribute__((aligned(16))) float lk[TC][SV], lq[TC][SV];
+    __shared__ float lv[TC][CPP], lg[TC][2];
+    const int t = threadIdx.x, h = blockIdx.x, hk = h % Hk, lc = t % LPC, cb = blockIdx.y * CPP, col = cb + t / LPC;
+    float m[RPL];
+    {
+        const float * row = S + ((int64_t) h * SV + col) * SV;
+#pragma unroll
+        for (int r = 0; r < RPL; ++r) m[r] = row[r * LPC + lc];
+    }
+    float rk[NKQ], rq[NKQ], rv = 0.0f, rg = 0.0f;
+    auto fetch = [&](int c0) {
+#pragma unroll
+        for (int u = 0; u < NKQ; ++u) {
+            const int i = t + TB * u, tk = c0 + i / SV;
+            const int64_t o = ((int64_t) tk * Hk + hk) * SV + i % SV;
+            rk[u] = tk < nt ? ks[o] : 0.0f;
+            rq[u] = tk < nt ? qs[o] : 0.0f;
+        }
+        if (t < TC * CPP) { const int tk = c0 + t / CPP; rv = tk < nt ? vs[((int64_t) tk * H + h) * SV + cb + t % CPP] : 0.0f; }
+        if (t < 2 * TC) { const int tk = c0 + t / 2; rg = tk < nt ? gs[((int64_t) tk * H + h) * 2 + t % 2] : 0.0f; }
+    };
+    fetch(0);
+    float * sop = so + (int64_t) h * SV + col;
+    const int64_t sostep = (int64_t) H * SV;
+    for (int c0 = 0; c0 < nt; c0 += TC) {
+        __syncthreads();
+#pragma unroll
+        for (int u = 0; u < NKQ; ++u) {
+            const int i = t + TB * u, e = i % SV, p = (e % LPC) * RPL + e / LPC;
+            lk[i / SV][p] = rk[u]; lq[i / SV][p] = rq[u];
+        }
+        if (t < TC * CPP) lv[t / CPP][t % CPP] = rv;
+        if (t < 2 * TC) lg[t / 2][t % 2] = t % 2 ? rg : expf(rg);
+        __syncthreads();
+        if (c0 + TC < nt) fetch(c0 + TC);
+        auto step = [&](const int tt) {
+            float k[RPL], q[RPL];
+            const float4 k0 = *(const float4 *) &lk[tt][lc * RPL], k1 = *(const float4 *) &lk[tt][lc * RPL + 4];
+            const float4 q0 = *(const float4 *) &lq[tt][lc * RPL], q1 = *(const float4 *) &lq[tt][lc * RPL + 4];
+            k[0] = k0.x; k[1] = k0.y; k[2] = k0.z; k[3] = k0.w; k[4] = k1.x; k[5] = k1.y; k[6] = k1.z; k[7] = k1.w;
+            q[0] = q0.x; q[1] = q0.y; q[2] = q0.z; q[3] = q0.w; q[4] = q1.x; q[5] = q1.y; q[6] = q1.z; q[7] = q1.w;
+            const float v = lv[tt][t / LPC], eg = lg[tt][0], be = lg[tt][1];
+            float kv = 0.0f;
+#pragma unroll
+            for (int r = 0; r < RPL; ++r) kv += m[r] * k[r];
+            kv = row16_sum_f(kv);
+            const float delta = (v - eg * kv) * be;
+            float at = 0.0f;
+#pragma unroll
+            for (int r = 0; r < RPL; ++r) { m[r] = eg * m[r] + k[r] * delta; at += m[r] * q[r]; }
+            at = row16_sum_f(at);
+            if (lc == 0) sop[(int64_t) (c0 + tt) * sostep] = at * scale;
+        };
+        const int n = min(TC, nt - c0);
+        if (n == TC) {
+#pragma unroll
+            for (int tt = 0; tt < TC; ++tt) step(tt);
+        } else
+            for (int tt = 0; tt < n; ++tt) step(tt);
+    }
     float * row = S + ((int64_t) h * SV + col) * SV;
 #pragma unroll
     for (int r = 0; r < RPL; ++r) row[r * LPC + lc] = m[r];
@@ -2244,6 +2365,231 @@ __global__ void k_moe_out(const float * __restrict__ dn, int K, int n, const flo
         a += w[t * K + k] * dn[row * n + i];
     }
     out[t * os + i] = sh ? a + sh[t * os + i] * sg[t] : a;   // sh null: no shared expert here (G9_RS_FFN_COL, rank 1)
+}
+
+// G9_MOE_GLUE (opt-in on gfx900 until measured; upstream default 1 on gfx906): prefill router + MoE glue without serial scans.
+static bool moe_glue() {
+#ifdef G9_GFX900
+    static const bool on = getenv("G9_MOE_GLUE") && atoi(getenv("G9_MOE_GLUE")) != 0;
+#else
+    static const bool on = !getenv("G9_MOE_GLUE") || atoi(getenv("G9_MOE_GLUE")) != 0;
+#endif
+    return on;
+}
+__global__ void __launch_bounds__(1024) k_moe_group_s7(const int * __restrict__ ids, int nz, int K, int ne, MoeItems mi,
+        int * __restrict__ rtok, int * __restrict__ srow, int * __restrict__ cnt) {
+    __shared__ int c[512], off[513], oi[3][513], ws[4][8];
+    const int tid = threadIdx.x, ln = tid & 63, wv = tid >> 6;
+    for (int e = tid; e < ne; e += 1024) c[e] = 0;
+    __syncthreads();
+    constexpr int NI = 16;
+    int idr[NI];
+#pragma unroll
+    for (int u = 0; u < NI; ++u) { const int i = tid + 1024 * u; idr[u] = i < nz ? ids[i] : 0; }
+#pragma unroll
+    for (int u = 0; u < NI; ++u) if (tid + 1024 * u < nz) atomicAdd(&c[idr[u]], 1);
+    for (int i = tid + 1024 * NI; i < nz; i += 1024) atomicAdd(&c[ids[i]], 1);
+    __syncthreads();
+    int v[4] = {0, 0, 0, 0}, s[4];
+    if (tid < 512) {
+        if (tid < ne) {
+            const int p = (c[tid] + 7) & ~7;
+            v[0] = p;
+#pragma unroll
+            for (int j = 0; j < 3; ++j) v[1 + j] = mi.m[j] ? (p + mi.m[j] - 1) / mi.m[j] : 0;
+        }
+#pragma unroll
+        for (int a = 0; a < 4; ++a) {
+            int x = v[a];
+#pragma unroll
+            for (int o = 1; o < 64; o <<= 1) { const int y = __shfl_up(x, o, 64); if (ln >= o) x += y; }
+            s[a] = x;
+            if (ln == 63) ws[a][wv] = x;
+        }
+    }
+    __syncthreads();
+    if (tid < 512) {
+#pragma unroll
+        for (int a = 0; a < 4; ++a) { int pre = 0; for (int w = 0; w < wv; ++w) pre += ws[a][w]; s[a] += pre; }
+        if (tid < ne) {
+            off[tid] = s[0] - v[0];
+#pragma unroll
+            for (int j = 0; j < 3; ++j) oi[j][tid] = s[1 + j] - v[1 + j];
+        }
+        if (tid == ne - 1) {
+            off[ne] = s[0]; cnt[0] = s[0];
+#pragma unroll
+            for (int j = 0; j < 3; ++j) { oi[j][ne] = s[1 + j]; cnt[1 + j] = s[1 + j]; }
+        }
+    }
+    __syncthreads();
+    for (int e = tid; e < ne; e += 1024) for (int r = off[e] + c[e]; r < off[e + 1]; ++r) rtok[r] = 0;
+    for (int j = 0; j < 3; ++j) {
+        if (!mi.m[j]) continue;
+        int2 * it = (int2 *) mi.it[j];
+        const int m = mi.m[j];
+        for (int x = tid; x < 4 * ne; x += 1024) {
+            const int e = x >> 2, q = x & 3;
+            for (int r = off[e] + q * m, k = oi[j][e] + q; r < off[e + 1]; r += 4 * m, k += 4) it[k] = make_int2(e | min(m, off[e + 1] - r) << 16, r);
+        }
+        for (int k = oi[j][ne] + tid; k < mi.imax[j]; k += 1024) it[k] = make_int2(0, 0);
+    }
+    __syncthreads();
+    for (int e = tid; e < ne; e += 1024) c[e] = off[e];
+    __syncthreads();
+#pragma unroll
+    for (int u = 0; u < NI; ++u) { const int i = tid + 1024 * u; if (i < nz) { const int r = atomicAdd(&c[idr[u]], 1); rtok[r] = i / K; srow[i] = r; } }
+    for (int i = tid + 1024 * NI; i < nz; i += 1024) { const int r = atomicAdd(&c[ids[i]], 1); rtok[r] = i / K; srow[i] = r; }
+}
+
+__global__ void __launch_bounds__(256) k_moe_route_s7(const float * __restrict__ lg, int n, int K, float scale, const float * __restrict__ ws,
+        const float * __restrict__ x, int E, int * __restrict__ ids, float * __restrict__ wts, float * __restrict__ sg, int nt) {
+    const int l = threadIdx.x & 63, t = blockIdx.x * 4 + (threadIdx.x >> 6);
+    if (t >= nt) return;
+    lg += (int64_t) t * n; ids += t * K; wts += t * K;
+    float lv[4], p[4], key[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) { const int e = l + 64 * j; lv[j] = e < n ? lg[e] : -INFINITY; }
+    float mx = fmaxf(fmaxf(lv[0], lv[1]), fmaxf(lv[2], lv[3]));
+#pragma unroll
+    for (int o = 32; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor(mx, o, 64));
+    float ex[4], ws4[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) { const int e = l + 64 * j; ex[j] = e < n ? expf(lv[j] - mx) : 0.0f; ws4[j] = ex[j]; }
+#pragma unroll
+    for (int o = 32; o > 0; o >>= 1) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) ws4[j] += __shfl_xor(ws4[j], o, 64);
+    }
+    float sum = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) sum += ws4[j];
+    const float rs = 1.0f / sum;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) { const int e = l + 64 * j; p[j] = ex[j] * rs; key[j] = e < n ? p[j] : -INFINITY; }
+    float pw = 0.0f; int pid = 0;
+    float acc = 0.0f;
+    for (int k = 0; k < K; ++k) {
+        float bv = key[0]; int bi = l < n ? l : 0x7fffffff;
+#pragma unroll
+        for (int j = 1; j < 4; ++j) { const int e = l + 64 * j; const int ei = e < n ? e : 0x7fffffff; if (key[j] > bv || (key[j] == bv && ei < bi)) { bv = key[j]; bi = ei; } }
+#pragma unroll
+        for (int o = 32; o > 0; o >>= 1) {
+            const float a = __shfl_xor(bv, o, 64); const int ai = __shfl_xor(bi, o, 64);
+            if (a > bv || (a == bv && ai < bi)) { bv = a; bi = ai; }
+        }
+        if (l == k) { pid = bi; pw = bv; }
+        acc += bv;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) if (l + 64 * j == bi) key[j] = -INFINITY;
+    }
+    if (l < K) { ids[l] = pid; wts[l] = pw / fmaxf(acc, 6.103515625e-5f) * scale; }
+    if (ws) {
+        x += (int64_t) t * E;
+        float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (E == 2048) {
+            float xv[4][8], wv[4][8];
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+#pragma unroll
+                for (int m = 0; m < 8; ++m) { xv[j][m] = x[l + 64 * j + 256 * m]; wv[j][m] = ws[l + 64 * j + 256 * m]; }
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+#pragma unroll
+                for (int m = 0; m < 8; ++m) d[j] += wv[j][m] * xv[j][m];
+        } else
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            for (int i = l + 64 * j; i < E; i += 256) d[j] += ws[i] * x[i];
+#pragma unroll
+        for (int o = 32; o > 0; o >>= 1) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) d[j] += __shfl_xor(d[j], o, 64);
+        }
+        float dd = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) dd += d[j];
+        if (l == 0) sg[t] = 1.0f / (1.0f + expf(-dd));
+    }
+}
+
+__global__ void __launch_bounds__(256) k_moe_out_s7(const float * __restrict__ dn, int K, int n, const float * __restrict__ w, const int * __restrict__ srow,
+                          const float * __restrict__ sh, const float * __restrict__ sg, float * __restrict__ out, int64_t os) {
+    const int i = 4 * (blockIdx.x * 256 + threadIdx.x), t = blockIdx.y;
+    if (i >= n) return;
+    float4 d[8]; float wk[8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) if (k < K) {
+        const int64_t row = srow ? srow[t * K + k] : (int64_t) t * K + k;
+        d[k] = *(const float4 *) (dn + row * n + i); wk[k] = w[t * K + k];
+    }
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) if (k < K) { a0 += wk[k] * d[k].x; a1 += wk[k] * d[k].y; a2 += wk[k] * d[k].z; a3 += wk[k] * d[k].w; }
+    if (sh) {
+        const float4 s = *(const float4 *) (sh + t * os + i); const float g = sg[t];
+        *(float4 *) (out + t * os + i) = make_float4(a0 + s.x * g, a1 + s.y * g, a2 + s.z * g, a3 + s.w * g);
+    } else {
+        *(float4 *) (out + t * os + i) = make_float4(a0, a1, a2, a3);
+    }
+}
+
+__global__ void __launch_bounds__(256) k_router_gemm_s7(const float * __restrict__ W, const float * __restrict__ x, int E, int N, int nt,
+        float * __restrict__ out) {
+    constexpr int BN = 64, BT = 64, NTH = 256, TX = BN / 4, LW = BN * 32 / NTH / 4, LX = BT * 32 / NTH / 4, PN = BN + 4, PT = BT + 4;
+    __shared__ __attribute__((aligned(16))) float ws[2][32][PN], xs[2][32][PT];
+    const int n0 = blockIdx.x * BN, t0 = blockIdx.y * BT, tid = threadIdx.x, tx = tid % TX, ty = tid / TX;
+    float acc[4][4] = {};
+    float4 rw[LW], rx[LX];
+    auto fetch = [&](int k0) {
+#pragma unroll
+        for (int u = 0; u < LW; ++u) { const int l = tid + NTH * u, r = l / 8, k = 4 * (l % 8);
+            rw[u] = n0 + r < N ? *(const float4 *) &W[(int64_t) (n0 + r) * E + k0 + k] : make_float4(0, 0, 0, 0); }
+#pragma unroll
+        for (int u = 0; u < LX; ++u) { const int l = tid + NTH * u, r = l / 8, k = 4 * (l % 8);
+            rx[u] = t0 + r < nt ? *(const float4 *) &x[(int64_t) (t0 + r) * E + k0 + k] : make_float4(0, 0, 0, 0); }
+    };
+    auto stash = [&](int b) {
+#pragma unroll
+        for (int u = 0; u < LW; ++u) { const int l = tid + NTH * u, r = l / 8, k = 4 * (l % 8);
+            ws[b][k][r] = rw[u].x; ws[b][k + 1][r] = rw[u].y; ws[b][k + 2][r] = rw[u].z; ws[b][k + 3][r] = rw[u].w; }
+#pragma unroll
+        for (int u = 0; u < LX; ++u) { const int l = tid + NTH * u, r = l / 8, k = 4 * (l % 8);
+            xs[b][k][r] = rx[u].x; xs[b][k + 1][r] = rx[u].y; xs[b][k + 2][r] = rx[u].z; xs[b][k + 3][r] = rx[u].w; }
+    };
+    fetch(0);
+    stash(0);
+    __syncthreads();
+    int b = 0;
+    for (int k0 = 0; k0 < E; k0 += 32) {
+        const bool more = k0 + 32 < E;
+        if (more) fetch(k0 + 32);
+        float tp[4][4] = {};
+#pragma unroll 8
+        for (int k = 0; k < 32; ++k) {
+            const float4 a = *(const float4 *) &ws[b][k][4 * tx], c = *(const float4 *) &xs[b][k][4 * ty];
+            const float av[4] = {a.x, a.y, a.z, a.w}, cv[4] = {c.x, c.y, c.z, c.w};
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) tp[i][j] = fmaf(av[i], cv[j], tp[i][j]);
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+#pragma unroll
+            for (int j = 0; j < 4; ++j) acc[i][j] += tp[i][j];
+        if (more) stash(b ^ 1);
+        __syncthreads();
+        b ^= 1;
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int t = t0 + 4 * ty + j;
+        if (t >= nt) continue;
+        const int n = n0 + 4 * tx;
+        if (n + 3 < N) *(float4 *) &out[(int64_t) t * N + n] = make_float4(acc[0][j], acc[1][j], acc[2][j], acc[3][j]);
+        else for (int i = 0; i < 4; ++i) if (n + i < N) out[(int64_t) t * N + n + i] = acc[i][j];
+    }
 }
 
 // Per-card fast-fail flag for two-card split waits (qwen4_mixn.inc, tsplit.inc, qwen4_rsplit.inc): once any wait hits
@@ -3800,7 +4146,9 @@ void Qwen35::layer_moe(int il, int nt) {
         static const bool rpf = !getenv("G9_ROUTER_PF") || atoi(getenv("G9_ROUTER_PF")) != 0;
         const dim3 g64((NE + 63) / 64, (nt + 63) / 64), g32((NE + 31) / 32, (nt + 31) / 32);
         float * lg = mlog_.as<float>();
-        if (rt == 64) { if (rpf) k_router_gemm<64, 64, true><<<g64, 256, 0, st_>>>(Wr32, x, E, NE, nt, lg); else k_router_gemm<64, 64, false><<<g64, 256, 0, st_>>>(Wr32, x, E, NE, nt, lg); }
+        if (moe_glue() && NE % 4 == 0 && !(((uintptr_t) Wr32 | (uintptr_t) x | (uintptr_t) lg) & 15))
+            k_router_gemm_s7<<<g64, 256, 0, st_>>>(Wr32, x, E, NE, nt, lg);
+        else if (rt == 64) { if (rpf) k_router_gemm<64, 64, true><<<g64, 256, 0, st_>>>(Wr32, x, E, NE, nt, lg); else k_router_gemm<64, 64, false><<<g64, 256, 0, st_>>>(Wr32, x, E, NE, nt, lg); }
         else if (rpf) k_router_gemm<32, 32, true><<<g32, 256, 0, st_>>>(Wr32, x, E, NE, nt, lg);
         else k_router_gemm<32, 32, false><<<g32, 256, 0, st_>>>(Wr32, x, E, NE, nt, lg);
     }
@@ -3808,7 +4156,9 @@ void Qwen35::layer_moe(int il, int nt) {
     else mv_f32(*Wrp, 0, x, E, mlog_.as<float>(), NE, nt, st_);
     int * ids = msel_.as<int>();
     float * wts = (float *) (ids + (size_t) mnb_ * K), * sg = wts + (size_t) mnb_ * K;
-    if (c.qwen4) k_moe_route2<<<nt, 256, 0, st_>>>(mlog_.as<float>(), NE, K, c.expert_weights_scale, Vv(L(il, "ffn_gate_inp_shexp.weight")), x, E, ids, wts, sg);
+    if (c.qwen4 && moe_glue() && NE <= 256 && K <= 64)
+        k_moe_route_s7<<<(nt + 3) / 4, 256, 0, st_>>>(mlog_.as<float>(), NE, K, c.expert_weights_scale, Vv(L(il, "ffn_gate_inp_shexp.weight")), x, E, ids, wts, sg, nt);
+    else if (c.qwen4) k_moe_route2<<<nt, 256, 0, st_>>>(mlog_.as<float>(), NE, K, c.expert_weights_scale, Vv(L(il, "ffn_gate_inp_shexp.weight")), x, E, ids, wts, sg);
     else k_moe_route<<<nt, 256, 0, st_>>>(mlog_.as<float>(), NE, K, c.expert_weights_scale, Vv(L(il, "ffn_gate_inp_shexp.weight")), x, E, ids, wts, sg);
     const int nwe = (int) (q8_bytes(E) / 4);
     const int * srow = nullptr;
@@ -3896,7 +4246,8 @@ void Qwen35::layer_moe(int il, int nt) {
                 mi.m[j] = (j == 1 && mrg) ? 0 : step[j];
                 mi.imax[j] = mi.m[j] ? std::min(nrmax / 8, (nrmax + step[j] - 1) / step[j] + ne) : 0;
             }
-            k_moe_group<<<1, 1024, 0, st_>>>(ids, nz, K, NE, mi, rtok, srw, cn);
+            if (moe_glue() && NE <= 512) k_moe_group_s7<<<1, 1024, 0, st_>>>(ids, nz, K, NE, mi, rtok, srw, cn);
+            else k_moe_group<<<1, 1024, 0, st_>>>(ids, nz, K, NE, mi, rtok, srw, cn);
             rows(rtok, nrmax, cn);
             mmq_it(0, mi.it[0], mi.imax[0], myq_.p, E / QK8, gp, GS);
             if (!mrg) mmq_it(1, mi.it[1], mi.imax[1], myq_.p, E / QK8, up, GS);
@@ -3998,8 +4349,11 @@ void Qwen35::layer_moe(int il, int nt) {
     }
     if (!shx) ffn_dense(il, nt, "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight", msh_.as<float>());
     const int eo = rs && !fcol ? ts_rank_ * Er : 0;
-    k_moe_out<<<dim3((Er + 255) / 256, nt), 256, 0, st_>>>(mdn_.as<float>(), K, Er, wts, srow, fcol && ts_rank_ ? nullptr : msh_.as<float>() + eo, sg,
-                                                          t_.as<float>() + eo, E);
+    if (moe_glue() && Er % 4 == 0 && E % 4 == 0 && K <= 8)
+        k_moe_out_s7<<<dim3((Er + 1023) / 1024, nt), 256, 0, st_>>>(mdn_.as<float>(), K, Er, wts, srow, fcol && ts_rank_ ? nullptr : msh_.as<float>() + eo, sg,
+                                                                    t_.as<float>() + eo, E);
+    else k_moe_out<<<dim3((Er + 255) / 256, nt), 256, 0, st_>>>(mdn_.as<float>(), K, Er, wts, srow, fcol && ts_rank_ ? nullptr : msh_.as<float>() + eo, sg,
+                                                                t_.as<float>() + eo, E);
     if (fcol) { rs_ksum(nt); return; }
     if (rs) { part(PFFN); comm_->join(ts_rank_, t_.as<float>() + eo, E, t_.p, E, Er, nt, st_); part(PJOIN); }
 }
@@ -4105,11 +4459,17 @@ void Qwen35::layer_gdn_pf(int il, int nt) {
         static const bool pre2 = !getenv("G9_GDN_PRE") || atoi(getenv("G9_GDN_PRE")) != 0;   // 0: a block a (head, token)
         // G9_GDN_PRE3=0: pre2 (pre3: the conv window slides over 8 tokens a block; same sums)
         static const bool pre3 = !getenv("G9_GDN_PRE3") || atoi(getenv("G9_GDN_PRE3")) != 0;
-        if (pre2 && pre3 && fq8 && E / 32 <= 64 && c.ssm_conv <= 8)
-            k_gdn_pf_pre3<128, 8><<<dim3((nt + 7) / 8, 4), 256, 0, st_>>>(nt, (const block_q8_1 *) q8_.p, Wa.mat(0), Wb.mat(0),
+        if (pre2 && pre3 && fq8 && E / 32 <= 64 && c.ssm_conv <= 8) {
+#ifdef G9_GFX900
+            static const bool pre3ab = getenv("G9_GDN_PRE3_AB") && atoi(getenv("G9_GDN_PRE3_AB")) != 0;
+#else
+            static const bool pre3ab = !getenv("G9_GDN_PRE3_AB") || atoi(getenv("G9_GDN_PRE3_AB")) != 0;
+#endif
+            auto * k3 = pre3ab ? k_gdn_pf_pre3<128, 8, true> : k_gdn_pf_pre3<128, 8, false>;
+            k3<<<dim3((nt + 7) / 8, 4), 256, 0, st_>>>(nt, (const block_q8_1 *) q8_.p, Wa.mat(0), Wb.mat(0),
                 E / 32, (int64_t) Wa.L.row_bytes, Vv(L(il, "ssm_dt.bias")), Vv(L(il, "ssm_a")), qkv_.as<float>(), c.conv_dim(),
                 cs + pin * half, Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, KD, qs, ks, vs, gs, Hk, H, c.eps, cs + (pin ^ 1) * half);
-        else if (pre2 && fq8 && E / 32 <= 64)
+        } else if (pre2 && fq8 && E / 32 <= 64)
             k_gdn_pf_pre2<128><<<nt, 256, (size_t) 2 * KD * sizeof(float), st_>>>(nt, (const block_q8_1 *) q8_.p, Wa.mat(0), Wb.mat(0),
                 E / 32, (int64_t) Wa.L.row_bytes, Vv(L(il, "ssm_dt.bias")), Vv(L(il, "ssm_a")), qkv_.as<float>(), c.conv_dim(),
                 cs + pin * half, Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, KD, qs, ks, vs, gs, Hk, H, c.eps, cs + (pin ^ 1) * half);
@@ -4123,7 +4483,13 @@ void Qwen35::layer_gdn_pf(int il, int nt) {
         const float isq = 1.0f / sqrtf((float) SV);
         static const bool dpp = !getenv("G9_GDN_DPP") || atoi(getenv("G9_GDN_DPP")) != 0;   // 0: __shfl_xor sums
         float * S0 = ssm_[il].as<float>();
+#ifdef G9_GFX900
+        static const bool scan2 = getenv("G9_GDN_SCAN2") && atoi(getenv("G9_GDN_SCAN2")) != 0;
+#else
+        static const bool scan2 = !getenv("G9_GDN_SCAN2") || atoi(getenv("G9_GDN_SCAN2")) != 0;
+#endif
         if (stb == 512) k_gdn_pf_scan_c<128, 512, 16, true><<<dim3(H, 4), 512, 0, st_>>>(nt, S0, qs, ks, vs, gs, so, Hk, H, isq);
+        else if (stb == 256 && dpp && scan2) k_gdn_pf_scan_c2<128, 256, 8><<<dim3(H, 8), 256, 0, st_>>>(nt, S0, qs, ks, vs, gs, so, Hk, H, isq);
         else if (stb == 256 && dpp) k_gdn_pf_scan_c<128, 256, 8, true><<<dim3(H, 8), 256, 0, st_>>>(nt, S0, qs, ks, vs, gs, so, Hk, H, isq);
         else if (stb == 256) k_gdn_pf_scan_c<128, 256, 8, false><<<dim3(H, 8), 256, 0, st_>>>(nt, S0, qs, ks, vs, gs, so, Hk, H, isq);
         else k_gdn_pf_scan<128><<<H, 512, 0, st_>>>(nt, ssm_[il].as<float>(), qs, ks, vs, gs, so, Hk, H, isq);

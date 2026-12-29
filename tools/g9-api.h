@@ -48,6 +48,23 @@ inline std::string rfc3339_now() {
     return b;
 }
 
+// requests that take a slot: a full server refuses these and no others (g9-server-guard.h)
+inline bool generates(const std::string & method, const std::string & path) {
+    if (method != "POST") return false;
+    for (const char * p : {"/v1/chat/completions", "/v1/completions", "/v1/responses", "/v1/responses/compact", "/v1/messages", "/api/chat", "/api/generate"})
+        if (path == p) return true;
+    auto ends = [&](const std::string & e) { return path.size() > e.size() && path.compare(path.size() - e.size(), e.size(), e) == 0; };
+    return ends(":generateContent") || ends(":streamGenerateContent");
+}
+// chat options that change the reply and are not there: an error, where they were ignored before
+inline void check_chat_options(const json & b) {
+    if (!b.is_object()) return;
+    if (b.contains("n") && !b.at("n").is_null() && !(b.at("n").is_number() && b.at("n") == 1))
+        throw bad_request("n must be 1: send the request again for another reply");
+    if (b.contains("logit_bias") && !b.at("logit_bias").is_null() && !b.at("logit_bias").empty())
+        throw bad_request("logit_bias is not supported");
+}
+
 // ---------------------------------------------------------------- Ollama
 
 // Ollama images are bare base64 strings

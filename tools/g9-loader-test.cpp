@@ -96,6 +96,14 @@ static int try_open(const std::string & p) {   // 0 opened (and every tensor ins
 }
 
 int main(int argc, char ** argv) {
+    if (argc >= 3 && !strcmp(argv[1], "--load")) {
+        try {
+            GGUFFile f;
+            f.open(argv[2]);
+            printf("LOADED %s: %zu tensors, %d file(s)\n", argv[2], f.tensors().size(), f.n_files());
+            return 0;
+        } catch (const std::exception & e) { printf("REFUSED %s: %s\n", argv[2], e.what()); return 1; }
+    }
     char tpl[] = "/tmp/g9-loader-test-XXXXXX";
     if (!mkdtemp(tpl)) { printf("FAIL mkdtemp\n"); return 1; }
     g_dir = tpl;
@@ -188,6 +196,24 @@ int main(int argc, char ** argv) {
         check(f.n_missing() == 0 && f.n_files() == 2 && f.find("per_layer_token_embd.weight"), "both parts present: one table");
     }
 
+    // ---- no tensors: the first file of some split models, and vocabularies on their own. With and without the padding at the end
+    for (const char * arch : {"qwen4exp", "qwen4expx", "qwen4expxyz"}) {
+        write_gguf(tmp("bare.gguf"), arch, {});
+        const auto all = slurp(tmp("bare.gguf"));
+        ggml_context * mc = nullptr;
+        gguf_init_params gp = {true, &mc};
+        gguf_context * g = gguf_init_from_file(tmp("bare.gguf").c_str(), gp);
+        const size_t end = g ? gguf_get_data_offset(g) : 0;
+        if (g) gguf_free(g);
+        if (mc) ggml_free(mc);
+        check(end > 0 && end <= all.size(), "no tensors: written");
+        spit(tmp("bare-cut.gguf"), all.data(), std::min(end, all.size()));
+        check(in_child([] { return try_open(tmp("bare.gguf")); }) == 0, "no tensors, padded: opens");
+        check(in_child([] { return try_open(tmp("bare-cut.gguf")); }) == 0, "no tensors, no padding: opens");
+        spit(tmp("bare-short.gguf"), all.data(), end - 9);
+        check(in_child([] { return try_open(tmp("bare-short.gguf")); }) == 99, "no tensors, cut inside the keys: refused");
+    }
+
     // ---- zero head counts: a config error, not SIGFPE
     auto q4keys = [](gguf_context * g) {
         gguf_set_val_u32(g, "qwen4exp.block_count", 2); gguf_set_val_u32(g, "qwen4exp.embedding_length", 64);
@@ -241,7 +267,7 @@ int main(int argc, char ** argv) {
         check(matrix_kernel_gap(mk("blk.0.attn_q.weight", GGML_TYPE_IQ2_S, 4096, 1)).empty(), "IQ2_S dense: kernels");
         check(matrix_kernel_gap(mk("blk.0.ffn_gate_exps.weight", GGML_TYPE_IQ1_M, 512, 256)).empty(), "IQ1_M experts: kernels");
         check(matrix_kernel_gap(mk("blk.0.ffn_gate_exps.weight", GGML_TYPE_Q2_0, 512, 256)).empty(), "Q2_0 experts: kernels");
-        check(!matrix_kernel_gap(mk("blk.0.attn_q.weight", GGML_TYPE_Q2_0, 4096, 1)).empty(), "Q2_0 dense: no prefill kernel");
+        check(matrix_kernel_gap(mk("blk.0.attn_q.weight", GGML_TYPE_Q2_0, 4096, 1)).empty(), "Q2_0 dense: prefill dequantizer");
         check(!matrix_kernel_gap(mk("blk.0.attn_q.weight", GGML_TYPE_MXFP4, 4096, 1)).empty(), "MXFP4 dense: no prefill kernel");
         check(!matrix_kernel_gap(mk("blk.0.ffn_gate_exps.weight", GGML_TYPE_BF16, 512, 256)).empty(), "BF16 experts: no grouped kernel");
         check(!matrix_kernel_gap(mk("blk.0.attn_q.weight", GGML_TYPE_Q8_K, 4096, 1)).empty(), "Q8_K: no kernel");

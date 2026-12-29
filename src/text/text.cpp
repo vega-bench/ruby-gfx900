@@ -13,6 +13,7 @@
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <list>
 #include "gguf.h"
 
 namespace g9 {
@@ -461,6 +462,101 @@ common_chat_msg Text::inkling_parse(const std::string & text, bool tools, bool p
 // across a part's edge never happened: the function name in a tool call of the history read '=' 'bash' where the
 // tokenizer gives '=b' 'ash' (checked against the Hugging Face tokenizer, Qwen3.8-Flash-Next). G9_PROMPT_WHOLE=0: every
 // part on its own, as before.
+// G9_TOK_CACHE (default 16 runs, 0 off): a chat prompt is the conversation so far plus the new turns; reuse tokens of
+// a matching prefix up to the last control token at least S bytes before the texts differ (S = longest special token + 1).
+// G9_TOK_CACHE_CHECK=1: compare every cached result with whole tokenization.
+namespace {
+struct TokRun { bool first; std::string text; std::vector<int32_t> toks; };
+struct TokCache {
+    std::mutex mu;
+    const llama_vocab * vocab = nullptr;
+    std::list<TokRun> runs;              // most recent first
+    std::vector<int32_t> len;            // piece bytes a token (special = true)
+    std::vector<uint8_t> ctl;            // control token
+    size_t safe = 0;                     // the longest text of a token the pre-split looks for, + 1
+    long hits = 0, miss = 0;
+};
+}
+static std::vector<int32_t> tok_cached(const llama_vocab * vocab, const std::string & s, bool first) {
+    static const int cap = getenv("G9_TOK_CACHE") ? atoi(getenv("G9_TOK_CACHE")) : 16;
+    static const bool check = getenv("G9_TOK_CACHE_CHECK") && atoi(getenv("G9_TOK_CACHE_CHECK")) != 0;
+    if (cap <= 0 || llama_vocab_type(vocab) != LLAMA_VOCAB_TYPE_BPE || llama_vocab_get_add_eos(vocab) || s.size() < 4096)
+        return common_tokenize(vocab, s, first, true);
+    static TokCache tc;
+    const int b0 = first && llama_vocab_get_add_bos(vocab) ? 1 : 0;   // a BOS first: not in the text
+    std::vector<int32_t> head;
+    size_t cut = 0;
+    {
+        std::lock_guard<std::mutex> lk(tc.mu);
+        if (tc.vocab != vocab || tc.len.empty()) {
+            tc.vocab = vocab;
+            tc.runs.clear();
+            tc.safe = 0;
+            const int n = llama_vocab_n_tokens(vocab);
+            tc.len.resize(n); tc.ctl.resize(n);
+            for (int id = 0; id < n; ++id) {
+                tc.len[id] = (int32_t) common_token_to_piece(vocab, id, true).size();
+                const int a = llama_vocab_get_attr(vocab, id);
+                tc.ctl[id] = (a & LLAMA_TOKEN_ATTR_CONTROL) ? 1 : 0;
+                if (a & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED | LLAMA_TOKEN_ATTR_UNKNOWN))
+                    if (const char * x = llama_vocab_get_text(vocab, id)) tc.safe = std::max(tc.safe, strlen(x) + 1);
+            }
+        }
+        auto best = tc.runs.end();
+        size_t blcp = 0;
+        for (auto it = tc.runs.begin(); it != tc.runs.end(); ++it) {
+            if (it->first != first) continue;
+            const size_t m = std::min(it->text.size(), s.size());
+            if (m <= blcp || memcmp(it->text.data(), s.data(), std::min<size_t>(m, 256)) != 0) continue;
+            const size_t l = (size_t) (std::mismatch(s.begin(), s.begin() + m, it->text.begin()).first - s.begin());
+            if (l > blcp) { blcp = l; best = it; }
+        }
+        const size_t SAFE = tc.safe;
+        if (best != tc.runs.end() && blcp >= SAFE) {
+            const std::vector<int32_t> & t = best->toks;
+            size_t off = 0, ci = 0, coff = 0;
+            for (size_t i = b0; i < t.size() && off + SAFE <= blcp; off += tc.len[t[i]], ++i)
+                if (tc.ctl[t[i]]) { ci = i; coff = off; }
+            if (ci > 0 && coff > 0 && memcmp(best->text.data() + coff, common_token_to_piece(vocab, t[ci], true).data(), tc.len[t[ci]]) == 0) {
+                head.assign(t.begin(), t.begin() + ci);
+                cut = coff;
+            }
+            tc.runs.splice(tc.runs.begin(), tc.runs, best);
+        }
+        if (cut) ++tc.hits; else ++tc.miss;
+    }
+    std::vector<int32_t> out;
+    if (cut) {
+        out = std::move(head);
+        const auto tail = common_tokenize(vocab, s.substr(cut), false, true);
+        out.insert(out.end(), tail.begin(), tail.end());
+        if (check) {
+            auto whole = common_tokenize(vocab, s, first, true);
+            if (whole != out) {
+                fprintf(stderr, "g9 tok cache: MISMATCH (%zu chars, cut at %zu: %zu tokens vs %zu whole); the whole tokenization is used\n",
+                        s.size(), cut, out.size(), whole.size());
+                out = std::move(whole);
+            } else fprintf(stderr, "g9 tok cache: check ok (%zu chars, %zu tokens, %zu of them reused)\n", s.size(), out.size(), out.size() - tail.size());
+        }
+    } else out = common_tokenize(vocab, s, first, true);
+    // keep the run if its pieces cover its text exactly
+    {
+        std::lock_guard<std::mutex> lk(tc.mu);
+        if (tc.vocab == vocab) {
+            size_t sum = 0;
+            for (size_t i = b0; i < out.size(); ++i) sum += (size_t) tc.len[out[i]];
+            if (sum == s.size()) {
+                if (!tc.runs.empty() && tc.runs.front().first == first && s.compare(0, tc.runs.front().text.size(), tc.runs.front().text) == 0 &&
+                    tc.runs.front().text.size() <= s.size())
+                    tc.runs.pop_front();
+                tc.runs.push_front(TokRun{first, s, out});
+                while ((int) tc.runs.size() > cap) tc.runs.pop_back();
+            }
+        }
+    }
+    return out;
+}
+
 std::vector<int32_t> Text::prompt_tokens(const common_chat_params & p) const {
     std::vector<int32_t> out;
     bool first = true;
@@ -469,7 +565,7 @@ std::vector<int32_t> Text::prompt_tokens(const common_chat_params & p) const {
             if (first && llama_vocab_get_add_bos(vocab_)) out.push_back(llama_vocab_bos(vocab_));
             out.insert(out.end(), plain->begin(), plain->end());
         } else {
-            auto t = common_tokenize(vocab_, s, first, parse);
+            auto t = parse ? tok_cached(vocab_, s, first) : common_tokenize(vocab_, s, first, parse);
             out.insert(out.end(), t.begin(), t.end());
         }
         first = false;
@@ -504,11 +600,56 @@ Sampler::Sampler(const SamplerParams & p, int n_vocab) : n_vocab_(n_vocab) {
 
 Sampler::~Sampler() { drop_checkpoint(); if (chain_) llama_sampler_free(chain_); if (gmr_) llama_sampler_free(gmr_); }
 
+// llama.cpp refuses a grammar with a repeat of more than 2000 as a minimum (a JSON schema's minLength 3000): x{3000,} is written
+// as x{2000}x{1000,}, which means the same. A grammar without one comes back as it is.
+static std::string split_repeats(const std::string & g) {
+    constexpr size_t MAX = 2000, LIMIT = 100000;
+    std::string out;
+    size_t atom = std::string::npos;      // where the last whole item starts in out
+    std::vector<size_t> open;             // the items that open groups start
+    for (size_t i = 0; i < g.size();) {
+        const char c = g[i];
+        if (c == '#') { while (i < g.size() && g[i] != '\n') out += g[i++]; continue; }
+        if (c == '"' || c == '[') {
+            const char end = c == '"' ? '"' : ']';
+            atom = out.size(); out += g[i++];
+            while (i < g.size() && g[i] != end) { if (g[i] == '\\' && i + 1 < g.size()) out += g[i++]; out += g[i++]; }
+            if (i < g.size()) out += g[i++];
+            continue;
+        }
+        if (c == '(') { open.push_back(out.size()); out += g[i++]; continue; }
+        if (c == ')') { if (!open.empty()) { atom = open.back(); open.pop_back(); } out += g[i++]; continue; }
+        if (isalnum((unsigned char) c) || c == '-' || c == '_') {
+            atom = out.size();
+            while (i < g.size() && (isalnum((unsigned char) g[i]) || g[i] == '-' || g[i] == '_')) out += g[i++];
+            continue;
+        }
+        if (c == '{' && atom != std::string::npos) {
+            const size_t e = g.find('}', i);
+            unsigned long long lo = 0, hi = 0; int n = 0;
+            const std::string b = e == std::string::npos ? "" : g.substr(i + 1, e - i - 1);
+            const bool range = b.find(',') != std::string::npos;
+            const int got = range ? sscanf(b.c_str(), "%llu , %llu%n", &lo, &hi, &n) : sscanf(b.c_str(), "%llu", &lo);
+            if (got >= 1 && lo > MAX && lo <= LIMIT && (got < 2 || hi >= lo)) {
+                const std::string x = out.substr(atom);
+                out.resize(atom);
+                for (; lo > MAX; lo -= MAX, hi -= got == 2 ? MAX : 0) out += x + "{2000} ";
+                out += x + "{" + std::to_string(lo) + (range ? "," : "") + (got == 2 ? std::to_string(hi) : "") + "}";
+                i = e + 1;
+                continue;
+            }
+        }
+        out += g[i++];
+    }
+    return out;
+}
+
 bool Sampler::set_tool_grammar(const Text & tx, const common_chat_params & p) {
     if (p.grammar.empty()) return false;
     drop_checkpoint();
+    const std::string grammar = split_repeats(p.grammar);
     if (!p.grammar_lazy) {   // response_format: the whole answer (after any thinking) follows the grammar
-        gmr_ = llama_sampler_init_grammar(llama_model_get_vocab(tx.model()), p.grammar.c_str(), "root");
+        gmr_ = llama_sampler_init_grammar(llama_model_get_vocab(tx.model()), grammar.c_str(), "root");
         if (!gmr_) { fprintf(stderr, "g9: the response_format grammar did not parse: sampling without it\n"); return false; }
     }
     std::vector<std::string> pats;
@@ -525,7 +666,7 @@ bool Sampler::set_tool_grammar(const Text & tx, const common_chat_params & p) {
     std::vector<const char *> pc;
     for (auto & s : pats) pc.push_back(s.c_str());
     if (p.grammar_lazy) {
-        gmr_ = llama_sampler_init_grammar_lazy_patterns(llama_model_get_vocab(tx.model()), p.grammar.c_str(), "root",
+        gmr_ = llama_sampler_init_grammar_lazy_patterns(llama_model_get_vocab(tx.model()), grammar.c_str(), "root",
                                                         pc.data(), pc.size(), toks.data(), toks.size());
         if (!gmr_) { fprintf(stderr, "g9: the tool-call grammar did not parse: sampling without it\n"); return false; }
     }
@@ -558,6 +699,8 @@ bool Sampler::set_tool_grammar(const Text & tx, const common_chat_params & p) {
     // a grammar that is not lazy, after a prompt that neither opened nor closed the thinking: the model may open it
     think_first_ = !p.grammar_lazy && a == std::string::npos && b == std::string::npos && think_start_ >= 0;
     tx_ = &tx;
+    xml_ = p.grammar.find("<parameter=") != std::string::npos;
+    in_call_ = false;
     return true;
 }
 
@@ -580,6 +723,25 @@ int Sampler::topk_allowed(const float * logits, int k, int32_t * ids, float * va
     std::partial_sort(c, c + n, end, [](const llama_token_data & x, const llama_token_data & y) { return x.logit > y.logit; });
     for (int i = 0; i < n; ++i) { ids[i] = c[i].id; vals[i] = c[i].logit; }
     return n;
+}
+
+int32_t Sampler::sample_allowed(const float * logits, int32_t refused) {
+    static const bool full = !getenv("G9_GRAMMAR_FULL") || atoi(getenv("G9_GRAMMAR_FULL")) != 0;
+    if (k_need_ > 0 || !full) {
+        int32_t ids[64]; float vals[64];
+        const int n = topk_allowed(logits, 64, ids, vals);
+        return n ? sample_topk(ids, vals, n) : refused;
+    }
+    auto * c = (llama_token_data *) cand_.data();
+    for (int i = 0; i < n_vocab_; ++i) c[i] = {i, logits[i], 0.f};
+    llama_token_data_array a{c, (size_t) n_vocab_, -1, false};
+    llama_sampler_apply(gmr_, &a);
+    size_t n = 0;   // in id order, as sample() has them
+    for (int i = 0; i < n_vocab_; ++i) if (c[i].logit > -INFINITY) c[n++] = c[i];
+    if (!n) return refused;
+    a = {c, n, -1, false};
+    llama_sampler_apply(chain_, &a);
+    return ctr_ ? draw_ctr(a) : a.data[a.selected].id;
 }
 
 int32_t Sampler::sample(const float * logits) {
@@ -666,7 +828,7 @@ int32_t Sampler::draw_ctr(const llama_token_data_array & a) {
 }
 
 bool Sampler::release_if_cut(int32_t wanted) {
-    if (!constrained()) return false;
+    if (!constrained() || !xml_ || !in_call_) return false;   // JSON text may hold a </parameter> too
     static const std::string close = "</parameter>";
     const size_t at = tail_.rfind(close);
     if (at == std::string::npos || tail_.size() - at - close.size() > 24) return false;
@@ -690,15 +852,21 @@ bool Sampler::release_if_cut(int32_t wanted) {
 // 0: as 2.1.2.
 bool Sampler::pen_once() { static const bool on = !getenv("G9_PEN_ONCE") || atoi(getenv("G9_PEN_ONCE")) != 0; return on; }
 
+static size_t rpos(const std::string & s, const char * w) { const size_t p = s.rfind(w); return p == std::string::npos ? 0 : p + 1; }
+
 void Sampler::accept(int32_t tok) {
     if (ck_.on) ck_.toks.push_back(tok);
     if (pen_ && !pen_once()) llama_sampler_accept(chain_, tok);
     if (gmr_) {
         tail_ += tx_->piece(tok, true);
+        if (!in_think_ && xml_) {
+            const size_t a = std::max(rpos(tail_, "<tool_call>"), rpos(tail_, "<function=")), b = rpos(tail_, "</tool_call>");
+            if (a || b) in_call_ = a > b;
+        }
         if (tail_.size() > 64) tail_.erase(0, tail_.size() - 64);
         auto in = [tok](const std::vector<int32_t> & v) { return std::find(v.begin(), v.end(), tok) != v.end(); };
         if (in(think_call_)) in_think_ = false;   // [THINK]...[TOOL_CALLS]: ends the thinking and goes to the grammar below
-        if (in(think_end_)) in_think_ = false;
+        if (in(think_end_)) { in_think_ = false; tail_.clear(); }   // tags the thinking named open no call
         else if (tok == think_start_) { in_think_ = true; think_first_ = false; }
         else if (!in_think_ && allowed(tok)) {
             think_first_ = false;
@@ -726,7 +894,7 @@ void Sampler::drop_checkpoint() {
 void Sampler::checkpoint() {
     drop_checkpoint();
     ck_.on = true;
-    ck_.in_think = in_think_; ck_.think_first = think_first_;
+    ck_.in_think = in_think_; ck_.think_first = think_first_; ck_.in_call = in_call_;
     ck_.n_hist = hist_.size();
     ck_.pos = pos_; ck_.att = att_;
     ck_.tail = tail_;
@@ -763,7 +931,7 @@ void Sampler::rollback(int keep) {
         gmr_ = ck_.gmr;
         ck_.gmr = nullptr;
     }
-    in_think_ = ck_.in_think; think_first_ = ck_.think_first;
+    in_think_ = ck_.in_think; think_first_ = ck_.think_first; in_call_ = ck_.in_call;
     pos_ = ck_.pos; att_ = ck_.att;
     tail_ = ck_.tail;
     drop_checkpoint();

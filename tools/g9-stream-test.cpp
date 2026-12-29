@@ -151,6 +151,23 @@ int main() {
         printf("%s %s\n", ok ? "PASS" : "FAIL", "a call cut by max_tokens is a cut reply; whole calls and stop ends are not");
         if (!ok) ++fails;
     }
+    {   // text_after_thinking + drop_lone_think_tag + lone opening tag in has_text (v2.2.4 45998b7 / 0d4f092)
+        const common_chat_msg with_r = msg("plan", "");
+        const common_chat_msg no_r = msg("", "hi");
+        const std::string raw_q = "<think>plan</think>\n<tool_call>{\"x\":1";
+        const std::string raw_m = "[THINK]plan[/THINK] [TOOL_CALLS]fn[ARGS]{";
+        const bool ok = text_after_thinking(raw_q, with_r) == "<tool_call>{\"x\":1" &&
+                        text_after_thinking(raw_m, with_r) == "[TOOL_CALLS]fn[ARGS]{" &&
+                        text_after_thinking(raw_q, no_r) == raw_q &&
+                        drop_lone_think_tag(msg("", "[THINK]")).content.empty() &&
+                        drop_lone_think_tag(msg("", "<think>")).content.empty() &&
+                        drop_lone_think_tag(msg("", "hello")).content == "hello" &&
+                        !StreamGuard::has_text("[THINK]", 0) &&
+                        !StreamGuard::has_text("<think>", 0) &&
+                        StreamGuard::has_text("hi", 0);
+        printf("%s %s\n", ok ? "PASS" : "FAIL", "cut call drops repeated thinking; lone opening thinking tag is empty");
+        if (!ok) ++fails;
+    }
     printf(fails ? "FAILED: %d\n" : "all passed\n", fails);
     return fails ? 1 : 0;
 }

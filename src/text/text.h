@@ -164,6 +164,9 @@ public:
     bool constrained() const { return gmr_ && !in_think_; }
     bool allowed(int32_t tok) const;
     int topk_allowed(const float * logits, int k, int32_t * ids, float * vals);   // returns how many (<= k)
+    // After a refusal: the sampler's pick over every token the grammar allows; `refused` when it allows none. Without
+    // penalties and with a top_k of 64 or less the 64 largest are enough. G9_GRAMMAR_FULL=0: always those 64.
+    int32_t sample_allowed(const float * logits, int32_t refused);
     // The model wants `wanted`, which the grammar refuses, right after a "</parameter>" line, and it is not on its way
     // to another parameter or the end of the call: the value itself holds that line, and forcing the grammar would run
     // a silently cut-off call. Then the grammar is dropped for the rest of the reply (true), which comes out as text.
@@ -171,6 +174,7 @@ public:
 private:
     const Text * tx_ = nullptr;
     std::string tail_;   // the last bytes of the reply
+    bool xml_ = false, in_call_ = false;   // the grammar has XML tool calls (Qwen's); the reply is inside one
     llama_sampler * gmr_ = nullptr;
     bool in_think_ = false;
     bool think_first_ = false;   // a grammar that is not lazy: <think> is allowed until the first constrained token
@@ -195,7 +199,7 @@ private:
     int att_ = 0;        // draws at this index (a token the grammar refuses is drawn again)
     int32_t draw_ctr(const llama_token_data_array & a);
     struct Checkpoint {
-        bool on = false, in_think = false, think_first = false;
+        bool on = false, in_think = false, think_first = false, in_call = false;
         std::vector<int32_t> toks;   // accepted since
         size_t n_hist = 0;
         int64_t pos = 0;

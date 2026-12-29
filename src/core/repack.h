@@ -9,6 +9,7 @@
 // dwordx4 load per wave) then the W%4 tail words (lane-major, 4 B per lane); the partial superblock as W_tail
 // lane-major dwords. Expert tensors (ne[2] > 1) are stored one matrix after the other.
 #pragma once
+#include <vector>
 #include <cstdint>
 #include <cstddef>
 #include <string>
@@ -49,7 +50,8 @@ V4Layout row_layout(ggml_type t, int64_t K, int64_t N, int64_t n_mat = 1);  // R
 // GDN alpha / beta (qwen35, N <= 64): the fused k_gdn_head reads q8_0 rows (pick_layout), bf16 rows as they are (the
 // GSQ files) or fp32 rows. Any other type (fine-tunes ship Q4_K, F32, ...) is uploaded as fp32 rows, dequantised by
 // ggml at load. Returns the raw row type, or GGML_TYPE_COUNT for pick_layout (other tensors, q8_0, G9_NO_FUSE).
-ggml_type gdn_ab_raw(ggml_type t, const std::string & name, int64_t N, int64_t n_mat);
+// f32: its partner has another type (TensorInfo::f32), so fp32 rows whatever t is.
+ggml_type gdn_ab_raw(ggml_type t, const std::string & name, int64_t N, int64_t n_mat, bool f32 = false);
 // ROW + R4 (ruby): a lossless repack of IQ3_XXS / IQ3_S rows into 4-bit codes. Both grids use 8 magnitudes, so a
 // weight is sign << 3 | magnitude index. A 256-weight super-block becomes 136 bytes laid out as IQ4_XS: d (fp16, as
 // in the GGUF), 2 zero bytes, 8 x 4-bit sub-block scales (sub-block c at bits 4c), then for sub-block c 16 bytes at
@@ -62,6 +64,10 @@ bool     r4_type(ggml_type t);
 V4Layout row4_layout(ggml_type t, int64_t K, int64_t N, int64_t n_mat = 1);
 // src: GGUF data (n_mat * N rows of ggml_row_size(t, K) bytes); dst: L.bytes (ROW: a copy)
 void v4_pack(const V4Layout & L, const uint8_t * src, uint8_t * dst);
+// The same bytes in pieces of about `limit` at most, for a staging buffer smaller than the matrix: whole matrices of a stack,
+// or groups of rows of one. A piece's src / dst: where its bytes start in the whole.
+struct PackPiece { V4Layout L; size_t src = 0, dst = 0; };
+std::vector<PackPiece> v4_pieces(const V4Layout & L, size_t limit);
 void v4_unpack(const V4Layout & L, const uint8_t * src, uint8_t * dst);
 
 // byte offset of (row, superblock, word) inside one matrix

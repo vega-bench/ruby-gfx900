@@ -106,6 +106,90 @@ int main(int argc, char ** argv) {
         d.set_tool_grammar(tx, jp);
         CHECK(!d.allowed(think) && walk(d, "{\"n\": 7}"), "response_format, thinking off: JSON right away, no <think>");
     }
+    {   // a JSON answer may hold a literal </parameter>: that is no cut-off call, and the grammar stays
+        common_chat_params jp;
+        jp.grammar = json_schema_to_grammar(common_json::parse(R"({"type":"object","properties":{"n":{"type":"string"}},"required":["n"]})"));
+        jp.grammar_lazy = false;
+        const int32_t stop = ids("<|im_end|>")[0];
+        Sampler a(sp, tx.n_vocab());
+        a.set_tool_grammar(tx, jp);
+        for (int32_t k : ids("{\"n\": \"see </parameter>")) a.accept(k);
+        CHECK(!a.allowed(stop) && !a.release_if_cut(stop) && a.constrained(), "a schema's grammar is not released by a </parameter> in its text");
+        common_chat_params both = jp;   // a call or the JSON answer (tools and a schema): only the call can be cut off
+        both.grammar += "\nunused ::= \"<parameter=\"\n";
+        Sampler b(sp, tx.n_vocab());
+        b.set_tool_grammar(tx, both);
+        for (int32_t k : ids("{\"n\": \"see </parameter>")) b.accept(k);
+        CHECK(!b.release_if_cut(stop) && b.constrained(), "the same with tools beside the schema");
+    }
+    {   // after a refusal the pick is made over every allowed token: a penalty reorders them, and a wide sampler draws past the 64th
+        common_chat_params jp;
+        jp.grammar = json_schema_to_grammar(common_json::parse(R"({"type":"object","properties":{"n":{"type":"string"}},"required":["n"]})"));
+        jp.grammar_lazy = false;
+        jp.generation_prompt = "<|im_start|>assistant\n<think>\n";
+        const int32_t refused = ids("<|im_end|>")[0];
+        std::vector<int32_t> plain;
+        for (const char * w : {"river", "mill", "stone", "water", "wheel", "green", "house", "table", "paper", "light"}) { const auto v = ids(w); if (v.size() == 1) plain.push_back(v[0]); }
+        for (int32_t t = 1000; t < 40000 && plain.size() < 200; ++t) {
+            const std::string p = tx.piece(t);
+            if (p.size() > 2 && std::all_of(p.begin(), p.end(), [](char c) { return c >= 'a' && c <= 'z'; }) && std::find(plain.begin(), plain.end(), t) == plain.end()) plain.push_back(t);
+        }
+        CHECK(plain.size() == 200, "200 plain words in the vocabulary");
+        auto at = [&](SamplerParams q, const std::vector<int32_t> & said) {
+            auto s = std::make_unique<Sampler>(q, tx.n_vocab());
+            s->set_tool_grammar(tx, jp);
+            s->begin_reply();
+            for (int32_t t : said) s->accept(t);
+            for (int32_t t : ids("</think>{\"n\": \"")) s->accept(t);
+            return s;
+        };
+        std::vector<float> lg(tx.n_vocab(), -50.f);
+        lg[refused] = 60.f;
+        for (int i = 0; i < 70; ++i) lg[plain[i]] = 20.f;
+        lg[plain[100]] = 19.f;
+        SamplerParams q; q.temp = 0; q.pres_pen = 5.f; q.pen_last_n = -1;
+        auto a = at(q, std::vector<int32_t>(plain.begin(), plain.begin() + 70));
+        CHECK(a->sample(lg.data()) == refused && !a->allowed(refused), "the plain pick is refused");
+        CHECK(a->sample_allowed(lg.data(), refused) == plain[100], "a penalty can lift a token from below the 64th");
+        q.pres_pen = -5.f;
+        auto b = at(q, {plain[100]});
+        CHECK(b->sample_allowed(lg.data(), refused) == plain[100], "a negative penalty too");
+        std::fill(lg.begin(), lg.end(), -50.f);
+        for (int i = 0; i < 200; ++i) lg[plain[i]] = 20.f;
+        std::vector<int32_t> seen;
+        for (uint32_t seed = 1; seed <= 600; ++seed) {
+            SamplerParams w; w.temp = 1.f; w.top_k = 0; w.top_p = 1.f; w.seed = seed;
+            const int32_t t = at(w, {})->sample_allowed(lg.data(), refused);
+            if (std::find(seen.begin(), seen.end(), t) == seen.end()) seen.push_back(t);
+        }
+        CHECK(seen.size() > 150, "without top_k all allowed tokens can be drawn, not only 64");
+        SamplerParams n; n.temp = 0.8f; n.top_k = 20; n.seed = 9;
+        auto c = at(n, {}), d = at(n, {});
+        int32_t ki[64]; float kv[64];
+        const int m = d->topk_allowed(lg.data(), 64, ki, kv);
+        CHECK(c->sample_allowed(lg.data(), refused) == d->sample_topk(ki, kv, m), "top_k 20 without penalties: as before");
+    }
+    {   // a minimum over llama.cpp's 2000 repeats: the grammar loads and holds the model to it
+        auto takes = [&](const char * schema, const std::string & text) {
+            common_chat_params jp;
+            jp.grammar = json_schema_to_grammar(common_json::parse(schema));
+            jp.grammar_lazy = false;
+            Sampler a(sp, tx.n_vocab());
+            if (!a.set_tool_grammar(tx, jp)) return -1;
+            for (int32_t k : ids(text)) { if (!a.allowed(k)) return 0; a.accept(k); }
+            return a.allowed(ids("<|im_end|>")[0]) ? 1 : 0;
+        };
+        const char * lo = R"({"type":"object","properties":{"t":{"type":"string","minLength":3000}},"required":["t"]})";
+        const char * both = R"({"type":"object","properties":{"t":{"type":"string","minLength":2500,"maxLength":2600}},"required":["t"]})";
+        const char * list = R"({"type":"object","properties":{"t":{"type":"array","items":{"type":"integer"},"minItems":2100}},"required":["t"]})";
+        auto str = [](int n) { return "{\"t\": \"" + std::string((size_t) n, 'a') + "\"}"; };
+        auto arr = [](int n) { std::string s = "{\"t\": [1"; for (int i = 1; i < n; ++i) s += ", 1"; return s + "]}"; };
+        CHECK(takes(lo, str(3000)) == 1 && takes(lo, str(3100)) == 1, "minLength 3000: long enough strings pass");
+        CHECK(takes(lo, str(2999)) == 0, "minLength 3000: one character short is refused");
+        CHECK(takes(both, str(2500)) == 1 && takes(both, str(2600)) == 1, "minLength 2500, maxLength 2600: both ends pass");
+        CHECK(takes(both, str(2499)) == 0 && takes(both, str(2601)) == 0, "minLength 2500, maxLength 2600: outside is refused");
+        CHECK(takes(list, arr(2100)) == 1 && takes(list, arr(2099)) == 0, "minItems 2100: held to");
+    }
     {   // tool_choice required: the tool-call grammar (tool_choice auto) not lazy, free while thinking, then a call at once
         common_chat_params rq = cp;
         rq.grammar_lazy = false;
