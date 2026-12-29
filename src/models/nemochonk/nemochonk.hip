@@ -15,6 +15,7 @@
 //     window of the first and the latest tokens (kv_rotor.h)
 
 #include "nemochonk.h"
+#include "nemo_stage_budget.h"
 #include "comm_n.h"
 #include "dgraph.h"
 #include "exp_cache_plan.h"
@@ -1914,11 +1915,13 @@ struct NemoCard {
 
     void stage_selected(int m, const int * ids, int count) {
         if (!cold_store || !has_cold[m]) return;
-        std::vector<uint8_t> seen(cold_width, 0);
+        // Validate the entire route before queuing any copies.
+        for (int i = 0; i < count; ++i)
+            if (ids[i] < 0 || ids[i] >= cold_width) throw std::runtime_error("Nemo: invalid expert id");
+        uint8_t seen[512] = {};   // checked by the constructor
         int pending = 0;
         for (int i = 0; i < count; ++i) {
             const int e = ids[i];
-            if (e < 0 || e >= cold_width) throw std::runtime_error("Nemo: invalid expert id");
             if (seen[e]) continue;
             seen[e] = 1;
             const int slot = cold_slot[(size_t) m * cold_width + e];
@@ -2828,7 +2831,7 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
     const size_t total_exp_b = (size_t) n_pool * c_.n_expert * slab_b;
     const bool staged = env_on("G9_NEMO_HOST_STAGE", false);
     if (staged && (!comm_ || !comm_->host_sync()))
-        throw std::runtime_error("Nemo host staging requires G9_COMM_HOST_SYNC=1");
+        throw std::runtime_error("Nemo host staging requires a host-synchronized split, e.g. G9_RSPLIT=0,1 G9_COMM_HOST_SYNC=1");
     size_t hbm_budget = env_bytes_pct(min_free, total_exp_b);
     const size_t room = min_free > EXP_MARGIN ? min_free - EXP_MARGIN : 0;
     if (comm_ && !(n_cards_ == 2 && comm_->graph_safe())) {   // G9_EXP_CACHE_PCT / _GB may ask for more than the cards have (two cards or one: as asked)
@@ -2840,13 +2843,8 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
     // verify_n's staging slots come out of the experts' room, so the margin stays whole. With G9_EXP_CACHE_PCT / _GB the experts get what
     // was asked, and the slots what is left of the room. None when every trunk expert is in HBM2
     if (staged) {
-        const size_t scratch = (size_t) c_.n_expert * slab_b;
-        // Reserve space for late runtime allocations on both ranks, even
-        // with an explicit expert budget. min_free precedes warm-up.
-        constexpr size_t reserve = size_t{2} << 30;
-        if (min_free <= reserve || min_free - reserve <= scratch)
-            throw std::runtime_error("Nemo: no headroom for staging");
-        hbm_budget = std::min(hbm_budget, min_free - reserve - scratch);
+        hbm_budget = nemo_stage_budget(min_free, hbm_budget, total_exp_b,
+                                       (size_t) c_.n_expert * slab_b, n_pool < n_moe);
     }
     int stage_slots = 0;
     if (!staged && vmax_ > 1 && env_on("G9_NEMO_STAGE_GTT", true) && std::min(hbm_budget, total_exp_b) < total_exp_b && vmax_ * c_.n_expert_used <= 256) {
@@ -2965,7 +2963,7 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
             G9_CK(hipStreamSynchronize(C.st));
             const size_t bytes = C.batch * slab_b;
             G9_CK(hipHostMalloc(&C.transfer, bytes + (size_t) NEMO_SPEC_COLS * c_.n_expert_used * sizeof(int),
-                                hipHostMallocMapped | hipHostMallocPortable));
+                                hipHostMallocDefault));
             C.routed = reinterpret_cast<int *>(C.transfer + bytes);
         } else if (gtt_slabs > 0) {
             G9_CK(hipHostMalloc(&C.gtt_host, gtt_slabs * slab_b, hipHostMallocMapped | hipHostMallocPortable | hipHostMallocNonCoherent));

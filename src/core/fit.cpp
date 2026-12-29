@@ -4,6 +4,7 @@
 #include "exp_cache.h"
 #include "mv.h"
 #include "nemochonk.h"
+#include "nemo_stage_budget.h"
 #include "tsplit_cut.h"
 #include "../models/muse-glimmer/dflash2.h"   // by path: a bare "dflash2.h" is Qwen4's
 #ifdef G9_GFX900
@@ -767,6 +768,11 @@ static size_t nemo_expert_bytes(const NemoChonkConfig & c, int n_cards) {
     return mx4(c.moe_latent, ff) + mx4(ff, c.moe_latent);
 }
 
+static bool nemo_staged() {
+    const char * e = env_set("G9_NEMO_HOST_STAGE");
+    return e && atoi(e) != 0;
+}
+
 static bool nemo_pool_set() { return env_set("G9_EXP_CACHE_PCT") || env_set("G9_EXP_CACHE_GB"); }
 
 // experts a layer in HBM2 when `left` bytes are free after everything else is allocated (env_bytes_pct)
@@ -900,11 +906,14 @@ FitPlan fit_nemo_est(const GGUFFile & f, const NemoChonkConfig & c, int n_ubatch
     if (mtp) p.fixed += (U * D + D + NEMO_MTP_COLS * 3 * D + c.n_vocab / n_cards) * 4;   // mt_h, mt_hin, mt_eh, mt_x, mt_logits
     p.fixed += U * u * 4 + (U * KU + NE) * 18 * sizeof(int) + 4 * MB;   // pf_grps (18 ints), pf_scores (capped at 4 MiB)
     p.fixed += (n_moe + mtp) * NE * (2 * sizeof(uint8_t *) + (rank == 0 ? sizeof(uint32_t) : 0));   // d_up_ptrs, d_dn_ptrs, d_hits
-    p.fixed += NEMO_MARGIN;
-    if (nemo_pool_set()) {
-        const int n_pool = nemo_pool_layers(c, o);
-        p.weights += (size_t) n_pool * (size_t) nemo_experts_hbm(c, n_cards, 0, n_pool) * nemo_expert_bytes(c, n_cards);
-    }
+    const int n_pool = nemo_pool_layers(c, o);
+    const int hot = nemo_pool_set() ? nemo_experts_hbm(c, n_cards, 0, n_pool) : 0;
+    const size_t slab = nemo_expert_bytes(c, n_cards);
+    p.weights += (size_t) n_pool * hot * slab;
+    p.fixed += nemo_staged() ? NEMO_STAGE_RESERVE : NEMO_MARGIN;
+    // Auto-fit must leave room for one cold layer, even with no hot pool.
+    if (nemo_staged() && (hot < c.n_expert || n_pool < n_moe + mtp))
+        p.fixed += (size_t) c.n_expert * slab;
     return p;
 }
 
@@ -932,14 +941,22 @@ FitNemoExperts fit_nemo_experts(const NemoChonkConfig & c, const FitCards & fc, 
     FitNemoExperts e;
     e.n_moe = nemo_pool_layers(c, o); e.n_expert = c.n_expert; e.set = nemo_pool_set();
     const int n_cards = std::max(1, fc.n_ranks());
+    const bool staged = nemo_staged();
+    const bool cold_mtp = e.n_moe < c.n_moe_layers() + !o.mtp_path.empty();
+    const size_t scratch = (size_t) e.n_expert * nemo_expert_bytes(c, n_cards);
+    const size_t margin = staged ? NEMO_STAGE_RESERVE + scratch : NEMO_MARGIN;
     size_t left = SIZE_MAX;   // the least a rank has free once all but the experts is allocated
-    for (const FitCard & x : fc.c) {
+    if (!e.set) for (const FitCard & x : fc.c) {
         const size_t k = std::max<size_t>(1, x.ranks.size());   // ranks on the card, each with its margin
-        const size_t used = x.p.need(n_ctx, 1) - k * NEMO_MARGIN;
+        const size_t used = x.p.need(n_ctx, 1) - k * margin;
         left = std::min(left, x.p.free > used ? (x.p.free - used) / k : 0);
     }
     e.hbm = nemo_experts_hbm(c, n_cards, left, e.n_moe);
     const size_t layer = (size_t) e.n_moe * nemo_expert_bytes(c, n_cards);
+    if (staged && !e.set && layer) {
+        const size_t budget = left < margin ? 0 : nemo_stage_budget(left, left, layer * e.n_expert, scratch, cold_mtp);
+        e.hbm = (int) std::min<size_t>(e.n_expert, budget / layer);
+    }
     e.hbm_bytes = (size_t) e.hbm * layer;
     e.gtt_bytes = e.hbm < e.n_expert ? (size_t) (e.n_expert - e.hbm + 1) * layer : 0;   // and a spare slot a layer for the swaps
     e.gtt_bytes += (size_t) (c.n_moe_layers() + !o.mtp_path.empty() - e.n_moe) * e.n_expert * nemo_expert_bytes(c, n_cards);   // G9_NEMO_MTP_GTT
@@ -970,8 +987,8 @@ int fit_nemo_ctx(const GGUFFile & f, const NemoChonkConfig & c, int n_ubatch, in
     const int ctx = fit_ctx_hints(fc.c[fc.tight(1)].p, std::min(n_ctx, cap), ctx_given, 1, model_path, h);
     const FitNemoExperts e = fit_nemo_experts(c, fc, ctx, o);
     const double G = (double) (1ULL << 30);
-    fprintf(stderr, "fit: experts at --ctx %d: about %d of %d a layer in HBM2 (%.1f%%%s), %.2f GiB HBM2 + %.2f GiB pinned host memory (GTT) a %s\n", ctx,
-            e.hbm, e.n_expert, e.pct(), pool ? ", set by G9_EXP_CACHE_*" : "", e.hbm_bytes / G, e.gtt_bytes / G, fc.n_ranks() > (int) fc.c.size() ? "rank" : "card");
+    fprintf(stderr, "fit: experts at --ctx %d: about %d of %d a layer in HBM2 (%.1f%%%s), %.2f GiB HBM2 + %.2f GiB %s a %s\n", ctx,
+            e.hbm, e.n_expert, e.pct(), pool ? ", set by G9_EXP_CACHE_*" : "", e.hbm_bytes / G, e.gtt_bytes / G, nemo_staged() ? "pageable host memory" : "pinned host memory (GTT)", fc.n_ranks() > (int) fc.c.size() ? "rank" : "card");
     return ctx;
 }
 

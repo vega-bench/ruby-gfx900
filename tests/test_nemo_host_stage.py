@@ -59,8 +59,10 @@ int main() {
     card.stage_selected(2, nullptr, 1);
     assert(copies == 66);
     for (int bad : {-1, 34}) {
-        try { card.stage_selected(0, &bad, 1); return 1; }
+        int route[] = {1, bad};
+        try { card.stage_selected(0, route, 2); return 1; }
         catch (const std::runtime_error &) {}
+        assert(queue.empty() && copies == 66);
     }
 }
 """
