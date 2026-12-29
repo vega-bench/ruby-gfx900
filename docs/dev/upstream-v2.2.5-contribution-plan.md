@@ -37,54 +37,44 @@ All `#117` reproduced/engine bugs (`G1–G4`, `R1–R7`, `H1–H4`, `E01–E19`,
 
 ---
 
-## Wave 1 — Immediate actions (unblocked right now)
+## Wave 1 — Completed (`2026-12-29`, merged into upstream `2.2.5` branch)
 
-### 1. Coordinate with `@urani-dev` in Discussion `#59` & open PR **`pr/glimmer-ts-lm-head`** (`G9_GL_TS_LM=1`, off by default)
+### 1. `#128` (`G9_GL_TS_LM=1`) & `#129` (`G9_DFL_TS=1`) — Pulled into `@G0ldd1`'s `2.2.5` branch
 
-- **Context (`#59`, 2026-12-28):** `@urani-dev` built our `gfx900-mi25` (`1837675`) for `gfx906` on 2×16 GB MI50s (`G9_TSPLIT=0,1`, 40 coding-agent requests, `CTX=163840`) and measured **plain decode `36.0 → 51.2 tok/s` (+42%)** and **DFlash-2 `84.3 → 107.4 tok/s` (+27%)**.
-- He isolated our split `lm_head` (`G9_GL_TS_LM`) on `v2.2.3` and measured **+8% plain decode (`39.9 → 43.0 tok/s`) with byte-identical text**, and asked whether we plan to PR `G9_GL_TS_LM` and `G9_DFL_TS` (which he offered to test on 2×16 GB MI50s) or want him to PR `G9_GL_TS_LM`.
-- **Branch ready (`pr/glimmer-ts-lm-head`, off `v2.2.4` `26383db`):**
-  - Clean, self-contained `G9_GL_TS_LM=1` (**off by default**), touching only `glimmer_ts.h`, `glimmer.h`, `glimmer.hip`, `fit.cpp`, `docs/muse-glimmer.md`, `CMakeLists.txt`, and `tests/test_glimmer_ts_lm.cpp`.
-  - Handles `decode`, `forward_n`, `forward_multi` (`BMAX = 64`), `prefill(..., all_logits)` (per-rank host staging), `row_to_host`, `argmax_rows`, `topk_rows`, and `lm_head_raw` (asynchronous cross-card staging into rank 1's `lmraw_` so `logits_` is never clobbered and non-split DFlash-2 works transparently).
-  - Transparent to all tools (`g9-server`, `g9-gen`, `g9-kld`, `g9-vbench`).
-- **Next:** Reply in `#59` offering `pr/glimmer-ts-lm-head` for his 2×16 GB MI50 test pass, then follow with `G9_DFL_TS` (`pr/glimmer-dflash-ts`) stacked on top once `G9_GL_TS_LM` lands or is settled.
+- **Status (`pull/128#issuecomment-8194806128`, 2026-12-29):** `@G0ldd1` verified both `#128` (`pr/glimmer-ts-lm-head`) and `#129` (`pr/glimmer-dflash-ts`) on his two MI50s (identical replies whole vs split) and pulled both into his `2.2.5` branch under `@brabsmit`, off by default. He will close both PRs when `2.2.5` is released; no PR edits needed.
+- **Two fixes `@G0ldd1` added in `2.2.5` (and backport status in `gfx900-mi25`):**
+  1. **Asymmetric-P2P segfault (`G9_GL_TS_LM=1` with single-card drafter, plus DFlash-2 copies):** Direct cross-GPU copies fault on ROCm when only one card can reach the other's VRAM. `@G0ldd1` routed those copies through system RAM unless both cards can reach each other (plus a two-card test). **Backported to `gfx900-mi25`** (`g9::can_p2p` + pinned host-staging fallback in `glimmer.hip` `lm_head_raw` and `dflash2.hip` `ingest`/`draft_queue`).
+  2. **Long-prompt (>2,048 tokens) hang in `#129` (`G9_DFL_TS=1`):** `pr/glimmer-dflash-ts` left `set_tap_enabled` inline on rank 0, so rank 1 still tried to ingest skipped early prefill chunks and waited forever. `@G0ldd1` fanned it out to both cards (covered by his two-card test); `gfx900-mi25` already had `ts_run` fan-out in `Glimmer::set_tap_enabled`.
 
-### 2. Check in on Issue `#124` ("Coming in 2.2.5")
+### 2. `#124` check-in & physical 16 GB sweep — Planner fixes #1–#4 in `2.2.5`
 
-- Confirm the three reserved tracks (`NemoChonk two-card`, `system-RAM expert cache / SpillMoe`, `k_gl_attn_v2` follow-up with `@randomdreft`).
-- Ask when `src/models/nemochonk` is clear after `#126` reconciliation before starting the two-card NemoChonk PR.
-- Flag `G9_GL_TS_LM` + `G9_DFL_TS` (`#59` with `@urani-dev`) so `@G0ldd1` can track them in `#124`.
-- Offer physical 16 GB card (`MI25`) testing reports for `ruby plan` VRAM accuracy and tight-VRAM model switching (`#124` Section 4 & *Where you can help*).
-
-### 3. Physical 16 GB testing & `#24` measurements (explicitly requested in `#124`)
-
-- Run `v2.2.4` `ruby plan` / `fit_glimmer_ctx` / `fit_qwen` checks against physical 16 GB MI25 actuals and report any discrepancies in `#124`.
-- Measure post-`#92` **Inkling 2 Mini IQ3_S** prefill speed on MI25 (`G9_MMQ_K=1` vs `0`) — still explicitly listed as unmeasured in `#24`. (If our v0.17 `6dfdd8d` Inkling fp16 GEMM prefill + packed MoE changes pass 0-KLD against `v2.2.4`, propose later as an opt-in PR.)
+- **Status (`pull/128#issuecomment-8194806128`, 2026-12-29):** `@G0ldd1` landed fixes **#1–#4** from our 2×16 GiB MI25 sweep directly in `2.2.5` (both planner and server check):
+  - **#1** split-layout checkpoints stay off VRAM;
+  - **#2** row-split estimate halves every matrix the engine halves;
+  - **#3** `ruby configure` plans Muse Glimmer with `q8_0`, multi-slot, `mmproj`, `G9_TSPLIT`, and `G9_GL_TS_LM` (matching `g9-info`, noting DFlash-2 isn't counted yet);
+  - **#4** separate `G9_PLE` accepted per engine rules;
+  - **#5** tight 16 GB boundary kept intentionally as safety margin.
+- No PR needed for `scripts/ruby_kit/`.
 
 ---
 
 ## Wave 2 — Sequenced PR tracks for `v2.2.5+`
 
-### 4. `G9_DFL_TS=1` — Two-card DFlash-2 drafter (stacked on `pr/glimmer-ts-lm-head`)
-
-- **Scope:** Port our two-card DFlash-2 tensor split (`DFlash2Peer`, `ring1` checkpoints, `fit_glimmer_est` drafter split budget) cleanly onto `v2.2.4`, adapting to `#110` (`G9_DFL_COMPACT`, `tb = nr + 1`) and `#102` (`forward_multi` per-slot tap ingestion) — keeping it clean on standard `ts_sum` + `lm_head_local` without `gfx900`-only `w4y_direct` kernels, **off by default** (`G9_DFL_TS=1`).
-- **Coordinate with:** `@urani-dev` for 2×16 GB MI50 verification (`#59`).
-
-### 5. `k_gl_attn_v2` follow-up (`#121`) — wait for Dec 31 MI50 results
+### 3. `k_gl_attn_v2` follow-up (`#121`) — wait for Dec 31 MI50 results
 
 - `@randomdreft` has a 2×32 GB MI50 window on **Thursday 2026-12-31** to run `--check-n`, `--check-multi`, `--check-pf`, speed, and `g9-kld` (4×512 + 12,288-token chunk) against llama.cpp.
 - After his results post, coordinate with him and `@G0ldd1` on any follow-up (e.g., whether to keep off or promote default, or extend `k_gl_attn_v2` to support `#108` `f16-q8_0` / `q8_0` KV).
 
-### 6. Two-card NemoChonk (`G9_RSPLIT=0,1`) — wait for `#126` green light
+### 4. Two-card NemoChonk (`G9_RSPLIT=0,1`) — green-lit once `2.2.5` ships
 
-- Hold edits to `src/models/nemochonk` until `@G0ldd1` finishes reconciling his `2.2.5` branch with `@akashskypatel`'s `#126`.
-- Port our KLD-verified (`f16` / `q8_0` + MTP-3) two-card row split cleanly on top so 2×16 GB MI50/MI25 pairs and 2×32 GB MI50s at higher quants/context can run NemoChonk-95B.
+- **Confirmed (`pull/128#issuecomment-8194806128`, 2026-12-29):** `@G0ldd1` wants it; his prompt changes are finished and go public with `2.2.5`, and he will ping us when `2.2.5` is out so we start directly on `2.2.5`.
+- Port our KLD-verified (`f16` / `q8_0` + MTP-3) two-card row split cleanly on top of `2.2.5` so 2×16 GB MI50/MI25 pairs and 2×32 GB MI50s at higher quants/context can run NemoChonk-95B.
 
-### 7. Unified system-RAM MoE expert offloader (`exp_cache` + SpillMoe) — early January
+### 5. Unified system-RAM MoE expert offloader (`exp_cache` + SpillMoe) — early January
 
 - Coordinate with `@glock2how` once he returns from vacation (~2027-01-03) and `@G0ldd1` on `#116` so Ruby gets **one** clean, model-agnostic HBM2/GTT zero-copy expert offloader (combining SpillMoe's design with our decaying-LFU promotion, warm-start expert profiles, and elastic HBM2 budget reclaim) across NemoChonk, Qwen4, and future MoE models.
 
-### 8. Optional `#117` shared optimisations (claim in `#124` before starting)
+### 6. Optional `#117` shared optimisations (claim in `#124` before starting)
 
 Only three unticked `#117` items have no overlap with `#124` Section 3:
 - **`O3`** — Reuse sampler candidate/scratch buffers (`src/text/text.cpp`), verifying exact token choices, ties, seeds, penalties, and grammar retries.
@@ -110,7 +100,9 @@ Only three unticked `#117` items have no overlap with `#124` Section 3:
 
 - [x] Post **Draft 1** reply to `@urani-dev` in Discussion `#59` (coordinate `G9_GL_TS_LM` + `G9_DFL_TS`).
 - [x] Post **Draft 2** check-in comment on Issue `#124` ("Coming in 2.2.5").
-- [x] Push `pr/glimmer-ts-lm-head` and open PR `#128` (`G9_GL_TS_LM=1`, off by default).
-- [x] Push `pr/glimmer-dflash-ts` (`bd1ddc5`, `G9_DFL_TS=1`, off by default) and open Draft PR `#129` stacked on `#128`.
-- [ ] Run `v2.2.4` `ruby plan` 16 GB MI25 validation + post-`#92` Inkling IQ3_S speed check.
-- [ ] Watch Dec 31 `@randomdreft` `#121` MI50 + 12K `g9-kld` results, `#126` resolution for NemoChonk two-card, and `@glock2how`'s return for `#116` SpillMoe/`exp_cache`.
+- [x] Push `pr/glimmer-ts-lm-head` and open PR `#128` (`G9_GL_TS_LM=1`, off by default) → **merged into upstream `2.2.5` branch**.
+- [x] Push `pr/glimmer-dflash-ts` (`bd1ddc5`, `G9_DFL_TS=1`, off by default) and open Draft PR `#129` stacked on `#128` → **merged into upstream `2.2.5` branch**.
+- [x] Run `v2.2.4` `ruby plan` 16 GB MI25 validation + post-`#92` Inkling IQ3_S check (`#124`, `#24`) → **planner fixes #1–#4 merged into upstream `2.2.5` branch**.
+- [x] Backport `@G0ldd1`'s bidirectional-P2P + host-staging fallback to `gfx900-mi25` (`src/core/device.h`, `glimmer.hip`, `dflash2.hip`).
+- [ ] Start two-card NemoChonk (`G9_RSPLIT=0,1`) PR once `2.2.5` is tagged/released.
+- [ ] Watch Dec 31 `@randomdreft` `#121` MI50 + 12K `g9-kld` results and `@glock2how`'s return (~2027-01-03) for `#116` SpillMoe/`exp_cache`.

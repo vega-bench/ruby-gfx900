@@ -1,7 +1,8 @@
 # Upstream `v2.2.5`: drafts & posted record
 
 Coordination comments and PR descriptions for `G0ldd1/ruby-gfx906` following `v2.2.4` (`26383db`, 2026-12-28), Issue `#124`, and Discussion `#59`.
-- **Posted 2026-12-29:** PR `#128` (`pr/glimmer-ts-lm-head`), Draft PR `#129` (`pr/glimmer-dflash-ts`, stacked on `#128`), Discussion `#59` reply (`discussioncomment-20871220`), Issue `#124` check-in (`issuecomment-8185689808`).
+- **Posted 2026-12-29:** PR `#128` (`pr/glimmer-ts-lm-head`), Draft PR `#129` (`pr/glimmer-dflash-ts`, stacked on `#128`), Discussion `#59` reply (`discussioncomment-20871220`), Issue `#124` check-in (`issuecomment-8185689808`) & 16 GB validation sweep.
+- **Outcome (`pull/128#issuecomment-8194806128`, 2026-12-29):** `@G0ldd1` pulled both `#128` and `#129` (off by default, verified identical replies on 2×MI50) plus planner fixes #1–#4 into his `2.2.5` branch, caught & fixed an asymmetric-P2P segfault and a >2,048-token `#129` `set_tap_enabled` hang, and green-lit two-card NemoChonk right after `2.2.5` ships.
 
 ---
 
@@ -202,3 +203,17 @@ Physical 1×16 GiB datapoint (note: **`MI25 / gfx900`** capped at 75 W on our `g
   - `f16` 8K = `14.63 GiB` DRM peak (`fit.cpp` max `30,720`); `q8_0` 32K = `14.91 GiB` DRM peak (`fit.cpp` max `52,224`, `1.07 GiB` actual free headroom).
   - Note: stock `v2.2.4` `ruby configure --vram 16` currently refuses `q8_0` 32K by `0.009 GiB` (`15.823 > 15.814 GiB`) due to stacking conservative fixed buffers + 4 VRAM checkpoints + reserve (details posted on `#124`).
 <!-- END 6 -->
+
+---
+
+## 7. PR `#128` thank-you reply to `@G0ldd1` (posted 2026-12-29)
+
+**Target:** `https://github.com/G0ldd1/ruby-gfx906/pull/128`
+
+<!-- BEGIN 7 -->
+Thanks for testing both on your MI50s and catching those two bugs!
+
+Good catch on asymmetric P2P — my MI25 pair is symmetric (`0->1` / `1->0` both off on this box), so the asymmetric fault path never triggered here. I've backported the bidirectional-P2P check + pinned host-RAM staging fallback to `lm_head_raw` and the DFlash-2 peer copies on our fork too. (And good catch on `set_tap_enabled` in `#129` — we'd missed carrying the `ts_run` fan-out over from our fork onto `v2.2.4`.)
+
+Glad the 16 GB planner findings were useful and already folded into `2.2.5`. Sounds great on two-card NemoChonk — I'll wait for your ping once `2.2.5` is out and start cleanly on top of it.
+<!-- END 7 -->
