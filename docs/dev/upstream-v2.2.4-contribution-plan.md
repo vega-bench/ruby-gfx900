@@ -1,5 +1,7 @@
 # Upstream Contribution Plan (G0ldd1/ruby-gfx906 — v2.2.4+)
 
+> **Superseded (2026-12-29):** `v2.2.4` shipped (`26383db`) with `#105`, `#106`, `#120` (B1), and `#121` (B2) all merged. See [upstream-v2.2.5-contribution-plan.md](upstream-v2.2.5-contribution-plan.md) for the active `v2.2.5` plan.
+
 Plan for our contributions to `G0ldd1/ruby-gfx906` following the `v2.2.3` release (`e4f59b6`, 2026-12-27) and `@G0ldd1`'s `v2.2.4` roadmap in **Issue #115**.
 
 ---
