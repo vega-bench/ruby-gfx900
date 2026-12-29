@@ -260,6 +260,87 @@ __global__ void __launch_bounds__(CN_BS) k_cn_recv(P2pArgs a) {
 
 __global__ void k_cn_set(int * p, int v) { *p = v; }
 
+constexpr uint32_t PROBE_MAGIC1 = 0x5A3C1901u;
+constexpr uint32_t PROBE_MAGIC2 = 0x5A3C1902u;
+constexpr int PROBE_FLAG1_SEQ = 0x13572468;
+constexpr int PROBE_FLAG2_SEQ = 0x24681357;
+
+__device__ __forceinline__ uint32_t probe_word(uint32_t base, int i, int dw, int dr) {
+    return base ^ ((uint32_t) (i + 1) * 0x9e3779b1u) ^ ((uint32_t) dw << 16) ^ ((uint32_t) dr << 8);
+}
+
+__global__ void __launch_bounds__(64) k_probe_zero(uint32_t * buf) {
+    buf[threadIdx.x] = 0u;
+    __threadfence_system();
+}
+
+__global__ void __launch_bounds__(64) k_probe_write(uint32_t * buf, int dw, int dr) {
+    const int tid = threadIdx.x;
+    if (tid < 4) buf[tid] = probe_word(PROBE_MAGIC1, tid, dw, dr);
+    __threadfence_system();
+    __syncthreads();
+    if (tid == 0) {
+        *(volatile int *) (buf + 16) = PROBE_FLAG1_SEQ;
+        __threadfence_system();
+    }
+    if (tid < 4) buf[32 + tid] = probe_word(PROBE_MAGIC2, tid, dw, dr);
+    __threadfence_system();
+    __syncthreads();
+    if (tid == 0) {
+        __hip_atomic_store((int *) (buf + 48), PROBE_FLAG2_SEQ, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+}
+
+__global__ void __launch_bounds__(64) k_probe_read(const uint32_t * buf, int dw, int dr, unsigned long long limit,
+                                                   int * out_code, unsigned long long * out_ticks) {
+    const int tid = threadIdx.x;
+    __shared__ int fail;
+    unsigned long long t0 = 0;
+    if (tid == 0) {
+        fail = 0;
+        t0 = wall_clock64();
+        const volatile int * f1 = (const volatile int *) (buf + 16);
+        while (*f1 != PROBE_FLAG1_SEQ) {
+            __builtin_amdgcn_s_sleep(2);
+            if (wall_clock64() - t0 > limit) { fail = 1; break; }
+        }
+    }
+    __syncthreads();
+    if (fail) {
+        if (tid == 0) { *out_code = fail; *out_ticks = wall_clock64() - t0; }
+        return;
+    }
+    __threadfence_system();
+    int bad1 = 0;
+    if (tid < 4 && buf[tid] != probe_word(PROBE_MAGIC1, tid, dw, dr)) bad1 = 1;
+    const unsigned long long m1 = __ballot(bad1);
+    if (m1) {
+        if (tid == 0) { *out_code = 2; *out_ticks = wall_clock64() - t0; }
+        return;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        const unsigned long long t1 = wall_clock64();
+        while (__hip_atomic_load((const int *) (buf + 48), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != PROBE_FLAG2_SEQ) {
+            __builtin_amdgcn_s_sleep(2);
+            if (wall_clock64() - t1 > limit) { fail = 3; break; }
+        }
+    }
+    __syncthreads();
+    if (fail) {
+        if (tid == 0) { *out_code = fail; *out_ticks = wall_clock64() - t0; }
+        return;
+    }
+    __threadfence_system();
+    int bad2 = 0;
+    if (tid < 4 && buf[32 + tid] != probe_word(PROBE_MAGIC2, tid, dw, dr)) bad2 = 1;
+    const unsigned long long m2 = __ballot(bad2);
+    if (tid == 0) {
+        *out_code = m2 ? 4 : 0;
+        *out_ticks = wall_clock64() - t0;
+    }
+}
+
 float cn_h2f(uint16_t h) {   // the CPU side: exact, subnormals too
     const uint32_t s = (uint32_t) (h & 0x8000) << 16, e = (h >> 10) & 31, m = h & 1023;
     uint32_t u;
@@ -286,6 +367,107 @@ struct DevGuard {   // puts the calling thread's device back
 };
 
 } // namespace
+
+LinkProbeResult probe_gpu_link(int dev_w, int dev_r, void * w_buf, void * r_buf, size_t bytes, int timeout_ms) {
+    LinkProbeResult res;
+    if (bytes < 256 || !w_buf || !r_buf) {
+        res.code = -1;
+        res.detail = "probe buffer too small or null";
+        return res;
+    }
+    if (timeout_ms <= 0) timeout_ms = 2000;
+    DevGuard g;
+    hipStream_t sw = nullptr, sr = nullptr;
+    int * d_code = nullptr;
+    unsigned long long * d_ticks = nullptr;
+    auto cleanup = [&] {
+        if (sr) { (void) hipSetDevice(dev_r); (void) hipStreamDestroy(sr); }
+        if (sw) { (void) hipSetDevice(dev_w); (void) hipStreamDestroy(sw); }
+        if (d_code) { (void) hipSetDevice(dev_r); (void) hipFree(d_code); }
+        if (d_ticks) { (void) hipSetDevice(dev_r); (void) hipFree(d_ticks); }
+        (void) hipGetLastError();
+    };
+    auto fail_hip = [&](const char * what, hipError_t e) {
+        res.ok = false;
+        res.code = -1;
+        res.detail = std::string(what) + ": " + hipGetErrorString(e);
+        cleanup();
+        return res;
+    };
+
+    hipError_t e = hipSetDevice(dev_w);
+    if (e != hipSuccess) return fail_hip("hipSetDevice(writer)", e);
+    e = hipStreamCreateWithFlags(&sw, hipStreamNonBlocking);
+    if (e != hipSuccess) return fail_hip("hipStreamCreate(writer)", e);
+
+    e = hipSetDevice(dev_r);
+    if (e != hipSuccess) return fail_hip("hipSetDevice(reader)", e);
+    e = hipStreamCreateWithFlags(&sr, hipStreamNonBlocking);
+    if (e != hipSuccess) return fail_hip("hipStreamCreate(reader)", e);
+    e = hipMalloc((void **) &d_code, sizeof(int));
+    if (e != hipSuccess) return fail_hip("hipMalloc(code)", e);
+    e = hipMalloc((void **) &d_ticks, sizeof(unsigned long long));
+    if (e != hipSuccess) return fail_hip("hipMalloc(ticks)", e);
+
+    int khz = 0;
+    if (hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, dev_r) != hipSuccess || khz <= 0) {
+        (void) hipGetLastError();
+        khz = 100000;
+    }
+    const unsigned long long lim = (unsigned long long) khz * (unsigned long long) timeout_ms;
+
+    // Zero the 256-byte probe region before starting and ensure visibility on dev_r.
+    k_probe_zero<<<1, 64, 0, sr>>>((uint32_t *) r_buf);
+    e = hipGetLastError();
+    if (e != hipSuccess) return fail_hip("k_probe_zero(pre)", e);
+    e = hipStreamSynchronize(sr);
+    if (e != hipSuccess) return fail_hip("hipStreamSynchronize(pre)", e);
+
+    // Launch reader on dev_r and writer on dev_w concurrently.
+    k_probe_read<<<1, 64, 0, sr>>>((const uint32_t *) r_buf, dev_w, dev_r, lim, d_code, d_ticks);
+    e = hipGetLastError();
+    if (e != hipSuccess) return fail_hip("k_probe_read", e);
+
+    e = hipSetDevice(dev_w);
+    if (e != hipSuccess) return fail_hip("hipSetDevice(writer launch)", e);
+    k_probe_write<<<1, 64, 0, sw>>>((uint32_t *) w_buf, dev_w, dev_r);
+    e = hipGetLastError();
+    if (e != hipSuccess) return fail_hip("k_probe_write", e);
+
+    e = hipStreamSynchronize(sw);
+    if (e != hipSuccess) return fail_hip("hipStreamSynchronize(writer)", e);
+    e = hipSetDevice(dev_r);
+    if (e != hipSuccess) return fail_hip("hipSetDevice(reader sync)", e);
+    e = hipStreamSynchronize(sr);
+    if (e != hipSuccess) return fail_hip("hipStreamSynchronize(reader)", e);
+
+    int h_code = -1;
+    unsigned long long h_ticks = 0;
+    e = hipMemcpy(&h_code, d_code, sizeof(int), hipMemcpyDeviceToHost);
+    if (e != hipSuccess) return fail_hip("hipMemcpy(code)", e);
+    e = hipMemcpy(&h_ticks, d_ticks, sizeof(unsigned long long), hipMemcpyDeviceToHost);
+    if (e != hipSuccess) return fail_hip("hipMemcpy(ticks)", e);
+
+    // Restore the 256-byte region back to zeros so the caller's freshly-allocated mailbox is clean.
+    k_probe_zero<<<1, 64, 0, sr>>>((uint32_t *) r_buf);
+    (void) hipStreamSynchronize(sr);
+    (void) hipGetLastError();
+
+    cleanup();
+    res.code = h_code;
+    res.us = (double) h_ticks * 1000.0 / (double) khz;
+    res.ok = h_code == 0;
+    if (!res.ok) {
+        switch (h_code) {
+            case 1: res.detail = "volatile flag timed out after " + std::to_string(timeout_ms) + " ms"; break;
+            case 2: res.detail = "volatile payload word mismatch"; break;
+            case 3: res.detail = "system-scope acquire flag timed out after " + std::to_string(timeout_ms) + " ms"; break;
+            case 4: res.detail = "system-scope payload word mismatch"; break;
+            default: res.detail = "unexpected probe code " + std::to_string(h_code); break;
+        }
+    }
+    return res;
+}
 
 CommN::CommN(const std::vector<int> & devs, size_t max_floats, int p2p_mode) : n_((int) devs.size()), devs_(devs), max_floats_(max_floats) {
     if (n_ < 1 || n_ > G9_MAX_CARDS) throw std::runtime_error("CommN: 1 .. 8 ranks");
@@ -338,19 +520,24 @@ CommN::CommN(const std::vector<int> & devs, size_t max_floats, int p2p_mode) : n
             }
     }
     int np = 0, nbox = 0;
-    for (int w = 0; w < n_; ++w)
-        for (int r = 0; r < n_; ++r) {
-            const int x = w ^ r;
-            if (w == r || (butterfly_ && (x & (x - 1)))) continue;   // butterfly: only the partners rank ^ (1 << s)
-            box_[w][r] = make_box(w, r, 2 * slot_bytes_ + CN_FLAG_BYTES);
-            ++nbox;
-            np += box_[w][r].owner >= 0;
-        }
+    try {
+        for (int w = 0; w < n_; ++w)
+            for (int r = 0; r < n_; ++r) {
+                const int x = w ^ r;
+                if (w == r || (butterfly_ && (x & (x - 1)))) continue;   // butterfly: only the partners rank ^ (1 << s)
+                box_[w][r] = make_box(w, r, 2 * slot_bytes_ + CN_FLAG_BYTES);
+                ++nbox;
+                np += box_[w][r].owner >= 0;
+            }
+    } catch (...) {
+        release();
+        throw;
+    }
     if (nbox) fprintf(stderr, "g9: CommN: %d ranks, %s all-reduce, %d of %d mailboxes in the reader's VRAM, the rest in host memory (%.1f MiB each)\n", n_,
                       butterfly_ ? "butterfly" : "gather", np, nbox, (2 * slot_bytes_ + CN_FLAG_BYTES) / 1048576.0);
 }
 
-CommN::~CommN() {
+void CommN::release() {
     int prev = 0;
     (void) hipGetDevice(&prev);
     for (int w = 0; w < G9_MAX_CARDS; ++w)
@@ -361,11 +548,13 @@ CommN::~CommN() {
             free_box(c.ack);
             if (c.cnt.p) { (void) hipSetDevice(devs_[r]); c.cnt.release(); }
         }
-    for (float * p : hin_) if (p) (void) hipHostFree(p);
-    if (hsum_) (void) hipHostFree(hsum_);
-    if (err_) (void) hipHostFree(err_);
+    for (float * & p : hin_) if (p) { (void) hipHostFree(p); p = nullptr; }
+    if (hsum_) { (void) hipHostFree(hsum_); hsum_ = nullptr; }
+    if (err_) { (void) hipHostFree(err_); err_ = nullptr; }
     (void) hipSetDevice(prev);
 }
+
+CommN::~CommN() { release(); }
 
 // zeroes card memory on a stream of its own: a sync of the whole card would wait for kernels that wait for another rank
 void CommN::clear(int dev, void * p, size_t bytes) {
@@ -388,12 +577,26 @@ CommN::Box CommN::make_box(int w, int r, size_t bytes) {
         if (!p && hipExtMallocWithFlags(&p, bytes, hipDeviceMallocFinegrained) != hipSuccess) { (void) hipGetLastError(); p = nullptr; }
         if (p) {
             clear(devs_[r], p, bytes);
-            b.mem = p; b.owner = devs_[r];
-            b.w = b.r = (char *) p;   // the writer maps the holder's memory at the holder's addresses
-            return b;
+            if (devs_[w] != devs_[r] && bytes >= 256 && ts_probe_enabled()) {
+                const LinkProbeResult pr = probe_gpu_link(devs_[w], devs_[r], p, p, bytes);
+                if (!pr.ok) {
+                    fprintf(stderr, "g9: CommN: P2P startup probe failed for rank %d -> %d (card %d -> card %d): %s — falling back to host memory\n",
+                            w, r, devs_[w], devs_[r], pr.detail.c_str());
+                    (void) hipSetDevice(devs_[r]);
+                    (void) hipFree(p);
+                    peer_[w][r] = false;
+                    p = nullptr;
+                }
+            }
+            if (p) {
+                b.mem = p; b.owner = devs_[r];
+                b.w = b.r = (char *) p;   // the writer maps the holder's memory at the holder's addresses
+                return b;
+            }
+        } else {
+            fprintf(stderr, "g9: CommN: no uncached / fine-grained memory on card %d (%.1f MiB): rank %d -> %d through host memory\n", devs_[r],
+                    bytes / 1048576.0, w, r);
         }
-        fprintf(stderr, "g9: CommN: no uncached / fine-grained memory on card %d (%.1f MiB): rank %d -> %d through host memory\n", devs_[r],
-                bytes / 1048576.0, w, r);
     }
     G9_CK(hipHostMalloc(&b.mem, bytes, CN_HOST));
     memset(b.mem, 0, bytes);
@@ -402,6 +605,13 @@ CommN::Box CommN::make_box(int w, int r, size_t bytes) {
     G9_CK(hipHostGetDevicePointer((void **) &b.w, b.mem, 0));
     G9_CK(hipSetDevice(devs_[r]));
     G9_CK(hipHostGetDevicePointer((void **) &b.r, b.mem, 0));
+    if (devs_[w] != devs_[r] && bytes >= 256 && ts_probe_enabled()) {
+        const LinkProbeResult pr = probe_gpu_link(devs_[w], devs_[r], b.w, b.r, bytes);
+        if (!pr.ok) {
+            free_box(b);
+            throw std::runtime_error(ts_host_probe_error(devs_[w], devs_[r], pr.detail));
+        }
+    }
     return b;
 }
 

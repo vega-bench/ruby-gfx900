@@ -342,19 +342,39 @@ struct TsComm {
             limit[r] = ws > 0 ? (unsigned long long) (khz > 0 ? khz : 100000) * 1000ull * (unsigned) ws : 0ull;
             unsigned z = 0;
             G9_CK(hipMemcpyToSymbol(HIP_SYMBOL(g9_ts_fail), &z, sizeof z));
+            G9_CK(hipMemcpyToSymbol(HIP_SYMBOL(g9_ts_cnt), &z, sizeof z));
         }
         p2p_init();
+        if (dev[0] != dev[1] && ts_probe_enabled()) {
+            for (int q = 0; q < 2; ++q) {
+                if (p2p[q]) continue;   // P2P direction already verified in p2p_init()
+                const LinkProbeResult pr = probe_gpu_link(dev[q], dev[q ^ 1], dbuf[q][q], dbuf[q ^ 1][q], 2 * TS_FLOATS * 4);
+                if (!pr.ok) {
+                    const int dw = dev[q], dr = dev[q ^ 1];
+                    release();
+                    G9_CK(hipSetDevice(dev[0]));
+                    throw std::runtime_error(ts_host_probe_error(dw, dr, pr.detail));
+                }
+            }
+        }
         G9_CK(hipSetDevice(dev[0]));
     }
-    ~TsComm() {
+    void release() {
         p2p_free();
-        for (int r = 0; r < 2; ++r) if (buf[r]) (void) hipHostFree(buf[r]);
-        for (int r = 0; r < 2; ++r) { if (rbuf[r]) (void) hipHostFree(rbuf[r]); if (rflg[r]) (void) hipHostFree(rflg[r]); }
-        for (int r = 0; r < 2; ++r) { if (lbuf[r]) (void) hipHostFree(lbuf[r]); if (lflg[r]) (void) hipHostFree(lflg[r]); }
-        for (int r = 0; r < 2; ++r) if (stg[r]) (void) hipFree(stg[r]);
-        if (flags) (void) hipHostFree(flags);
-        if (err) (void) hipHostFree(err);
+        for (int r = 0; r < 2; ++r) if (buf[r]) { (void) hipHostFree(buf[r]); buf[r] = nullptr; }
+        for (int r = 0; r < 2; ++r) {
+            if (rbuf[r]) { (void) hipHostFree(rbuf[r]); rbuf[r] = nullptr; }
+            if (rflg[r]) { (void) hipHostFree(rflg[r]); rflg[r] = nullptr; }
+        }
+        for (int r = 0; r < 2; ++r) {
+            if (lbuf[r]) { (void) hipHostFree(lbuf[r]); lbuf[r] = nullptr; }
+            if (lflg[r]) { (void) hipHostFree(lflg[r]); lflg[r] = nullptr; }
+        }
+        for (int r = 0; r < 2; ++r) if (stg[r]) { (void) hipSetDevice(dev[r]); (void) hipFree(stg[r]); stg[r] = nullptr; }
+        if (flags) { (void) hipHostFree(flags); flags = nullptr; }
+        if (err) { (void) hipHostFree(err); err = nullptr; }
     }
+    ~TsComm() { release(); }
     // rank r's half of x[0, n) plus the other's, in place, on stream s of rank r's card
     size_t spo[2] = {}, spt[2] = {};   // a sum of spt[r] floats (0: none): rank r wants its own spo[r] of them only, rank 0's first (q4_body_pf)
     // rank r's ns floats at src -> the other card, the other's nd floats -> dst (add: added to it). Multiples of TSL_PC

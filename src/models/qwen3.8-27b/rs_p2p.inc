@@ -72,6 +72,16 @@ inline void TsComm::p2p_init() {
         }
         G9_CK(hipMemset(p, 0, all));   // flags and sequence numbers start at 0 as the host buffers' (k_ffn2's flags live in rb)
         G9_CK(hipDeviceSynchronize());
+        if (w != h && ts_probe_enabled()) {
+            const LinkProbeResult pr = probe_gpu_link(w, h, p, p, all);
+            if (!pr.ok) {
+                fprintf(stderr, "g9: G9_RS_P2P: startup probe failed for rank %d (card %d -> card %d, %s): %s — falling back to host memory\n",
+                        q, w, h, kind, pr.detail.c_str());
+                (void) hipSetDevice(h);
+                (void) hipFree(p);
+                continue;
+            }
+        }
         p2p_mem[q] = p; p2p[q] = true;
         char * c = (char *) p;
         for (int r = 0; r < 2; ++r) {   // the same address on both cards (the writer maps the holder's memory at the holder's addresses)

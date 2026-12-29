@@ -130,6 +130,29 @@ private:
     std::atomic<int> bar_cnt_{0};
     std::atomic<uint32_t> bar_gen_{0};
     std::atomic<bool> broken_{false};
+    void release();
 };
+
+// Startup exchange probe (G9_RS_PROBE, default 1; 0 skips): tests whether a write+flag from card dev_w is visible to
+// card dev_r through the given 256-byte mailbox region (P2P VRAM or coherent pinned host memory), exercising both
+// volatile (k_ts_sum / CommN) and system-scope release/acquire (xswap / k_ffn / k_hcfn) flag protocols. Zeroes the
+// 256-byte region before and after. Used at init to auto-fall back broken cross-root-port P2P to host memory and to
+// fail fast if coherent host-memory exchanges are broken between cards.
+struct LinkProbeResult {
+    bool ok = false;
+    int code = 0;        // 0: ok, 1: volatile flag timeout, 2: volatile data mismatch, 3: atomic flag timeout, 4: atomic data mismatch, -1: HIP error
+    double us = 0.0;
+    std::string detail;
+};
+inline bool ts_probe_enabled() {
+    const char * e = getenv("G9_RS_PROBE");
+    return !e || !*e || atoi(e) != 0;
+}
+LinkProbeResult probe_gpu_link(int dev_w, int dev_r, void * w_buf, void * r_buf, size_t bytes, int timeout_ms = 2000);
+inline std::string ts_host_probe_error(int dev_w, int dev_r, const std::string & detail) {
+    return "g9: two-card host-memory exchange self-test failed (card " + std::to_string(dev_w) + " -> card " + std::to_string(dev_r) +
+           ": " + detail + "). Cross-card G9_RSPLIT/G9_TSPLIT exchanges through coherent pinned host memory are not visible between these GPUs. "
+           "Try HSA_USERPTR_FOR_PAGED_MEM=1, or use layer split (G9_SPLIT=1,0). (Set G9_RS_PROBE=0 to bypass this check.)";
+}
 
 } // namespace g9
