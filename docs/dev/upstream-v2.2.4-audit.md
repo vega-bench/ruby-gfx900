@@ -61,9 +61,9 @@ Checking [upstream-v2.2.3-audit.md](upstream-v2.2.3-audit.md) against `a27edcf`:
 | `8182e17` | `G9_TOK_CACHE` incremental prompt tokenization | Pure host C++ | **Yes** (all models) | **Port (P1)** |
 | `fc869d2` | `G9_INPUT_QUICK` / `G9_SYS_CACHE` | Pure host C++ | **Yes** (all models) | **Port (P1)** |
 | `57b596d` | `G9_ARCH_TAIL` skip overwritten resume archive | Pure host C++ | **Yes** (all models) | **Port (P1)** |
-| `b83bea0` | `G9_GDN_SCAN2` (`k_gdn_pf_scan_c2`) | Pure HIP (no `v_dot4`, no asm) | **Yes** (Qwen3.8-27B & Qwen4 `G9_RSPLIT`/`G9_SPLIT`) | **Port (P1, opt-in on gfx900 until measured)** |
-| `f7f8249` | `G9_GDN_PRE3_AB` (alpha/beta 8-tok reuse) | Pure HIP (no `v_dot4`, no asm) | **Yes** (Qwen3.8-27B & Qwen4 splits) | **Port (P1, opt-in until measured)** |
-| `cb1cab7` | `G9_MOE_GLUE` (64×64 router, wave-scan offsets, float4 sum) | Pure HIP (no `v_dot4`, no asm) | **Yes** (Qwen4 splits) | **Port (P1, opt-in until measured)** |
+| `b83bea0` | `G9_GDN_SCAN2` (`k_gdn_pf_scan_c2`) | Pure HIP (no `v_dot4`, no asm) | **Yes** (Qwen3.8-27B & Qwen4 `G9_RSPLIT`/`G9_SPLIT`) | **Ported in `#22` (stays opt-in on `gfx900`; see ABBA below)** |
+| `f7f8249` | `G9_GDN_PRE3_AB` (alpha/beta 8-tok reuse) | Pure HIP (adapted to `g9_sdot4`, no asm) | **Yes** (Qwen3.8-27B & Qwen4 splits) | **Ported in `#22` (stays opt-in on `gfx900`; see ABBA below)** |
+| `cb1cab7` | `G9_MOE_GLUE` (64×64 router, wave-scan offsets, float4 sum) | Pure HIP (no `v_dot4`, no asm) | **Yes** (Qwen4 splits) | **Ported in `#22`, promoted to default-on on `gfx900`** |
 | `7fb4d83` | `G9_QSA_FAST` (`k_qsa_topk2`, `k_qs_score`) | Pure HIP (no `v_dot4`, no asm) | **Yes** (Qwen4 splits) | **Port (P1, opt-in until measured)** |
 | `266a647` | `G9_ATTN_H` (`k_attn_sel_h`) | Pure HIP (no `v_dot4`, no asm) | **Yes** (Qwen4 splits) | **Port (P1, opt-in until measured)** |
 | `7eb4838` | Piece-major QSA indexer keys (`q4_ipo`) | Pure HIP | Yes (needs `qwen4_rsplit.inc` sync) | Defer (P2) |
@@ -96,3 +96,40 @@ Checking [upstream-v2.2.3-audit.md](upstream-v2.2.3-audit.md) against `a27edcf`:
 
 - **`#65` / `#118` `src/core/launch_vram.cpp` (`97128cf`, `b327aa9`, `15d5ce3`, `61d52cf`, `b43cad6`):** Explicitly targets `gfx906` 32 GB cards whose PCIe BAR exposes only 16 of 32 GB (MI25 is 16 GB total) and emits `gfx906` machine-code prefetch stubs.
 - **`#119` inline-asm kernels:** `mmq_pf_asm.inc`, `mmq_sg_asm.inc`, `tail4_asm.inc`, `qsv_asm.inc`, `scan9_asm.inc` (literal `v_dot4_i32_i8` / `gfx906` ISA; cannot assemble on `gfx900`).
+
+---
+
+## Dual-MI25 (`gfx900`) ABBA Benchmark Results (`#22` / `5bc1fe8`)
+
+Paired A/B/B/A measurements of the three `#119` pure-HIP prefill switches ported in `#22` (`5bc1fe8`), verifying exact 64-bit FNV-1a logit bit-identity (`pp512`, `pp2048`) and 32-token greedy decode bit-identity (`tg32`).
+
+- **Hardware provenance:** `toaster`, 2× AMD Radeon Instinct MI25 (`gfx900:xnack-`, 16 GiB HBM2 each), **75 W/card power cap** (verified via `rocm-smi` and sysfs `power1_cap = 75000000 uW`; peak temps `50°C` edge / `57°C` mem on Qwen4 and `58°C` edge / `66°C` mem on Qwen3.8-27B), ROCm 6.3.4 (`rocm/dev-ubuntu-24.04:6.3.4-complete`), kernel `7.0.0-48-generic`.
+- **Protocol:** `ctx=4096`, `pchunk=2048`, `kv_q8=1`, 1 warmup + 3 repeats/arm (median tok/s), paired `A1 / B1 / B2 / A2` on the same node against all-off baseline (`G9_GDN_SCAN2=0 G9_GDN_PRE3_AB=0 G9_MOE_GLUE=0`).
+
+### Qwen4-35B-A3B UD-Q4_K_XL (`G9_RSPLIT=0,1`, `job-20261229-141656-54b323`)
+
+All arms bit-identical (`pp512 h=3a98816106a1657a`, `pp2048 h=b8da7bf8d52644ad`, `tg32 h=ca79aeb92ea09d18`, steady-state `tg32 ~78–82 tok/s`):
+
+| Switch (`=1` vs baseline) | `pp512` (tok/s) | `pp512` Δ | `pp2048` (tok/s) | `pp2048` Δ | Bit-ID (`512/2048/tg`) |
+| :--- | ---: | ---: | ---: | ---: | :---: |
+| `G9_GDN_SCAN2` | `749.37 → 746.75` | `−0.35%` | `874.77 → 883.51` | `+1.00%` | `1/1/1` |
+| `G9_GDN_PRE3_AB` | `750.48 → 741.04` | `−1.26%` | `878.62 → 892.26` | `+1.55%` | `1/1/1` |
+| **`G9_MOE_GLUE`** | **`742.26 → 757.03`** | **`+1.99%`** | **`879.82 → 888.68`** | **`+1.01%`** | **`1/1/1`** |
+| `G9_GDN_PRE3_AB + G9_MOE_GLUE` | `748.47 → 762.35` | `+1.85%` | `880.65 → 891.31` | `+1.21%` | `1/1/1` |
+| `ALL` (`SCAN2 + PRE3_AB + MOE_GLUE`) | `751.09 → 759.04` | `+1.06%` | `878.79 → 895.71` | `+1.93%` | `1/1/1` |
+
+### Qwen3.8-27B UD-Q6_K (`G9_TSPLIT=0,1`, `job-20261229-135258-17f791`)
+
+All arms bit-identical (`pp512 h=45d26c9de5e71d6e`, `pp2048 h=951a49df263035dc`, `tg32 h=131eff01ed66f688`, `tg32 ~10.6 tok/s`):
+
+| Switch (`=1` vs baseline) | `pp512` (tok/s) | `pp512` Δ | `pp2048` (tok/s) | `pp2048` Δ | Bit-ID (`512/2048/tg`) |
+| :--- | ---: | ---: | ---: | ---: | :---: |
+| `G9_GDN_SCAN2` | `132.50 → 130.69` | `−1.37%` | `128.23 → 127.11` | `−0.87%` | `1/1/1` |
+| `G9_GDN_PRE3_AB` | `132.72 → 133.01` | `+0.22%` | `128.19 → 128.39` | `+0.16%` | `1/1/1` |
+| `G9_GDN_SCAN2 + G9_GDN_PRE3_AB` | `133.47 → 133.89` | `+0.31%` | `128.69 → 129.00` | `+0.24%` | `1/1/1` |
+
+### Defaults & Follow-up Fixes
+
+- **`G9_MOE_GLUE`:** Promoted to **default-on** (`1`) on `G9_GFX900` (unambiguous win across both `pp512` and `pp2048` on Qwen4 MoE, bit-identical, zero impact on dense models; still overridable via `G9_MOE_GLUE=0`).
+- **`G9_GDN_SCAN2` & `G9_GDN_PRE3_AB`:** Kept **opt-in** (`0`) on `G9_GFX900` at 75 W/card (`G9_GDN_SCAN2` regresses dense 27B and Qwen4 `pp512`; `G9_GDN_PRE3_AB` wins on `pp2048` `+1.55%` and dense 27B `+0.16%..+0.22%` but regresses standalone Qwen4 `pp512` `−1.26%`).
+- **`G9_PLE` standalone split-file open:** `qwen35.hip` now opens `QwenOptions::ple_path` / `G9_PLE` via `GGUFFile::open_part()` (`alone=true`) instead of `open()`, so a relocated or renamed split-2 n-gram table (e.g. `Qwen4-35B-A3B-engram-Q5_1-split00002.gguf`) loads without failing the `<stem>-0000k-of-0000N.gguf` split-name check.

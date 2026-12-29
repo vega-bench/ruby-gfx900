@@ -2367,13 +2367,9 @@ __global__ void k_moe_out(const float * __restrict__ dn, int K, int n, const flo
     out[t * os + i] = sh ? a + sh[t * os + i] * sg[t] : a;   // sh null: no shared expert here (G9_RS_FFN_COL, rank 1)
 }
 
-// G9_MOE_GLUE (opt-in on gfx900 until measured; upstream default 1 on gfx906): prefill router + MoE glue without serial scans.
+// G9_MOE_GLUE (default 1; ABBA-verified on dual MI25 gfx900 +1.99% pp512 / +1.01% pp2048 bit-id): prefill router + MoE glue without serial scans.
 static bool moe_glue() {
-#ifdef G9_GFX900
-    static const bool on = getenv("G9_MOE_GLUE") && atoi(getenv("G9_MOE_GLUE")) != 0;
-#else
     static const bool on = !getenv("G9_MOE_GLUE") || atoi(getenv("G9_MOE_GLUE")) != 0;
-#endif
     return on;
 }
 __global__ void __launch_bounds__(1024) k_moe_group_s7(const int * __restrict__ ids, int nz, int K, int ne, MoeItems mi,
@@ -3051,7 +3047,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
                 if (!fp) continue;
                 fclose(fp);
                 pf_ = std::make_unique<GGUFFile>();
-                pf_->open(q);
+                pf_->open_part(q);
                 if ((pemb_t_ = pf_->find("per_layer_token_embd.weight"))) break;
                 pf_.reset();
             }
