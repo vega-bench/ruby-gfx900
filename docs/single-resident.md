@@ -30,7 +30,8 @@ loading and, if needed, restoring. A failed load triggers one attempt to
 restore the previous worker. The requested call still fails even if restoration
 succeeds. Check the per-model states and the last outcome (ready, restored
 or failed). Seconds include time waiting for the transition lock. The last
-switch is null before the first attempt. Manual unload leaves that record intact.
+switch is null before the first attempt. Manual unload and cooldown rejections
+leave that record intact.
 
 `RUBY_QUEUE_TIMEOUT` bounds the wait for another switch and active requests.
 Each worker startup, including recovery, has its own `RUBY_LOAD_TIMEOUT`.
@@ -38,10 +39,12 @@ Size client timeouts accordingly.
 
 Optionally set `min_available_mib` to a nonnegative integer on a model in
 the registry. A positive value requires that much free host memory before
-eviction and again before startup. Linux MemAvailable and any visible cgroup
-v2 limits apply. The check counts cached pages toward cgroup usage and can
-reject a load even if pages are reclaimable. Missing telemetry fails this
-check. Zero or omitted disables it. VRAM fit checks still apply.
+startup, after any previous worker has been unloaded (so switching away from a
+host-RAM-heavy worker reclaims its memory first; if headroom is still
+insufficient, the previous worker is restored). Linux MemAvailable and any
+visible cgroup v2 limits apply. The check counts cached pages toward cgroup
+usage and can reject a load even if pages are reclaimable. Missing telemetry
+fails this check. Zero or omitted disables it. VRAM fit checks still apply.
 
 Run the Linux tests with simulated workers and no weights or GPU:
 

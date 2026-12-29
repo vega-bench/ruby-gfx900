@@ -425,16 +425,23 @@ class Router:
                 "models": {n: b.info() for n, b in self.backends.items()}, "default": self.default}
 
 
-def available_mib():
+def available_mib(meminfo="/proc/meminfo", cgroup_proc="/proc/self/cgroup", cgroup_root="/sys/fs/cgroup"):
     """Conservative Linux headroom, including a visible cgroup v2 memory cap."""
     try:
-        available = int(Path("/proc/meminfo").read_text().split("MemAvailable:")[1].split()[0]) // 1024
-        root = Path("/sys/fs/cgroup")
+        available = int(Path(meminfo).read_text().split("MemAvailable:")[1].split()[0]) // 1024
+        root = Path(cgroup_root)
         if (root / "cgroup.controllers").exists():
-            relative = Path("/proc/self/cgroup").read_text().split("0::", 1)[1].splitlines()[0].lstrip("/")
-            group = root / relative
-            if ".." in group.parts or not group.is_dir():
+            v2 = next((line[3:] for line in Path(cgroup_proc).read_text().splitlines()
+                       if line.startswith("0::")), None)
+            if v2 is None:
                 return 0
+            relative = v2.lstrip("/")
+            if ".." in Path(relative).parts:
+                return 0
+            group = root / relative
+            if not group.is_dir():
+                # Containers with --cgroupns=host report a host-relative path while mounting their own subtree at root.
+                group = root
             while group != root.parent:
                 limit = group / "memory.max"
                 if limit.exists() and (cap := limit.read_text().strip()) != "max":
@@ -456,11 +463,15 @@ class SingleResidentRouter(Router):
         for b in self.backends.values():
             limit = b.entry.get("min_available_mib", 0)
             if type(limit) is not int or limit < 0:
-                raise ValueError("invalid min_available_mib for " + b.name)
+                ruby.die("invalid min_available_mib for %s: %r (want a nonnegative integer)" % (b.name, limit))
 
     def status(self):
         with self.cond:
             return dict(super().status(), switch=self.current, last_switch=self.last)
+
+    def _set_phase(self, phase):
+        with self.cond:
+            self.current = dict(self.current, phase=phase)
 
     def unload(self, name, wait_s=60):
         start = time.monotonic()
@@ -484,12 +495,16 @@ class SingleResidentRouter(Router):
             with self.cond:
                 target = self.backends[name]
                 for b in self.backends.values():
-                    if b.state == "ready" and b.proc.poll() is not None:
-                        b.state, b.cards, b.proc = "unloaded", [], None
+                    if b.state == "ready" and b.proc and b.proc.poll() is not None:
+                        log("%s: its g9-server exited (code %s); see %s" % (b.name, b.proc.returncode, b.log_path))
+                        b.state, b.cards, b.proc, b.need = "unloaded", [], None, 0.0
                 if target.state == "ready":
                     target.inflight += 1
                     target.last_used = time.time()
                     return target
+                if target.state == "failed" and time.time() - target.failed_at < 10:
+                    raise LoadError("%s failed to load: %s" % (name, target.error) if target.error
+                                    else "worker cooling down after failed start")
                 source = next((b.name for b in self.backends.values()
                                if b.state == "ready"), None)
                 self.current = dict(source=source, target=name, phase="checking")
@@ -501,27 +516,30 @@ class SingleResidentRouter(Router):
         name = target.name
         outcome = "failed"
         try:
-            if target.state == "failed" and time.time() - target.failed_at < 10:
-                raise LoadError("worker cooling down after failed start")
             if not self.could_ever_fit(target):
                 raise LoadError("model does not fit these cards", 507)
-            self.check_memory(target)
             if source:
-                self.current = dict(self.current, phase="draining")
+                self._set_phase("draining")
                 super().unload(source, max(0, self.queue_timeout - (time.monotonic() - start)))
-            self.current = dict(self.current, phase="loading")
+            self._set_phase("loading")
+            started = False
             try:
                 self.check_memory(target)
+                started = True
                 result = super().acquire(name)
             except LoadError:
                 if source:
-                    self.current = dict(self.current, phase="restoring")
+                    self._set_phase("restoring")
                     try:
                         self.check_memory(self.backends[source])
                         self.release(super().acquire(source))
                         outcome = "restored"
                     except LoadError:
                         log("could not restore " + source)
+                    if started:
+                        with self.cond:
+                            if target.state == "failed":
+                                target.failed_at = time.time()
                 raise
             outcome = "ready"
             return result
