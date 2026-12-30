@@ -76,12 +76,30 @@ All `#117` reproduced/engine bugs (`G1–G4`, `R1–R7`, `H1–H4`, `E01–E19`,
 ### 4. Two-card NemoChonk (`G9_RSPLIT=0,1`) — green-lit once `2.2.5` ships
 
 - **Confirmed (`pull/128#issuecomment-8194806128`, 2026-12-29):** `@G0ldd1` wants it; his prompt changes are finished and go public with `2.2.5`, and he will ping us when `2.2.5` is out so we start directly on `2.2.5`.
-- **Readiness audit (2026-12-30):** Fork already carries KLD-verified two-card trunk tensor-split + expert FFN half-split (`4096 → 2048/card`, `bench/verification/v017-nemochonk.txt`: `f16` decode mean KLD `0.001394`, same top `98.235 %`, PPL `5.0888` vs `5.0791`) plus bounded host staging (`nemo_stage_budget.h`, `#20`). When `2.2.5` tags, port cleanly onto `2.2.5`'s `src/models/nemochonk/` keeping `CommN` / `gfx900`-only kernels out of the upstream PR.
+- **Readiness audit & rebase checklist (2026-12-30):**
+  - **Upstream `v2.2.4`/`v2.2.5` layout:** pImpl `NemoChonk::Impl` (`nemochonk.{h,hip}`, `nemochonk_config.{h,cpp}`, `nemochonk_mtp.{h,hip}`), server contract `read()` / `resume()` / `state_regions()` (`tools/g9-server-solo.inc`), MTP `verify()` / `settle()` / `pair_logits()`, and `NemoChonk::fit()` / `find_draft()`.
+  - **Fork (`gfx900-mi25`) verified baseline:** KLD-verified two-card trunk tensor-split + expert FFN half-split (`4096 → 2048/card`, `bench/verification/v017-nemochonk.txt`: `f16` decode mean KLD `0.001394`, same top `98.235 %`, PPL `5.0888` vs `5.0791`) plus bounded staging (`src/models/nemochonk/nemo_stage_budget.h`, `NEMO_STAGE_RESERVE`, `#20`).
+  - **Port onto `2.2.5` (in-scope for upstream PR):**
+    1. Two-card `G9_RSPLIT=0,1` sharding inside `NemoChonk::Impl` (attention Q/K/V/O heads, GDN projections/states, dense/shared FFN, routed expert FFN `4096 → 2048/card`) with single-card untouched when unset.
+    2. Bidirectional-P2P check (`g9::can_p2p`) + mapped/pinned host-RAM fallback (matching `@G0ldd1`'s `2.2.5` `#128`/`#129` fix) so asymmetric or no-P2P pairs never fault.
+    3. Preserve `g9-server-solo.inc` API (`read`/`resume`/`state_regions`), MTP `verify`/`settle`/`pair_logits`, and two-card `NemoChonk::fit()` reporting.
+    4. Bounded staging headroom guard (`nemo_stage_budget.h`) when host-spilled experts are active.
+    5. Verification gate: 1-card unchanged, 2-card KLD vs llama.cpp, `verify` vs `decode` bit-identity, and `G9_RS_P2P=0` host-staged test.
+  - **Keep fork-only (out of upstream PR):** `CommN` 4–8 card all-reduce, `pk_vperm` / `gfx900`-only MXFP4 kernels, `kv_rotor`, and fork-specific `ExpState` (defer expert offload to Track 5 `#116` convergence).
 
 ### 5. Unified system-RAM MoE expert offloader (`exp_cache` + SpillMoe + `ExpertOffload`) — early January
 
 - Coordinate with `@glock2how` once he returns from vacation (~2027-01-03) and `@G0ldd1` on `#116` (no new comments since Dec 28).
-- **Important upstream context (`upstream/flash-next`, `adfb263`, 2026-12-29):** `@G0ldd1` already prototyped a 741-line model-independent `g9::ExpertOffload` (`src/core/offload.{h,hip}`) on `flash-next` with a pinned host arena (`fit: exp_host`), remapped-id VRAM cache (`G9_EXP_CACHE`, `G9_EXP_PICK`/`_SWAPS`/`_DECAY`, async `G9_EXP_ASYNC`), double-buffered prefill staging (`xs_*`), and `G9_CPU_TIER`. Our `g9::ExpCache` (`src/core/exp_cache.{h,hip}`) contributes fixed-address `DevMat::exps` pointer tables (keeping HIP decode graphs valid across swaps), persistent `G9_EXP_PROFILE`, elastic HBM2 slab reclaim (`G9_EXP_ELASTIC=1`), and multi-card `load_n`. Converge all three designs cleanly rather than duplicating `offload.hip`.
+- **Architecture comparison & convergence design (2026-12-30):**
+  - **`upstream/flash-next` (`g9::ExpertOffload`, `src/core/offload.{h,hip}`, `adfb263`):** Model-independent `OffloadSpec` (`name(il, j)`, `host_layer(il)`, `merged`, `prefill`, `max_cols`, `max_rows`), remapped-ID VRAM cache (`xc_remap`, keeping standard `W.d + e * mat_bytes` kernels untouched), async copy stream (`G9_EXP_ASYNC`, `xc_pend_`), double-buffered prefill staging (`xs_begin`/`xs_end`, `xs_dec`/`xs_dec_done`), and CPU miss tier (`G9_CPU_TIER`, `ct_begin`/`ct_end`). Currently single-card (`dev_ = hipGetDevice`), fixed post-init VRAM budget, and no cross-run profile persistence.
+  - **Our `gfx900-mi25` (`g9::ExpCache`, `src/core/exp_cache.{h,hip}`, `exp_cache_plan.h`):** Fixed-address HBM2 pointer tables (`DevMat::exps`) keeping HIP decode graphs 100% valid across swaps and resizes, multi-card lockstep (`load_n` / `step_n` / `shrink_hbm_by_n` / `reclaim_hbm_n`, rank 0 drives peers so cards never diverge), persistent cross-run routing profile (`G9_EXP_PROFILE`, weighted per-layer HBM2 allocation), and elastic HBM2 slab reclaim (`G9_EXP_ELASTIC=1`, trading cold expert chunks against growing KV cache).
+  - **`@glock2how`'s SpillMoe:** Host-resident expert tier and spill policies for tight-VRAM 1–2 card setups.
+  - **Proposed convergence on `ExpertOffload` (avoid duplicating `offload.hip` vs `exp_cache.hip`):**
+    1. Use `g9::ExpertOffload` + `OffloadSpec` as the shared core interface across Qwen4, NemoChonk, Cascade-3, and Flash-Next.
+    2. Add optional **2-card lockstep** (`peer` coordinator in `xc_init`/`xc_rebalance`) so `G9_RSPLIT=0,1` cards stay symmetric and size against the fullest card + shared pinned pool.
+    3. Add **persistent `G9_EXP_PROFILE`** (atomic score save/load + weighted per-layer slot counts `XCache::C` in `xc_init`).
+    4. Keep **HIP decode graphs valid across swaps** by updating the fixed-address `xc_map_` device buffer (and on-device `xc_remap` lookup) in-place between steps rather than re-capturing graphs.
+    5. Add opt-in **elastic chunked slabs (`G9_EXP_ELASTIC=1`)** behind `XCache::slab` so long-context KV growth can reclaim cold expert slots cleanly on 16 GiB cards.
 
 ### 6. Upstream PR audit for `ruby-gfx900` (`#131`–`#138`, audited 2026-12-30)
 
@@ -97,12 +115,14 @@ All `#117` reproduced/engine bugs (`G1–G4`, `R1–R7`, `H1–H4`, `E01–E19`,
 | **`#138`** | `@zk35-de` | Open | `attn_pf_h` long-context prompt attention: 64-row transpose padding (`G9_GL_TRPAD`) + fused transposed softmax (`k_gl_softmax_t`, `G9_GL_PF_SMT`, +4–32 % prefill) | **Surpassed on default `gfx900`, low-risk fallback:** Fork's default `k_gl_flash_attn` (`G9_GL_ATTN_FA=1`, `v_pk_fma_f16`) avoids `as_`/`ap_` materialization and transpose altogether for `G ∈ {16,8,4,2}`. Worth syncing only for the `G9_GL_ATTN_FA=0` rocBLAS fallback. |
 | **`#139`** | `@zk35-de` | Open | Faster Muse Glimmer DFlash-2 drafter (`k_topk1` 2-scan bound filter, variable block rows + `k_attn<8>`, 20-pass `Worth` pause, adaptive draft length `G9_GL_DRAFT_LEN`; +14–17 % decode on 1× MI50) | **Ported & verified on 2× MI25 (`G9_TSPLIT=0,1`, both `G9_DFL_TS=1` and `0`, `G9_GL_GRAPH=1`, `job-20261230-173329-ae3fbc`):** Adapted 2-scan `k_topk1` with split-vocab `v_off`, variable `tb` (`G9_DFL_VAR_TB=1`) across all 5 layers (`k_attn<8/16>`, `k_f16_v4<8,8/16>`, `k_dfl_ts_conv0_h`/`1_h`, `Graphs` keyed by `(tb, nh)`), plus `GlDraftLen` snapped to `GlDflCtl::W` and `GlDraftWorth` (`test_draftlen` pass). Bit-identical across all 6 arms (`w15`, `GEN_free`, `GEN_struct`); cuts draft latency **−28 % to −34 %** at `w3..w7` and **−16 %** at `w11` on `G9_DFL_TS=1` (`11.84 → 8.50 ms`, `12.16 → 7.99 ms`, `12.37 → 9.00 ms`, `14.17 → 11.93 ms`) and **−25 % to −33 %** on `G9_DFL_TS=0`. |
 
-### 7. Optional `#117` shared optimisations (claim in `#124` before starting)
+### 7. Optional `#117` shared optimisations & ready PR branches (claim in `#124` before opening)
 
-Only three unticked `#117` items have no overlap with `#124` Section 3:
-- **`O3`** — Reuse sampler candidate/scratch buffers (`src/text/text.cpp`), verifying exact token choices, ties, seeds, penalties, and grammar retries.
-- **`O6`** — Avoid repeated tokenisation (`src/text/prompt_runs.h`) and parser work (`tools/g9-server.cpp`).
-- **`O7`** — Skip redundant packing writes (`src/core/repack.cpp`) and unused INT8 scratch (`src/kernels/gemm.hip`).
+Implemented on `gfx900-mi25` and staged on clean branches rebased onto `upstream/main` (`v2.2.4` `26383db`) on `vega-bench/ruby-gfx900` (ready to open after checking in on `#124`):
+- **`pr/issue117-o3-o6-o7` (`9d39d9f`):**
+  - **`O3`** — Reuse sampler candidate/scratch buffers (`src/text/text.cpp`), verified bit-identical on `g9-sampler-test`.
+  - **`O6`** — Avoid repeated streaming parser work (`tools/g9-stream.h` unchanged-partial skip + cached lenient fallback, `tools/g9-server.cpp` empty-parser fast path, plus `tools/g9-stream-test.cpp` regression test).
+  - **`O7`** — Skip redundant packing writes (`src/core/repack.cpp` `v4_pack` inline tail zeroing) and unused INT8 GEMM scratch (`src/kernels/gemm.hip`).
+- **`pr/qsa-audit-multigpu` (`5c1b957`):** Per-device `QsaAudit` scratch (`src/models/qwen4/qsa_audit.h`) fixing multi-GPU `G9_QSA_AUDIT=1` cross-device memory access.
 *(Skip `O4` unless `@G0ldd1` asks — it directly overlaps `#124` Section 3 "One shared memory calculation for the planner and the engine".)*
 
 ---
@@ -131,5 +151,7 @@ Only three unticked `#117` items have no overlap with `#124` Section 3:
 - [x] Audit upstream PRs `#131`–`#138` for `gfx900` compatibility (`#131` host overlap & `#134` 4-wave `k_gl_w4_f16` identified as top adapt candidates).
 - [x] Verify rebased `gfx900-mi25` (`9511a5f` + `#22`–`#24`) on `2×MI25` (`toaster`): `g9-device-test` 27/27, `g9-comm-n-test` 39/39, `test_glimmer_state` (`mirror`/`draft`/`ckpt`/`rewind` + `G9_DFL_TS=0`) all 0 failures under `G9_TSPLIT=0,1 G9_RS_P2P=0` `[tensor-split, host-staged]`.
 - [x] Prototype & ABBA-benchmark `#134` (`k_gl_w4_f16` 4 waves/block: bit-identical but +6.7 % slower at `nt=16` due to 32 KiB LDS occupancy → reverted) and `#131` (`G9_GL_TS_OVERLAP` in `k_gl_ts_mix_h`: bit-identical, flat on Gen3 x16 → kept opt-in default `0` for narrow no-P2P links).
+- [x] Stage clean upstream PR branches rebased on `upstream/main` (`v2.2.4` `26383db`): `pr/qsa-audit-multigpu` (`5c1b957`) and `pr/issue117-o3-o6-o7` (`9d39d9f`) — ready to claim in `#124` and open when approved.
+- [x] Complete `v2.2.5` Wave 2 readiness audit for two-card NemoChonk (`G9_RSPLIT=0,1`) and `#116` MoE expert-offload convergence (`ExpertOffload` + `ExpCache` + SpillMoe).
 - [ ] Start two-card NemoChonk (`G9_RSPLIT=0,1`) PR once `2.2.5` is tagged/released (plus minor `tg.peer.dev1` fallback-log fix for `G9_DFL_TS=1` if still needed).
 - [ ] Coordinate on `#116` (`SpillMoe` / `exp_cache` / `flash-next`'s `g9::ExpertOffload`) once `@glock2how` returns (~2027-01-03).
