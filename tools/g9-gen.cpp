@@ -325,6 +325,10 @@ static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const 
         long cycles = 0, drafted = 0, accepted = 0, c_lk = 0, c_dfl = 0, a_lk = 0, a_dfl = 0;
         double dfl_ms = 0;
         GlDflCtl ctl;
+        GlDraftLen dlen;
+        GlDraftWorth dworth;
+        const bool use_dlen = ctl.on && GlDraftLen::enabled();
+        const bool use_dworth = ctl.on && GlDraftWorth::enabled();
         if (lookup || dft) {   // pending token + drafts (lookup first, else DFlash-2) through forward_n; keep the agreed ones
             std::vector<int32_t> hist(toks.begin(), toks.end());
             int32_t pend = first_tok;
@@ -337,11 +341,12 @@ static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const 
                 hist.push_back(pend);
                 const int room = std::min({Glimmer::NMAX - 1, n_gen - n, m.n_ctx() - m.n_past() - 2});
                 in[0] = pend;
-                int nd = room > 0 && lookup ? glimmer_lookup(hist, in.data() + 1, room) : 0, src = nd > 0 ? 1 : 0;
+                int nd = room > 0 && lookup ? glimmer_lookup(hist, in.data() + 1, room) : 0, src = nd > 0 ? 1 : 0, ask = 0;
                 double t_draft = 0;
-                if (nd == 0 && dft && room > 0 && dctx.hi == m.n_past()) {
+                if (nd == 0 && dft && room > 0 && dctx.hi == m.n_past() && (!use_dworth || dworth.draft())) {
+                    ask = use_dlen ? std::min(room, dlen.next()) : room;
                     const auto ta = clk::now();
-                    nd = std::min(room, dft->draft(dctx, pend, m.n_past(), dd, conf, room));
+                    nd = std::min(ask, dft->draft(dctx, pend, m.n_past(), dd, conf, ask));
                     t_draft = std::chrono::duration<double, std::milli>(clk::now() - ta).count();
                     dfl_ms += t_draft;
                     nd = ctl.pick(conf, std::min(room, nd));
@@ -367,7 +372,14 @@ static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const 
                         if (a >= nd || next != in[1 + a] || is_end(next)) break;
                     }
                 }
-                if (src == 2) ctl.observe((float) t_draft, (float) std::chrono::duration<double, std::milli>(clk::now() - tv).count(), nd, a, conf);
+                const double t_ver = std::chrono::duration<double, std::milli>(clk::now() - tv).count();
+                if (src == 2) {
+                    ctl.observe((float) t_draft, (float) t_ver, nd, a, conf);
+                    if (use_dlen) dlen.seen(ask, a);
+                    if (use_dworth) dworth.observe_draft(a, t_draft, t_ver, ctl.tv(0) * 0.85, true);
+                } else if (src == 0 && use_dworth) {
+                    dworth.observe_plain(t_ver);
+                }
                 m.commit(1 + a);
                 defer_tap = false;
                 if (dft) dft->ingest(dctx, m.tap_buffer(), 1 + a, m.tap_pos0());

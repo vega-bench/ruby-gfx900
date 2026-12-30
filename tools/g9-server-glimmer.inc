@@ -471,12 +471,16 @@ public:
             auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
             // a cycle's drafts after pend, which is not in the state yet (it is the next pass's first column)
             struct Cycle {
-                int room = 0, nd = 0, src = 0;   // src: 1 lookup, 2 DFlash-2
+                int room = 0, nd = 0, src = 0, ask = 0;   // src: 1 lookup, 2 DFlash-2; ask: drafts asked of DFlash-2
                 int lk_len = 0, lk_c = 0;        // the lookup's match on offer (0: none); its drafts (in lkd) when DFlash-2 goes first
                 bool pool = false;               // ... is the n-gram tables'
                 bool dfl_ok = false, queued = false;   // DFlash-2 can draft; its draft is on the stream (draft_finish is due)
                 clk::time_point t0, tq;          // the cycle's start, the draft's
             } cy;
+            GlDraftLen dlen;
+            GlDraftWorth dworth;
+            const bool use_dlen = ctl_.on && GlDraftLen::enabled();
+            const bool use_dworth = ctl_.on && GlDraftWorth::enabled();
             // the lookup's drafts (in d), else DFlash-2's queued: the cards draft while the host sends the last pass's text
             auto plan = [&] {
                 cy = Cycle();
@@ -506,8 +510,11 @@ public:
                 }
                 if (cy.nd > 0 || !use_dfl || cy.room <= 0) return;
                 if (cy.dfl_ok) {
+                    if (use_dworth && !dworth.draft()) return;
+                    const int most = gl_most_drafts(ctl_, cy.room);
+                    cy.ask = use_dlen ? std::min(most, dlen.next()) : most;
                     cy.tq = clk::now();
-                    dft_->draft_queue(dctx_, pend, m.n_past(), gl_most_drafts(ctl_, cy.room));
+                    dft_->draft_queue(dctx_, pend, m.n_past(), cy.ask);
                     cy.queued = true;
                 } else if (!warned) {
                     warned = true;
@@ -581,7 +588,14 @@ public:
                 if (src == 1) { ++n_lk; dr_lk += nd; acc_lk += a; } else if (src == 2) { ++n_dfl; dr_dfl += nd; acc_dfl += a; } else ++n_plain;
                 if (src == 1 && cy.pool) { ++n_pool; dr_pool += nd; acc_pool += a; }
                 dfl_ms += t_draft;
-                if (src == 2) ctl_.observe((float) t_draft, (float) ms(tv, te), nd, a, conf);
+                const double t_ver = ms(tv, te);
+                if (src == 2) {
+                    ctl_.observe((float) t_draft, (float) t_ver, nd, a, conf);
+                    if (use_dlen) dlen.seen(cy.ask, a);
+                    if (use_dworth) dworth.observe_draft(a, t_draft, t_ver, ctl_.tv(0) * 0.85, true);
+                } else if (src == 0 && use_dworth) {
+                    dworth.observe_plain(t_ver);
+                }
                 if (cy.dfl_ok && cy.lk_len > 0 && (src == 1 || src == 2)) gate_.seen(cy.lk_len, src == 1, nd, a, ms(cy.t0, clk::now()));
                 for (int j = 0; j < a && live; ++j) live = take(in[1 + j]);
                 if (live) live = take(pend = next);
@@ -886,6 +900,8 @@ private:
         int32_t pend = -1;                   // the last token of the reply, not in the state yet
         int max_new = 0;
         size_t maxstop = 0;
+        GlDraftLen dlen;
+        GlDraftWorth dworth;
         clk::time_point t1;                  // the prompt's end
         long n_lk = 0, n_dfl = 0, n_plain = 0, n_shared = 0, acc_lk = 0, acc_dfl = 0, dr_lk = 0, dr_dfl = 0;
         long n_pool = 0, acc_pool = 0, dr_pool = 0;   // of the lookup's: the n-gram tables'
@@ -1097,6 +1113,7 @@ private:
         S.tb = {}; S.said.clear();
         S.n_lk = S.n_dfl = S.n_plain = S.n_shared = S.acc_lk = S.acc_dfl = S.dr_lk = S.dr_dfl = S.n_pool = S.acc_pool = S.dr_pool = 0; S.dfl_ms = 0;
         S.cool = S.streak = 0; S.hold = HOLD;
+        S.dlen.reset(); S.dworth.reset();
         out.n_prompt = N;
         out.finish = "length";
         use(s);
@@ -1487,9 +1504,14 @@ private:
             if (!dfl_ok || gate_.take(len)) { nd = c; src = 1; }
             else { lk_c = c; std::copy(d, d + c, lkd); }
         }
-        if (nd == 0 && dfl_ok) {
+        const bool use_dlen = ctl_.on && GlDraftLen::enabled();
+        const bool use_dworth = ctl_.on && GlDraftWorth::enabled();
+        int ask = 0;
+        if (nd == 0 && dfl_ok && (!use_dworth || S.dworth.draft())) {
+            const int most = gl_most_drafts(ctl_, room);
+            ask = use_dlen ? std::min(most, S.dlen.next()) : most;
             const auto tq = clk::now();
-            dft_->draft_queue(S.dctx, S.pend, m.n_past(), gl_most_drafts(ctl_, room));
+            dft_->draft_queue(S.dctx, S.pend, m.n_past(), ask);
             nd = dft_->draft_finish(d, conf);
             t_draft = ms(tq, clk::now());
             nd = ctl_.pick(conf, std::min(nd, room));
@@ -1523,7 +1545,14 @@ private:
         count(S, src, nd, a, pool);
         if (src == 0) ++S.n_plain;
         S.dfl_ms += t_draft;
-        if (src == 2) ctl_.observe((float) t_draft, (float) ms(tv, te), nd, a, conf);
+        const double t_ver = ms(tv, te);
+        if (src == 2) {
+            ctl_.observe((float) t_draft, (float) t_ver, nd, a, conf);
+            if (use_dlen) S.dlen.seen(ask, a);
+            if (use_dworth) S.dworth.observe_draft(a, t_draft, t_ver, ctl_.tv(0) * 0.85, true);
+        } else if (src == 0 && use_dworth) {
+            S.dworth.observe_plain(t_ver);
+        }
         if (dfl_ok && lk_len > 0 && src) gate_.seen(lk_len, src == 1, nd, a, ms(tc, clk::now()));
         S.cool = gate_.cool; S.streak = gate_.streak;
         bool live = true;

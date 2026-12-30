@@ -362,7 +362,7 @@ __global__ void __launch_bounds__(RMBS) k_dfl_ts_norm_f4(const float * __restric
 template <int W4Y>
 __global__ void __launch_bounds__(RMBS) k_dfl_ts_conv0_h(const float * __restrict__ xn, float * __restrict__ dyn,
                                                          TsA sa, const float * __restrict__ base,
-                                                         block_q8_1 * __restrict__ q, uint32_t * __restrict__ ylg) {
+                                                         block_q8_1 * __restrict__ q, uint32_t * __restrict__ ylg, int tb, int ntl) {
     const DflTsSlot sl = ts_slot(sa);
     constexpr int NP4 = NPROJ / 4;   // 416 < 512 = RMBS
     constexpr int S0_4 = (KC * NG) / 4; // 208 float4s = 832 floats
@@ -419,8 +419,8 @@ __global__ void __launch_bounds__(RMBS) k_dfl_ts_conv0_h(const float * __restric
             y.x += (dd1 + bb1.x) * xx1.x; y.y += (dd1 + bb1.y) * xx1.y;
             y.z += (dd1 + bb1.z) * xx1.z; y.w += (dd1 + bb1.w) * xx1.w;
         }
-        if constexpr (W4Y == 2) glw4::store_f4_h(y, ylg, i4 >> 3, row, T, T, tid & 7);
-        else if constexpr (W4Y == 1) glw4::store_f4(y, ylg, i4 >> 3, row, T, T, tid & 7);
+        if constexpr (W4Y == 2) glw4::store_f4_h(y, ylg, i4 >> 3, row, ntl, tb, tid & 7);
+        else if constexpr (W4Y == 1) glw4::store_f4(y, ylg, i4 >> 3, row, ntl, tb, tid & 7);
         else q8_f4(y, q, i4 >> 3, tid & 7);
     }
 }
@@ -532,9 +532,9 @@ __global__ void __launch_bounds__(RMBS) k_dfl_ts_conv1_h(const float * __restric
             }
             if constexpr (OUT_MODE == 1) q8_f4(y, q, i4 >> 3, tid & 7);
             else if constexpr (OUT_MODE == 2) {
-                if (row >= 1 && row <= nhd) glw4::store_f4(y, ylg, i4 >> 3, row - 1, (nhd + 1) & ~1, nhd, tid & 7);
+                if (row >= 1 && row <= nhd) glw4::store_f4(y, ylg, i4 >> 3, row - 1, nhd == 1 ? 1 : ((nhd + 1) & ~1), nhd, tid & 7);
             } else if constexpr (OUT_MODE == 3) {
-                if (row >= 1 && row <= nhd) glw4::store_f4_h(y, ylg, i4 >> 3, row - 1, (nhd + 1) & ~1, nhd, tid & 7);
+                if (row >= 1 && row <= nhd) glw4::store_f4_h(y, ylg, i4 >> 3, row - 1, nhd == 1 ? 1 : ((nhd + 1) & ~1), nhd, tid & 7);
             }
         }
     }
@@ -591,7 +591,7 @@ __global__ void __launch_bounds__(RMBS) k_norm_f4(const float * __restrict__ x, 
 // vectorized float4 conv side 0 of xn -> w4y (W4Y 1=q8, 2=f16) or q8_1 (W4Y 0). A block a row (512 threads, <= 4 float4s/thread)
 template <int W4Y>
 __global__ void __launch_bounds__(RMBS) k_conv0_f4(const float * __restrict__ xn, const float * __restrict__ dyn, const float * __restrict__ base,
-                                                   block_q8_1 * __restrict__ q, uint32_t * __restrict__ ylg) {
+                                                   block_q8_1 * __restrict__ q, uint32_t * __restrict__ ylg, int tb, int ntl) {
     const int row = blockIdx.x, tid = threadIdx.x;
     const float * d = dyn + (size_t) row * NPROJ;
     const float4 * b0 = (const float4 *) base;
@@ -610,8 +610,8 @@ __global__ void __launch_bounds__(RMBS) k_conv0_f4(const float * __restrict__ xn
             y.x += (dd1 + bb1.x) * xx1.x; y.y += (dd1 + bb1.y) * xx1.y;
             y.z += (dd1 + bb1.z) * xx1.z; y.w += (dd1 + bb1.w) * xx1.w;
         }
-        if constexpr (W4Y == 2) glw4::store_f4_h(y, ylg, i4 >> 3, row, T, T, tid & 7);
-        else if constexpr (W4Y == 1) glw4::store_f4(y, ylg, i4 >> 3, row, T, T, tid & 7);
+        if constexpr (W4Y == 2) glw4::store_f4_h(y, ylg, i4 >> 3, row, ntl, tb, tid & 7);
+        else if constexpr (W4Y == 1) glw4::store_f4(y, ylg, i4 >> 3, row, ntl, tb, tid & 7);
         else q8_f4(y, q, i4 >> 3, tid & 7);
     }
 }
@@ -671,9 +671,9 @@ __global__ void __launch_bounds__(RMBS) k_conv1_f4(const float * __restrict__ o,
             }
             if constexpr (OUT_MODE == 1) q8_f4(y, q, i4 >> 3, tid & 7);
             else if constexpr (OUT_MODE == 2) {
-                if (row >= 1 && row <= nhd) glw4::store_f4(y, ylg, i4 >> 3, row - 1, (nhd + 1) & ~1, nhd, tid & 7);
+                if (row >= 1 && row <= nhd) glw4::store_f4(y, ylg, i4 >> 3, row - 1, nhd == 1 ? 1 : ((nhd + 1) & ~1), nhd, tid & 7);
             } else if constexpr (OUT_MODE == 3) {
-                if (row >= 1 && row <= nhd) glw4::store_f4_h(y, ylg, i4 >> 3, row - 1, (nhd + 1) & ~1, nhd, tid & 7);
+                if (row >= 1 && row <= nhd) glw4::store_f4_h(y, ylg, i4 >> 3, row - 1, nhd == 1 ? 1 : ((nhd + 1) & ~1), nhd, tid & 7);
             }
         }
     }
@@ -681,7 +681,7 @@ __global__ void __launch_bounds__(RMBS) k_conv1_f4(const float * __restrict__ o,
 
 template <int W4Y>
 __global__ void __launch_bounds__(256) k_glu_f4(const float * __restrict__ g, const float * __restrict__ u,
-                                                block_q8_1 * __restrict__ q, uint32_t * __restrict__ ylg, int Floc) {
+                                                block_q8_1 * __restrict__ q, uint32_t * __restrict__ ylg, int Floc, int tb, int ntl) {
     const int j4 = blockIdx.x * 256 + threadIdx.x, F4 = Floc >> 2;
     if (j4 >= F4) return;
     const int row = blockIdx.y;
@@ -689,8 +689,8 @@ __global__ void __launch_bounds__(256) k_glu_f4(const float * __restrict__ g, co
     const float4 uv = ((const float4 *) (u + (size_t) row * Floc))[j4];
     const float4 v = make_float4(gv.x / (1.0f + expf(-gv.x)) * uv.x, gv.y / (1.0f + expf(-gv.y)) * uv.y,
                                  gv.z / (1.0f + expf(-gv.z)) * uv.z, gv.w / (1.0f + expf(-gv.w)) * uv.w);
-    if constexpr (W4Y == 2) glw4::store_f4_h(v, ylg, j4 >> 3, row, T, T, j4 & 7);
-    else if constexpr (W4Y == 1) glw4::store_f4(v, ylg, j4 >> 3, row, T, T, j4 & 7);
+    if constexpr (W4Y == 2) glw4::store_f4_h(v, ylg, j4 >> 3, row, ntl, tb, j4 & 7);
+    else if constexpr (W4Y == 1) glw4::store_f4(v, ylg, j4 >> 3, row, ntl, tb, j4 & 7);
     else q8_f4(v, q + (size_t) row * (Floc / 32), j4 >> 3, j4 & 7);
 }
 
@@ -724,19 +724,22 @@ __global__ void __launch_bounds__(64) k_store(const float * __restrict__ fk, con
     V[t] = __float2half_rn(fv[src + t]); V[t + 64] = __float2half_rn(fv[src + t + 64]);
 }
 
-struct AttnA { const __half * ring; DInt pos, lo, n, cks; int nh, nkv; };
-// window attention, no causal mask: grid (NSPL key ranges, nh / 2 head pairs). 256 threads = 32 queries (2 heads x 16 rows)
-// x 8 lanes of 16 dims; keys 16 at a time through LDS: the ring rows [lo, lo + n) (positions), then the block's own 16
-// rows. A ring key at position kp is seen by row r iff pos + r - kp < WIN; every block key is seen by every row.
+struct AttnA { const __half * ring; DInt pos, lo, n, cks; int nh, nkv, tb; };
+// window attention, no causal mask: grid (NSPL key ranges, nh * ROWS / 32). 256 threads = 32 queries (32 / ROWS heads x ROWS rows,
+// the block's tb <= ROWS of them used; same numbers for any ROWS) x 8 lanes of 16 dims; keys 16 at a time through LDS:
+// the ring rows [lo, lo + n) (positions), then the block's own tb rows. A ring key at position kp is seen by row r iff
+// pos + r - kp < WIN; every block key is seen by every row.
+template <int ROWS>
 __global__ void __launch_bounds__(256) k_attn(const float * __restrict__ q, const float * __restrict__ kb, const float * __restrict__ vb, int l,
                                               AttnA a, float * __restrict__ part) {
     const int pos = a.pos.get(dint_base(g_dfl_step.pos)), lo = a.lo.get(dint_base(g_dfl_step.lo)), ns = a.n.get(dint_base(g_dfl_step.n));
-    const int cks = a.cks.get(dint_base(g_dfl_step.cks)), total = ns + T, nh = a.nh, nkv = a.nkv;
+    const int cks = a.cks.get(dint_base(g_dfl_step.cks)), tb = a.tb, total = ns + tb, nh = a.nh, nkv = a.nkv;
     __shared__ float4 ks[16][HD / 4], vs[16][HD / 4];
     const int sp = blockIdx.x;
-    const int th = threadIdx.x, qi = th >> 3, g = th & 7, r = qi & 15, h = blockIdx.y * 2 + (qi >> 4), kv = h / GQA;
+    const int th = threadIdx.x, qi = th >> 3, g = th & 7, r = qi % ROWS, rr = min(r, tb - 1);
+    const int h = blockIdx.y * (32 / ROWS) + qi / ROWS, kv = blockIdx.y * (32 / ROWS) / GQA;
     const __half * K = a.ring + ((size_t) l * nkv + kv) * 2 * PLANE, * Vr = K + PLANE;
-    const float4 * qr4 = (const float4 *) (q + ((size_t) r * nh + h) * HD);
+    const float4 * qr4 = (const float4 *) (q + ((size_t) rr * nh + h) * HD);
     constexpr float SC = 1.4426950408889634f / 11.313708498984761f;   // log2(e) / sqrt(128)
     float4 qr[4], acc[4];
 #pragma unroll
@@ -780,7 +783,7 @@ __global__ void __launch_bounds__(256) k_attn(const float * __restrict__ q, cons
 #pragma unroll
         for (int k = 0; k < 2; ++k) {
             const int pk = p0 + 2 * g + k;
-            const bool ok = pk < p_hi && (pk >= ns || pos + r - (lo + pk) < WIN);
+            const bool ok = pk < p_hi && (pk >= ns || pos + rr - (lo + pk) < WIN);
             s[k] = ok ? s[k] : -3e30f;
             tm = fmaxf(tm, s[k]);
         }
@@ -803,13 +806,15 @@ __global__ void __launch_bounds__(256) k_attn(const float * __restrict__ q, cons
             for (int j = 0; j < 4; ++j) { const float4 c = vs[k][8 * j + g]; acc[j].x += w * c.x; acc[j].y += w * c.y; acc[j].z += w * c.z; acc[j].w += w * c.w; }
         }
     }
-    float * o = part + (((size_t) sp * nh + h) * T + r) * PW;
-    if (g == 0) { o[0] = m; o[1] = sum; }
+    if (r < tb) {
+        float * o = part + (((size_t) sp * nh + h) * T + r) * PW;
+        if (g == 0) { o[0] = m; o[1] = sum; }
 #pragma unroll
-    for (int j = 0; j < 4; ++j) { const int b = 2 + (8 * j + g) * 4; o[b] = acc[j].x; o[b + 1] = acc[j].y; o[b + 2] = acc[j].z; o[b + 3] = acc[j].w; }
+        for (int j = 0; j < 4; ++j) { const int b = 2 + (8 * j + g) * 4; o[b] = acc[j].x; o[b + 1] = acc[j].y; o[b + 2] = acc[j].z; o[b + 3] = acc[j].w; }
+    }
 }
 template <int W4Y>
-__global__ void __launch_bounds__(128) k_merge(const float * __restrict__ part, block_q8_1 * __restrict__ q, uint32_t * __restrict__ ylg, DInt nsp_, int nh) {   // grid (nh, T)
+__global__ void __launch_bounds__(128) k_merge(const float * __restrict__ part, block_q8_1 * __restrict__ q, uint32_t * __restrict__ ylg, DInt nsp_, int nh, int tb, int ntl) {   // grid (nh, tb)
     const int nsp = nsp_.get(dint_base(g_dfl_step.nsp));
     const int h = blockIdx.x, r = blockIdx.y, d = threadIdx.x;
     const float * Bp = part + ((size_t) h * T + r) * PW;
@@ -822,8 +827,8 @@ __global__ void __launch_bounds__(128) k_merge(const float * __restrict__ part, 
         const float e = exp2f(p[0] - m);
         l += p[1] * e; o += p[2 + d] * e;
     }
-    if constexpr (W4Y == 2) glw4::store_lane_h(o / l, ylg, (h * HD + d) >> 5, r, T, T, d & 31);
-    else if constexpr (W4Y == 1) glw4::store_lane(o / l, ylg, (h * HD + d) >> 5, r, T, T, d & 31);
+    if constexpr (W4Y == 2) glw4::store_lane_h(o / l, ylg, (h * HD + d) >> 5, r, ntl, tb, d & 31);
+    else if constexpr (W4Y == 1) glw4::store_lane(o / l, ylg, (h * HD + d) >> 5, r, ntl, tb, d & 31);
     else q8_lane(o / l, q + (size_t) r * (nh * HD / 32), h * HD + d);
 }
 
@@ -896,7 +901,7 @@ __global__ void __launch_bounds__(256) k_smv(const uint32_t * __restrict__ codes
 }
 // 64-row coalesced BF16 small matvec: weights repacked as [N/64][K/8][64][8 bf16] on upload, x read via scalar cache
 // (uniform across all 64 lanes), zero LDS or barriers in the K loop. ~283 GB/s on MI25 (4.5x faster than k_smv<false>).
-template <int S>
+template <int S, int MT = T>
 __global__ void __launch_bounds__(S * 64)
 k_bf16_v4(const uint32_t * __restrict__ Wp, const float * __restrict__ x, float * __restrict__ out,
           int N, int K, int ldx, int nt, int nbk, int64_t ldo, int64_t ps) {
@@ -909,9 +914,9 @@ k_bf16_v4(const uint32_t * __restrict__ Wp, const float * __restrict__ x, float 
     const int b0 = blockIdx.y * nbk, b1 = min(nk8, b0 + nbk);
     const __attribute__((address_space(1))) bf_u4 * wp =
         (const __attribute__((address_space(1))) bf_u4 *) ((const bf_u4 *) Wp + (size_t) rg * nk8 * 64 + lane);
-    float acc[T];
+    float acc[MT];
 #pragma unroll
-    for (int t = 0; t < T; ++t) acc[t] = 0.0f;
+    for (int t = 0; t < MT; ++t) acc[t] = 0.0f;
     for (int b = b0 + wv; b < b1; b += S) {
         const bf_u4 q = __builtin_nontemporal_load(wp + (size_t) b * 64);
         const float w0 = __uint_as_float(q.x << 16), w1 = __uint_as_float(q.x & 0xFFFF0000u);
@@ -921,7 +926,7 @@ k_bf16_v4(const uint32_t * __restrict__ Wp, const float * __restrict__ x, float 
         const __attribute__((address_space(4))) bf_f4 * xp =
             (const __attribute__((address_space(4))) bf_f4 *) (x + (size_t) b * 8);
 #pragma unroll
-        for (int t = 0; t < T; ++t) {
+        for (int t = 0; t < MT; ++t) {
             const int tt = t < nt ? t : 0;
             const bf_f4 x0 = xp[(size_t) tt * (ldx / 4)];
             const bf_f4 x1 = xp[(size_t) tt * (ldx / 4) + 1];
@@ -933,7 +938,7 @@ k_bf16_v4(const uint32_t * __restrict__ Wp, const float * __restrict__ x, float 
     }
     out += (size_t) blockIdx.y * ps;
 #pragma unroll
-    for (int t0 = 0; t0 < T; t0 += 2) {
+    for (int t0 = 0; t0 < MT; t0 += 2) {
         red[0][wv * 64 + lane] = acc[t0];
         red[1][wv * 64 + lane] = acc[t0 + 1];
         __syncthreads();
@@ -951,31 +956,31 @@ k_bf16_v4(const uint32_t * __restrict__ Wp, const float * __restrict__ x, float 
                 out[(size_t) (t0 + 1) * ldo + row] = s1;
             }
         }
-        if (t0 + 2 < T) __syncthreads();
+        if (t0 + 2 < MT) __syncthreads();
     }
 }
 // 64-row coalesced FP16 conv_proj matvec using packed v_pk_fma_f16 (1.64x faster than FP32 k_bf16_v4 on MI25: 370 GB/s).
-template <int S>
+template <int S, int MT = T>
 __global__ void __launch_bounds__(S * 64)
 k_f16_v4(const uint32_t * __restrict__ Wp, const uint32_t * __restrict__ xh, float * __restrict__ out,
          int N, int K, int ldx, int nt, int nbk, int64_t ldo, int64_t ps) {
     typedef uint32_t fh_u4 __attribute__((ext_vector_type(4)));
-    __shared__ float red[T][S * 64];
+    __shared__ float red[MT][S * 64];
     const int lane = threadIdx.x & 63, wv = __builtin_amdgcn_readfirstlane(threadIdx.x >> 6);
     const int rg = blockIdx.x, row = rg * 64 + lane;
     const int nk8 = K >> 3, ldx8 = ldx >> 3;
     const int b0 = blockIdx.y * nbk, b1 = min(nk8, b0 + nbk);
     const __attribute__((address_space(1))) fh_u4 * wp =
         (const __attribute__((address_space(1))) fh_u4 *) ((const fh_u4 *) Wp + (size_t) rg * nk8 * 64 + lane);
-    uint32_t hacc[T];
+    uint32_t hacc[MT];
 #pragma unroll
-    for (int t = 0; t < T; ++t) hacc[t] = 0u;
+    for (int t = 0; t < MT; ++t) hacc[t] = 0u;
     for (int b = b0 + wv; b < b1; b += S) {
         const fh_u4 w = __builtin_nontemporal_load(wp + (size_t) b * 64);
         const __attribute__((address_space(4))) fh_u4 * xp =
             (const __attribute__((address_space(4))) fh_u4 *) (xh + (size_t) b * 4);
 #pragma unroll
-        for (int t = 0; t < T; ++t) {
+        for (int t = 0; t < MT; ++t) {
             const int tt = t < nt ? t : 0;
             const fh_u4 x = xp[(size_t) tt * ldx8];
             uint32_t a = hacc[t];
@@ -989,7 +994,7 @@ k_f16_v4(const uint32_t * __restrict__ Wp, const uint32_t * __restrict__ xh, flo
         }
     }
 #pragma unroll
-    for (int t = 0; t < T; ++t) {
+    for (int t = 0; t < MT; ++t) {
         const float2 f = __half22float2(__builtin_bit_cast(__half2, hacc[t]));
         red[t][wv * 64 + lane] = f.x + f.y;
     }
@@ -997,7 +1002,7 @@ k_f16_v4(const uint32_t * __restrict__ Wp, const uint32_t * __restrict__ xh, flo
     if (wv == 0 && row < N) {
         out += (size_t) blockIdx.y * ps;
 #pragma unroll
-        for (int t = 0; t < T; ++t) {
+        for (int t = 0; t < MT; ++t) {
             if (t < nt) {
                 float s0 = 0.0f;
 #pragma unroll
@@ -1043,12 +1048,50 @@ __global__ void __launch_bounds__(256) k_smv_sum(const float * __restrict__ part
     out[(size_t) t * ldo + n] = s;
 }
 
-// top-k, pass 1: grid (NSEG, rows). The TOP best (value after the logit transform, then id + v_off) of a segment of a row
+// top-k, pass 1: grid (NSEG, rows). The TOP best (value after the logit transform, then id + v_off) of a segment of a row.
+// Two scans: the best of each lane first. The TOP-th best of those 256 is a bound the segment's TOP best all reach, so the
+// second scan keeps only what does (about 20 of 12,600) and each works out its rank. Too many of them (equal values) or fewer
+// than TOP finite numbers: every lane keeps its own TOP best, as before.
 __global__ void __launch_bounds__(256) k_topk1(const float * __restrict__ logits, int64_t ld, int nv, int v_off, float scale, float cap,
                                                float * __restrict__ pv, int * __restrict__ pid) {
     __shared__ float sv[4]; __shared__ int si[4]; __shared__ int win;
     const int row = blockIdx.y, seg = blockIdx.x, tid = threadIdx.x, lane = tid & 63, w = tid >> 6;
     const int L = (nv + NSEG - 1) / NSEG, beg = seg * L, end = min(nv, beg + L);
+    {
+        constexpr int TCAP = 256;
+        __shared__ float cv[TCAP]; __shared__ int ci[TCAP]; __shared__ float lim; __shared__ int n;
+        const float * lr = logits + (size_t) row * ld;
+        float bv = -INFINITY; int bi = 0x7fffffff;
+        for (int j = beg + tid; j < end; j += 256) {
+            const float xv = logit_xform(lr[j], scale, cap);
+            if (better(xv, j + v_off, bv, bi)) { bv = xv; bi = j + v_off; }   // never a NaN
+        }
+        cv[tid] = bv; ci[tid] = bi;
+        if (tid == 0) n = 0;
+        __syncthreads();
+        int rank = 0;
+        for (int j = 0; j < 256; ++j) rank += better(cv[j], ci[j], bv, bi) || (cv[j] == bv && ci[j] == bi && j < tid);
+        if (rank == TOP - 1) lim = bv;
+        __syncthreads();
+        const float lm = lim;
+        if (lm > -INFINITY) {
+            for (int j = beg + tid; j < end; j += 256) {
+                const float xv = logit_xform(lr[j], scale, cap);
+                if (xv >= lm) { const int p = atomicAdd(&n, 1); if (p < TCAP) { cv[p] = xv; ci[p] = j + v_off; } }
+            }
+            __syncthreads();
+            const int m = n;
+            if (m <= TCAP) {
+                if (tid < m) {
+                    const float v0 = cv[tid]; const int i0 = ci[tid];
+                    int r = 0;
+                    for (int j = 0; j < m; ++j) r += better(cv[j], ci[j], v0, i0);
+                    if (r < TOP) { const size_t o = ((size_t) row * NSEG + seg) * TOP + r; pv[o] = v0; pid[o] = i0; }
+                }
+                return;
+            }
+        }
+    }
     float v[TOP]; int id[TOP];
 #pragma unroll
     for (int j = 0; j < TOP; ++j) { v[j] = -INFINITY; id[j] = 0x7fffffff; }
@@ -1602,10 +1645,14 @@ void DFlash2Drafter::smv(const std::string & n, const float * x, float * out, in
         float * o = ks > 1 ? smvp_.as<float>() : out;
         const int64_t ps = (int64_t) T * W.N;
         if (W.f16 && xh) {
-            k_f16_v4<8><<<dim3((unsigned) (W.N / 64), (unsigned) ks), 512, 0, st_>>>(
+            if (nt <= 8) k_f16_v4<8, 8><<<dim3((unsigned) (W.N / 64), (unsigned) ks), 512, 0, st_>>>(
+                (const uint32_t *) W.bf, xh + W.k_off / 2, o, (int) W.N, (int) W.K, W.ldx, nt, nbk, W.N, ps);
+            else         k_f16_v4<8, T><<<dim3((unsigned) (W.N / 64), (unsigned) ks), 512, 0, st_>>>(
                 (const uint32_t *) W.bf, xh + W.k_off / 2, o, (int) W.N, (int) W.K, W.ldx, nt, nbk, W.N, ps);
         } else {
-            k_bf16_v4<8><<<dim3((unsigned) (W.N / 64), (unsigned) ks), 512, 0, st_>>>(
+            if (nt <= 8) k_bf16_v4<8, 8><<<dim3((unsigned) (W.N / 64), (unsigned) ks), 512, 0, st_>>>(
+                (const uint32_t *) W.bf, x + W.k_off, o, (int) W.N, (int) W.K, W.ldx, nt, nbk, W.N, ps);
+            else         k_bf16_v4<8, T><<<dim3((unsigned) (W.N / 64), (unsigned) ks), 512, 0, st_>>>(
                 (const uint32_t *) W.bf, x + W.k_off, o, (int) W.N, (int) W.K, W.ldx, nt, nbk, W.N, ps);
         }
         if (ks > 1) k_smv_sum<<<dim3((unsigned) ((W.N + 255) / 256), (unsigned) nt), 256, 0, st_>>>(smvp_.as<float>(), ks, (int) W.N, out, W.N);
@@ -1807,8 +1854,13 @@ void DFlash2Drafter::ingest(DFlash2Ctx & c, const float * taps, int n, int pos0)
 
 void DFlash2Drafter::draft_queue(DFlash2Ctx & c, int32_t id_last, int pos, int n_want) {
     static const bool compact = !(getenv("G9_DFL_COMPACT_HEAD") && atoi(getenv("G9_DFL_COMPACT_HEAD")) == 0);
-    // rows of the lm head and the selector: 8 or all 15 (k_gl_w4 launches of 8 and 16 columns; two graphs a context at most)
-    const int nh = compact && (n_want < 0 ? opt_.n_max : std::min(n_want, opt_.n_max)) <= 8 ? 8 : P;
+    static const bool var_tb = !(getenv("G9_DFL_VAR_TB") && atoi(getenv("G9_DFL_VAR_TB")) == 0);
+    const int nr = std::max(1, std::min(P, n_want < 0 ? opt_.n_max : std::min(n_want, opt_.n_max)));
+    // block rows tb (even 2..16) and head rows nh: with G9_DFL_VAR_TB=1 (default), short requests run only tb = even(nr + 1)
+    // rows through all 5 drafter layers as well as the lm head / selector (PR #139). G9_DFL_VAR_TB=0 keeps all T = 16 rows.
+    const int tb = var_tb ? std::min(T, ((nr + 1) + 1) & ~1) : T;
+    const int ntl = gl_w4_ntl(tb);
+    const int nh = var_tb ? (tb < T ? nr : (compact && nr <= 8 ? 8 : P)) : (compact && nr <= 8 ? 8 : P);
     if (pending_) G9_CK(hipStreamSynchronize(st_));   // the pinned anchor row / lattice of an unfinished draft
     const size_t rbytes = (size_t) NL * nkv_ * 2 * CAP * HD * 2;
     if (c.ring.n < rbytes) { G9_CK(hipSetDevice(dev_)); c.ring.alloc(rbytes); c.lo = c.hi = 0; }
@@ -1818,7 +1870,7 @@ void DFlash2Drafter::draft_queue(DFlash2Ctx & c, int32_t id_last, int pos, int n
     const int a_lo = std::max(c.lo, pos - (WIN - 1));
     const int a_n  = std::max(0, c.hi - a_lo);
     const int lo_eff = a_n == 0 ? pos : a_lo;
-    const int total = a_n + T;
+    const int total = a_n + tb;
     const int cks = std::max(16, ((total + NSPL - 1) / NSPL + 15) / 16 * 16);
     const int nsp = (total + cks - 1) / cks;
 
@@ -1849,119 +1901,120 @@ void DFlash2Drafter::draft_queue(DFlash2Ctx & c, int32_t id_last, int pos, int n
         };
         dr.pmark(-1);
         G9_CK(hipMemcpyAsync(x, erow_ptr, (size_t) E * 4, hipMemcpyHostToDevice, dr.st_));
-        k_fill_mask<<<dim3(EJ, T - 1), 256, 0, dr.st_>>>(dr.mrow_.as<float>(), x, DflStep{pos, lo_eff, a_n, cks, nsp, s_first.seq});
+        k_fill_mask<<<dim3(EJ, tb - 1), 256, 0, dr.st_>>>(dr.mrow_.as<float>(), x, DflStep{pos, lo_eff, a_n, cks, nsp, s_first.seq});
         AttnA a{};
-        a.ring = ring.as<__half>(); a.nh = dr.nh_; a.nkv = dr.nkv_;
+        a.ring = ring.as<__half>(); a.nh = dr.nh_; a.nkv = dr.nkv_; a.tb = tb;
         const auto val = [&](int v) { return gr ? DInt::rel(0) : DInt(v); };
         a.pos = val(pos); a.lo = val(lo_eff); a.n = val(a_n); a.cks = val(cks);
         auto body = [&] {
-        k_norm_f4<0><<<T, RMBS, 0, dr.st_>>>(x, dr.V(B(0, "attn_norm.weight")), dr.spec_.eps, xn, xnh, nullptr, nullptr, T, T);
+        k_norm_f4<0><<<tb, RMBS, 0, dr.st_>>>(x, dr.V(B(0, "attn_norm.weight")), dr.spec_.eps, xn, xnh, nullptr, nullptr, tb, ntl);
         dr.pmark(Prof::MISC);
         for (int l = 0; l < NL; ++l) {
             const float * ca = dr.cbase_.as<float>() + (size_t) l * 2 * 2 * KC * E, * cf = ca + 2 * KC * E;
-            dr.smv(B(l, "attn_conv_proj.weight"), xn, dyn, T, xnh);
+            dr.smv(B(l, "attn_conv_proj.weight"), xn, dyn, tb, xnh);
             if (fuse_ts) {
                 dr.pmark(Prof::SMV);
                 const TsA sl = slot();
                 if (w4d) {
-                    if (w4f16) k_dfl_ts_conv0_h<2><<<T, RMBS, 0, dr.st_>>>(xn, dyn, sl, ca, nullptr, ylg);
-                    else       k_dfl_ts_conv0_h<1><<<T, RMBS, 0, dr.st_>>>(xn, dyn, sl, ca, nullptr, ylg);
-                } else         k_dfl_ts_conv0_h<0><<<T, RMBS, 0, dr.st_>>>(xn, dyn, sl, ca, qb, nullptr);
+                    if (w4f16) k_dfl_ts_conv0_h<2><<<tb, RMBS, 0, dr.st_>>>(xn, dyn, sl, ca, nullptr, ylg, tb, ntl);
+                    else       k_dfl_ts_conv0_h<1><<<tb, RMBS, 0, dr.st_>>>(xn, dyn, sl, ca, nullptr, ylg, tb, ntl);
+                } else         k_dfl_ts_conv0_h<0><<<tb, RMBS, 0, dr.st_>>>(xn, dyn, sl, ca, qb, nullptr, tb, ntl);
             } else {
-                if (dr.ts_) dr.tgt_.peer.ts_sum(dr.rank_, dyn, (size_t) T * NPROJ, dr.st_);
+                if (dr.ts_) dr.tgt_.peer.ts_sum(dr.rank_, dyn, (size_t) tb * NPROJ, dr.st_);
                 dr.pmark(Prof::SMV);
                 if (w4d) {
-                    if (w4f16) k_conv0_f4<2><<<T, RMBS, 0, dr.st_>>>(xn, dyn, ca, nullptr, ylg);
-                    else       k_conv0_f4<1><<<T, RMBS, 0, dr.st_>>>(xn, dyn, ca, nullptr, ylg);
-                } else         k_conv0_f4<0><<<T, RMBS, 0, dr.st_>>>(xn, dyn, ca, qb, nullptr);
+                    if (w4f16) k_conv0_f4<2><<<tb, RMBS, 0, dr.st_>>>(xn, dyn, ca, nullptr, ylg, tb, ntl);
+                    else       k_conv0_f4<1><<<tb, RMBS, 0, dr.st_>>>(xn, dyn, ca, nullptr, ylg, tb, ntl);
+                } else         k_conv0_f4<0><<<tb, RMBS, 0, dr.st_>>>(xn, dyn, ca, qb, nullptr, tb, ntl);
             }
             dr.pmark(Prof::MISC);
             {
                 const std::string nm[3] = {B(l, "attn_q.weight"), B(l, "attn_k.weight"), B(l, "attn_v.weight")};
                 float * const out[3] = {dr.q_.as<float>(), dr.k_.as<float>(), dr.v_.as<float>()};
-                if (w4d) dr.mvq_n_y(nm, 3, E, out, T);
-                else     dr.mvq_n(nm, 3, qb, E, out, T);
+                if (w4d) dr.mvq_n_y(nm, 3, E, out, tb);
+                else     dr.mvq_n(nm, 3, qb, E, out, tb);
             }
             dr.pmark(Prof::MM);
-            k_qk<<<dim3(dr.nh_ + dr.nkv_, T), 64, 0, dr.st_>>>(dr.q_.as<float>(), dr.V(B(l, "attn_q_norm.weight")),
+            k_qk<<<dim3(dr.nh_ + dr.nkv_, tb), 64, 0, dr.st_>>>(dr.q_.as<float>(), dr.V(B(l, "attn_q_norm.weight")),
                 dr.k_.as<float>(), dr.V(B(l, "attn_k_norm.weight")), dr.spec_.eps, dr.rope_inv_.as<float>(), val(pos), dr.nh_, dr.nkv_);
-            k_attn<<<dim3(NSPL, dr.nh_ / 2), 256, 0, dr.st_>>>(dr.q_.as<float>(), dr.k_.as<float>(), dr.v_.as<float>(), l, a, dr.part_.as<float>());
+            if (tb <= 8) k_attn<8><<<dim3(NSPL, dr.nh_ / 4), 256, 0, dr.st_>>>(dr.q_.as<float>(), dr.k_.as<float>(), dr.v_.as<float>(), l, a, dr.part_.as<float>());
+            else         k_attn<16><<<dim3(NSPL, dr.nh_ / 2), 256, 0, dr.st_>>>(dr.q_.as<float>(), dr.k_.as<float>(), dr.v_.as<float>(), l, a, dr.part_.as<float>());
             if (w4d) {
-                if (w4f16) k_merge<2><<<dim3(dr.nh_, T), 128, 0, dr.st_>>>(dr.part_.as<float>(), nullptr, ylg, val(nsp), dr.nh_);
-                else       k_merge<1><<<dim3(dr.nh_, T), 128, 0, dr.st_>>>(dr.part_.as<float>(), nullptr, ylg, val(nsp), dr.nh_);
-            } else         k_merge<0><<<dim3(dr.nh_, T), 128, 0, dr.st_>>>(dr.part_.as<float>(), qb, nullptr, val(nsp), dr.nh_);
+                if (w4f16) k_merge<2><<<dim3(dr.nh_, tb), 128, 0, dr.st_>>>(dr.part_.as<float>(), nullptr, ylg, val(nsp), dr.nh_, tb, ntl);
+                else       k_merge<1><<<dim3(dr.nh_, tb), 128, 0, dr.st_>>>(dr.part_.as<float>(), nullptr, ylg, val(nsp), dr.nh_, tb, ntl);
+            } else         k_merge<0><<<dim3(dr.nh_, tb), 128, 0, dr.st_>>>(dr.part_.as<float>(), qb, nullptr, val(nsp), dr.nh_, tb, ntl);
             dr.pmark(Prof::ATTN);
-            if (w4d) dr.mvq_y(B(l, "attn_output.weight"), o, T);
-            else     dr.mvq(B(l, "attn_output.weight"), qb, dr.nh_ * HD, o, T);
+            if (w4d) dr.mvq_y(B(l, "attn_output.weight"), o, tb);
+            else     dr.mvq(B(l, "attn_output.weight"), qb, dr.nh_ * HD, o, tb);
             if (fuse_ts) {
                 dr.pmark(Prof::MM);
                 const TsA sl = slot();
-                k_dfl_ts_conv1_h<0><<<T, RMBS, 0, dr.st_>>>(o, sl, dyn, ca, x, dr.V(B(l, "ffn_norm.weight")), dr.spec_.eps, xn, xnh, nullptr, nullptr, nh);
+                k_dfl_ts_conv1_h<0><<<tb, RMBS, 0, dr.st_>>>(o, sl, dyn, ca, x, dr.V(B(l, "ffn_norm.weight")), dr.spec_.eps, xn, xnh, nullptr, nullptr, nh);
             } else {
-                if (dr.ts_) dr.tgt_.peer.ts_sum(dr.rank_, o, (size_t) T * E, dr.st_);
+                if (dr.ts_) dr.tgt_.peer.ts_sum(dr.rank_, o, (size_t) tb * E, dr.st_);
                 dr.pmark(Prof::MM);
-                k_conv1_f4<0><<<T, RMBS, 0, dr.st_>>>(o, dyn, ca, x, dr.V(B(l, "ffn_norm.weight")), dr.spec_.eps, xn, xnh, nullptr, nullptr, nh);
+                k_conv1_f4<0><<<tb, RMBS, 0, dr.st_>>>(o, dyn, ca, x, dr.V(B(l, "ffn_norm.weight")), dr.spec_.eps, xn, xnh, nullptr, nullptr, nh);
             }
             dr.pmark(Prof::MISC);
-            dr.smv(B(l, "ffn_conv_proj.weight"), xn, dyn, T, xnh);
+            dr.smv(B(l, "ffn_conv_proj.weight"), xn, dyn, tb, xnh);
             if (fuse_ts) {
                 dr.pmark(Prof::SMV);
                 const TsA sl = slot();
                 if (w4d) {
-                    if (w4f16) k_dfl_ts_conv0_h<2><<<T, RMBS, 0, dr.st_>>>(xn, dyn, sl, cf, nullptr, ylg);
-                    else       k_dfl_ts_conv0_h<1><<<T, RMBS, 0, dr.st_>>>(xn, dyn, sl, cf, nullptr, ylg);
-                } else         k_dfl_ts_conv0_h<0><<<T, RMBS, 0, dr.st_>>>(xn, dyn, sl, cf, qb, nullptr);
+                    if (w4f16) k_dfl_ts_conv0_h<2><<<tb, RMBS, 0, dr.st_>>>(xn, dyn, sl, cf, nullptr, ylg, tb, ntl);
+                    else       k_dfl_ts_conv0_h<1><<<tb, RMBS, 0, dr.st_>>>(xn, dyn, sl, cf, nullptr, ylg, tb, ntl);
+                } else         k_dfl_ts_conv0_h<0><<<tb, RMBS, 0, dr.st_>>>(xn, dyn, sl, cf, qb, nullptr, tb, ntl);
             } else {
-                if (dr.ts_) dr.tgt_.peer.ts_sum(dr.rank_, dyn, (size_t) T * NPROJ, dr.st_);
+                if (dr.ts_) dr.tgt_.peer.ts_sum(dr.rank_, dyn, (size_t) tb * NPROJ, dr.st_);
                 dr.pmark(Prof::SMV);
                 if (w4d) {
-                    if (w4f16) k_conv0_f4<2><<<T, RMBS, 0, dr.st_>>>(xn, dyn, cf, nullptr, ylg);
-                    else       k_conv0_f4<1><<<T, RMBS, 0, dr.st_>>>(xn, dyn, cf, nullptr, ylg);
-                } else         k_conv0_f4<0><<<T, RMBS, 0, dr.st_>>>(xn, dyn, cf, qb, nullptr);
+                    if (w4f16) k_conv0_f4<2><<<tb, RMBS, 0, dr.st_>>>(xn, dyn, cf, nullptr, ylg, tb, ntl);
+                    else       k_conv0_f4<1><<<tb, RMBS, 0, dr.st_>>>(xn, dyn, cf, nullptr, ylg, tb, ntl);
+                } else         k_conv0_f4<0><<<tb, RMBS, 0, dr.st_>>>(xn, dyn, cf, qb, nullptr, tb, ntl);
             }
             dr.pmark(Prof::MISC);
             {
                 const std::string nm[2] = {B(l, "ffn_gate.weight"), B(l, "ffn_up.weight")};
                 float * const out[2] = {dr.g_.as<float>(), dr.u_.as<float>()};
-                if (w4d) dr.mvq_n_y(nm, 2, E, out, T);
-                else     dr.mvq_n(nm, 2, qb, E, out, T);
+                if (w4d) dr.mvq_n_y(nm, 2, E, out, tb);
+                else     dr.mvq_n(nm, 2, qb, E, out, tb);
             }
             dr.pmark(Prof::MM);
-            const dim3 gg((unsigned) ((dr.f_ / 4 + 255) / 256), (unsigned) T);
+            const dim3 gg((unsigned) ((dr.f_ / 4 + 255) / 256), (unsigned) tb);
             if (w4d) {
-                if (w4f16) k_glu_f4<2><<<gg, 256, 0, dr.st_>>>(dr.g_.as<float>(), dr.u_.as<float>(), nullptr, ylg, dr.f_);
-                else       k_glu_f4<1><<<gg, 256, 0, dr.st_>>>(dr.g_.as<float>(), dr.u_.as<float>(), nullptr, ylg, dr.f_);
-            } else         k_glu_f4<0><<<gg, 256, 0, dr.st_>>>(dr.g_.as<float>(), dr.u_.as<float>(), qb, nullptr, dr.f_);
+                if (w4f16) k_glu_f4<2><<<gg, 256, 0, dr.st_>>>(dr.g_.as<float>(), dr.u_.as<float>(), nullptr, ylg, dr.f_, tb, ntl);
+                else       k_glu_f4<1><<<gg, 256, 0, dr.st_>>>(dr.g_.as<float>(), dr.u_.as<float>(), nullptr, ylg, dr.f_, tb, ntl);
+            } else         k_glu_f4<0><<<gg, 256, 0, dr.st_>>>(dr.g_.as<float>(), dr.u_.as<float>(), qb, nullptr, dr.f_, tb, ntl);
             dr.pmark(Prof::MISC);
-            if (w4d) dr.mvq_y(B(l, "ffn_down.weight"), o, T);
-            else     dr.mvq(B(l, "ffn_down.weight"), qb, dr.f_, o, T);
+            if (w4d) dr.mvq_y(B(l, "ffn_down.weight"), o, tb);
+            else     dr.mvq(B(l, "ffn_down.weight"), qb, dr.f_, o, tb);
             const float * wn = dr.V(l + 1 < NL ? B(l + 1, "attn_norm.weight") : "output_norm.weight");
             if (fuse_ts) {
                 dr.pmark(Prof::MM);
                 const TsA sl = slot();
                 if (l + 1 < NL)
-                    k_dfl_ts_conv1_h<0><<<T, RMBS, 0, dr.st_>>>(o, sl, dyn, cf, x, wn, dr.spec_.eps, xn, xnh, nullptr, nullptr, nh);
+                    k_dfl_ts_conv1_h<0><<<tb, RMBS, 0, dr.st_>>>(o, sl, dyn, cf, x, wn, dr.spec_.eps, xn, xnh, nullptr, nullptr, nh);
                 else if (lm_y) {
-                    if (w4f16) k_dfl_ts_conv1_h<3><<<T, RMBS, 0, dr.st_>>>(o, sl, dyn, cf, x, wn, dr.spec_.eps, xn, nullptr, nullptr, ylg, nh);
-                    else       k_dfl_ts_conv1_h<2><<<T, RMBS, 0, dr.st_>>>(o, sl, dyn, cf, x, wn, dr.spec_.eps, xn, nullptr, nullptr, ylg, nh);
+                    if (w4f16) k_dfl_ts_conv1_h<3><<<tb, RMBS, 0, dr.st_>>>(o, sl, dyn, cf, x, wn, dr.spec_.eps, xn, nullptr, nullptr, ylg, nh);
+                    else       k_dfl_ts_conv1_h<2><<<tb, RMBS, 0, dr.st_>>>(o, sl, dyn, cf, x, wn, dr.spec_.eps, xn, nullptr, nullptr, ylg, nh);
                 } else
-                    k_dfl_ts_conv1_h<1><<<T, RMBS, 0, dr.st_>>>(o, sl, dyn, cf, x, wn, dr.spec_.eps, xn, nullptr, qa, nullptr, nh);
+                    k_dfl_ts_conv1_h<1><<<tb, RMBS, 0, dr.st_>>>(o, sl, dyn, cf, x, wn, dr.spec_.eps, xn, nullptr, qa, nullptr, nh);
             } else {
-                if (dr.ts_) dr.tgt_.peer.ts_sum(dr.rank_, o, (size_t) T * E, dr.st_);
+                if (dr.ts_) dr.tgt_.peer.ts_sum(dr.rank_, o, (size_t) tb * E, dr.st_);
                 dr.pmark(Prof::MM);
                 if (l + 1 < NL)
-                    k_conv1_f4<0><<<T, RMBS, 0, dr.st_>>>(o, dyn, cf, x, wn, dr.spec_.eps, xn, xnh, nullptr, nullptr, nh);
+                    k_conv1_f4<0><<<tb, RMBS, 0, dr.st_>>>(o, dyn, cf, x, wn, dr.spec_.eps, xn, xnh, nullptr, nullptr, nh);
                 else if (lm_y) {
-                    if (w4f16) k_conv1_f4<3><<<T, RMBS, 0, dr.st_>>>(o, dyn, cf, x, wn, dr.spec_.eps, xn, nullptr, nullptr, ylg, nh);
-                    else       k_conv1_f4<2><<<T, RMBS, 0, dr.st_>>>(o, dyn, cf, x, wn, dr.spec_.eps, xn, nullptr, nullptr, ylg, nh);
+                    if (w4f16) k_conv1_f4<3><<<tb, RMBS, 0, dr.st_>>>(o, dyn, cf, x, wn, dr.spec_.eps, xn, nullptr, nullptr, ylg, nh);
+                    else       k_conv1_f4<2><<<tb, RMBS, 0, dr.st_>>>(o, dyn, cf, x, wn, dr.spec_.eps, xn, nullptr, nullptr, ylg, nh);
                 } else
-                    k_conv1_f4<1><<<T, RMBS, 0, dr.st_>>>(o, dyn, cf, x, wn, dr.spec_.eps, xn, nullptr, qa, nullptr, nh);
+                    k_conv1_f4<1><<<tb, RMBS, 0, dr.st_>>>(o, dyn, cf, x, wn, dr.spec_.eps, xn, nullptr, qa, nullptr, nh);
             }
             dr.pmark(Prof::MISC);
         }
         const int64_t nv = dr.v_loc_;
         if (dr.rank_ == 0) {
-            dr.smv("selector_hidden.weight", xn + E, dr.gate_.as<float>(), P);
+            dr.smv("selector_hidden.weight", xn + E, dr.gate_.as<float>(), nh);
             dr.pmark(Prof::SELH);
         }
         if (lm_y)       dr.tgt_.peer.lm_head_local_y(dr.rank_, ylg, nh, dr.logits_.as<float>(), nv, dr.st_);
@@ -1978,7 +2031,7 @@ void DFlash2Drafter::draft_queue(DFlash2Ctx & c, int32_t id_last, int pos, int n
             Graphs & G = *dr.gg_;
             uint64_t key = 1469598103934665603ull;
             for (const void * p : {ring.p, dr.w4y_.p, dr.logits_.p, (void *) dr.st_}) { key = (key ^ (uint64_t) (uintptr_t) p) * 1099511628211ull; key ^= key >> 29; }
-            key = (key ^ (uint64_t) nh) * 1099511628211ull; key ^= key >> 29;
+            key = (key ^ (uint64_t) ((tb << 8) | nh)) * 1099511628211ull; key ^= key >> 29;
             Graphs::Seg & S = G.segs[key];
             ++G.drafts;
             if (S.ready && !DGraphs::checking()) {

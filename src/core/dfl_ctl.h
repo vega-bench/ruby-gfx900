@@ -4,6 +4,7 @@
 // what the verify accepted so far, the times follow the measured ones (seeded with one MI50's on UD-Q4_K_XL). It only
 // picks drafts: the output does not depend on it. G9_DFLASH_W=n: always n.
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 
@@ -141,6 +142,65 @@ struct GlDflCtl {
         const float r = std::max(0.75f, std::min(1.25f, verify_ms / tv(i))) - 1;   // one stalled pass moves a time by 2.5 % at most
         all *= 1 + 0.05f * r; one[i] *= 1 + 0.05f * r;
     }
+};
+
+// Adaptive DFlash-2 draft request length (upstream PR #139, G9_GL_DRAFT_LEN default 1; 0: always ask up to gl_most_drafts):
+// asks the drafter for twice the running mean of accepted drafts plus a few, snapped up to GlDflCtl::W = {3, 5, 7, 11, 15}
+// so every requested width matches one of the 5 captured draft/verify graph widths (tb in {4, 6, 8, 12, 16}) and GlDflCtl::pick
+// never drops offered columns silently. Starts short (5); one full-block acceptance jumps straight to 15 (code reaches 15 in 1-2 passes).
+struct GlDraftLen {
+    static constexpr int LO = 3, HI = 15;
+    static bool enabled() { static const bool on = !getenv("G9_GL_DRAFT_LEN") || atoi(getenv("G9_GL_DRAFT_LEN")) != 0; return on; }
+    int next_raw() const { return std::max(LO, std::min(HI, (int) std::lround(m_ * 2.0) + 3)) | 1; }
+    int next() const {
+        const int r = next_raw();
+        for (int i = 0; i < GlDflCtl::NW; ++i) if (GlDflCtl::W[i] >= r) return GlDflCtl::W[i];
+        return HI;
+    }
+    void seen(int offered, int taken) {
+        m_ += (taken - m_) * 0.25;
+        if (offered > 0 && taken >= offered) m_ = std::max(m_, (double) offered);
+    }
+    void reset() { m_ = 1.0; }
+    double mean() const { return m_; }
+private:
+    double m_ = 1.0;
+};
+
+// Whether DFlash-2 drafting pays its own pass (upstream PR #139, G9_GL_DRAFT_WORTH default 1; 0: never rest).
+// Tracks value = kept drafts - lambda * extra verify ms over ~20 passes (solo) or ~3 passes (multi-slot).
+// Only when the mean is clearly below lambda * draft_ms does the chat rest for 2, then 4 plain passes (16 multi-slot).
+struct GlDraftWorth {
+    static constexpr int MEAN = 20, FIRST = 8, REST = 4;
+    static constexpr double CLEARLY = 0.6;
+    static bool enabled() { static const bool on = !getenv("G9_GL_DRAFT_WORTH") || atoi(getenv("G9_GL_DRAFT_WORTH")) != 0; return on; }
+    bool draft() {
+        if (wait_ > 0) { --wait_; return false; }
+        return true;
+    }
+    void seen(double value, double draft_cost, bool alone = true) {
+        ++n_;
+        v_ += (value - v_) * (alone ? 1.0 / std::min(n_, MEAN) : n_ == 1 ? 1.0 : 0.3);
+        if (v_ >= (alone ? CLEARLY : 1.0) * draft_cost) back_ = 0;
+        else if (n_ >= (alone ? FIRST : 3)) { back_ = std::min(back_ ? back_ * 2 : 2, alone ? REST : 16); wait_ = back_; }
+    }
+    void reset() { v_ = 0; n_ = 0; wait_ = 0; back_ = 0; tok_ = 0; ms_ = 0; plain_ms_ = 0; }
+    // Convenience: observe a drafted or plain pass directly from wall times.
+    void observe_plain(double pass_ms) {
+        if (pass_ms > 0) plain_ms_ = plain_ms_ == 0 ? pass_ms : plain_ms_ + (pass_ms - plain_ms_) * 0.2;
+        tok_ = tok_ * 0.95 + 1.0; ms_ = ms_ * 0.95 + std::max(0.1, pass_ms);
+    }
+    void observe_draft(int accepted, double draft_ms, double verify_ms, double est_plain_ms, bool alone = true) {
+        const double p1 = plain_ms_ > 0 ? plain_ms_ : est_plain_ms;
+        const double cyc_ms = std::max(0.1, draft_ms + verify_ms);
+        tok_ = tok_ * 0.95 + (1 + accepted); ms_ = ms_ * 0.95 + cyc_ms;
+        const double lam = std::max(p1 > 0 ? 1.0 / p1 : 0.0, ms_ > 0 ? tok_ / ms_ : 0.0);
+        seen((double) accepted - lam * std::max(0.0, verify_ms - p1), lam * std::max(0.0, draft_ms), alone);
+    }
+    double value() const { return v_; }
+private:
+    double v_ = 0, tok_ = 0, ms_ = 0, plain_ms_ = 0;
+    int n_ = 0, wait_ = 0, back_ = 0;
 };
 
 // MTP head or DFlash2, per cycle of one reply: the one that made more tokens a ms lately. Starts with a few cycles of each, then
