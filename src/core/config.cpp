@@ -464,6 +464,50 @@ static NemoChonkConfig load_nemochonk(const GGUFFile & f) {
     return c;
 }
 
+static QwenConfig load_nemotron_h_moe(const GGUFFile & f) {
+    QwenConfig c;
+    c.n_layer_all = (int) f.get_int(".block_count");
+    c.n_nextn = (int) f.get_int(".nextn_predict_layers", 0);
+    need(c.n_layer_all >= 1 && c.n_layer_all <= 4096 && c.n_nextn == 0, "nemotron_h_moe: block_count / nextn_predict_layers");
+    c.n_layer = c.n_layer_all;
+    c.n_embd = (int) f.get_int(".embedding_length");
+    c.n_ctx_train = (int) f.get_int(".context_length");
+    c.n_vocab = (int) f.get_int(".vocab_size");
+    need(c.n_embd >= 64 && c.n_embd <= (1 << 16) && c.n_vocab >= 2 && c.n_vocab <= (1 << 21) &&
+         c.n_ctx_train >= 8 && c.n_ctx_train <= (1 << 30), "nemotron_h_moe: embedding_length / vocab_size / context_length");
+    c.eps = (float) f.get_f(".attention.layer_norm_rms_epsilon", 1e-5);
+    c.rope_base = (float) f.get_f(".rope.freq_base", 10000.0);
+    auto hq = f.get_int_arr(".attention.head_count", (size_t) c.n_layer_all);
+    auto hkv = f.get_int_arr(".attention.head_count_kv", (size_t) c.n_layer_all);
+    c.head_dim = (int) f.get_int(".attention.key_length");
+    need(c.head_dim >= 8 && c.head_dim <= 4096, "nemotron_h_moe: attention.key_length");
+    c.n_head = (int) *std::max_element(hq.begin(), hq.end());
+    c.n_head_kv = (int) *std::max_element(hkv.begin(), hkv.end());
+    c.ssm_conv = (int) f.get_int(".ssm.conv_kernel");
+    c.ssm_inner = (int) f.get_int(".ssm.inner_size");
+    c.ssm_state = (int) f.get_int(".ssm.state_size");
+    c.ssm_v_heads = (int) f.get_int(".ssm.time_step_rank");
+    c.ssm_k_heads = (int) f.get_int(".ssm.group_count");
+    need(c.ssm_conv >= 1 && c.ssm_conv <= 64 && c.ssm_state >= 1 && c.ssm_state <= 4096 &&
+         c.ssm_inner >= 1 && c.ssm_inner <= (1 << 20) && c.ssm_v_heads >= 1 && c.ssm_v_heads <= (1 << 16) &&
+         c.ssm_k_heads >= 1 && c.ssm_k_heads <= 4096, "nemotron_h_moe: ssm.* sizes");
+    need(c.ssm_inner % c.ssm_v_heads == 0 && c.ssm_v_heads % c.ssm_k_heads == 0, "nemotron_h_moe: ssm divisibility");
+    c.moe = true;
+    c.n_expert = (int) f.get_int(".expert_count");
+    c.n_expert_used = (int) f.get_int(".expert_used_count");
+    c.expert_ff = (int) f.get_int(".expert_feed_forward_length");
+    c.shexp_ff = (int) f.get_int(".expert_shared_feed_forward_length", 0);
+    c.n_shexp = (int) f.get_int(".expert_shared_count", 0);
+    c.exp_weights_norm = f.get_int(".expert_weights_norm", 0) != 0;
+    c.expert_weights_scale = (float) f.get_f(".expert_weights_scale", 1.0);
+    c.rope_dims = (int) f.get_int(".rope.dimension_count", c.head_dim);
+    c.attn_scale = 1.0f / std::sqrt((float) c.head_dim);
+    c.is_recr.resize(c.n_layer_all, false);
+    for (int i = 0; i < c.n_layer_all; ++i)
+        c.is_recr[i] = f.find("blk." + std::to_string(i) + ".ssm_in.weight") != nullptr;
+    return c;
+}
+
 // Clef-2 is decision-only. Keep normal chat and generation entry points closed to it.
 ModelConfig load_clef_config(const GGUFFile & f) {
     if (f.arch() != "clef2") throw std::runtime_error("expected Clef-2 GGUF");
@@ -493,6 +537,9 @@ ModelConfig load_config(const GGUFFile & f) {
     } else if (f.arch() == "nemochonk") {
         m.arch = Arch::NEMOCHONK;
         m.nemo = load_nemochonk(f);
+    } else if (f.arch() == "nemotron_h_moe") {
+        m.arch = Arch::NEMOTRON;
+        m.qwen = load_nemotron_h_moe(f);
     } else {
         throw std::runtime_error("config: unsupported architecture " + f.arch() +
                                  (f.arch() == "qwen3" ? " for chat (an embedding or reranker model? give it to --embed / --rerank)" : ""));
@@ -536,6 +583,13 @@ std::string ModelConfig::summary() const {
           << " layers, RoPE base " << c.rope_base << "), " << c.n_full() << " full layers without RoPE, sinks"
           << "\n  moe: " << c.n_expert << " experts, top " << c.n_expert_used << " (sigmoid" << (c.weights_norm ? ", renormalised" : "") << ", scale "
           << c.weights_scale << "), expert ff " << c.expert_ff << ", shared ff " << c.shexp_ff << ", dense ff " << c.n_ff << ", eps " << c.eps;
+    } else if (arch == Arch::NEMOTRON) {
+        const auto & c = qwen;
+        o << "nemotron_h_moe (Cascade-3): " << c.n_layer << " layers, embd " << c.n_embd << ", vocab " << c.n_vocab << ", ctx " << c.n_ctx_train
+          << "\n  attention: " << c.n_head << " q / " << c.n_head_kv << " kv x " << c.head_dim
+          << "; mamba2: " << c.ssm_v_heads << " v / " << c.ssm_k_heads << " k x " << c.ssm_state << ", conv " << c.ssm_conv
+          << "\n  moe: " << c.n_expert << " experts, top " << c.n_expert_used << " (scale " << c.expert_weights_scale
+          << "), expert ff " << c.expert_ff << ", shared ff " << c.shexp_ff << ", eps " << c.eps;
     } else if (arch == Arch::NEMOCHONK) {
         const auto & c = nemo;
         o << "nemochonk: " << c.n_layer << " layers (" << c.n_attn_layers() << " Sparse-MQA, " << (c.n_layer - c.n_attn_layers())

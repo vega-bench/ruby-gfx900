@@ -1,3 +1,4 @@
+#include "../models/nemotron-cascade3/cascade.h"
 #include "planner.h"
 #include <sstream>
 #include <stdexcept>
@@ -27,7 +28,15 @@ MemPlan plan_memory(const ModelConfig & mc, size_t weight_bytes, size_t free_byt
     p.weights = weight_bytes; p.n_slots = n_slots; p.kv = kv; p.n_ckpt_vram = n_ckpt;
     const double eb = kv_bytes_per_elem(kv);
     int ctx_train;
-    if (mc.arch == Arch::QWEN35) {
+    if (Cascade::matches(mc)) {
+        if (kv != KvType::F16 || n_slots != 1 || n_ckpt) throw std::runtime_error("Cascade needs one F16 slot");
+        p.kv_per_token = 6 * 512 * 2;
+        p.state_per_slot = 23 * (4096 * 128 + 6144 * 3) * 4;
+        p.scratch = Cascade::scratch_bytes;
+        ctx_train = mc.qwen.n_ctx_train;
+    } else if (mc.arch == Arch::NEMOTRON) {
+        throw std::runtime_error("planner: unrecognized Nemotron geometry");
+    } else if (mc.arch == Arch::QWEN35) {
         const auto & c = mc.qwen;
         p.kv_per_token = (size_t) (c.n_attn_layers() * 2.0 * c.n_head_kv * c.head_dim * eb);
         p.state_per_slot = c.gdn_state_bytes();

@@ -30,6 +30,8 @@
 #include "inkling.h"
 #include "glimmer.h"
 #include "nemochonk.h"
+#include "cascade.h"
+#include "planner.h"
 #include "fit.h"
 #include "mtp_head.h"
 #include "../src/models/qwen4-35b-a3b/dflash2.h"
@@ -56,7 +58,8 @@ static bool engine_mat(const ModelConfig & mc, const TensorInfo & t) {
     if (mc.arch == Arch::QWEN35) return qwen35_is_mat(t, mc.qwen.qwen4);
     if (mc.arch == Arch::GLIMMER) return glimmer_is_mat(t);
     if (mc.arch == Arch::NEMOCHONK) return nemochonk_is_mat(t);
-    return inkling_is_mat(t);
+    if (mc.arch == Arch::INKLING) return inkling_is_mat(t);
+    return false;
 }
 
 static void layouts(const GGUFFile & f, const ModelConfig & mc) {
@@ -386,6 +389,13 @@ int main(int argc, char ** argv) {
         if (fit && qwen) fit_report(argv[1], f, mc.qwen, fa);
         if (fit && mc.arch == Arch::GLIMMER) fit_report_glimmer(f, mc.glim, fa);
         if (fit && mc.arch == Arch::NEMOCHONK) fit_report_nemo(argv[1], f, mc.nemo, fa);
+        if (fit && Cascade::matches(mc)) {
+            std::vector<const TensorInfo *> tensors;
+            const size_t bytes = Cascade::validate(f, mc, tensors);
+            const size_t free_b = fa.gpu ? device_free_bytes() : (size_t) ((fa.gb.empty() ? 15.8 : fa.gb[0]) * 1e9);
+            auto plan = plan_memory(mc, bytes, free_b, 0, 1, KvType::F16, 0);
+            printf("  %s\n", plan.summary().c_str());
+        }
     } catch (std::exception & e) {
         fprintf(stderr, "error: %s\n", e.what());
         return 1;

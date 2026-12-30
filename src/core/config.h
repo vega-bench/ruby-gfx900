@@ -7,7 +7,7 @@
 
 namespace g9 {
 
-enum class Arch { QWEN35, INKLING, GLIMMER, FLINT, NEMOCHONK };
+enum class Arch { QWEN35, INKLING, GLIMMER, FLINT, NEMOCHONK, NEMOTRON };   // NEMOTRON: Nemotron-Labs-Cascade-3-30B-A3B
 
 // Qwen3.8 dense hybrid (arch "qwen35"): gated-delta-net layers + full attention every N, optional MTP (nextn) blocks.
 // Its MoE variant (arch "qwen35moe", Qwen3.6-35B-A3B): the same blocks, every FFN a routed MoE plus a shared expert.
@@ -34,6 +34,8 @@ struct QwenConfig {
     // of shexp_ff scaled by sigmoid(w . x). n_ff is then shexp_ff (the dense FFN buffers serve the shared expert).
     bool moe = false;
     int n_expert = 0, n_expert_used = 0, expert_ff = 0, shexp_ff = 0;
+    int n_shexp = 0;
+    bool exp_weights_norm = false;
     float expert_weights_scale = 1.0f;
     bool gate_up_merged = false;   // ffn_gate_up_exps [E, 2 expert_ff, n_expert] (convert --fuse-gate-up-exps): gate rows first
 

@@ -15,6 +15,7 @@
 #include "flint.h"
 #include "flint_spec.h"
 #include "nemochonk.h"
+#include "cascade.h"
 #include "text.h"
 #include "fit.h"
 #include "cards.h"
@@ -508,6 +509,38 @@ int main(int argc, char ** argv) {
     GGUFFile f;
     f.open(argv[1]);
     ModelConfig mc = load_config(f);
+    if (Cascade::matches(mc)) {
+        try {
+            if (mtp_d > 0 || check_n || check_pf_ || batch || depth || pp || !image.empty() || kv_q8 || kv_host ||
+                n_gen < 1 || n_ctx <= 0 || toks.size() + (size_t) n_gen > (size_t) n_ctx)
+                throw std::runtime_error("Cascade-3 needs one text sequence within context, f16 KV, no speculation");
+            Cascade m(f, n_ctx);
+            Sampler smp(sp, m.n_vocab());
+            std::vector<float> lg(m.n_vocab());
+            auto t0 = clk::now();
+            m.prefill(toks);
+            for (auto id : toks) smp.accept(id);
+            smp.begin_reply();
+            m.logits_to_host(lg.data());
+            auto t1 = clk::now();
+            int n = 0;
+            if (!chat && !pfile) printf("%s", prompt.c_str());
+            for (; n < n_gen; ++n) {
+                auto id = smp.sample(lg.data());
+                if (!n) t1 = clk::now();
+                smp.accept(id);
+                if (tx.is_eog(id)) break;
+                printf("%s", tx.piece(id).c_str());
+                fflush(stdout);
+                m.decode(id);
+                m.logits_to_host(lg.data());
+            }
+            const double sec = std::chrono::duration<double>(clk::now() - t1).count();
+            fprintf(stderr, "\nCascade prompt %zu TTFT %.3f ms decode %d %.3f tok/s\n", toks.size(),
+                    std::chrono::duration<double, std::milli>(t1 - t0).count(), n, sec > 0 ? n / sec : 0.0);
+            return 0;
+        } catch (const std::exception & e) { fprintf(stderr, "g9-gen: %s\n", e.what()); return 1; }
+    }
     if (mc.arch == Arch::NEMOCHONK) {
         // --mtp D|auto: the MTP block's drafts (--mtp-file, or found next to the model) and copies from the context, as g9-server
         // (G9_LOOKUP=0: no copies); --lookup: the copies alone. Neither: plain decode, unless the MTP file records a depth
