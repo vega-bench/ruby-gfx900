@@ -3,7 +3,7 @@
 Coordination comments and PR descriptions for `G0ldd1/ruby-gfx906` following `v2.2.4` (`26383db`, 2026-12-28), Issue `#124`, and Discussion `#59`.
 - **Posted 2026-12-29:** PR `#128` (`pr/glimmer-ts-lm-head`), Draft PR `#129` (`pr/glimmer-dflash-ts`, stacked on `#128`), Discussion `#59` reply (`discussioncomment-20871220`), Issue `#124` check-in (`issuecomment-8185689808`) & 16 GB validation sweep.
 - **Outcome (`pull/128#issuecomment-8194806128`, 2026-12-29):** `@G0ldd1` pulled both `#128` and `#129` (off by default, verified identical replies on 2×MI50) plus planner fixes #1–#4 into his `2.2.5` branch, caught & fixed an asymmetric-P2P segfault and a >2,048-token `#129` `set_tap_enabled` hang, and green-lit two-card NemoChonk right after `2.2.5` ships.
-- **Posted 2026-12-30:** Issue `#124` coordination reply (`issuecomment-8219120130`, yielding Glimmer long-context prompt attention to `@zk35-de`), PR `#121` thank-you to `@randomdreft` (`issuecomment-8219120138`), PR `#129` thank-you & `tg.peer` log note to `@urani-dev` (`issuecomment-8219120182`).
+- **Posted 2026-12-30:** Issue `#124` coordination replies (`issuecomment-8219120130` yielding Glimmer long-context prompt attention to `@zk35-de`, `issuecomment-8223239487` clearing `k_gl_attn_v2` 3/5/6/9-col block-of-3 decode PR for `@zk35-de`), PR `#121` thank-you to `@randomdreft` (`issuecomment-8219120138`), PR `#129` thank-you & `tg.peer` log note to `@urani-dev` (`issuecomment-8219120182`).
 
 ---
 
@@ -258,3 +258,13 @@ Thanks for running the full 2×16 GB MI50 benchmark pass on both `#128` and `#12
 
 Good catch on the missing fallback log when `G9_DFL_TS=1` is set without `G9_GL_TS_LM=1`: both `tools/g9-gen.cpp` (line 152) and `tools/g9-server-glimmer.inc` (line 201) guard populating `tg.peer` behind `if (tsplit() && lm_split())`, so `tgt_.peer.dev1` stayed `-1` and skipped the `fprintf` check in `dflash2.hip`! Since `@G0ldd1` already pulled `#129` into `2.2.5` (with the `set_tap_enabled` >2,048-token hang fix), we can leave that minor log note for a quick follow-up after `2.2.5` lands.
 <!-- END 10 -->
+
+---
+
+## 11. Issue `#124` reply clearing `k_gl_attn_v2` for `@zk35-de` (posted 2026-12-30)
+
+**Target:** `https://github.com/G0ldd1/ruby-gfx906/issues/124#issuecomment-8223239487`
+
+<!-- BEGIN 11 -->
+@zk35-de Go right ahead — `k_gl_attn_v2` is completely free, I'm not modifying it right now. Looking forward to the 3/5/6/9-column block-of-3 PR!
+<!-- END 11 -->
