@@ -439,7 +439,304 @@ __global__ void __launch_bounds__(256) k_attn_sel(const float * __restrict__ q, 
     if (t < G) { pm[(r0 + t) * 2] = ml[t][0]; pm[(r0 + t) * 2 + 1] = ml[t][1]; }
 }
 
+// G9_ATTN_H: k_attn_sel with GS of a KV head's G query heads a block, and the queries of a pass along y with the chunks
+// along z. A head's arithmetic is k_attn_sel's, operation for operation (the heads never mix before the partials), and the
+// partials keep their layout: the same bits. Half the heads a block halves its LDS (more blocks a CU) and its serial work;
+// the queries of a verify pass, which select mostly the same blocks, read a chunk's rows from L2 together.
+// Decode and verify passes only (up to 8 queries).
+template <int G, bool Q8, int GS>
+__global__ void __launch_bounds__(256) k_attn_sel_h(const float * __restrict__ q, const uint8_t * __restrict__ K, const uint8_t * __restrict__ V,
+        const int * __restrict__ sel, int ldsel, int KB, const int * __restrict__ map, QInt<&Q4Step::hcb> hcb_, int Wb,
+        float * __restrict__ part, int n_head_kv, int rows, float scale, int n_head) {
+    const int hcb = hcb_.get();
+    constexpr int HD = 256, RB = Q8 ? 16 + HD : 2 * HD;
+    __shared__ float qs[GS][HD], sc[GS][32], ml[GS][2];
+    __shared__ int prow[32];
+    const int kvh = blockIdx.x / (G / GS), hp = blockIdx.x % (G / GS), ch = blockIdx.z, qq = blockIdx.y, t = threadIdx.x, key = t >> 3, part8 = t & 7;
+    const float * qp = q + (int64_t) qq * n_head * HD;
+    for (int i = t; i < GS * HD; i += 256) qs[i / HD][i % HD] = qp[kvh * G * HD + hp * GS * HD + i];
+    if (t < 32) {
+        const int * ls = sel + (int64_t) qq * ldsel;
+        const int nf = ls[KB], c = ch * 32 + t, e = c >> 2, r = c & 3;
+        int id = -1;
+        if (e < nf) id = ls[e];
+        else if (e == nf && r < ls[KB + 2]) id = ls[KB + 1];
+        int pr = -1;
+        if (id >= 0) pr = (!map ? id : id >= hcb ? id % Wb : Wb + map[id]) * 4 + r;
+        prow[t] = pr;
+    }
+    __syncthreads();
+    const int64_t rs = (int64_t) n_head_kv * RB;   // bytes a cache row
+    const int pr = prow[key];
+    float s[GS];
+#pragma unroll
+    for (int h = 0; h < GS; ++h) s[h] = 0.0f;
+    const uint8_t * kr = K + (int64_t) max(pr, 0) * rs + kvh * RB;   // masked keys: row 0, a valid row
+    if constexpr (!Q8) {
+        const uint4 * k4 = (const uint4 *) kr;
+        uint4 kw[4];
+#pragma unroll
+        for (int u = 0; u < 4; ++u) kw[u] = k4[part8 + 8 * u];
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const __half2 * h2 = (const __half2 *) &kw[u];
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const float2 f = __half22float2(h2[e]);
+                const int i = 8 * (part8 + 8 * u) + 2 * e;
+#pragma unroll
+                for (int h = 0; h < GS; ++h) s[h] += qs[h][i] * f.x + qs[h][i + 1] * f.y;
+            }
+        }
+    } else {
+        const uint4 * kq = (const uint4 *) (kr + 16);
+        uint4 kw[2];
+        kw[0] = kq[part8]; kw[1] = kq[part8 + 8];
+        const __half * ks = (const __half *) kr;
+        const float dd[2] = {__half2float(ks[part8 >> 1]), __half2float(ks[(part8 + 8) >> 1])};
+#pragma unroll
+        for (int u = 0; u < 2; ++u) {
+            const int8_t * qv = (const int8_t *) &kw[u];
+            float ps[GS];
+#pragma unroll
+            for (int h = 0; h < GS; ++h) ps[h] = 0.0f;
+#pragma unroll
+            for (int e = 0; e < 16; ++e) {
+                const float f = (float) qv[e];
+                const int i = 16 * (part8 + 8 * u) + e;
+#pragma unroll
+                for (int h = 0; h < GS; ++h) ps[h] += qs[h][i] * f;
+            }
+#pragma unroll
+            for (int h = 0; h < GS; ++h) s[h] += ps[h] * dd[u];
+        }
+    }
+#pragma unroll
+    for (int h = 0; h < GS; ++h) {
+        s[h] += __shfl_xor(s[h], 1, 64); s[h] += __shfl_xor(s[h], 2, 64); s[h] += __shfl_xor(s[h], 4, 64);
+    }
+    if (part8 == 0)
+#pragma unroll
+        for (int h = 0; h < GS; ++h) sc[h][key] = pr >= 0 ? s[h] * scale : -INFINITY;
+    __syncthreads();
+    if (t < 32 * GS) {   // the chunk's softmax statistics: half a wave a head
+        const int h = t >> 5, k = t & 31;
+        const float x = sc[h][k];
+        float mx = x;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor(mx, o, 64));
+        const float e = x == -INFINITY ? 0.0f : expf(x - mx);
+        float sum = e;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor(sum, o, 64);
+        sc[h][k] = e;
+        if (k == 0) { ml[h][0] = mx; ml[h][1] = sum; }
+    }
+    __syncthreads();
+    float acc[GS];
+#pragma unroll
+    for (int h = 0; h < GS; ++h) acc[h] = 0.0f;
+    if constexpr (!Q8) {
+        __half vh[32];
+#pragma unroll
+        for (int k = 0; k < 32; ++k) vh[k] = ((const __half *) (V + (int64_t) max(prow[k], 0) * rs + kvh * RB))[t];
+#pragma unroll
+        for (int k = 0; k < 32; ++k) {
+            const float v = __half2float(vh[k]);
+#pragma unroll
+            for (int h = 0; h < GS; ++h) acc[h] += sc[h][k] * v;
+        }
+    } else {
+        int8_t vq[32]; __half vs[32];
+#pragma unroll
+        for (int k = 0; k < 32; ++k) {
+            const uint8_t * vr = V + (int64_t) max(prow[k], 0) * rs + kvh * RB;
+            vq[k] = (int8_t) vr[16 + t]; vs[k] = ((const __half *) vr)[t >> 5];
+        }
+#pragma unroll
+        for (int k = 0; k < 32; ++k) {
+            const float v = __half2float(vs[k]) * (float) vq[k];
+#pragma unroll
+            for (int h = 0; h < GS; ++h) acc[h] += sc[h][k] * v;
+        }
+    }
+    const int nch = gridDim.z;
+    float * pa = part + (int64_t) ch * rows * HD;
+    float * pm = part + (int64_t) nch * rows * HD + (int64_t) ch * rows * 2;
+    const int r0 = qq * n_head + kvh * G + hp * GS;
+#pragma unroll
+    for (int h = 0; h < GS; ++h) pa[(int64_t) (r0 + h) * HD + t] = acc[h];
+    if (t < GS) { pm[(r0 + t) * 2] = ml[t][0]; pm[(r0 + t) * 2 + 1] = ml[t][1]; }
+}
+
 #include "qwen4_qsread.inc"
+
+// k_qsa_topk with the row in registers (G9_QSA_FAST, below): the same picks in the same order.
+// The picks are a set fixed by the scores (every score above the KB-th largest, then the highest-id ties), written
+// ascending, so any exact select gives k_qsa_topk's bits. Thread t holds the cells t S .. t S + S - 1 (S = the row's
+// length / 1024 rounded up to 4, at most QSA_TK2_C) in VGPRs: the row is read once instead of four times, and the picks
+// are placed with one block scan instead of two for every 1024 cells. Rows of more than 1024 QSA_TK2_C blocks take qsa_topk.
+#define QSA_TK2_C 32
+template <bool AGG>
+__global__ void __launch_bounds__(1024) k_qsa_topk2(const float * __restrict__ sc, int64_t ldsc, QInt<&Q4Step::past> t0_, int P, int KB,
+                                                    int * __restrict__ sel, int ldsel) {
+    const int t0 = t0_.get();
+    constexpr int C = QSA_TK2_C;
+    __shared__ int hist[2048], wsum[16], sh_d, sh_above;
+    const int q = blockIdx.x, t = threadIdx.x, lane = t & 63, w = t >> 6;
+    const int tok = t0 + q, nv = (tok + 1) / P;
+    const float * row = sc + (int64_t) q * ldsc;
+    int * out = sel + (int64_t) q * ldsel;
+    if (t == 0) { out[KB] = min(nv, KB); out[KB + 1] = nv; out[KB + 2] = (tok + 1) % P; }
+    if (nv <= KB) { for (int j = t; j < nv; j += 1024) out[j] = j; return; }
+    const int S = ((nv + 1023) / 1024 + 3) & ~3, j0 = t * S;   // this thread's cells j0 .. j0 + S - 1
+    constexpr uint32_t NONE = 0xffffffffu;
+    uint32_t u[C];
+#pragma unroll
+    for (int i = 0; i < C; i += 4) {
+        if (i < S) {
+            const int j = j0 + i;
+            if (j + 3 < nv) {
+                const float4 f = *(const float4 *) (row + j);
+                u[i] = __float_as_uint(f.x) & 0x7fffffffu; u[i + 1] = __float_as_uint(f.y) & 0x7fffffffu;
+                u[i + 2] = __float_as_uint(f.z) & 0x7fffffffu; u[i + 3] = __float_as_uint(f.w) & 0x7fffffffu;
+            } else {
+#pragma unroll
+                for (int e = 0; e < 4; ++e) u[i + e] = j + e < nv ? __float_as_uint(row[j + e]) & 0x7fffffffu : NONE;
+            }
+        } else {
+#pragma unroll
+            for (int e = 0; e < 4; ++e) u[i + e] = NONE;
+        }
+    }
+    uint32_t prefix = 0, mask = 0;
+    int need = KB, neq = 0;
+    for (int ps = 0; ps < 3; ++ps) {
+        const int sh = ps == 0 ? 21 : ps == 1 ? 10 : 0, nb = ps == 2 ? 1024 : 2048, per = nb / 1024;
+        for (int i = t; i < 2048; i += 1024) hist[i] = 0;
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < C; ++i)
+            if (u[i] != NONE && (u[i] & mask) == prefix) {
+                // AGG (prompt groups): the lanes in the first active lane's bin add once. Scores can crowd a few bins
+                // (bench_depth fill puts all of a row in one) and atomics on one LDS word serialize; decode and verify
+                // (1-7 queries) go without.
+                if (!AGG) { atomicAdd(&hist[(u[i] >> sh) & (nb - 1)], 1); continue; }
+                const int b = (u[i] >> sh) & (nb - 1), lb = __builtin_amdgcn_readfirstlane(b);
+                const unsigned long long m = __ballot(b == lb);
+                if (b != lb) atomicAdd(&hist[b], 1);
+                else if (lane == __ffsll((long long) m) - 1) atomicAdd(&hist[lb], (int) __popcll(m));
+            }
+        __syncthreads();
+        // as k_qsa_topk: thread t owns the bins nb - per (t + 1) .. nb - per t - 1; inclusive prefix over t
+        int L = 0;
+        for (int i = 0; i < per; ++i) L += hist[nb - per * (t + 1) + i];
+        int x = L;
+#pragma unroll
+        for (int o = 1; o < 64; o <<= 1) { const int y = __shfl_up(x, o, 64); if (lane >= o) x += y; }
+        if (lane == 63) wsum[w] = x;
+        __syncthreads();
+        int off = 0;
+        for (int i = 0; i < w; ++i) off += wsum[i];
+        const int pin = x + off, pex = pin - L;
+        if (pex < need && need <= pin) {
+            int c = pex;
+            for (int b = nb - per * t - 1; b >= nb - per * (t + 1); --b) {
+                if (c + hist[b] >= need) { sh_d = b; sh_above = c; break; }
+                c += hist[b];
+            }
+        }
+        __syncthreads();
+        const int d = sh_d;
+        need -= sh_above;
+        neq = hist[d];
+        prefix |= (uint32_t) d << sh;
+        mask |= (uint32_t) (nb - 1) << sh;
+        __syncthreads();
+    }
+    // prefix: the KB-th largest score's bits. Take every larger score and the last `need` of the neq equal ones (in j
+    // order). Counts of this thread's larger (low 10 bits: fewer than KB <= 1023 in the whole row) and equal cells,
+    // one exclusive scan over the block, then each pick's place: larger cells below it plus the ties taken below it.
+    int gl = 0, el = 0;
+#pragma unroll
+    for (int i = 0; i < C; ++i) { gl += u[i] != NONE && u[i] > prefix; el += u[i] == prefix; }
+    const int v = gl | el << 10;
+    int x = v;
+#pragma unroll
+    for (int o = 1; o < 64; o <<= 1) { const int y = __shfl_up(x, o, 64); if (lane >= o) x += y; }
+    if (lane == 63) wsum[w] = x;
+    __syncthreads();
+    int off = 0;
+    for (int i = 0; i < w; ++i) off += wsum[i];
+    const int ex = x + off - v;
+    int g = ex & 1023, e = ex >> 10;
+    const int th = neq - need;   // ties of rank >= th are taken
+#pragma unroll
+    for (int i = 0; i < C; ++i) {
+        if (u[i] == NONE) continue;
+        if (u[i] > prefix) { out[g + max(0, e - th)] = j0 + i; ++g; }
+        else if (u[i] == prefix) { if (e >= th) out[g + e - th] = j0 + i; ++e; }
+    }
+}
+
+// G9_QSA_FAST (0: off [default on G9_GFX900]; 1: k_qs_score for 1..7 queries + k_qsa_topk2; 2: k_qs_score only, keeping qsa_topk).
+// On 2x MI25 (gfx900, 75 W) at 50K context, our coalesced k_qsa_topk_r beats k_qsa_topk2 and k_qs_score regresses nt=3/5, so opt-in on gfx900.
+static int qsa_fast() {
+    static const int v = getenv("G9_QSA_FAST") ? atoi(getenv("G9_QSA_FAST")) :
+#ifdef G9_GFX900
+        0;
+#else
+        1;
+#endif
+    return v;
+}
+static void qsa_score_small(hipStream_t st, const float * qi, const __half * ip, float * sc, int64_t ldsc, int ng,
+                            QInt<&Q4Step::past> t0, int nbm, int P, float scale) {
+    if (ng == 1) k_qs_score<4, 1, 1><<<dim3((nbm + 63) / 64, 1), 64, 0, st>>>(qi, ip, sc, ldsc, ng, t0, P, scale);
+    else if (ng == 2) k_qs_score<4, 2, 1><<<dim3((nbm + 63) / 64, 1), 64, 0, st>>>(qi, ip, sc, ldsc, ng, t0, P, scale);
+    else if (ng == 5) k_qs_score<4, 5, 1><<<dim3((nbm + 63) / 64, 1), 64, 0, st>>>(qi, ip, sc, ldsc, ng, t0, P, scale);
+    else k_qs_score<4, 4, 1><<<dim3((nbm + 63) / 64, (ng + 3) / 4), 64, 0, st>>>(qi, ip, sc, ldsc, ng, t0, P, scale);
+}
+static void qsa_topk_sel(hipStream_t st, int ng, const float * sc, int64_t ldsc, QInt<&Q4Step::past> t0, int nbm, int P, int KB, int * sel, int ldsel) {
+    const bool fit = qsa_fast() == 1 && nbm <= 1024 * QSA_TK2_C && ldsc % 4 == 0;
+    if (fit && ng >= 8) k_qsa_topk2<true><<<ng, 1024, 0, st>>>(sc, ldsc, t0, P, KB, sel, ldsel);
+    else if (fit) k_qsa_topk2<false><<<ng, 1024, 0, st>>>(sc, ldsc, t0, P, KB, sel, ldsel);
+    else qsa_topk(ng, sc, ldsc, t0, nbm, P, KB, sel, ldsel, st);
+}
+// G9_QSA_AUDIT=1 (testing only, slow): every selection step of a non-graph decode / verify / prompt group also runs
+// k_qsa_score and k_qsa_topk and counts the scores and list entries that differ in any bit; stderr every 2000 groups.
+static bool qsa_audit() { static const bool on = getenv("G9_QSA_AUDIT") && atoi(getenv("G9_QSA_AUDIT")) != 0; return on; }
+__global__ void k_qsa_cmp_sc(const float * a, const float * b, int64_t ld, int t0, int P, unsigned long long * bad) {
+    const int q = blockIdx.x, nv = (t0 + q + 1) / P;
+    int n = 0;
+    for (int j = threadIdx.x; j < nv; j += blockDim.x) n += __float_as_uint(a[q * ld + j]) != __float_as_uint(b[q * ld + j]);
+    if (n) atomicAdd(bad, (unsigned long long) n);
+}
+__global__ void k_qsa_cmp_sel(const int * a, const int * b, int ld, int t0, int P, int KB, unsigned long long * bad) {
+    const int q = blockIdx.x, nv = (t0 + q + 1) / P, m = min(nv, KB);
+    int n = 0;
+    for (int j = threadIdx.x; j < KB + 3; j += blockDim.x) if (j < m || j >= KB) n += a[q * ld + j] != b[q * ld + j];
+    if (n) atomicAdd(bad, (unsigned long long) n);
+}
+struct QsaAudit {
+    std::mutex mu;
+    unsigned long long * cnt = nullptr;   // [0] scores, [1] list entries
+    float * sc = nullptr; int * sel = nullptr;
+    long calls = 0;
+    void init() {
+        std::lock_guard<std::mutex> lk(mu);
+        if (cnt) return;
+        G9_CK(hipMalloc(&cnt, 64)); G9_CK(hipMemset(cnt, 0, 64));
+        G9_CK(hipMalloc(&sc, (size_t) 64 * 70000 * 4)); G9_CK(hipMalloc(&sel, (size_t) 64 * 4096 * 4));
+    }
+    void step(hipStream_t st, int dev) {
+        if (++calls % 2000) return;
+        unsigned long long h[2];
+        G9_CK(hipMemcpyAsync(h, cnt, 16, hipMemcpyDeviceToHost, st)); G9_CK(hipStreamSynchronize(st));
+        fprintf(stderr, "qsa audit (dev %d): %ld groups: %llu scores, %llu list entries differ\n", dev, calls, h[0], h[1]);
+    }
+};
+static QsaAudit & qsa_audit_dev(int dev) { static QsaAudit a[16]; return a[dev & 15]; }
 
 // host KV: the selected blocks below hcb of nq queries (one block of 1024 threads). Each distinct block once (need[id]
 // = step marks it): a hit stamps its slot with step; a miss goes to the miss list. More distinct blocks than slots:
@@ -849,6 +1146,15 @@ bool Qwen35::kvh_get(int il, int a, int n) {
 }
 
 // attention of queries [a, a + n) of the group whose lists are in qsel_ (rows q_ / gate_ / ao_ from token qt0 + a)
+static int attn_h() {
+    static const int v = getenv("G9_ATTN_H") ? atoi(getenv("G9_ATTN_H")) :
+#ifdef G9_GFX900
+        0;
+#else
+        1;
+#endif
+    return v;
+}
 void Qwen35::qsa_attn_q(int il, int qt0, int a, int n, bool r8) {
     const QwenConfig & c = c_;
     if (kvh_ && !kvh_get(il, a, n)) {
@@ -877,8 +1183,13 @@ void Qwen35::qsa_attn_q(int il, int qt0, int a, int n, bool r8) {
     }
     const dim3 gr(c.n_head_kv, QSA_NCH, n);
     const uint8_t * Kp = (const uint8_t *) kv_k_[il].p, * Vp = (const uint8_t *) kv_v_[il].p;
-    if (kvq8_) k_attn_sel<8, true><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, Kp, Vp, sel, qsa_ldsel_, qsa_kb_, map, hcb, Wb, qpart_.as<float>(),
+    if (kvq8_) {
+        if (attn_h() > 0 && n <= 8) k_attn_sel_h<8, true, 4><<<dim3(c.n_head_kv * 2, n, QSA_NCH), 256, 0, st_>>>(q_.as<float>() + qo, Kp, Vp, sel, qsa_ldsel_, qsa_kb_, map, hcb, Wb,
+                                                       qpart_.as<float>(), c.n_head_kv, rows, c.attn_scale, nh);
+        else k_attn_sel<8, true><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, Kp, Vp, sel, qsa_ldsel_, qsa_kb_, map, hcb, Wb, qpart_.as<float>(),
                                                        c.n_head_kv, rows, c.attn_scale, nh);
+    } else if (attn_h() > 0 && n <= 8) k_attn_sel_h<8, false, 4><<<dim3(c.n_head_kv * 2, n, QSA_NCH), 256, 0, st_>>>(q_.as<float>() + qo, Kp, Vp, sel, qsa_ldsel_, qsa_kb_, map, hcb, Wb,
+                                                  qpart_.as<float>(), c.n_head_kv, rows, c.attn_scale, nh);
     else k_attn_sel<8, false><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, Kp, Vp, sel, qsa_ldsel_, qsa_kb_, map, hcb, Wb, qpart_.as<float>(),
                                                   c.n_head_kv, rows, c.attn_scale, nh);
     // Only a whole pass can publish q8_src_. Keep nondefault wide-row launch choices in attn_combine.
@@ -940,10 +1251,22 @@ bool Qwen35::q4_attn(int il, const int pos4[4], int nt, int pbase, bool r8) {
         if (sg && ng >= 8)
             k_qs_score<4, 4, 1><<<dim3((nbm + 63) / 64, (ng + 3) / 4), 64, 0, st_>>>(qiq_.as<float>() + (size_t) g0 * NHI * DI,
                 ip_[il].as<__half>(), qsc_.as<float>(), qsa_ldsc_, ng, t0, P, scale);
+        else if (sg && qsa_fast() > 0)
+            qsa_score_small(st_, qiq_.as<float>() + (size_t) g0 * NHI * DI, ip_[il].as<__half>(), qsc_.as<float>(), qsa_ldsc_, ng, t0, nbm, P, scale);
         else
             k_qsa_score<4><<<dim3((nbm + 255) / 256, (ng + QSA_QT - 1) / QSA_QT), 256, 0, st_>>>(qiq_.as<float>() + (size_t) g0 * NHI * DI,
             ip_[il].as<__half>(), qsc_.as<float>(), qsa_ldsc_, ng, t0, P, scale);
-        qsa_topk(ng, qsc_.as<float>(), qsa_ldsc_, t0, nbm, P, qsa_kb_, qsel_.as<int>() + (size_t) (g0 - a0) * qsa_ldsel_, qsa_ldsel_, st_);
+        qsa_topk_sel(st_, ng, qsc_.as<float>(), qsa_ldsc_, t0, nbm, P, qsa_kb_, qsel_.as<int>() + (size_t) (g0 - a0) * qsa_ldsel_, qsa_ldsel_);
+        if (qsa_audit() && qsa_fast() > 0 && !dg && (int64_t) ng * qsa_ldsc_ <= (int64_t) 64 * 70000 && ng * qsa_ldsel_ <= 64 * 4096) {
+            int dev = 0; G9_CK(hipGetDevice(&dev));
+            QsaAudit & A = qsa_audit_dev(dev); A.init();
+            k_qsa_score<4><<<dim3((nbm + 255) / 256, (ng + QSA_QT - 1) / QSA_QT), 256, 0, st_>>>(qiq_.as<float>() + (size_t) g0 * NHI * DI,
+                ip_[il].as<__half>(), A.sc, qsa_ldsc_, ng, t0h, P, scale);
+            k_qsa_cmp_sc<<<ng, 256, 0, st_>>>(qsc_.as<float>(), A.sc, qsa_ldsc_, t0h, P, A.cnt);
+            k_qsa_topk<<<ng, 1024, 0, st_>>>(qsc_.as<float>(), qsa_ldsc_, t0h, P, qsa_kb_, A.sel, qsa_ldsel_);
+            k_qsa_cmp_sel<<<ng, 256, 0, st_>>>(qsel_.as<int>() + (size_t) (g0 - a0) * qsa_ldsel_, A.sel, qsa_ldsel_, t0h, P, qsa_kb_, A.cnt + 1);
+            A.step(st_, dev);
+        }
     }
     qsa_attn_q(il, s0 + a0, 0, na, r8 && na == nt);
     }

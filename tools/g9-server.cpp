@@ -82,6 +82,7 @@
 #include <chrono>
 #include <cstdio>
 #include <ctime>
+#include <list>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -661,6 +662,7 @@ private:
         bool in_model = false;                    // ph points into the model's h_n rows (until another call)
         double mt_ms[2] = {0, 0}, mt_tok[2] = {0, 0}; int mt_n[2] = {0, 0};   // MTP cycles (alone, beside the reader): running mean time and tokens, cycles timed
         size_t mtp_n = 0;                         // leading tokens of cur whose MTP state (MTP KV, pending h) is current
+        size_t prompt_n = 0;                      // the length of the prompt the slot read last (cur past it: its reply)
         bool done = false;
         int32_t y = -1;                           // the last token emitted, not yet fed
         const float * ph = nullptr;               // MTP: the hidden state the next draft starts from
@@ -871,6 +873,19 @@ private:
         // ---- prefix reuse
         size_t L = 0;
         while (L < S.cur.size() && L < T.size() && S.cur[L] == T[L]) ++L;
+        if (getenv("G9_REUSE_LOG") && L < S.cur.size() && L > 0) {   // debug: where a new prompt leaves the slot's tokens
+            auto dump = [&](const char * nm, const std::vector<int32_t> & v) {
+                fprintf(stderr, "g9-server: slot %d: reuse %s:", s, nm);
+                for (size_t i = L >= 6 ? L - 6 : 0; i < std::min(v.size(), L + 10); ++i) {
+                    std::string pc = v[i] >= 0 ? tx->piece(v[i], true) : std::string("<img>");
+                    for (auto & ch : pc) if (ch == '\n') ch = '~';
+                    fprintf(stderr, "%s%d:'%s'", i == L ? " || " : " | ", v[i], pc.c_str());
+                }
+                fprintf(stderr, "\n");
+            };
+            fprintf(stderr, "g9-server: slot %d: reuse: prompt %d, slot holds %zu (last prompt %zu), same for %zu\n", s, N, S.cur.size(), S.prompt_n, L);
+            dump("slot", S.cur); dump("new ", T);
+        }
         if (sched_ && S.bl_ok && !S.pt.empty() && m.n_past() == (int) S.cur.size() && ((L == S.cur.size() && L < (size_t) N) || arch_)) {
             feed_pairs(s, 1, &m);   // the MTP head catches up with the reply; the h of the last token fed waits in hpend
             G9_CK(hipMemcpyAsync(m.hpend(), S.ph, (size_t) m.h_width() * 4, hipMemcpyDeviceToDevice, st));
@@ -880,7 +895,14 @@ private:
         // chat resume: the request leaves the slot's conversation, whose rows past L are about to be rewritten
         std::unique_lock<std::mutex> al(arch_mu_, std::defer_lock);   // the reader and the decoding side share the archive
         if (arch_) al.lock();
-        if (arch_ && L < S.cur.size()) archive(s, S, L, m);
+        // G9_ARCH_TAIL=0 (default 1 = skip): a prompt that keeps all of the slot's last prompt and leaves it only in the
+        // reply the slot wrote (an agent's next turn whose history re-tokenizes the reply differently) does not archive the
+        // conversation: what it would keep past this prompt is that one reply, which the client has just replaced, and the
+        // copy of every KV row to host RAM sat before the first token. A later conversation on this slot still archives
+        // this one, as before.
+        static const bool arch_tail = !getenv("G9_ARCH_TAIL") || atoi(getenv("G9_ARCH_TAIL")) != 0;
+        const bool tail_only = arch_tail && S.prompt_n > 0 && L + 1 >= S.prompt_n && L < S.cur.size();
+        if (arch_ && L < S.cur.size() && !tail_only) archive(s, S, L, m);
         // restore a checkpoint when the state went past the shared prefix, covers all of T, is stale after an error, or
         // (MTP) the slot decoded plainly past mtp_n: its MTP KV has no rows for those tokens, so prefill them again
         const bool mtp_stale = mtp_d_ > 0 && L > S.mtp_n;
@@ -989,6 +1011,7 @@ private:
         }
         feed(N - 1, N);
         S.cur = T;
+        S.prompt_n = T.size();
         S.mtp_n = mtp_d_ > 0 ? T.size() : 0;
         S.dirty = false;
         const float * row = m.logits_n(nl - 1);
@@ -1544,7 +1567,7 @@ private:
             }
             return;
         }
-        S.job->err = what; S.cur.clear(); S.mtp_n = 0;
+        S.job->err = what; S.cur.clear(); S.prompt_n = 0; S.mtp_n = 0;
     }
 
     // what the decoding slots act do next, mt of them able to use MTP: one batched plain step, MTP cycles in turn, or (2
@@ -4125,10 +4148,42 @@ int main(int argc, char ** argv) {
     // first other message's text changed; the boundary is where the two token lists part (inside that message's header,
     // the same for every conversation with this system prompt and tools). 0 when there is nothing before that message,
     // or under 256 tokens.
+    // sys_boundary renders the whole conversation again and tokenizes it to find one boundary that depends only on the
+    // system messages, the tools, the first other message and the settings. The answer is kept under exactly those
+    // (G9_SYS_CACHE=0: off) and reused when the prompt's tokens up to just past the boundary are also the same as when it
+    // was found, so it is the boundary the render would give.
+    struct SysHit { std::string key; std::vector<int32_t> head; int b; };
+    static std::mutex sys_mu;
+    static std::list<SysHit> sys_lru;
+    static const bool sys_cache = !getenv("G9_SYS_CACHE") || atoi(getenv("G9_SYS_CACHE")) != 0;
     auto sys_boundary = [&](common_chat_templates_inputs in, const std::set<std::string> & not_listed, const std::vector<int32_t> & toks) -> int {
         size_t i = 0;
         while (i < in.messages.size() && (in.messages[i].role == "system" || in.messages[i].role == "developer")) ++i;
         if (i >= in.messages.size() || (i == 0 && in.tools.empty())) return 0;
+        std::string key;
+        if (sys_cache) {
+            for (size_t k = 0; k <= i; ++k) { key += in.messages[k].to_json_oaicompat().dump(); key += '\x1e'; }
+            for (const auto & t : in.tools) { key += t.name; key += '\x1f'; key += t.description; key += '\x1f'; key += t.parameters; key += t.defer_loading ? "1" : "0"; key += '\x1e'; }
+            for (const auto & nl : not_listed) { key += nl; key += '\x1f'; }
+            key += '\x1e';
+            char fl[64];
+            snprintf(fl, sizeof fl, "%d%d%d%d%d%d%d", (int) in.add_generation_prompt, (int) in.continue_final_message, (int) in.tool_choice,
+                     (int) in.parallel_tool_calls, (int) in.reasoning_format, (int) in.enable_thinking, (int) in.force_pure_content);
+            key += fl;
+            for (const auto & kv : in.chat_template_kwargs) { key += kv.first; key += '='; key += kv.second; key += '\x1e'; }
+            const std::time_t tt = std::chrono::system_clock::to_time_t(in.now);
+            std::tm tm{}; localtime_r(&tt, &tm);
+            char day[16]; strftime(day, sizeof day, "%Y-%m-%d", &tm);
+            key += day; key += in.grammar; key += in.json_schema;
+            std::lock_guard<std::mutex> lk(sys_mu);
+            for (auto it = sys_lru.begin(); it != sys_lru.end(); ++it) {
+                if (it->key != key || toks.size() < it->head.size() || !std::equal(it->head.begin(), it->head.end(), toks.begin())) continue;
+                sys_lru.splice(sys_lru.begin(), sys_lru, it);
+                const int b = sys_lru.front().b;
+                if (getenv("G9_SYS_CHECKPOINT_LOG")) fprintf(stderr, "g9-server: sys checkpoint at %d of %zu tokens (kept)\n", b, toks.size());
+                return b >= 256 && b < (int) toks.size() - 1 ? b : 0;
+            }
+        }
         common_chat_msg & mm = in.messages[i];
         if (!mm.content.empty()) mm.content.insert(0, "~#");
         else if (!mm.content_parts.empty()) mm.content_parts[0].text.insert(0, "~#");
@@ -4140,6 +4195,11 @@ int main(int argc, char ** argv) {
         if (getenv("G9_SYS_CHECKPOINT_LOG"))
             fprintf(stderr, "g9-server: sys checkpoint at %d of %zu tokens (%.1f ms)\n", b, toks.size(),
                     std::chrono::duration<double, std::milli>(clk::now() - t0).count());
+        if (sys_cache && (size_t) b < toks.size()) {   // kept with the prompt's tokens through the first one that differs
+            std::lock_guard<std::mutex> lk(sys_mu);
+            sys_lru.push_front(SysHit{key, std::vector<int32_t>(toks.begin(), toks.begin() + b + 1), b});
+            if (sys_lru.size() > 16) sys_lru.pop_back();
+        }
         return b >= 256 && b < (int) toks.size() - 1 ? b : 0;
     };
     // Muse Glimmer encodes a prompt's images inside prepare(), seconds each: the client's socket is watched from here on (as

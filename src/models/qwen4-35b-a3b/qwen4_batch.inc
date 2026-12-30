@@ -398,8 +398,9 @@ void Qwen35::q4_attn_col(int il, int col) {
     mv(L(il, "indexer.q_proj.weight"), xn_.as<float>() + (size_t) col * E, E, qir_.as<float>(), 1);
     k_idx_q<<<dim3(NHI, 1), DI, 0, st_>>>(qir_.as<float>(), Vv(L(il, "indexer.q_norm.weight")), qiq_.as<float>(), NHI, c.eps, rp, pos, img_pos_);
     const int nbm = (pb + 1) / P;
-    k_qsa_score<4><<<dim3((nbm + 255) / 256, 1), 256, 0, st_>>>(qiq_.as<float>(), ip_[il].as<__half>(), qsc_.as<float>(), qsa_ldsc_, 1, pb, P,
-                                                               1.0f / sqrtf((float) DI));
-    qsa_topk(1, qsc_.as<float>(), qsa_ldsc_, pb, nbm, P, qsa_kb_, qsel_.as<int>(), qsa_ldsel_, st_);
+    if (qsa_fast() > 0) qsa_score_small(st_, qiq_.as<float>(), ip_[il].as<__half>(), qsc_.as<float>(), qsa_ldsc_, 1, pb, nbm, P, 1.0f / sqrtf((float) DI));
+    else k_qsa_score<4><<<dim3((nbm + 255) / 256, 1), 256, 0, st_>>>(qiq_.as<float>(), ip_[il].as<__half>(), qsc_.as<float>(), qsa_ldsc_, 1, pb, P,
+                                                                     1.0f / sqrtf((float) DI));
+    qsa_topk_sel(st_, 1, qsc_.as<float>(), qsa_ldsc_, pb, nbm, P, qsa_kb_, qsel_.as<int>(), qsa_ldsel_);
     qsa_attn_q(il, col, 0, 1);
 }

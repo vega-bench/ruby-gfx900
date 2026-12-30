@@ -59,13 +59,13 @@ Checking [upstream-v2.2.3-audit.md](upstream-v2.2.3-audit.md) against `a27edcf`:
 | :--- | :--- | :--- | :--- | :--- |
 | `9f21cd2` | `common/chat` 2× render instead of 3× | Pure host C++ | **Yes** (all models) | **Port (P1)** |
 | `8182e17` | `G9_TOK_CACHE` incremental prompt tokenization | Pure host C++ | **Yes** (all models) | **Port (P1)** |
-| `fc869d2` | `G9_INPUT_QUICK` / `G9_SYS_CACHE` | Pure host C++ | **Yes** (all models) | **Port (P1)** |
-| `57b596d` | `G9_ARCH_TAIL` skip overwritten resume archive | Pure host C++ | **Yes** (all models) | **Port (P1)** |
+| `fc869d2` | `G9_INPUT_QUICK` / `G9_SYS_CACHE` | Pure host C++ | **Yes** (all models) | **Ported (default-on)** |
+| `57b596d` | `G9_ARCH_TAIL` skip overwritten resume archive | Pure host C++ | **Yes** (all models) | **Ported (default-on)** |
 | `b83bea0` | `G9_GDN_SCAN2` (`k_gdn_pf_scan_c2`) | Pure HIP (no `v_dot4`, no asm) | **Yes** (Qwen3.8-27B & Qwen4 `G9_RSPLIT`/`G9_SPLIT`) | **Ported in `#22` (stays opt-in on `gfx900`; see ABBA below)** |
 | `f7f8249` | `G9_GDN_PRE3_AB` (alpha/beta 8-tok reuse) | Pure HIP (adapted to `g9_sdot4`, no asm) | **Yes** (Qwen3.8-27B & Qwen4 splits) | **Ported in `#22` (stays opt-in on `gfx900`; see ABBA below)** |
 | `cb1cab7` | `G9_MOE_GLUE` (64×64 router, wave-scan offsets, float4 sum) | Pure HIP (no `v_dot4`, no asm) | **Yes** (Qwen4 splits) | **Ported in `#22`, promoted to default-on on `gfx900`** |
-| `7fb4d83` | `G9_QSA_FAST` (`k_qsa_topk2`, `k_qs_score`) | Pure HIP (no `v_dot4`, no asm) | **Yes** (Qwen4 splits) | **Port (P1, opt-in until measured)** |
-| `266a647` | `G9_ATTN_H` (`k_attn_sel_h`) | Pure HIP (no `v_dot4`, no asm) | **Yes** (Qwen4 splits) | **Port (P1, opt-in until measured)** |
+| `7fb4d83` | `G9_QSA_FAST` (`k_qsa_topk2`, `k_qs_score`) | Pure HIP (no `v_dot4`, no asm) | **Yes** (Qwen4 splits) | **Ported (stays opt-in on `gfx900`; see 50K ABBA below)** |
+| `266a647` | `G9_ATTN_H` (`k_attn_sel_h`) | Pure HIP (no `v_dot4`, no asm) | **Yes** (Qwen4 splits) | **Ported (`f16` + `q8_0` KV; stays opt-in on `gfx900`; see 50K ABBA below)** |
 | `7eb4838` | Piece-major QSA indexer keys (`q4_ipo`) | Pure HIP | Yes (needs `qwen4_rsplit.inc` sync) | Defer (P2) |
 | `c0b870a` `cf69399` | `G9_HC_PQ` + `G9_HC_MIX4` | Pure HIP | Layer-split only (`!rs_`) | Defer (P2) |
 | `302e6c0` | `G9_MMQ_SWZ=0` inside `G9_FAST` | Host (`fast.h` is `gfx906`-only) | No (`fast_device()` is `gfx906`-only) | Skip |
@@ -133,3 +133,42 @@ All arms bit-identical (`pp512 h=45d26c9de5e71d6e`, `pp2048 h=951a49df263035dc`,
 - **`G9_MOE_GLUE`:** Promoted to **default-on** (`1`) on `G9_GFX900` (unambiguous win across both `pp512` and `pp2048` on Qwen4 MoE, bit-identical, zero impact on dense models; still overridable via `G9_MOE_GLUE=0`).
 - **`G9_GDN_SCAN2` & `G9_GDN_PRE3_AB`:** Kept **opt-in** (`0`) on `G9_GFX900` at 75 W/card (`G9_GDN_SCAN2` regresses dense 27B and Qwen4 `pp512`; `G9_GDN_PRE3_AB` wins on `pp2048` `+1.55%` and dense 27B `+0.16%..+0.22%` but regresses standalone Qwen4 `pp512` `−1.26%`).
 - **`G9_PLE` standalone split-file open:** `qwen35.hip` now opens `QwenOptions::ple_path` / `G9_PLE` via `GGUFFile::open_part()` (`alone=true`) instead of `open()`, so a relocated or renamed split-2 n-gram table (e.g. `Qwen4-35B-A3B-engram-Q5_1-split00002.gguf`) loads without failing the `<stem>-0000k-of-0000N.gguf` split-name check.
+
+---
+
+## Dual-MI25 (`gfx900`) Long-Context QSA Benchmark (`G9_QSA_FAST` & `G9_ATTN_H`)
+
+Verified and benchmarked `G9_QSA_FAST` (`7fb4d83`) and `G9_ATTN_H` (`266a647`, extended to both `f16` and `q8_0` KV) on `toaster` (`2× MI25 / gfx900:xnack-`, 75 W/card cap, ROCm 6.3.4, kernel `7.0.0-48-generic`, peak temps `54°C` edge / `61°C` mem) running `Qwen4-35B-A3B-UD-Q4_K_XL` (`G9_RSPLIT=0,1`, host-mmap engram table) at real prefilled long contexts (16K, 36K, and 50K tokens).
+
+- **Multi-GPU `G9_QSA_AUDIT=1` fix:** Upstream `7fb4d83` used a single global `static QsaAudit g_qsa_audit`, causing rank 1 on `G9_RSPLIT=0,1` to page-fault writing GPU 0's pointers. Fixed to per-device `QsaAudit` scratch; verified `0 scores, 0 list entries differ` across 2,000 groups on both GPU 0 and GPU 1 (`job-20261230-152356-76005d`).
+- **Bit-exactness:** 100% identical 64-bit FNV-1a logit hashes across all arms (`pp`, `tg1`, `fwd3`, `fwd5`) for both `f16` and `q8_0` KV at 16K, 36K (`job-20261230-152356-76005d`), and 50K (`job-20261230-154837-6dbe8c`).
+- **`G9_GEMM_SKINNY` (`b4994cc`) skipped:** Only dispatches when `g.i8` (`G9_GEMM_I8=1`, off by default on `gfx900`) and `M <= 4` (where `gfx900` already uses matvecs).
+
+### 50K Real-Context GPU-Event Breakdown (`G9_PARTS=1`, `job-20261230-154837-6dbe8c`)
+
+Prefilled `49,152` real tokens (`pchunk=2048`), timed `pp1024` at 49K depth + 64 warm-PLE passes each of `tg1` (`nt=1`), `fwd3` (`nt=3`), and `fwd5` (`nt=5`). GPU pass ms = mean of card 0 and card 1 over 68 passes (`G9_PARTS=1`, excluding host PLE mmap jitter).
+
+#### `f16` KV (vs steady-state baseline `FAST=0 ATTN_H=0`: `gpu 1c=11.763 / 3c=17.519 / 5c=20.807 ms`, `pp1024=1157.31 ms`)
+
+| Config | `gpu 1c` Δ | `gpu 3c` Δ | `gpu 5c` Δ | `wall 1c` Δ | `wall 5c` Δ | `pp1024` Δ | Bit-ID |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| `G9_QSA_FAST=1` (`score + topk2`) | `+2.75%` | `+1.42%` | `+2.32%` | `+2.99%` | `+3.74%` | `+2.05%` | `4/4` |
+| `G9_QSA_FAST=2` (`score + topk_r`) | `−0.97%` | `+0.99%` | `+2.42%` | `+3.10%` | `+1.47%` | `+1.08%` | `4/4` |
+| **`G9_ATTN_H=1` (`k_attn_sel_h`)** | **`−2.18%`** | **`−1.01%`** | **`+1.63%`** | **`−1.96%`** | **`+2.57%`** | **`−0.28%`** | **`4/4`** |
+| `G9_QSA_FAST=1 + G9_ATTN_H=1` | `−0.14%` | `+0.91%` | `+1.75%` | `−0.34%` | `+3.33%` | `−0.11%` | `4/4` |
+| `G9_QSA_FAST=2 + G9_ATTN_H=1` | `−1.34%` | `+1.58%` | `+2.17%` | `+1.77%` | `+3.36%` | `+0.66%` | `4/4` |
+
+#### `q8_0` KV (vs paired baseline avg `gpu 1c=11.741 / 3c=17.629 / 5c=20.904 ms`, `pp1024=1390.81 ms`)
+
+| Config | `gpu 1c` Δ | `gpu 3c` Δ | `gpu 5c` Δ | `wall 1c` Δ | `wall 5c` Δ | `pp1024` Δ | Bit-ID |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| **`G9_ATTN_H=1` (`k_attn_sel_h`)** | **`−1.76%`** | **`+0.20%`** | **`−1.05%`** | **`−2.50%`** | **`−1.13%`** | **`−0.96%`** | **`4/4`** |
+| `G9_QSA_FAST=2 + G9_ATTN_H=1` | `+0.51%` | `+1.36%` | `−1.67%` | `+1.21%` | `+1.17%` | `−2.27%` | `4/4` |
+
+*(At 36K paired ABBA in `job-20261230-152356-76005d`, `G9_ATTN_H=1` on `q8_0` KV also won `−6.48%` on `tg1_ms`: `14.113 → 13.199 ms`, `−0.46%` on `fwd3_ms`, `+0.65%` on `fwd5_ms`.)*
+
+### Defaults
+
+- **`G9_QSA_FAST`:** Kept **opt-in (`0`)** on `G9_GFX900` (`1` elsewhere). Direct `FAST=1` vs `FAST=2` comparison proves our existing coalesced `k_qsa_topk_r` beats `k_qsa_topk2` on Vega 10 (`gfx900`), while `k_qs_score` for 1–7 queries regresses `nt=3` (`+0.99%`) and `nt=5` (`+2.42%`).
+- **`G9_ATTN_H`:** Kept **opt-in (`0`)** on `G9_GFX900` (`1` elsewhere), enabled for both `f16` and `q8_0` KV when opted in. Clear win on `q8_0` KV (`−1.8%` to `−6.5%` on `tg1`, `−1.1%` on `fwd5`) and `f16` `nt=1/3` (`−2.2% / −1.0%`), but regresses `f16` `nt=5` (`+1.6%` GPU / `+2.6%` wall).
+- **`G9_INPUT_QUICK`, `G9_SYS_CACHE`, `G9_ARCH_TAIL`:** **Default-on (`1`)** (pure host C++ follow-up speedups, compile-verified on ROCm 6.3.4 `clang++`). `G9_REUSE_LOG` defaults off (`0`).
