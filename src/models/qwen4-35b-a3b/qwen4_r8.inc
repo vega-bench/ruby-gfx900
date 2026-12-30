@@ -74,7 +74,7 @@ __global__ void __launch_bounds__(256) k_q4_r8_prep(const float * qg, const floa
         const float x0 = sh[i], x1 = sh[i + half];
         r = t < half ? x0 * cs - x1 * sn : x0 * sn + x1 * cs;
     }
-    ix.ip[(int64_t) j * DI + t] = __float2half(r);
+    ix.ip[q4_ipo(j, t)] = __float2half(r);
 }
 
 // Dense verify uses one partial buffer and chunk count per column. A single

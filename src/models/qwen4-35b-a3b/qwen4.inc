@@ -168,6 +168,18 @@ __global__ void k_ple_hist(const float * __restrict__ hist, const float * __rest
 // gets a pooled key = rope(rms(mean of the P raw keys) * k_norm, position of the first member), f16. A block's pooled key
 // is (re)computed whenever its last member is written, so rows rolled back after a rejected draft are recomputed, never
 // kept (open question 4 of the plan, resolved this way).
+// Pooled keys are stored piece-major: blocks in groups of 64, a group = 16 pieces x 64 blocks x 8 dims, so the
+// 64 lanes of a scoring wave (a block each) read piece u of their blocks as one contiguous 1 KB, where the row-major
+// table had each load touch 64 separate cache lines. Piece u of group g sits in slot (u + g) % 16, so waves of
+// neighbouring groups do not all hit the same HBM channels at once. Only addresses change: every value and every sum
+// is the same. Allocations and chat-resume copies are whole groups (q4_ip_rows).
+static __host__ __device__ __forceinline__ int64_t q4_ipo(int64_t j, int t) {   // half index of dim t of block j (DI 128)
+    return (j >> 6) * 8192 + ((((t >> 3) + (int) (j >> 6)) & 15) << 9) + ((j & 63) << 3) + (t & 7);
+}
+static __host__ __device__ __forceinline__ int64_t q4_ipu(int64_t j, int u) {   // uint4 index of piece u of block j
+    return (j >> 6) * 1024 + (((u + (int) (j >> 6)) & 15) << 6) + (j & 63);
+}
+static inline size_t q4_ip_rows(size_t n) { return (n + 63) / 64 * 64; }
 
 // raw keys of nt tokens at rows pbase .. : f16, row r at r % R (host KV: a ring). Grid nt, block DI.
 __global__ void k_idx_raw(const float * __restrict__ kr, __half * __restrict__ ik, QInt<&Q4Step::past> pb, int DI, int R) {
@@ -210,7 +222,7 @@ __global__ void __launch_bounds__(128) k_idx_pool(const __half * __restrict__ ik
         const float x0 = sh[i], x1 = sh[i + half];
         r = t < half ? x0 * cs - x1 * sn : x0 * sn + x1 * cs;
     }
-    ip[(int64_t) j * DI + t] = __float2half(r);
+    ip[q4_ipo(j, t)] = __float2half(r);
 }
 
 // ---------------------------------------------------------------- decode fast path (nt <= mv_cols_): fewer launches

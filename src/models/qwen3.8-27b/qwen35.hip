@@ -5075,7 +5075,8 @@ std::vector<StateRegion> Qwen35::seq_regions(int n) {
     if (idx_on_) {
         const size_t DI = c_.idx_dim, P = c_.idx_pool;
         for (size_t il = 0; il < ik_.size(); ++il) if (ik_[il].p) r.push_back({ik_[il].p, (size_t) n * DI * 2});
-        for (size_t il = 0; il < ip_.size(); ++il) if (ip_[il].p) r.push_back({ip_[il].p, (size_t) n / P * DI * 2});
+        // piece-major pooled keys (q4_ipo): whole groups of 64 blocks; the rows past n / P in the last one are rewritten before they are read
+        for (size_t il = 0; il < ip_.size(); ++il) if (ip_[il].p) r.push_back({ip_[il].p, std::min(q4_ip_rows((size_t) n / P) * DI * 2, ip_[il].n)});
     }
     return r;
 }

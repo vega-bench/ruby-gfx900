@@ -47,7 +47,7 @@ Checking [upstream-v2.2.3-audit.md](upstream-v2.2.3-audit.md) against `a27edcf`:
 | **P1** | `#107` Muse Glimmer shared prompt prefix across slots (`G9_GL_PREFIX_SHARE`) | `932db1f` `4413d53` `fb9ee28` `b800506` `d6c7af8` | **Ported & verified on 2× MI25 (`G9_TSPLIT=0,1`).** `Glimmer::copy_seq` (all 4 KV modes: `f16`/`f16-q8_0`/`q8_0`/`rotor4`), `CheckpointStore::load_bytes`, `tools/g9-share.h`, `tests/test_share.cpp` (43/43 pass), `GlimmerSlots::borrow()`, and `g9-gen --check-copy` (0 byte diffs, 0 logit diffs). | med |
 | **P1** | `#111` Nemotron-Labs-Cascade-3-30B-A3B (`src/models/nemotron-cascade3/`) | `ace89cd` `78b737f` `b899daa` | Pure HIP (zero `v_dot4`). Single-card upstream (IQ4_NL is 18.49 GB > 16 GB MI25, but Q3_K/IQ3/IQ2 quants fit 1×16 GiB MI25, or pair with `exp_cache`/split later). | med |
 | **P2** | Web dashboard (`ruby serve --console-port`), `ruby plan`/`library`/`compare`/`update`, slim 2 GB Docker image | `85fffb9`..`8a0eaff` `7b2a602` `c0cb8d9` `e36b6da` | Pure Python/HTML/Docker; depends on `scripts/ruby_kit/` from v2.2.3. Port together with `ruby_kit` in a dedicated CLI/console wave. | med–high |
-| **P2** | `#119` Piece-major QSA indexer keys (`7eb4838`), `G9_HC_PQ` (`c0b870a`), `G9_HC_MIX4` (`cf69399`) | `7eb4838` `c0b870a` `cf69399` | Pure HIP (`G9_HC_PQ`/`G9_HC_MIX4` are guarded `!rs_`, so layer-split only; `7eb4838` requires syncing `qwen4_rsplit.inc` + `qwen4_slots_qsa.inc`). | med |
+| **P2** | `#119` Piece-major QSA indexer keys (`7eb4838`), `G9_HC_PQ` (`c0b870a`), `G9_HC_MIX4` (`cf69399`) | `7eb4838` `c0b870a` `cf69399` | **`7eb4838` (`q4_ipo`) ported & 50K ABBA-verified on 2× MI25 (always-on, bit-identical, `+1.13%` 49K fill, `+1.26%` 50K `pp1024`, `−2.5%..−2.9%` 51K `tg1`).** `G9_HC_PQ`/`G9_HC_MIX4` remain deferred (guarded `!rs_`, layer-split only). | med |
 | **P2** | `G9_TOOL_CHECKPOINT=1` for ordinary thinking-off chats | `11faa61` | 2-line change in `tools/g9-server.cpp` (only needed if `G9_TOOL_CHECKPOINT` is ported). | low |
 | **Skip** | Already in `gfx900-mi25`, replaced by ours, or `gfx906`-only asm | see below | Our own PRs `#105`/`#106`/`#120`/`#121`; our dual-MI25 NemoChonk (`#112` alt); our Glimmer HIP graphs (`#109` alt); `#119` asm kernels; `#65`/`#118` `launch_vram.cpp`. | — |
 
@@ -66,7 +66,7 @@ Checking [upstream-v2.2.3-audit.md](upstream-v2.2.3-audit.md) against `a27edcf`:
 | `cb1cab7` | `G9_MOE_GLUE` (64×64 router, wave-scan offsets, float4 sum) | Pure HIP (no `v_dot4`, no asm) | **Yes** (Qwen4 splits) | **Ported in `#22`, promoted to default-on on `gfx900`** |
 | `7fb4d83` | `G9_QSA_FAST` (`k_qsa_topk2`, `k_qs_score`) | Pure HIP (no `v_dot4`, no asm) | **Yes** (Qwen4 splits) | **Ported (stays opt-in on `gfx900`; see 50K ABBA below)** |
 | `266a647` | `G9_ATTN_H` (`k_attn_sel_h`) | Pure HIP (no `v_dot4`, no asm) | **Yes** (Qwen4 splits) | **Ported (`f16` + `q8_0` KV; stays opt-in on `gfx900`; see 50K ABBA below)** |
-| `7eb4838` | Piece-major QSA indexer keys (`q4_ipo`) | Pure HIP | Yes (needs `qwen4_rsplit.inc` sync) | Defer (P2) |
+| `7eb4838` | Piece-major QSA indexer keys (`q4_ipo`) | Pure HIP (no `v_dot4`, no asm) | **Yes** (Qwen4 splits & slots) | **Ported (always-on; see 50K ABBA below)** |
 | `c0b870a` `cf69399` | `G9_HC_PQ` + `G9_HC_MIX4` | Pure HIP | Layer-split only (`!rs_`) | Defer (P2) |
 | `302e6c0` | `G9_MMQ_SWZ=0` inside `G9_FAST` | Host (`fast.h` is `gfx906`-only) | No (`fast_device()` is `gfx906`-only) | Skip |
 | `dc551b9` | `G9_PF_ASM` (`mmq_pf_asm.inc`) | **1,024× `v_dot4_i32_i8` inline asm** | Does not assemble on `gfx900` | **Skip** |
@@ -172,3 +172,21 @@ Prefilled `49,152` real tokens (`pchunk=2048`), timed `pp1024` at 49K depth + 64
 - **`G9_QSA_FAST`:** Kept **opt-in (`0`)** on `G9_GFX900` (`1` elsewhere). Direct `FAST=1` vs `FAST=2` comparison proves our existing coalesced `k_qsa_topk_r` beats `k_qsa_topk2` on Vega 10 (`gfx900`), while `k_qs_score` for 1–7 queries regresses `nt=3` (`+0.99%`) and `nt=5` (`+2.42%`).
 - **`G9_ATTN_H`:** Kept **opt-in (`0`)** on `G9_GFX900` (`1` elsewhere), enabled for both `f16` and `q8_0` KV when opted in. Clear win on `q8_0` KV (`−1.8%` to `−6.5%` on `tg1`, `−1.1%` on `fwd5`) and `f16` `nt=1/3` (`−2.2% / −1.0%`), but regresses `f16` `nt=5` (`+1.6%` GPU / `+2.6%` wall).
 - **`G9_INPUT_QUICK`, `G9_SYS_CACHE`, `G9_ARCH_TAIL`:** **Default-on (`1`)** (pure host C++ follow-up speedups, compile-verified on ROCm 6.3.4 `clang++`). `G9_REUSE_LOG` defaults off (`0`).
+
+### 50K Real-Context Paired ABBA: Piece-Major QSA Indexer Keys (`7eb4838`, `q4_ipo`)
+
+Ported `7eb4838` across all QSA indexer key writers (`k_idx_pool`, `k_q4_r8_prep`, `k_idx_pool_b`), readers (`k_qsa_score`, `k_qs_score`, `k_qsa_score_b`), `qsa_init`, and `Qwen35::seq_regions`, and ran a paired A/B/B/A benchmark (`job-20261230-170752-ecf503`) on `toaster` (`2× MI25 / gfx900:xnack-`, ROCm 6.3.4, kernel `7.0.0-48-generic`, GPU 0 `250 W` / GPU 1 `75 W` power cap, peak temps `63°C` edge / `75°C` junc / `68°C` mem) running `Qwen4-35B-A3B-UD-Q4_K_XL` (`G9_RSPLIT=0,1`, `kv_q8=1`, `pchunk=2048`, host-mmap engram table).
+
+- **Bit-exactness:** 10/10 exact 64-bit FNV-1a logit hashes match between row-major baseline and piece-major `q4_ipo` across both `kv_q8=1` and `kv_q8=0` at 4K depth (`pp1024`, `fwd3`, `fwd5`, `tg8`, and 2-slot `decode_batch` `batch8`); 4/4 exact hashes match across all 5 arms at 50K depth (`h_pp=0322181f238a1b85`, `h_f3=f9d0b05927b0782a`, `h_f5=5f60494cffa263f0`, `h_tg=a5d2a618a9929805`); multi-GPU `G9_QSA_AUDIT=1 G9_QSA_FAST=1` reports 0 diffs.
+- **Paired ABBA (`A1 / B1 / C1(FAST=2) / B2 / A2`, `G9_PARTS=1`):**
+
+| Metric (`50K` depth, `G9_QSA_FAST=0`) | Base mean (`A1/A2`) | `q4_ipo` mean (`B1/B2`) | Δ | Bit-ID |
+| :--- | ---: | ---: | ---: | :---: |
+| `fill49k` (`24×2048` chunks, wall) | `56.825 s` (`2356.21 ms/ch`) | **`56.185 s` (`2329.97 ms/ch`)** | **`−1.13%` (`+1.14%` tok/s)** | `✓` |
+| `pp1024` at `49K→51K` (wall / GPU) | `1281.61 ms` (`799.00 tok/s`) | **`1265.63 ms` (`809.08 tok/s`)** | **`−1.25%` (`+1.26%` tok/s)** | `✓` |
+| `tg1` at `51.2K` (wall) | `14.160 ms` | **`13.800 ms`** | **`−2.54%`** | `✓` |
+| `tg1` at `51.2K` (GPU card 1 / card 0) | `11.591 / 12.041 ms` | **`11.295 / 11.691 ms`** | **`−2.55% / −2.90%`** | `✓` |
+| `fwd3` at `51.2K` (GPU card 1 / card 0) | `16.732 / 17.108 ms` | **`16.641 / 17.085 ms`** | **`−0.54% / −0.13%`** | `✓` |
+| `fwd5` at `51.2K` (GPU card 1 / card 0) | `19.713 / 20.293 ms` | `19.960 / 20.537 ms` (`B1: 19.735/20.312`) | `~0%` | `✓` |
+
+- **Decision:** Always-on piece-major layout (matching upstream `7eb4838`), as `q4_ipo` accelerates both `k_qs_score` (prefill) and `k_qsa_score` (decode) with zero bit drift. Arm `C1` (`G9_QSA_FAST=2` + `q4_ipo`, `pp1024 = 812.72 tok/s`, `tg1 = 13.802 ms`, `fwd3 = 19.436 ms`, `fwd5 = 22.955 ms`) confirmed `G9_QSA_FAST=0` remains the better default on `G9_GFX900`.

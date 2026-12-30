@@ -336,21 +336,22 @@ __global__ void __launch_bounds__(64 * BW) k_qs_score(const float * __restrict__
     const int qb = blockIdx.y * QT, j = blockIdx.x * 64 * BW + threadIdx.x;
     const int nqt = min(QT, nq - qb);
     if (j >= (t0 + qb + nqt) / P) return;   // not visible to the tile's last query
-    const uint4 * kp = (const uint4 *) (ip + (int64_t) j * DI);
+    const uint4 * kp = (const uint4 *) ip + (int64_t) (j >> 6) * 1024 + (j & 63);   // piece-major (q4_ipu): piece u at kp[(u + gs) % 16 * 64]
+    const int gs = (j >> 6) & 15;   // the same for the whole wave
     const QS_CAS float * qp = (const QS_CAS float *) (qi + (int64_t) qb * NH * DI);
     float d0[QT][NH], d1[QT][NH];
 #pragma unroll
     for (int q = 0; q < QT; ++q)
 #pragma unroll
         for (int h = 0; h < NH; ++h) d0[q][h] = d1[q][h] = 0.0f;
-    uint4 kw = kp[0];
+    uint4 kw = kp[gs * 64];
     qs_f8 y[NH];   // the next (piece, query)'s values are asked for while this one is summed: the empty asm ties the order
 #pragma unroll
     for (int h = 0; h < NH; ++h) y[h] = *(const QS_CAS qs_f8 *) (qp + h * DI);
 #pragma unroll
     for (int u = 0; u < DI / 8; ++u) {
         uint4 kn;
-        if (u + 1 < DI / 8) kn = kp[u + 1];
+        if (u + 1 < DI / 8) kn = kp[((u + 1 + gs) & 15) * 64];
         float2 f[4];
         const __half2 * h2 = (const __half2 *) &kw;
 #pragma unroll

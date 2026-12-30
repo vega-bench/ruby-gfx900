@@ -49,10 +49,10 @@ __global__ void __launch_bounds__(256) k_qsa_score_b(QsaBTab qt, const float * _
     __syncthreads();
     if (j >= (t0 + qb + nqt) / P) return;   // not visible to the tile's last query
     __half2 k2[DI / 2];
-    const uint4 * kp = (const uint4 *) (ip + (int64_t) j * DI);
+    const uint4 * kp = (const uint4 *) ip;
 #pragma unroll
     for (int u = 0; u < DI / 8; ++u) {
-        const uint4 w = kp[u];
+        const uint4 w = kp[q4_ipu(j, u)];
         const __half2 * h2 = (const __half2 *) &w;
 #pragma unroll
         for (int e = 0; e < 4; ++e) k2[4 * u + e] = h2[e];
@@ -303,5 +303,5 @@ __global__ void __launch_bounds__(128) k_idx_pool_b(IdxBTab it, const float * __
         const float x0 = sh[i], x1 = sh[i + half];
         r = t < half ? x0 * cs - x1 * sn : x0 * sn + x1 * cs;
     }
-    ip[(int64_t) j * DI + t] = __float2half(r);
+    ip[q4_ipo(j, t)] = __float2half(r);
 }
