@@ -9,6 +9,7 @@
 // tool call was sent. Which steps saw those bytes does not matter.
 #pragma once
 #include "chat.h"
+#include "unicode.h"
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -256,6 +257,30 @@ inline std::string text_after_thinking(const std::string & text, const common_ch
 inline common_chat_msg drop_lone_think_tag(common_chat_msg m) {
     if (m.tool_calls.empty() && (m.content == "[THINK]" || m.content == "<think>")) m.content.clear();
     return m;
+}
+
+// Fast path for content-only templates (pp.parser.empty()): avoids invoking the PEG parser when the text is valid,
+// complete UTF-8. Broken or cut-off UTF-8 still goes through common_chat_parse so cut characters are held back on
+// partial parses and invalid bytes are replaced with U+FFFD identically to the PEG parser.
+inline bool utf8_valid(std::string_view s) {
+    for (size_t i = 0; i < s.size();) {
+        if (!(s[i] & 0x80)) { ++i; continue; }
+        const auto r = common_parse_utf8_codepoint(s, i);
+        if (r.status != utf8_parse_result::SUCCESS) return false;
+        i += r.bytes_consumed;
+    }
+    return true;
+}
+
+inline common_chat_msg parse_content_or_chat(const std::string & text, bool partial,
+                                             const common_chat_parser_params & pp) {
+    if (pp.parser.empty() && !pp.debug && utf8_valid(pp.generation_prompt.text) && utf8_valid(text)) {
+        common_chat_msg m;
+        m.role = "assistant";
+        m.content = pp.generation_prompt.empty() ? text : pp.generation_prompt.text + text;
+        return drop_lone_think_tag(m);
+    }
+    return drop_lone_think_tag(common_chat_parse(common_chat_input(text), partial, pp));
 }
 
 // G9_CUT_CALL (default 1): a reply that reached max_tokens inside a tool call ends as "length" (OpenAI finish_reason,

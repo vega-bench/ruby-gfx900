@@ -573,7 +573,8 @@ std::vector<int32_t> Text::prompt_tokens(const common_chat_params & p) const {
     return out;
 }
 
-Sampler::Sampler(const SamplerParams & p, int n_vocab) : n_vocab_(n_vocab) {
+Sampler::Sampler(const SamplerParams & p, int n_vocab)
+    : cand_(sizeof(llama_token_data)), n_vocab_(n_vocab) {
     chain_ = llama_sampler_chain_init(llama_sampler_chain_default_params());
     if (p.penalties()) {   // first, so greedy / top-k see the penalised logits; accept() feeds it the reply's tokens
         pen_ = true;
@@ -713,7 +714,7 @@ bool Sampler::allowed(int32_t tok) const {
 }
 
 llama_token_data * Sampler::cand_buf(size_t n) {
-    const size_t bytes = sizeof(llama_token_data) * n;
+    const size_t bytes = sizeof(llama_token_data) * std::max<size_t>(n, 1);
     if (cand_.size() < bytes) cand_.resize(bytes);
     return (llama_token_data *) cand_.data();
 }

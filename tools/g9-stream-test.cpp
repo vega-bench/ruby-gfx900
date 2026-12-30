@@ -184,6 +184,34 @@ int main() {
         printf("%s %s\n", ok ? "PASS" : "FAIL", "O6: skip duplicate partial parse and reuse cached partial on final");
         if (!ok) { ++fails; printf("  n_partial=%d n_final=%d calls=%zu\n", n_partial, n_final, g.prev.tool_calls.size()); }
     }
+    {   // O6 (#141 follow-up): empty-parser fast path matches common_chat_parse on valid, cut-off, and broken UTF-8
+        bool ok = true;
+        const std::vector<std::string> cases = {
+            "", "hello world", "h\xc3\xa9llo \xe4\xb8\x96\xe7\x95\x8c \xf0\x9f\x9a\x80",
+            "hi\xc3", "hi\xe2\x82", "hi\xf0\x9f\x98",
+            "a\xff" "b", "a\x80" "b", "a\xc3" "b", "a\xe2\x82" "b",
+            "<think>", "[THINK]"
+        };
+        for (const std::string & gp : {std::string(""), std::string("prefix: ")}) {
+            common_chat_parser_params pp;
+            pp.generation_prompt = common_chat_input(gp);
+            for (const std::string & s : cases) {
+                for (bool partial : {true, false}) {
+                    const auto fast = parse_content_or_chat(s, partial, pp);
+                    const auto ref = drop_lone_think_tag(common_chat_parse(common_chat_input(s), partial, pp));
+                    if (fast.role != ref.role || fast.content != ref.content ||
+                        fast.reasoning_content != ref.reasoning_content ||
+                        fast.tool_calls.size() != ref.tool_calls.size()) {
+                        ok = false;
+                        printf("  mismatch gp=[%s] partial=%d len=%zu fast=[%s] ref=[%s]\n",
+                               gp.c_str(), (int) partial, s.size(), fast.content.c_str(), ref.content.c_str());
+                    }
+                }
+            }
+        }
+        printf("%s %s\n", ok ? "PASS" : "FAIL", "O6: empty-parser fast path matches PEG parser on valid, cut, and broken UTF-8");
+        if (!ok) ++fails;
+    }
     printf(fails ? "FAILED: %d\n" : "all passed\n", fails);
     return fails ? 1 : 0;
 }
