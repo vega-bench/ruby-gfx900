@@ -237,9 +237,9 @@ void v4_pack(const V4Layout & L, const uint8_t * src, uint8_t * dst) {
     }
     if (L.row) { memcpy(dst, src, L.bytes); return; }
     const size_t rb = (size_t) (L.K / L.blck) * L.bs;   // ggml_row_size
-    // every word of a full group is written below: only the missing rows of the last group (and the odd bytes of a row) need zeros
-    if (rb % 4) memset(dst, 0, L.bytes);
-    else if (L.N % 64)
+    // every word of a full row group is overwritten below (including the odd tail bytes when rb % 4 != 0):
+    // only the missing rows of the last group need zeros
+    if (L.N % 64)
         for (int64_t m = 0; m < L.n_mat; ++m) memset(dst + (size_t) m * L.mat_bytes + (size_t) (L.n_rg - 1) * L.rg_bytes, 0, L.rg_bytes);
     #pragma omp parallel for collapse(2) schedule(static)
     for (int64_t m = 0; m < L.n_mat; ++m) {
@@ -249,7 +249,12 @@ void v4_pack(const V4Layout & L, const uint8_t * src, uint8_t * dst) {
             for (int64_t j = 0; j < L.nsb(); ++j)
                 for (int w = 0; w < L.words(j); ++w) {
                     const size_t o = ((size_t) j * L.W + w) * 4;
-                    memcpy(mat + v4_word_offset(L, r, j, w), row + o, o + 4 <= rb ? 4 : rb - o);
+                    if (o + 4 <= rb) memcpy(mat + v4_word_offset(L, r, j, w), row + o, 4);
+                    else {
+                        uint32_t z = 0;
+                        if (o < rb) memcpy(&z, row + o, rb - o);
+                        memcpy(mat + v4_word_offset(L, r, j, w), &z, 4);
+                    }
                 }
         }
     }

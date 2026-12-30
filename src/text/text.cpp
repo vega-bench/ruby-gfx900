@@ -590,7 +590,6 @@ Sampler::Sampler(const SamplerParams & p, int n_vocab) : n_vocab_(n_vocab) {
         ctr_ = true;   // the draw itself: draw_ctr
         seed_ = p.seed == 0xFFFFFFFFu ? ((uint64_t) std::random_device{}() << 32 | std::random_device{}()) : p.seed;
     }
-    cand_.resize(sizeof(llama_token_data) * n_vocab);
     k_need_ = p.temp <= 0.f ? 1 : p.top_k > 0 && p.top_k <= 64 ? p.top_k : 0;
     if (pen_ && k_need_ <= 48 && !getenv("G9_NO_TOPK")) pen_need_ = k_need_;   // topk_try / sample_top
     if (pen_) win_max_ = (size_t) p.pen_window();
@@ -713,8 +712,14 @@ bool Sampler::allowed(int32_t tok) const {
     return d.logit > -INFINITY;
 }
 
+llama_token_data * Sampler::cand_buf(size_t n) {
+    const size_t bytes = sizeof(llama_token_data) * n;
+    if (cand_.size() < bytes) cand_.resize(bytes);
+    return (llama_token_data *) cand_.data();
+}
+
 int Sampler::topk_allowed(const float * logits, int k, int32_t * ids, float * vals) {
-    auto * c = (llama_token_data *) cand_.data();
+    auto * c = cand_buf((size_t) n_vocab_);
     for (int i = 0; i < n_vocab_; ++i) c[i] = {i, logits[i], 0.f};
     llama_token_data_array a{c, (size_t) n_vocab_, -1, false};
     llama_sampler_apply(gmr_, &a);
@@ -732,7 +737,7 @@ int32_t Sampler::sample_allowed(const float * logits, int32_t refused) {
         const int n = topk_allowed(logits, 64, ids, vals);
         return n ? sample_topk(ids, vals, n) : refused;
     }
-    auto * c = (llama_token_data *) cand_.data();
+    auto * c = cand_buf((size_t) n_vocab_);
     for (int i = 0; i < n_vocab_; ++i) c[i] = {i, logits[i], 0.f};
     llama_token_data_array a{c, (size_t) n_vocab_, -1, false};
     llama_sampler_apply(gmr_, &a);
@@ -745,7 +750,7 @@ int32_t Sampler::sample_allowed(const float * logits, int32_t refused) {
 }
 
 int32_t Sampler::sample(const float * logits) {
-    auto * c = (llama_token_data *) cand_.data();
+    auto * c = cand_buf((size_t) n_vocab_);
     for (int i = 0; i < n_vocab_; ++i) c[i] = {i, logits[i], 0.f};
     llama_token_data_array a{c, (size_t) n_vocab_, -1, false};
     llama_sampler_apply(chain_, &a);
@@ -753,7 +758,7 @@ int32_t Sampler::sample(const float * logits) {
 }
 
 int32_t Sampler::sample_topk(const int32_t * ids, const float * vals, int k) {
-    auto * c = (llama_token_data *) cand_.data();
+    auto * c = cand_buf((size_t) k);
     for (int i = 0; i < k; ++i) c[i] = {ids[i], vals[i], 0.f};
     llama_token_data_array a{c, (size_t) k, -1, true};   // sorted, largest first
     llama_sampler_apply(chain_, &a);
@@ -785,7 +790,7 @@ bool Sampler::sample_top(const int32_t * ids, const float * vals, int k, const i
         if (xv[i] < low || (xv[i] == low && std::find(ids, ids + k, xi[i]) == ids + k)) { top_i_.push_back(xi[i]); top_v_.push_back(xv[i]); }
     }
     const int n = (int) top_i_.size();
-    auto * c = (llama_token_data *) cand_.data();
+    auto * c = cand_buf((size_t) n);
     for (int i = 0; i < n; ++i) c[i] = {top_i_[i], top_v_[i], 0.f};
     llama_token_data_array a{c, (size_t) n, -1, false};
     llama_sampler_apply(llama_sampler_chain_get(chain_, 0), &a);   // the penalties alone; it keeps no trace of the call
@@ -810,21 +815,21 @@ static uint64_t mix64(uint64_t x) {   // splitmix64's finaliser
 // u = f(seed, index, attempt) in [0, 1), then the first token, largest logit first (ties: lower id), whose running sum
 // of exp(logit - max) passes u times the total. Only the kept tokens' logits and u decide it, not their order in a.
 int32_t Sampler::draw_ctr(const llama_token_data_array & a) {
-    std::vector<std::pair<float, int32_t>> v;
-    v.reserve(a.size);
-    for (size_t i = 0; i < a.size; ++i) if (a.data[i].logit > -INFINITY) v.push_back({a.data[i].logit, a.data[i].id});
-    if (v.empty()) return a.data[0].id;
-    std::sort(v.begin(), v.end(), [](const std::pair<float, int32_t> & x, const std::pair<float, int32_t> & y) {
+    draw_v_.clear();
+    if (draw_v_.capacity() < a.size) draw_v_.reserve(a.size);
+    for (size_t i = 0; i < a.size; ++i) if (a.data[i].logit > -INFINITY) draw_v_.push_back({a.data[i].logit, a.data[i].id});
+    if (draw_v_.empty()) return a.data[0].id;
+    std::sort(draw_v_.begin(), draw_v_.end(), [](const std::pair<float, int32_t> & x, const std::pair<float, int32_t> & y) {
         return x.first != y.first ? x.first > y.first : x.second < y.second; });
-    std::vector<double> e(v.size());
+    draw_e_.resize(draw_v_.size());
     double tot = 0;
-    for (size_t i = 0; i < v.size(); ++i) { e[i] = std::exp((double) v[i].first - (double) v[0].first); tot += e[i]; }
+    for (size_t i = 0; i < draw_v_.size(); ++i) { draw_e_[i] = std::exp((double) draw_v_[i].first - (double) draw_v_[0].first); tot += draw_e_[i]; }
     uint64_t x = mix64(seed_ ^ mix64(0x9E3779B97F4A7C15ull * (uint64_t) (pos_ + 1)));
     x = mix64(x + 0xD1B54A32D192ED03ull * (uint64_t) att_++);
     const double u = (double) (x >> 11) * 0x1.0p-53 * tot;
     double cum = 0;
-    for (size_t i = 0; i < v.size(); ++i) { cum += e[i]; if (u < cum) return v[i].second; }
-    return v.back().second;
+    for (size_t i = 0; i < draw_v_.size(); ++i) { cum += draw_e_[i]; if (u < cum) return draw_v_[i].second; }
+    return draw_v_.back().second;
 }
 
 bool Sampler::release_if_cut(int32_t wanted) {

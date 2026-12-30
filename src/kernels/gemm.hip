@@ -1870,24 +1870,24 @@ void Gemm::run_multi_h(const DevMat * const * W, int nw, const void * x, void * 
 
 void Gemm::run_i8(const Grp & g, const float * x, int64_t ldx, float * const * out, int nt) {
     const int64_t N = g.N(), K = g.w[0]->L.K;
-    const size_t xqb = (size_t) nt * K, xdb = (size_t) nt * (K / 32) * 4, xsb = (size_t) nt * (K / 16) * 4;
+    const size_t xqb = (size_t) nt * K, xdb = (size_t) nt * (K / 32) * 4, xsb = g.mn ? (size_t) nt * (K / 16) * 4 : 0;
     grow(qx_, xqb + xdb + xsb + 64, st_);
     int8_t * xq = qx_.as<int8_t>();
-    float * xd = (float *) (xq + xqb), * xs = (float *) ((uint8_t *) xd + xdb);
+    float * xd = (float *) (xq + xqb), * xs = g.mn ? (float *) ((uint8_t *) xd + xdb) : nullptr;
     hipEvent_t e0 = nullptr, e1 = nullptr, e2 = nullptr;
     if (prof_) { G9_CK(hipEventCreate(&e0)); G9_CK(hipEventCreate(&e1)); G9_CK(hipEventCreate(&e2)); G9_CK(hipEventRecord(e0, st_)); }
     const int64_t nb = (int64_t) nt * (K / 32);
     if (xjoin) {
         grow(qh_, (xqb + xdb + xsb) / 2 + 64, st_);
         int8_t * hq = qh_.as<int8_t>();
-        float * hd = (float *) (hq + xqb / 2), * hs = (float *) ((uint8_t *) hd + xdb / 2);
-        k_qx<<<(unsigned) ((nb / 2 + 255) / 256), 256, 0, st_>>>(x, K / 2, K / 2, nb / 2, hq, hd, g.mn ? hs : nullptr);
+        float * hd = (float *) (hq + xqb / 2), * hs = g.mn ? (float *) ((uint8_t *) hd + xdb / 2) : nullptr;
+        k_qx<<<(unsigned) ((nb / 2 + 255) / 256), 256, 0, st_>>>(x, K / 2, K / 2, nb / 2, hq, hd, hs);
         const int nr = (int) (nt * (K / 2 / xj_kd));
         xjoin(hq, xq, xj_kd / 4, nr);
         xjoin(hd, xd, xj_kd / 32, nr);
         if (g.mn) xjoin(hs, xs, xj_kd / 16, nr);
     } else
-    k_qx<<<(unsigned) ((nb + 255) / 256), 256, 0, st_>>>(x, ldx, K, nb, xq, xd, g.mn ? xs : nullptr);
+    k_qx<<<(unsigned) ((nb + 255) / 256), 256, 0, st_>>>(x, ldx, K, nb, xq, xd, xs);
     const int i = pos_++;
     cur_.push_back(g);
     const void * wp = nullptr;
