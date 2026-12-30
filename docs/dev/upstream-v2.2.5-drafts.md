@@ -3,6 +3,7 @@
 Coordination comments and PR descriptions for `G0ldd1/ruby-gfx906` following `v2.2.4` (`26383db`, 2026-12-28), Issue `#124`, and Discussion `#59`.
 - **Posted 2026-12-29:** PR `#128` (`pr/glimmer-ts-lm-head`), Draft PR `#129` (`pr/glimmer-dflash-ts`, stacked on `#128`), Discussion `#59` reply (`discussioncomment-20871220`), Issue `#124` check-in (`issuecomment-8185689808`) & 16 GB validation sweep.
 - **Outcome (`pull/128#issuecomment-8194806128`, 2026-12-29):** `@G0ldd1` pulled both `#128` and `#129` (off by default, verified identical replies on 2×MI50) plus planner fixes #1–#4 into his `2.2.5` branch, caught & fixed an asymmetric-P2P segfault and a >2,048-token `#129` `set_tap_enabled` hang, and green-lit two-card NemoChonk right after `2.2.5` ships.
+- **Posted 2026-12-30:** Issue `#124` coordination reply (`issuecomment-8219120130`, yielding Glimmer long-context prompt attention to `@zk35-de`), PR `#121` thank-you to `@randomdreft` (`issuecomment-8219120138`), PR `#129` thank-you & `tg.peer` log note to `@urani-dev` (`issuecomment-8219120182`).
 
 ---
 
@@ -217,3 +218,43 @@ Good catch on asymmetric P2P — my MI25 pair is symmetric (`0->1` / `1->0` both
 
 Glad the 16 GB planner findings were useful and already folded into `2.2.5`. Sounds great on two-card NemoChonk — I'll wait for your ping once `2.2.5` is out and start cleanly on top of it.
 <!-- END 7 -->
+
+---
+
+## 8. Issue `#124` coordination reply to `@zk35-de`, `@randomdreft`, and `@urani-dev` (posted 2026-12-30)
+
+**Target:** `https://github.com/G0ldd1/ruby-gfx906/issues/124#issuecomment-8219120130`
+
+<!-- BEGIN 8 -->
+@zk35-de Go right ahead on Muse Glimmer long-context **prompt** attention — `#121` (`k_gl_attn_v2`) is decode/verify only, and we aren't working on the prompt-attention side.
+
+Also a quick thank you to:
+- @randomdreft for running the `#121` two-MI50 checks, 12K `g9-kld`, and 56K speed pass a day early — agreed that keeping `G9_GL_ATTN_V2` opt-in makes sense while short prose is slightly slower and long contexts gain +6–7 %.
+- @urani-dev for the thorough 2×16 GB MI50 measurements on `#128` (+6.6–8.8 % byte-identical) and `#129` (+2.1 % on top, −19 % draft ms, −0.8 GB on card 0).
+
+Still standing by for `2.2.5` to ship before starting the two-card NemoChonk (`G9_RSPLIT=0,1`) PR, and waiting on @glock2how's return for `#116` (`SpillMoe` / `exp_cache`).
+<!-- END 8 -->
+
+---
+
+## 9. PR `#121` thank-you reply to `@randomdreft` (posted 2026-12-30)
+
+**Target:** `https://github.com/G0ldd1/ruby-gfx906/pull/121#issuecomment-8219120138`
+
+<!-- BEGIN 9 -->
+Thanks for running the full two-MI50 verification and 12K `g9-kld` pass early, @randomdreft — great to see all four self-checks clean (`0` diffs on `--check-n`, `--check-multi 4`, and `--check-copy`) and `1×12,288` PPL matching llama.cpp (`3.682 / 3.682`, mean KLD `0.00185`).
+
+Agreed that keeping `G9_GL_ATTN_V2` opt-in is the right default for now given the −3 % on short prose vs +6–7 % at 56K. I also let @zk35-de know in `#124` that the prompt-attention side is completely open if he wants to take it.
+<!-- END 9 -->
+
+---
+
+## 10. PR `#129` thank-you reply & `tg.peer` log note to `@urani-dev` (posted 2026-12-30)
+
+**Target:** `https://github.com/G0ldd1/ruby-gfx906/pull/129#issuecomment-8219120182`
+
+<!-- BEGIN 10 -->
+Thanks for running the full 2×16 GB MI50 benchmark pass on both `#128` and `#129`, @urani-dev — great to see +6.6–8.8 % byte-identical decode from `#128` and another +2.1 % decode (−19 % draft latency, −0.8 GB off card 0) from `#129`.
+
+Good catch on the missing fallback log when `G9_DFL_TS=1` is set without `G9_GL_TS_LM=1`: both `tools/g9-gen.cpp` (line 152) and `tools/g9-server-glimmer.inc` (line 201) guard populating `tg.peer` behind `if (tsplit() && lm_split())`, so `tgt_.peer.dev1` stayed `-1` and skipped the `fprintf` check in `dflash2.hip`! Since `@G0ldd1` already pulled `#129` into `2.2.5` (with the `set_tap_enabled` >2,048-token hang fix), we can leave that minor log note for a quick follow-up after `2.2.5` lands.
+<!-- END 10 -->
