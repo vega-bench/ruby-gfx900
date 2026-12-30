@@ -115,14 +115,14 @@ All `#117` reproduced/engine bugs (`G1–G4`, `R1–R7`, `H1–H4`, `E01–E19`,
 | **`#138`** | `@zk35-de` | Open | `attn_pf_h` long-context prompt attention: 64-row transpose padding (`G9_GL_TRPAD`) + fused transposed softmax (`k_gl_softmax_t`, `G9_GL_PF_SMT`, +4–32 % prefill) | **Surpassed on default `gfx900`, low-risk fallback:** Fork's default `k_gl_flash_attn` (`G9_GL_ATTN_FA=1`, `v_pk_fma_f16`) avoids `as_`/`ap_` materialization and transpose altogether for `G ∈ {16,8,4,2}`. Worth syncing only for the `G9_GL_ATTN_FA=0` rocBLAS fallback. |
 | **`#139`** | `@zk35-de` | Open | Faster Muse Glimmer DFlash-2 drafter (`k_topk1` 2-scan bound filter, variable block rows + `k_attn<8>`, 20-pass `Worth` pause, adaptive draft length `G9_GL_DRAFT_LEN`; +14–17 % decode on 1× MI50) | **Ported & verified on 2× MI25 (`G9_TSPLIT=0,1`, both `G9_DFL_TS=1` and `0`, `G9_GL_GRAPH=1`, `job-20261230-173329-ae3fbc`):** Adapted 2-scan `k_topk1` with split-vocab `v_off`, variable `tb` (`G9_DFL_VAR_TB=1`) across all 5 layers (`k_attn<8/16>`, `k_f16_v4<8,8/16>`, `k_dfl_ts_conv0_h`/`1_h`, `Graphs` keyed by `(tb, nh)`), plus `GlDraftLen` snapped to `GlDflCtl::W` and `GlDraftWorth` (`test_draftlen` pass). Bit-identical across all 6 arms (`w15`, `GEN_free`, `GEN_struct`); cuts draft latency **−28 % to −34 %** at `w3..w7` and **−16 %** at `w11` on `G9_DFL_TS=1` (`11.84 → 8.50 ms`, `12.16 → 7.99 ms`, `12.37 → 9.00 ms`, `14.17 → 11.93 ms`) and **−25 % to −33 %** on `G9_DFL_TS=0`. |
 
-### 7. Optional `#117` shared optimisations & ready PR branches (claim in `#124` before opening)
+### 7. `#117` shared optimisations & open PRs (opened `2026-12-30`, claimed in `#124`)
 
-Implemented on `gfx900-mi25` and staged on clean branches rebased onto `upstream/main` (`v2.2.4` `26383db`) on `vega-bench/ruby-gfx900` (ready to open after checking in on `#124`):
-- **`pr/issue117-o3-o6-o7` (`9d39d9f`):**
+Implemented on `gfx900-mi25` and opened on `G0ldd1/ruby-gfx906` from clean branches rebased onto `upstream/main` (`v2.2.4` `26383db`):
+- **PR `#141` (`pr/issue117-o3-o6-o7`, `9d39d9f`):**
   - **`O3`** — Reuse sampler candidate/scratch buffers (`src/text/text.cpp`), verified bit-identical on `g9-sampler-test`.
   - **`O6`** — Avoid repeated streaming parser work (`tools/g9-stream.h` unchanged-partial skip + cached lenient fallback, `tools/g9-server.cpp` empty-parser fast path, plus `tools/g9-stream-test.cpp` regression test).
   - **`O7`** — Skip redundant packing writes (`src/core/repack.cpp` `v4_pack` inline tail zeroing) and unused INT8 GEMM scratch (`src/kernels/gemm.hip`).
-- **`pr/qsa-audit-multigpu` (`5c1b957`):** Per-device `QsaAudit` scratch (`src/models/qwen4/qsa_audit.h`) fixing multi-GPU `G9_QSA_AUDIT=1` cross-device memory access.
+- **PR `#140` (`pr/qsa-audit-multigpu`, `5c1b957`):** Per-device `QsaAudit` scratch (`src/models/qwen4/qsa_audit.h`) fixing multi-GPU `G9_QSA_AUDIT=1` cross-device memory access.
 *(Skip `O4` unless `@G0ldd1` asks — it directly overlaps `#124` Section 3 "One shared memory calculation for the planner and the engine".)*
 
 ---
@@ -151,7 +151,7 @@ Implemented on `gfx900-mi25` and staged on clean branches rebased onto `upstream
 - [x] Audit upstream PRs `#131`–`#138` for `gfx900` compatibility (`#131` host overlap & `#134` 4-wave `k_gl_w4_f16` identified as top adapt candidates).
 - [x] Verify rebased `gfx900-mi25` (`9511a5f` + `#22`–`#24`) on `2×MI25` (`toaster`): `g9-device-test` 27/27, `g9-comm-n-test` 39/39, `test_glimmer_state` (`mirror`/`draft`/`ckpt`/`rewind` + `G9_DFL_TS=0`) all 0 failures under `G9_TSPLIT=0,1 G9_RS_P2P=0` `[tensor-split, host-staged]`.
 - [x] Prototype & ABBA-benchmark `#134` (`k_gl_w4_f16` 4 waves/block: bit-identical but +6.7 % slower at `nt=16` due to 32 KiB LDS occupancy → reverted) and `#131` (`G9_GL_TS_OVERLAP` in `k_gl_ts_mix_h`: bit-identical, flat on Gen3 x16 → kept opt-in default `0` for narrow no-P2P links).
-- [x] Stage clean upstream PR branches rebased on `upstream/main` (`v2.2.4` `26383db`): `pr/qsa-audit-multigpu` (`5c1b957`) and `pr/issue117-o3-o6-o7` (`9d39d9f`) — ready to claim in `#124` and open when approved.
+- [x] Opened upstream PRs `#140` (`pr/qsa-audit-multigpu`, `5c1b957`) and `#141` (`pr/issue117-o3-o6-o7`, `9d39d9f`) on `G0ldd1/ruby-gfx906` and posted check-in comment on `#124`.
 - [x] Complete `v2.2.5` Wave 2 readiness audit for two-card NemoChonk (`G9_RSPLIT=0,1`) and `#116` MoE expert-offload convergence (`ExpertOffload` + `ExpCache` + SpillMoe).
 - [ ] Start two-card NemoChonk (`G9_RSPLIT=0,1`) PR once `2.2.5` is tagged/released (plus minor `tg.peer.dev1` fallback-log fix for `G9_DFL_TS=1` if still needed).
 - [ ] Coordinate on `#116` (`SpillMoe` / `exp_cache` / `flash-next`'s `g9::ExpertOffload`) once `@glock2how` returns (~2027-01-03).

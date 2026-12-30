@@ -149,6 +149,7 @@ g9_tool(g9-checkpoint-test)
 g9_tool(g9-repack-test)
 g9_tool(g9-mvtest)
 g9_tool(g9-dqtest)
+g9_tool(g9-iq-skinny-test)   # reads of 1 .. 16 tokens: fused skinny kernels vs CPU & baseline timing
 g9_tool(g9-q2route)
 g9_tool(g9-cascade3-test g9text)
 g9_tool(g9-kv-rotor-test)
