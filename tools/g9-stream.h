@@ -105,21 +105,34 @@ struct KeepAlive {
 struct StreamGuard {
     common_chat_msg prev;       // what the client has
     bool warned = false;
+    std::string last_partial_text;
+    common_chat_msg last_partial_msg;
+    bool has_last_partial = false;
     // optional, from a parser that knows its own delimiters (Inkling): the offset just past the last block close it
     // consumed in the reply (npos: none). Used only when the final step's parse was taken; text up to there is read.
     std::function<size_t(const std::string &)> consumed_end;
 
     template <class Parse>      // parse(text, partial) -> common_chat_msg, may throw
     std::vector<common_chat_msg_diff> step(const std::string & text, bool final, Parse && parse) {
+        if (!final && has_last_partial && text == last_partial_text) return {};
         std::vector<common_chat_msg_diff> d;
         common_chat_msg cur;
         bool ok = false;
         try { cur = parse(text, !final); ok = !goes_back(cur); } catch (const std::exception &) {}
+        if (!final && ok) {
+            last_partial_text = text;
+            last_partial_msg = cur;
+            has_last_partial = true;
+        }
         if (final) {   // the lenient parser often still reads a call the strict one rejects or loses
-            try {
-                common_chat_msg alt = parse(text, true);
-                if (!goes_back(alt) && (!ok || richer(alt, cur))) { cur = alt; ok = true; }
-            } catch (const std::exception &) {}
+            if (has_last_partial && text == last_partial_text) {
+                if (!goes_back(last_partial_msg) && (!ok || richer(last_partial_msg, cur))) { cur = last_partial_msg; ok = true; }
+            } else {
+                try {
+                    common_chat_msg alt = parse(text, true);
+                    if (!goes_back(alt) && (!ok || richer(alt, cur))) { cur = alt; ok = true; }
+                } catch (const std::exception &) {}
+            }
         }
         if (ok) {
             try { d = common_chat_msg_diff::compute_diffs(prev, cur); prev = cur; }

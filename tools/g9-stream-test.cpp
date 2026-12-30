@@ -168,6 +168,22 @@ int main() {
         printf("%s %s\n", ok ? "PASS" : "FAIL", "cut call drops repeated thinking; lone opening thinking tag is empty");
         if (!ok) ++fails;
     }
+    {   // O6: identical partial text skips re-parse, and final step on same text reuses cached partial without re-calling partial=true
+        StreamGuard g;
+        int n_partial = 0, n_final = 0;
+        auto parse = [&](const std::string &, bool partial) -> common_chat_msg {
+            if (partial) { ++n_partial; return msg("r", "", "{\"p\":1}"); }
+            ++n_final;
+            return msg("r", "");   // strict drops call -> cached partial must rescue it
+        };
+        auto d1 = g.step("raw", false, parse);
+        auto d2 = g.step("raw", false, parse);
+        auto d3 = g.step("raw", true, parse);
+        const bool ok = n_partial == 1 && n_final == 1 && !d1.empty() && d2.empty() && d3.empty() &&
+                        g.prev.tool_calls.size() == 1 && g.prev.tool_calls[0].arguments == "{\"p\":1}";
+        printf("%s %s\n", ok ? "PASS" : "FAIL", "O6: skip duplicate partial parse and reuse cached partial on final");
+        if (!ok) { ++fails; printf("  n_partial=%d n_final=%d calls=%zu\n", n_partial, n_final, g.prev.tool_calls.size()); }
+    }
     printf(fails ? "FAILED: %d\n" : "all passed\n", fails);
     return fails ? 1 : 0;
 }
