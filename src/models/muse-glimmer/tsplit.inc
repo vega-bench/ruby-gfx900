@@ -239,36 +239,13 @@ __global__ void __launch_bounds__(MBS) k_gl_ts_mix_row4(
 // Eliminates the intermediate fp32 t_ buffer (54 MB HBM traffic/call at nt=1024) and runs in 1 launch instead of 3.
 // OUT_MODE: 1 = fp16 xn_, 2 = f32 xn_ + q8_1 (final layer).
 template <int OUT_MODE>
-__global__ void __launch_bounds__(MBS) k_gl_ts_mix_h(
-        const float * __restrict__ xi, const __half * __restrict__ x_in,
-        __half * __restrict__ mine, const __half * __restrict__ other,
-        int * f_mine, const int * f_other, int seq, int * err, unsigned long long limit,
+static __device__ __forceinline__ void gl_ts_mix_h_rows(
+        const float * __restrict__ xi, const __half * __restrict__ x_in, const __half * __restrict__ other,
         const float * __restrict__ wp, float eps1, float * __restrict__ xo,
         const float * __restrict__ wn, float eps2, void * __restrict__ yv,
-        gl_q8_1 * __restrict__ yq, int n, int nt, int ch) {
-    __shared__ float sh[MBS / 64];
-    const int sl = seq & 1;
-    mine += sl * GTS_HALVES; other += sl * GTS_HALVES; f_mine += sl * (GTS_NB * GTS_FS); f_other += sl * (GTS_NB * GTS_FS);
-    const int b = blockIdx.x, tid = threadIdx.x;
-    const int r0 = b * ch, r1_row = min(nt, r0 + ch);
+        gl_q8_1 * __restrict__ yq, int n, int r0, int r1_row, float * sh) {
+    const int tid = threadIdx.x;
     const int n8 = n >> 3, n4 = n >> 2;
-    const int64_t lo8 = (int64_t) r0 * n8, hi8 = (int64_t) r1_row * n8;
-    for (int64_t i = lo8 + tid; i < hi8; i += MBS) ((uint4 *) mine)[i] = ((const uint4 *) x_in)[i];
-    __threadfence_system();
-    __syncthreads();
-    if (tid == 0) {
-        *(volatile int *) (f_mine + b * GTS_FS) = seq;
-        __threadfence_system();
-        const volatile int * fo = f_other + b * GTS_FS;
-        const unsigned long long t0 = wall_clock64();
-        while (gl_ts_behind(*fo, seq)) {
-            __builtin_amdgcn_s_sleep(2);
-            if (wall_clock64() - t0 > limit) { *(volatile int *) err = seq; break; }
-        }
-    }
-    __syncthreads();
-    __threadfence_system();
-
     const float4 * wp4 = (const float4 *) wp;
     const float4 * wn4 = (const float4 *) wn;
     for (int tk = r0; tk < r1_row; ++tk) {
@@ -278,7 +255,7 @@ __global__ void __launch_bounds__(MBS) k_gl_ts_mix_h(
         const uint4 * bh8 = (const uint4 *) other + ro8;
         float4 buf[4];
         float s = 0.0f;
-        // Read 8 halves (16 bytes, uint4) per iteration from uncached P2P VRAM (half the transactions of uint2)
+        // Read 8 halves (16 bytes, uint4) per iteration from uncached P2P VRAM / host RAM
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
             const int i8 = tid + j * MBS;
@@ -389,18 +366,105 @@ __global__ void __launch_bounds__(MBS) k_gl_ts_mix_h(
     }
 }
 
+template <int OUT_MODE>
+__global__ void __launch_bounds__(MBS) k_gl_ts_mix_h(
+        const float * __restrict__ xi, const __half * __restrict__ x_in,
+        __half * __restrict__ mine, const __half * __restrict__ other,
+        int * f_mine, const int * f_other, int seq, int * err, unsigned long long limit,
+        const float * __restrict__ wp, float eps1, float * __restrict__ xo,
+        const float * __restrict__ wn, float eps2, void * __restrict__ yv,
+        gl_q8_1 * __restrict__ yq, int n, int nt, int ch) {
+    __shared__ float sh[MBS / 64];
+    const int sl = seq & 1;
+    mine += sl * GTS_HALVES; other += sl * GTS_HALVES; f_mine += sl * (GTS_NB * GTS_FS); f_other += sl * (GTS_NB * GTS_FS);
+    const int b = blockIdx.x, tid = threadIdx.x;
+    const int r0 = b * ch, r1_row = min(nt, r0 + ch);
+    const int n8 = n >> 3;
+    const int64_t lo8 = (int64_t) r0 * n8, hi8 = (int64_t) r1_row * n8;
+    for (int64_t i = lo8 + tid; i < hi8; i += MBS) ((uint4 *) mine)[i] = ((const uint4 *) x_in)[i];
+    __threadfence_system();
+    __syncthreads();
+    if (tid == 0) {
+        *(volatile int *) (f_mine + b * GTS_FS) = seq;
+        __threadfence_system();
+        const volatile int * fo = f_other + b * GTS_FS;
+        const unsigned long long t0 = wall_clock64();
+        while (gl_ts_behind(*fo, seq)) {
+            __builtin_amdgcn_s_sleep(2);
+            if (wall_clock64() - t0 > limit) { *(volatile int *) err = seq; break; }
+        }
+    }
+    __syncthreads();
+    __threadfence_system();
+    gl_ts_mix_h_rows<OUT_MODE>(xi, x_in, other, wp, eps1, xo, wn, eps2, yv, yq, n, r0, r1_row, sh);
+}
+
+// G9_GL_TS_OVERLAP (upstream #131 adapted to fused k_gl_ts_mix_h): splits each block's ch rows into np pieces (1..16)
+// over pinned host RAM so D2H writes for piece p overlap with H2D reads + norm/residual compute for piece p - 1.
+// Bit-identical to k_gl_ts_mix_h. Uses the second half of GlTsComm::flags (monotonic flags seq * 32 + p + 1).
+template <int OUT_MODE>
+__global__ void __launch_bounds__(MBS) k_gl_ts_mix_h_ovl(
+        const float * __restrict__ xi, const __half * __restrict__ x_in,
+        __half * __restrict__ mine, const __half * __restrict__ other,
+        int * f_mine, const int * f_other, int seq, int * err, unsigned long long limit,
+        const float * __restrict__ wp, float eps1, float * __restrict__ xo,
+        const float * __restrict__ wn, float eps2, void * __restrict__ yv,
+        gl_q8_1 * __restrict__ yq, int n, int nt, int ch, int np) {
+    __shared__ float sh[MBS / 64];
+    const int sl = seq & 1;
+    mine += sl * GTS_HALVES; other += sl * GTS_HALVES; f_mine += sl * (GTS_NB * GTS_FS); f_other += sl * (GTS_NB * GTS_FS);
+    const int b = blockIdx.x, tid = threadIdx.x;
+    const int r0 = b * ch, r1_row = min(nt, r0 + ch);
+    const int n8 = n >> 3;
+    const int rp = (ch + np - 1) / np;
+    const int fb = (int) ((uint32_t) seq * 32u);
+    for (int p = 0; p <= np; ++p) {
+        if (p < np) {
+            const int wr0 = min(r1_row, r0 + p * rp), wr1 = min(r1_row, wr0 + rp);
+            const int64_t lo8 = (int64_t) wr0 * n8, hi8 = (int64_t) wr1 * n8;
+            for (int64_t i = lo8 + tid; i < hi8; i += MBS) ((uint4 *) mine)[i] = ((const uint4 *) x_in)[i];
+            __threadfence_system();
+            __syncthreads();
+            if (tid == 0) {
+                *(volatile int *) (f_mine + b * GTS_FS) = fb + p + 1;
+                __threadfence_system();
+            }
+        }
+        if (p > 0) {
+            const int pr0 = min(r1_row, r0 + (p - 1) * rp), pr1 = min(r1_row, pr0 + rp);
+            if (pr0 < pr1) {
+                gl_ts_mix_h_rows<OUT_MODE>(xi, x_in, other, wp, eps1, xo, wn, eps2, yv, yq, n, pr0, pr1, sh);
+            }
+            __syncthreads();
+        }
+        if (p < np) {
+            if (tid == 0) {
+                const volatile int * fo = f_other + b * GTS_FS;
+                const unsigned long long t0 = wall_clock64();
+                while (gl_ts_behind(*fo, fb + p + 1)) {
+                    __builtin_amdgcn_s_sleep(2);
+                    if (wall_clock64() - t0 > limit) { *(volatile int *) err = seq; break; }
+                }
+            }
+            __syncthreads();
+            __threadfence_system();
+        }
+    }
+}
+
 // the pinned buffers: per rank 2 slots (a rank is at most one sum ahead of its peer: the next sum waits for the peer's
 // flags of this one) and their flags. Slot = seq & 1.
 struct GlTsComm {
     int dev[2] = {0, 1};
     float * buf[2] = {};      // host: 2 slots of GTS_FLOATS a rank
-    int * flags = nullptr;    // [rank][slot][GTS_NB] x GTS_FS
+    int * flags = nullptr;    // [rank][slot][GTS_NB] x GTS_FS, twice: second set is k_gl_ts_mix_h_ovl's
     int * err = nullptr;
     float * dbuf[2][2] = {};  // device pointers: [card of rank r][buffer of rank q]
     int * dfl[2][2] = {};     // [card of rank r][flags of rank q]
     int * derr[2] = {};
     unsigned long long limit[2] = {};
     uint32_t seq[2] = {0, 0};
+    int ovl = 0;              // G9_GL_TS_OVERLAP: pieces per block in sum_mix_h over host RAM (0: off)
     // a decode graph is being launched or recorded on rank r: its sums' numbers as offsets from q0[r], the count at the pass's start
     bool rel[2] = {false, false};
     uint32_t q0[2] = {0, 0};
@@ -413,9 +477,9 @@ struct GlTsComm {
         dev[0] = a; dev[1] = b;
         const unsigned fl = hipHostMallocCoherent | hipHostMallocPortable | hipHostMallocMapped;
         for (int r = 0; r < 2; ++r) G9_CK(hipHostMalloc((void **) &buf[r], 2 * GTS_FLOATS * 4, fl));
-        G9_CK(hipHostMalloc((void **) &flags, FLAG_INTS * 4, fl));
+        G9_CK(hipHostMalloc((void **) &flags, 2 * FLAG_INTS * 4, fl));
         G9_CK(hipHostMalloc((void **) &err, 64, fl));
-        memset(flags, 0, FLAG_INTS * 4);
+        memset(flags, 0, 2 * FLAG_INTS * 4);
         *err = 0;
         int prev = 0;
         G9_CK(hipGetDevice(&prev));
@@ -444,6 +508,12 @@ struct GlTsComm {
             }
         }
         G9_CK(hipSetDevice(prev));
+        ovl = std::max(0, std::min(16, env_int("G9_GL_TS_OVERLAP", 0)));
+        if (ovl && (p2p[0] || p2p[1])) {
+            fprintf(stderr, "g9: glimmer G9_GL_TS_OVERLAP=%d: off (sums go over P2P)\n", ovl);
+            ovl = 0;
+        }
+        if (ovl) fprintf(stderr, "g9: glimmer G9_GL_TS_OVERLAP=%d: prefill sums overlap both directions over host RAM\n", ovl);
     }
     void p2p_init() {
         const char * e = getenv("G9_RS_P2P");
@@ -576,9 +646,16 @@ struct GlTsComm {
         const uint32_t q = ++seq[r];
         const int ch = (nt + GTS_NB - 1) / GTS_NB;
         const int nb = (nt + ch - 1) / ch;
-        k_gl_ts_mix_h<OUT_MODE><<<nb, MBS, 0, s>>>(xi, x_in, (__half *) dbuf[r][r], (const __half *) dbuf[r][r ^ 1],
-            dfl[r][r], dfl[r][r ^ 1], (int) q, derr[r], limit[r],
-            wp, eps1, xo, wn, eps2, yv, yq, E, nt, ch);
+        if (ovl > 0 && ch >= 2) {
+            const int np = std::min(ovl, ch);
+            k_gl_ts_mix_h_ovl<OUT_MODE><<<nb, MBS, 0, s>>>(xi, x_in, (__half *) dbuf[r][r], (const __half *) dbuf[r][r ^ 1],
+                dfl[r][r] + FLAG_INTS, dfl[r][r ^ 1] + FLAG_INTS, (int) q, derr[r], limit[r],
+                wp, eps1, xo, wn, eps2, yv, yq, E, nt, ch, np);
+        } else {
+            k_gl_ts_mix_h<OUT_MODE><<<nb, MBS, 0, s>>>(xi, x_in, (__half *) dbuf[r][r], (const __half *) dbuf[r][r ^ 1],
+                dfl[r][r], dfl[r][r ^ 1], (int) q, derr[r], limit[r],
+                wp, eps1, xo, wn, eps2, yv, yq, E, nt, ch);
+        }
         return true;
     }
     void check() const {
