@@ -128,7 +128,12 @@ struct GenReq {
     int tool_prefix = 0;         // before a generation suffix the next turn can omit
     int sys_end = 0;             // --sys-checkpoint: prompt tokens of the system prompt and tools (0: none found)
     std::shared_ptr<std::atomic<bool>> gone;   // streaming: set once the client has left (KeepAlive)
+    // whose request it is (session_key(); empty: no session). Muse Glimmer with G9_GL_PREFIX_SHARE=session copies a prompt
+    // prefix from another slot only for the session that put it there (g9-share.h)
+    std::string session;
 };
+// The request's session key: the X-Ruby-Session header as it came (empty: none). The one place that reads it.
+static std::string session_key(const httplib::Request & rq) { return rq.get_header_value("X-Ruby-Session"); }
 
 // RFC 4648 base64 (padding optional, whitespace skipped); throws on other characters
 std::string b64_decode(const std::string & s) {
@@ -3628,7 +3633,7 @@ int main(int argc, char ** argv) {
     if (argc >= 2 && argv[1][0] == '-' && argv[1][1] == '-') return g9rag::rag_main(argc, argv);   // no chat model: --embed / --rerank only
     if (argc < 2) {
         fprintf(stderr, "usage: g9-server MODEL.gguf [--host H] [--port P] [--ctx N] [--mtp D|auto] [--mtp-file F|none] [--alias NAME] [--no-think]\n"
-                        "                 [--kv q8_0|rotor4] [--api-key KEY | --api-key-file F] [--slots N] [--batch-max B] [--mmproj F]\n"
+                        "                 [--kv f16|q8_0|f16-q8_0|rotor4] [--api-key KEY | --api-key-file F] [--slots N] [--batch-max B] [--mmproj F]\n"
                         "                 [--draft-vocab N] [--mtp-gap G] [--edit-checkpoint] [--sys-checkpoint] [--chat-resume MB]\n"
                         "                 [--dflash-file F] [--dflash-n-max N]   (Muse Glimmer: DFlash-2 drafts)\n"
                         "                 [--cards A,B | 'A,B;C,D']   (replicas: a model a card, or a model split over each group)\n"
@@ -3694,7 +3699,7 @@ int main(int argc, char ** argv) {
         else if (a == "--frequency-penalty") sp_def.freq_pen = std::stof(next());
         else if (a == "--repeat-penalty") sp_def.rep_pen = std::stof(next());
         else if (a == "--repeat-last-n") sp_def.pen_last_n = std::stoi(next());
-        else if (a == "--kv") { kv_arg = next(); kv_q8 = kv_arg == "q8_0"; }   // rotor4: NemoChonk only
+        else if (a == "--kv") { kv_arg = next(); kv_q8 = kv_arg == "q8_0"; }   // f16-q8_0: Muse Glimmer; rotor4: NemoChonk & Muse Glimmer
         else if (a == "--slots") n_slots = std::max(1, std::stoi(next()));
         else if (a == "--batch-max") { bmax = std::max(1, std::stoi(next())); bmax_given = true; }
         else if (a == "--mmproj") {
@@ -3719,6 +3724,7 @@ int main(int argc, char ** argv) {
     static std::atomic<bool> stopping{false};
     bool staged_nemo = false;
     Arch arch = Arch::QWEN35;
+    KvQuantType gl_kv = KvQuantType::F16;
     Replicas rep;                         // --cards
     std::unique_ptr<SplitEnv> split_env;   // groups of several cards: until the engines (and the vision tower) are made
     int per = 1;                          // slots a replica
@@ -3737,7 +3743,8 @@ int main(int argc, char ** argv) {
                         n_slots == 1 && dflash_path.empty() && arch == Arch::QWEN35 && !mc.qwen.moe && !mc.qwen.qwen4 &&
                         mc.qwen.n_layer == 32 && (mc.qwen.n_embd == 2560 || mc.qwen.n_embd == 4096);
         if (arch != Arch::QWEN35 && arch != Arch::INKLING && arch != Arch::GLIMMER && arch != Arch::FLINT && arch != Arch::NEMOCHONK) throw std::runtime_error("unsupported architecture");
-        if (kv_arg == "rotor4" && arch != Arch::NEMOCHONK) fprintf(stderr, "g9-server: --kv rotor4 is NemoChonk's: ignored\n");
+        if (kv_arg == "rotor4" && arch != Arch::NEMOCHONK && arch != Arch::GLIMMER) fprintf(stderr, "g9-server: --kv rotor4 is NemoChonk / Muse Glimmer only: ignored\n");
+        if (kv_arg == "f16-q8_0" && arch != Arch::GLIMMER) fprintf(stderr, "g9-server: --kv f16-q8_0 is Muse Glimmer only: ignored\n");
         // --cards: Qwen takes a list of single cards; every model that can be split takes groups of several ('0,1;2,3')
         if (!cards_arg.empty() && (arch == Arch::QWEN35 || ((arch == Arch::GLIMMER || arch == Arch::NEMOCHONK) && cards_arg.find(';') != std::string::npos))) {
             int nd = 0;
@@ -3795,8 +3802,9 @@ int main(int argc, char ** argv) {
                 if (stat(dflash_path.c_str(), &sd) != 0) throw std::runtime_error("cannot read the DFlash-2 drafter " + dflash_path);
                 fit_extra = (size_t) sd.st_size + DFlash2Drafter::scratch_bytes(mc.glim.n_vocab) + per * DFlash2Ctx::bytes() + ((size_t) 64 << 20);   // a context a slot
             }
+            gl_kv = fit_glimmer_kv(kv_arg);
             const int chunk = getenv("G9_PCHUNK") ? std::max(Glimmer::NMAX + 1, atoi(getenv("G9_PCHUNK"))) : GlimmerOptions().prefill_chunk;
-            const auto fit = [&] { return fit_glimmer_ctx(ff, mc.glim, chunk, dflash_path.empty() ? 0 : dfl2::NTAP, n_ctx, ctx_given, per, argv[1]); };
+            const auto fit = [&] { return fit_glimmer_ctx(ff, mc.glim, chunk, dflash_path.empty() ? 0 : dfl2::NTAP, n_ctx, ctx_given, per, argv[1], (int) gl_kv); };
             // --mmproj: room for the vision tower on the (first replica's) home card, which is made after the engine (GlimmerImages). It encodes on
             // the CPU when the card has none, so where a --ctx (or the model) fits only without that room, it goes without
             const char * ts = getenv("G9_TSPLIT");
@@ -3910,15 +3918,15 @@ int main(int argc, char ** argv) {
                 if (arch == Arch::NEMOCHONK) return std::make_unique<NemoEngine>(argv[1], n_ctx, nemo, mtp_d);
                 if (arch == Arch::GLIMMER) {
                     g_pf.set_base(home, base);
-                    if (per > 1) return std::make_unique<GlimmerSlots>(argv[1], n_ctx, dflash_path, dfl_n_max, per);
-                    return std::make_unique<GlimmerEngine>(argv[1], n_ctx, dflash_path, dfl_n_max);
+                    if (per > 1) return std::make_unique<GlimmerSlots>(argv[1], n_ctx, dflash_path, dfl_n_max, per, gl_kv);
+                    return std::make_unique<GlimmerEngine>(argv[1], n_ctx, dflash_path, dfl_n_max, gl_kv);
                 }
                 auto e = std::make_unique<Engine>(argv[1], n_ctx, mtp_d, mtp_file, kv_q8, per, std::min(bmax, per), home);
                 e->set_slot_base(base);
                 return e;
             });
-        else if (arch == Arch::GLIMMER && n_slots > 1) engp = std::make_unique<GlimmerSlots>(argv[1], n_ctx, dflash_path, dfl_n_max, n_slots);
-        else if (arch == Arch::GLIMMER) engp = std::make_unique<GlimmerEngine>(argv[1], n_ctx, dflash_path, dfl_n_max);
+        else if (arch == Arch::GLIMMER && n_slots > 1) engp = std::make_unique<GlimmerSlots>(argv[1], n_ctx, dflash_path, dfl_n_max, n_slots, gl_kv);
+        else if (arch == Arch::GLIMMER) engp = std::make_unique<GlimmerEngine>(argv[1], n_ctx, dflash_path, dfl_n_max, gl_kv);
         else if (arch == Arch::INKLING && n_slots > 1) engp = std::make_unique<InkSlots>(argv[1], n_ctx, kv_q8, n_slots, ink_dev);
         else if (arch == Arch::INKLING) engp = std::make_unique<InkEngine>(argv[1], n_ctx, kv_q8, ink_dev);
         else if (arch == Arch::FLINT) engp = std::make_unique<FlintEngine>(argv[1], n_ctx, ink_dev);
@@ -3958,7 +3966,7 @@ int main(int argc, char ** argv) {
         glim_date = getenv("G9_GL_DATE") ? getenv("G9_GL_DATE") : b;
     }
     const std::string arch_name = arch == Arch::INKLING ? "inkling" : glim ? "muse-glimmer" : arch == Arch::FLINT ? "flint" : arch == Arch::NEMOCHONK ? "nemochonk" : "qwen35";
-    g9diag::Diag diag({argv[1], alias, arch_name, arch == Arch::NEMOCHONK ? fit_nemo_kv_name(nemo.kv) : kv_q8 ? "q8_0" : "f16", mmproj, n_ctx, eng.n_slots(), mtp_d,
+    g9diag::Diag diag({argv[1], alias, arch_name, glim ? fit_glimmer_kv_name(gl_kv) : arch == Arch::NEMOCHONK ? fit_nemo_kv_name(nemo.kv) : kv_q8 ? "q8_0" : "f16", mmproj, n_ctx, eng.n_slots(), mtp_d,
                        eng.kv_host(), think_default});
     diag.start([] { return g_met.inflight.load() > 0; });
     const int64_t model_bytes = file_size(argv[1]);
@@ -4739,6 +4747,7 @@ int main(int argc, char ** argv) {
             return json{{"content", c}};
         };
         p.g.gone = gone;
+        p.g.session = session_key(rq);
         if (!p.stream) {
             Reply r;
             try { r = run_whole(eng, p, &rq); } catch (const std::exception & e) { oai_err(res, 500, e.what(), "server_error"); return; }
@@ -4836,6 +4845,7 @@ int main(int argc, char ** argv) {
         const json base = g9api::resp_object(body, rand_id("resp_"), body.contains("model") && body["model"].is_string() ? body["model"].get<std::string>() : alias);
         auto usage = [](const GenOut & o) { return g9api::resp_usage(o.n_prompt, o.n_reused, o.n_gen); };
         p.g.gone = gone;
+        p.g.session = session_key(rq);
         if (!p.stream) {
             Reply r;
             try { r = run_whole(eng, p, &rq); } catch (const std::exception & e) { oai_err(res, 500, e.what(), "server_error"); return; }
@@ -4934,6 +4944,7 @@ int main(int argc, char ** argv) {
         catch (const std::exception & e) { ollama_err(res, 400, e.what()); return; }
         if (too_long(p)) { ollama_err(res, 400, too_long_msg(p)); return; }
         p.g.gone = gone;
+        p.g.session = session_key(rq);
         if (!p.stream) {
             Reply r;
             try { r = run_whole(eng, p, &rq); } catch (const std::exception & e) { ollama_err(res, 500, e.what()); return; }
@@ -5076,6 +5087,7 @@ int main(int argc, char ** argv) {
             return "";
         };
         p.g.gone = gone;
+        p.g.session = session_key(rq);
         if (!p.stream) {
             Reply r;
             try { r = run_whole(eng, p, &rq); } catch (const std::exception & e) { anth_err(res, 500, e.what(), "api_error"); return; }

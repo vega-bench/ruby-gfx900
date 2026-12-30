@@ -80,6 +80,8 @@ public:
     // most max_len: f(length, its bytes (bytes_per_checkpoint(), the regions in order), bytes on the host)
     void each_prefix_of(const std::vector<int32_t> & tokens, size_t min_len, size_t max_len,
                         const std::function<void(size_t, const void *, bool)> & f) const;
+    // load a checkpoint's bytes (e.g. from another slot's each_prefix_of) into this store's own regions
+    void load_bytes(const void * src, bool host, hipStream_t s) { copy_in(src, host ? hipMemcpyHostToDevice : hipMemcpyDeviceToDevice, s); if (host) sync_all(s); }
 
 private:
     struct Item { std::vector<int32_t> prefix; std::string ident; void * vram = nullptr; void * host = nullptr; bool before_tail = false; };

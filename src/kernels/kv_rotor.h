@@ -28,7 +28,10 @@
 
 namespace g9 {
 
-enum class KvQuantType { F16 = 0, Q8_0 = 1, ROTOR4 = 2 };
+enum class KvQuantType { F16 = 0, Q8_0 = 1, ROTOR4 = 2, F16_Q8 = 3 };
+
+constexpr KvQuantType kv_rotor_k_type(KvQuantType t) { return t == KvQuantType::F16_Q8 ? KvQuantType::F16 : t; }
+constexpr KvQuantType kv_rotor_v_type(KvQuantType t) { return t == KvQuantType::F16_Q8 ? KvQuantType::Q8_0 : t; }
 
 struct KvRotorParams {
     int seed     = 0;     // shifts the rotor pairs (e.g. the layer)
@@ -44,6 +47,8 @@ constexpr int KV_ROTOR_MAX_CHUNKS = 256; // of kv_rotor_attn_decode
 constexpr size_t kv_rotor_row_bytes(KvQuantType t, int D) {
     return t == KvQuantType::F16 ? (size_t) D * 2 : (size_t) (t == KvQuantType::Q8_0 ? D : D / 2) + (size_t) (D / KV_ROTOR_GROUP) * 4;
 }
+constexpr size_t kv_rotor_k_row_bytes(KvQuantType t, int D) { return kv_rotor_row_bytes(kv_rotor_k_type(t), D); }
+constexpr size_t kv_rotor_v_row_bytes(KvQuantType t, int D) { return kv_rotor_row_bytes(kv_rotor_v_type(t), D); }
 
 // One layer's cache: the caller's device buffers and their shape. K and V rows: [token][n_kvh][kv_rotor_row_bytes(type, D)];
 // kf / vf: [n_sink + n_ring][n_kvh][D] halves, both null for no fp16 window (type F16 needs none).

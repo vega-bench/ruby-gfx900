@@ -43,6 +43,7 @@
 #include "glimmer.h"
 #include "glimmer_chat.h"
 #include "glimmer_vision.h"
+#include "g9-share.h"
 #include "../src/models/muse-glimmer/dflash2.h"
 #include "dfl_ctl.h"
 #include "ngram_pool.h"
@@ -174,13 +175,14 @@ static bool gl_reuse() { static const bool on = !getenv("G9_GL_REUSE") || atoi(g
 
 class GlimmerEngine : public GenEngine {
 public:
-    GlimmerEngine(const std::string & path, int n_ctx, const std::string & dflash, int dfl_n_max) : n_ctx_(n_ctx) {
+    GlimmerEngine(const std::string & path, int n_ctx, const std::string & dflash, int dfl_n_max, KvQuantType kv_type = KvQuantType::F16) : n_ctx_(n_ctx) {
         tx = std::make_unique<Text>(path);
         f_.open(path);
         mc_ = load_config(f_);
         if (mc_.arch != Arch::GLIMMER) throw std::runtime_error("internal: GlimmerEngine on another architecture");
         GlimmerOptions o;
         o.n_ctx = n_ctx;
+        o.kv_type = kv_type;
         if (const char * e = getenv("G9_PCHUNK")) o.prefill_chunk = std::max(Glimmer::NMAX + 1, atoi(e));
         m_ = std::make_unique<Glimmer>(f_, mc_.glim, o);
         dev_ = m_->home_device();
@@ -762,7 +764,7 @@ private:
 // request gets with --slots 1 from the same reused prefix, whatever the other slots do.
 class GlimmerSlots : public GenEngine {
 public:
-    GlimmerSlots(const std::string & path, int n_ctx, const std::string & dflash, int dfl_n_max, int n_slots) : n_ctx_(n_ctx) {
+    GlimmerSlots(const std::string & path, int n_ctx, const std::string & dflash, int dfl_n_max, int n_slots, KvQuantType kv_type = KvQuantType::F16) : n_ctx_(n_ctx) {
         tx = std::make_unique<Text>(path);
         f_.open(path);
         mc_ = load_config(f_);
@@ -770,6 +772,7 @@ public:
         GlimmerOptions o;
         o.n_ctx = n_ctx;
         o.n_slots = n_slots;
+        o.kv_type = kv_type;
         if (const char * e = getenv("G9_PCHUNK")) o.prefill_chunk = std::max(Glimmer::NMAX + 1, atoi(e));
         m_ = std::make_unique<Glimmer>(f_, mc_.glim, o);
         dev_ = m_->home_device();
@@ -794,6 +797,7 @@ public:
         }
         lg_.resize(m_->n_vocab());
         init_ckpt();
+        init_share();
         for (Slot & S : S_) {
             S.live.n_ctx.store(n_ctx_, std::memory_order_relaxed);
             S.live.speculative.store(dft_ != nullptr, std::memory_order_relaxed);
@@ -860,6 +864,7 @@ private:
         // ---- what the model's slot holds
         std::vector<int32_t> cur;            // its tokens
         std::vector<ImgKey> cur_imgs;        // its image spans by identity
+        std::string owner;                   // X-Ruby-Session key of the last request that took this slot (G9_GL_PREFIX_SHARE)
         LookupIndex ix;                      // cur, for lookup drafts
         NgramStack stack;                    // on the engine's tables (pools_)
         DFlash2Ctx dctx;
@@ -1051,7 +1056,7 @@ private:
     void reset_state(int s) {
         Slot & S = S_[s];
         try { use(s); m_->reset(); } catch (...) {}
-        S.cur.clear(); S.cur_imgs.clear(); S.ix.clear(); S.dctx.reset();
+        S.cur.clear(); S.cur_imgs.clear(); S.owner.clear(); S.ix.clear(); S.dctx.reset();
         if (S.ck) S.ck->clear();
     }
     void fail(int s, const std::string & what) {   // this request only: the other slots' states are their own
@@ -1097,13 +1102,16 @@ private:
         use(s);
         std::vector<ImgKey> req;
         for (auto & im : r.imgs) req.push_back({im.at, im.nx, im.id});
+        // the slot is this request's session's from here: before start() ends, cur is cut back to tokens of T (or reset)
+        S.owner = r.session;
         size_t L = 0;
         while (L < S.cur.size() && L < T.size() && S.cur[L] == T[L]) ++L;
         L = std::min({L, img_agree(S.cur_imgs, req, L), (size_t) N - 1});
         for (auto & im : r.imgs) if ((size_t) im.at < L && L < (size_t) (im.at + im.nx)) L = im.at;   // a span is reused whole
         if (m.n_past() != (int) S.cur.size() || !gl_reuse()) L = 0;
         if (arch_[0] && L < S.cur.size()) archive(S, L);
-        const bool resumed = arch_[0] && r.imgs.empty() && gl_reuse() && resume(S, T, L);
+        bool resumed = arch_[0] && r.imgs.empty() && gl_reuse() && resume(S, T, L);
+        if (!resumed && gl_reuse()) resumed = borrow(s, T, r.session, L);
         if (!resumed && (L != S.cur.size() || m.n_past() != (int) S.cur.size())) {
             int f = m.n_past() == (int) S.cur.size() ? m.rewind_floor((int) L) : 0;
             if (f < (int) L) {
@@ -1623,6 +1631,77 @@ private:
         return true;
     }
 
+    // ---- cross-slot prefix sharing (G9_GL_PREFIX_SHARE, default off; g9-share.h)
+    void init_share() {
+        bool known = true;
+        const char * v = getenv("G9_GL_PREFIX_SHARE");
+        pfx_mode_ = g9share::parse_mode(v, &known);
+        if (!known) fprintf(stderr, "g9-server: G9_GL_PREFIX_SHARE=%s is not off, session or all: ignored (off)\n", v);
+        if (const char * e = getenv("G9_GL_PREFIX_SHARE_MIN")) pfx_min_ = std::max(1, atoi(e));
+        if (pfx_mode_ == g9share::Mode::off) return;
+        if (!S_[0].ck) {
+            fprintf(stderr, "g9-server: G9_GL_PREFIX_SHARE=%s needs checkpoints (G9_GL_CKPT=0 turns it off)\n", g9share::mode_name(pfx_mode_));
+            pfx_mode_ = g9share::Mode::off;
+            return;
+        }
+        fprintf(stderr, "g9-server: Muse Glimmer: a chat that starts as another slot's does copies that prefix (%d tokens or more): %s\n", pfx_min_,
+                pfx_mode_ == g9share::Mode::all ? "between all requests (G9_GL_PREFIX_SHARE=all: a client can learn how another client's prompt starts)"
+                                                : "between requests with the same X-Ruby-Session key only; a request without one shares with nobody");
+    }
+    bool borrow(int self, const std::vector<int32_t> & T, const std::string & key, size_t & L) {
+        Glimmer & m = *m_;
+        Slot & S = S_[self];
+        if (pfx_mode_ == g9share::Mode::off || S_.size() < 2 || !S.ck) return false;
+        const bool here = m.n_past() == (int) S.cur.size() && (L == S.cur.size() || m.rewind_floor((int) L) == (int) L);
+        const size_t have = here ? L : S.ck->longest(std::vector<int32_t>(T.begin(), T.begin() + L));
+        std::vector<g9share::DonorView> v(S_.size());
+        for (size_t s = 0; s < S_.size(); ++s) {
+            const Slot & A = S_[s];
+            v[s].ok = A.ck && m.n_past_of((int) s) == (int) A.cur.size();
+            v[s].owner = &A.owner; v[s].cur = &A.cur; v[s].min_rewind = (size_t) m.min_rewind_of((int) s);
+        }
+        auto ckpt = [&](int s, size_t c, size_t above, const void ** bytes = nullptr, bool * host = nullptr) {
+            size_t k = 0;
+            S_[(size_t) s].ck->each_prefix_of(std::vector<int32_t>(T.begin(), T.begin() + c), above, c, [&](size_t n, const void * p, bool h) {
+                if (n > k) { k = n; if (bytes) { *bytes = p; *host = h; } }
+            });
+            return k;
+        };
+        const g9share::Pick pk = g9share::pick_donor(pfx_mode_, key, T, self, have, (size_t) pfx_min_, v,
+                                                     [&](int s, size_t c, size_t above) { return ckpt(s, c, above); });
+        if (pk.slot < 0) return false;
+        const auto ta = clk::now();
+        Slot & A = S_[(size_t) pk.slot];
+        const int n = (int) pk.n;
+        if (pk.live) {
+            m.copy_seq(pk.slot, n);
+            if (dft_) {   // the drafter's ring as the other slot's is, cut back to n
+                G9_CK(hipMemcpyWithStream(S.dctx.ring.p, A.dctx.ring.p, S.dctx.ring.n, hipMemcpyDeviceToDevice, m.stream()));
+                if (dft_->tsplit() && S.dctx.ring1.p && A.dctx.ring1.p)
+                    G9_CK(hipMemcpyWithStream(S.dctx.ring1.p, A.dctx.ring1.p, S.dctx.ring1.n, hipMemcpyDeviceToDevice, m.peer_stream()));
+                S.dctx.set_bounds(A.dctx.bounds());
+                DFlash2Drafter::trim(S.dctx, n);
+            }
+        } else {
+            const void * bytes = nullptr;
+            bool host = false;
+            if (ckpt(pk.slot, pk.n, pk.n - 1, &bytes, &host) != pk.n) throw std::runtime_error("internal: a slot's checkpoint is gone inside a turn");
+            m.copy_seq(pk.slot, n, false);
+            S.ck->load_bytes(bytes, host, m.stream());
+            got_state(S, n);   // the rings and the drafter's bounds are the checkpoint's
+        }
+        S.cur.assign(T.begin(), T.begin() + n);
+        S.cur_imgs.clear();
+        S.ck->clear();   // taken over the rows just replaced
+        if (!pk.live) S.ck->save(S.cur, m.stream());   // the state is a checkpoint's again: this slot's own from here
+        L = pk.n;
+        fprintf(stderr, "g9-server: slot %d: Muse Glimmer: %d tokens of the prompt copied from slot %d (%s) in %.1f ms\n", self, n, pk.slot,
+                pk.live ? "its live state" : "its checkpoint there", std::chrono::duration<double, std::milli>(clk::now() - ta).count());
+        return true;
+    }
+
+    g9share::Mode pfx_mode_ = g9share::Mode::off;   // G9_GL_PREFIX_SHARE
+    int pfx_min_ = 512;                             // G9_GL_PREFIX_SHARE_MIN
     GGUFFile f_;
     ModelConfig mc_;
     std::unique_ptr<Glimmer> m_;

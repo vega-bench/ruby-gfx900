@@ -228,8 +228,9 @@ static void fit_report_glimmer(const GGUFFile & f, const GlimmerConfig & c, cons
         } else snprintf(b, sizeof b, ", vision on the CPU (G9_VISION_GPU=1: %.2f GB of the home card)", v / 1e9);
         vis = b;
     }
-    printf("  fit (estimate: the engine's own formula, g9-server with %s, %s, prefill chunk %d%s)%s%s%s:\n",
-           slots == 1 ? "one slot" : (std::to_string(slots) + " slots").c_str(), a.what().c_str(), chunk, split_env().c_str(),
+    const KvQuantType gl_kv = fit_glimmer_kv("");
+    printf("  fit (estimate: the engine's own formula, g9-server with %s, %s, %s KV, prefill chunk %d%s)%s%s%s:\n",
+           slots == 1 ? "one slot" : (std::to_string(slots) + " slots").c_str(), a.what().c_str(), fit_glimmer_kv_name(gl_kv), chunk, split_env().c_str(),
            a.dflash.empty() ? "" : ": drafter ", a.dflash.c_str(), vis.c_str());
     const char * ts = getenv("G9_TSPLIT");
     const bool both = !(ts && *ts);

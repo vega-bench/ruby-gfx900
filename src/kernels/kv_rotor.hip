@@ -62,12 +62,42 @@ template <int D> __device__ __forceinline__ void kvr_inv_rotate(float * x, int j
 }
 
 // ---- store: a row takes D / 4 lanes; K and V rows of a (token, KV head) alternate
+template <KvQuantType T, int D>
+__device__ __forceinline__ void kvr_store_row(const float (& x)[4], uint32_t h01, uint32_t h23, int j, uint8_t * out) {
+    if constexpr (T == KvQuantType::F16) {
+        ((uint2 *) out)[j] = make_uint2(h01, h23);
+    } else {
+        // the group's range, over its 16 lanes
+        float lo = x[0], hi = x[0];
+#pragma unroll
+        for (int i = 1; i < 4; ++i) { lo = x[i] < lo ? x[i] : lo; hi = x[i] > hi ? x[i] : hi; }
+#pragma unroll
+        for (int o = 1; o < 16; o <<= 1) {
+            const float l = __shfl_xor(lo, o, 64), h = __shfl_xor(hi, o, 64);
+            lo = l < lo ? l : lo; hi = h > hi ? h : hi;
+        }
+        const KvrQ q = kvr_fit(T, lo, hi);
+        uint32_t * w = (uint32_t *) out;
+        if constexpr (T == KvQuantType::ROTOR4) {
+            const uint32_t c = kvr_code4(x[0], q) | kvr_code4(x[1], q) << 4 | kvr_code4(x[2], q) << 8 | kvr_code4(x[3], q) << 12;
+            const uint32_t c1 = __shfl_xor(c, 1, 64);
+            if (!(j & 1)) w[j >> 1] = c | c1 << 16;
+            if (!(j & 15)) w[D / 8 + (j >> 4)] = q.hdr;
+        } else {
+            w[j] = ((uint32_t) kvr_code8(x[0], q) & 255u) | ((uint32_t) kvr_code8(x[1], q) & 255u) << 8 |
+                   ((uint32_t) kvr_code8(x[2], q) & 255u) << 16 | (uint32_t) kvr_code8(x[3], q) << 24;
+            if (!(j & 15)) w[D / 4 + (j >> 4)] = q.hdr;
+        }
+    }
+}
+
 template <KvQuantType TY, int D>
 __global__ void __launch_bounds__(256)
 k_kv_rotor_store(const float * __restrict__ k, const float * __restrict__ v, uint8_t * __restrict__ kq, uint8_t * __restrict__ vq,
                  uint16_t * __restrict__ kf, uint16_t * __restrict__ vf, const int * __restrict__ d_pos, int p0, int T, int n_kvh,
                  int seed, int n_stage, int n_sink, int n_ring) {
     constexpr int NT = D / 4;
+    constexpr KvQuantType KTY = kv_rotor_k_type(TY), VTY = kv_rotor_v_type(TY);
     const int64_t gl = (int64_t) blockIdx.x * 256 + threadIdx.x;
     const int row = (int) (gl / NT), j = (int) (gl % NT);
     const int kv = row >> 1, t = kv / n_kvh, kvh = kv % n_kvh;
@@ -82,32 +112,8 @@ k_kv_rotor_store(const float * __restrict__ k, const float * __restrict__ v, uin
     const uint32_t h23 = (uint32_t) kvr_f2h(x[2]) | (uint32_t) kvr_f2h(x[3]) << 16;
 
     const size_t at = (size_t) pos * n_kvh + kvh;
-    uint8_t * out = (is_v ? vq : kq) + at * kv_rotor_row_bytes(TY, D);
-    if constexpr (TY == KvQuantType::F16) {
-        ((uint2 *) out)[j] = make_uint2(h01, h23);
-    } else {
-        // the group's range, over its 16 lanes
-        float lo = x[0], hi = x[0];
-#pragma unroll
-        for (int i = 1; i < 4; ++i) { lo = x[i] < lo ? x[i] : lo; hi = x[i] > hi ? x[i] : hi; }
-#pragma unroll
-        for (int o = 1; o < 16; o <<= 1) {
-            const float l = __shfl_xor(lo, o, 64), h = __shfl_xor(hi, o, 64);
-            lo = l < lo ? l : lo; hi = h > hi ? h : hi;
-        }
-        const KvrQ q = kvr_fit(TY, lo, hi);
-        uint32_t * w = (uint32_t *) out;
-        if constexpr (TY == KvQuantType::ROTOR4) {
-            const uint32_t c = kvr_code4(x[0], q) | kvr_code4(x[1], q) << 4 | kvr_code4(x[2], q) << 8 | kvr_code4(x[3], q) << 12;
-            const uint32_t c1 = __shfl_xor(c, 1, 64);
-            if (!(j & 1)) w[j >> 1] = c | c1 << 16;
-            if (!(j & 15)) w[D / 8 + (j >> 4)] = q.hdr;
-        } else {
-            w[j] = ((uint32_t) kvr_code8(x[0], q) & 255u) | ((uint32_t) kvr_code8(x[1], q) & 255u) << 8 |
-                   ((uint32_t) kvr_code8(x[2], q) & 255u) << 16 | (uint32_t) kvr_code8(x[3], q) << 24;
-            if (!(j & 15)) w[D / 4 + (j >> 4)] = q.hdr;
-        }
-    }
+    if (is_v) kvr_store_row<VTY, D>(x, h01, h23, j, vq + at * kv_rotor_row_bytes(VTY, D));
+    else      kvr_store_row<KTY, D>(x, h01, h23, j, kq + at * kv_rotor_row_bytes(KTY, D));
     // the fp16 window. Of a batch longer than the ring only the last n_ring tokens go there: one writer a row
     if (kf && (pos < n_sink || T - 1 - t < n_ring)) {
         const size_t r = (size_t) kvr_win_row(pos, n_sink, n_ring) * n_kvh + kvh;
@@ -228,18 +234,20 @@ struct KvrHead { float q[8], qs, m, l, z, o[8]; };
 
 template <KvQuantType TY, int D, int NQ>
 __device__ __forceinline__ void kvr_key(KvrHead (& hd)[NQ], const KvrRaw & kr, const KvrRaw & vr, bool on) {
-    constexpr bool LOWBIT = TY != KvQuantType::F16;
+    constexpr KvQuantType KTY = kv_rotor_k_type(TY), VTY = kv_rotor_v_type(TY);
+    constexpr bool K_LOWBIT = KTY != KvQuantType::F16;
+    constexpr bool V_LOWBIT = VTY != KvQuantType::F16;
     float w[NQ];
     {
         Kvr8 k;
-        kvr_open<TY>(kr, k);
+        kvr_open<KTY>(kr, k);
 #pragma unroll
         for (int h = 0; h < NQ; ++h) {
             KvrHead & H = hd[h];
             float d = H.q[0] * k.f[0];
 #pragma unroll
             for (int i = 1; i < 8; ++i) d = fmaf(H.q[i], k.f[i], d);
-            if constexpr (LOWBIT) d = fmaf(k.s, d, k.z * H.qs);
+            if constexpr (K_LOWBIT) d = fmaf(k.s, d, k.z * H.qs);
             const float sc = kvr_sum<D / 8>(d);
             // a new maximum rescales the sums; O(log n) of n keys do, the others skip the 8 multiplies
             if (on && sc > H.m) {
@@ -252,13 +260,13 @@ __device__ __forceinline__ void kvr_key(KvrHead (& hd)[NQ], const KvrRaw & kr, c
         }
     }
     Kvr8 v;
-    kvr_open<TY>(vr, v);
+    kvr_open<VTY>(vr, v);
 #pragma unroll
     for (int h = 0; h < NQ; ++h) {
         KvrHead & H = hd[h];
         H.l += w[h];
         float ws = w[h];
-        if constexpr (LOWBIT) { ws = w[h] * v.s; H.z = fmaf(w[h], v.z, H.z); }
+        if constexpr (V_LOWBIT) { ws = w[h] * v.s; H.z = fmaf(w[h], v.z, H.z); }
 #pragma unroll
         for (int i = 0; i < 8; ++i) H.o[i] = fmaf(ws, v.f[i], H.o[i]);
     }
@@ -272,7 +280,8 @@ k_kv_rotor_attn(const float * __restrict__ q, const uint8_t * __restrict__ kq, c
                 const int * __restrict__ d_pos, int p0, int n_kvh, int G, int n_sink, int n_recent, int n_ring, float scale,
                 float * __restrict__ part) {
     constexpr int LN = D / 8, SW = 64 / LN;   // lanes a key, keys a wave
-    constexpr size_t RB = kv_rotor_row_bytes(TY, D);
+    constexpr KvQuantType KTY = kv_rotor_k_type(TY), VTY = kv_rotor_v_type(TY);
+    constexpr size_t RBK = kv_rotor_row_bytes(KTY, D), RBV = kv_rotor_row_bytes(VTY, D);
     const int lane = threadIdx.x, l = lane % LN, sub = lane / LN;
     const int nch = gridDim.x, c = blockIdx.x, h0 = blockIdx.y * NQ, kvh = h0 / G;
     const int step = nch * SW;   // keys are dealt to the waves SW at a time, round robin
@@ -294,8 +303,8 @@ k_kv_rotor_attn(const float * __restrict__ q, const uint8_t * __restrict__ kq, c
     const bool win = TY != KvQuantType::F16 && kf != nullptr;
     const int sink = win ? min(n_sink, n_kv) : 0, rec = win ? max(sink, n_kv - n_recent) : n_kv;
 
-    const uint32_t rs = (uint32_t) n_kvh * (uint32_t) RB, fs = (uint32_t) n_kvh * D * 2u;   // bytes a token
-    const uint8_t * kb = kq + kvh * RB, * vb = vq + kvh * RB;
+    const uint32_t rsk = (uint32_t) n_kvh * (uint32_t) RBK, rsv = (uint32_t) n_kvh * (uint32_t) RBV, fs = (uint32_t) n_kvh * D * 2u;   // bytes a token
+    const uint8_t * kb = kq + kvh * RBK, * vb = vq + kvh * RBV;
     const auto window_key = [&](int t, bool on) {
         const uint32_t o = (uint32_t) kvr_win_row(t, n_sink, n_ring) * fs;
         const KvrRaw kr = kvr_load<KvQuantType::F16, D>((const uint8_t *) (kf + kvh * D), o, l);
@@ -309,9 +318,10 @@ k_kv_rotor_attn(const float * __restrict__ q, const uint8_t * __restrict__ kq, c
         const int hi = rec;
         const auto load = [&](int j, bool & on, KvrRaw & kr, KvrRaw & vr) {
             on = sub < hi - j;
-            const uint32_t o = on ? (uint32_t) sub * rs : 0u;
-            kr = kvr_load<TY, D>(kb + (size_t) j * rs, o, l);
-            vr = kvr_load<TY, D>(vb + (size_t) j * rs, o, l);
+            const uint32_t ok = on ? (uint32_t) sub * rsk : 0u;
+            const uint32_t ov = on ? (uint32_t) sub * rsv : 0u;
+            kr = kvr_load<KTY, D>(kb + (size_t) j * rsk, ok, l);
+            vr = kvr_load<VTY, D>(vb + (size_t) j * rsv, ov, l);
         };
         int j = sink + c * SW;
         if (j < hi) {
@@ -345,9 +355,10 @@ k_kv_rotor_attn(const float * __restrict__ q, const uint8_t * __restrict__ kq, c
         const auto index = [&](int j) { const int i = j + sub; return i < n_idx ? idx[i] : -1; };
         const auto load = [&](int t, bool & on, KvrRaw & kr, KvrRaw & vr) {
             on = t >= sink && t < rec;
-            const uint32_t o = on ? (uint32_t) t * rs : 0u;
-            kr = kvr_load<TY, D>(kb, o, l);
-            vr = kvr_load<TY, D>(vb, o, l);
+            const uint32_t ok = on ? (uint32_t) t * rsk : 0u;
+            const uint32_t ov = on ? (uint32_t) t * rsv : 0u;
+            kr = kvr_load<KTY, D>(kb, ok, l);
+            vr = kvr_load<VTY, D>(vb, ov, l);
         };
         int j = c * SW, t = j < n_idx ? index(j) : -1, tn = j + step < n_idx ? index(j + step) : -1;
         bool on;
@@ -469,8 +480,18 @@ template <class F> void kvr_with_type(KvQuantType t, F && f) {
         case KvQuantType::F16:    f(KvrType<KvQuantType::F16>());    return;
         case KvQuantType::Q8_0:   f(KvrType<KvQuantType::Q8_0>());   return;
         case KvQuantType::ROTOR4: f(KvrType<KvQuantType::ROTOR4>()); return;
+        case KvQuantType::F16_Q8: f(KvrType<KvQuantType::F16_Q8>()); return;
     }
     kvr_bad("type");
+}
+template <class F> void kvr_with_row_type(KvQuantType t, F && f) {
+    switch (t) {
+        case KvQuantType::F16:    f(KvrType<KvQuantType::F16>());    return;
+        case KvQuantType::Q8_0:   f(KvrType<KvQuantType::Q8_0>());   return;
+        case KvQuantType::ROTOR4: f(KvrType<KvQuantType::ROTOR4>()); return;
+        default: break;
+    }
+    kvr_bad("row type");
 }
 int kvr_grid(int64_t rows, int D) { return (int) ((rows * (D / 4) + 255) / 256); }
 // q heads a scan block takes: a K / V load serves all of them
@@ -530,7 +551,8 @@ void kv_rotor_dequant_row(hipStream_t st, const KvRotorCache & c, bool is_v, int
     kvr_check(c);
     if (n < 1) return;
     const int grid = kvr_grid((int64_t) n * c.n_kvh, c.D);
-    kvr_with_type(c.type, [&](auto ty) { kvr_with_d(c.D, [&](auto d) {
+    const KvQuantType rt = is_v ? kv_rotor_v_type(c.type) : kv_rotor_k_type(c.type);
+    kvr_with_row_type(rt, [&](auto ty) { kvr_with_d(c.D, [&](auto d) {
         k_kv_rotor_dequant<decltype(ty)::value, decltype(d)::value><<<grid, 256, 0, st>>>(is_v ? c.v : c.k, out, t0, n, c.n_kvh, c.p.seed, raw ? -1 : c.p.n_stage);
     }); });
 }

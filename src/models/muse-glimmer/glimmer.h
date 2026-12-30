@@ -12,8 +12,8 @@
 // possible down to min_rewind(): W - n_swa + 1 tokens (the prefill chunk) below the furthest position once it has wrapped.
 // Further back: state_regions() / set_restored(), a copy of the rings taken at that length (g9-server's checkpoints).
 //
-// G9_GL_KV=q8_0 | rotor4 (GlimmerOptions::kv_type; f16): the global layers' rows, the only ones that grow with n_ctx, in kv_rotor.h's
-// low-bit formats: 136 / 72 bytes a row of 128 dims, not 256. The sliding-window rings stay f16. Each slot also has an fp16 window of these
+// G9_GL_KV=q8_0 | f16-q8_0 | rotor4 (GlimmerOptions::kv_type; f16): the global layers' rows, the only ones that grow with n_ctx, in kv_rotor.h's
+// low-bit formats: 136 / 72 bytes a row of 128 dims, not 256 (f16-q8_0 keeps K in fp16 and V in rotated q8_0). The sliding-window rings stay f16. Each slot also has an fp16 window of these
 // layers, the first 8 tokens and a ring of the latest 96: a token reads its last 64 keys and the first 8 from there, the ones between from
 // the low-bit rows. decode() and forward_n() (k_gl_attn_lb: k_gl_attn_v2 on such rows) still give the same bits, also in decode_batch
 // and by graph. The ring's slack is a rolled back forward_n; a longer rewind takes the window back from the copy made when the last prompt
@@ -98,7 +98,7 @@ struct GlimmerOptions {
     int n_ctx = 4096;          // a slot
     int prefill_chunk = 1024;  // tokens a prefill chunk (GEMM); G9_PCHUNK overrides
     int n_slots = 1;           // sequences (1 .. 8), each with its own KV cache
-    KvQuantType kv_type = KvQuantType::F16;   // the global layers' K and V; G9_GL_KV=f16|q8_0|rotor4 overrides
+    KvQuantType kv_type = KvQuantType::F16;   // the global layers' K and V; G9_GL_KV=f16|q8_0|f16-q8_0|rotor4 overrides
 };
 
 bool glimmer_is_mat(const TensorInfo & t);   // the tensors Glimmer uploads as matrices (Weights::load is_mat)
@@ -148,6 +148,14 @@ public:
     int n_slots() const { return o_.n_slots; }
     int slot() const { return slot_; }
     void set_slot(int s);             // an uncommitted forward_n is dropped
+    int n_past_of(int slot) const { return slot == slot_ ? n_past_ : ss_[(size_t) slot].n_past; }
+    int min_rewind_of(int slot) const { const int sb = slot == slot_ ? sbase_ : ss_[(size_t) slot].sbase; return sb > 0 ? sb + c_.n_swa - 1 : 0; }
+    // a prefix from another slot (g9-server: G9_GL_PREFIX_SHARE). The active slot becomes slot `from` as that one would be
+    // after set_n_past(n): rows [0, n) of its global layers, its sliding-window rings (and low-bit fp16 windows when lowbit())
+    // with their base, copied on each card on its own stream. `from` itself is not changed. rings = false: the global layers'
+    // rows only, n_past() and the rings stay (the caller then restores a checkpoint at n: set_restored). Throws when n is past
+    // from's length, or below min_rewind_of(from) when rings is true.
+    void copy_seq(int from, int n, bool rings = true);
     // one token for each of nb (1 .. n_slots) different slots, committed: slots[b]'s logits are row b (logits_n, argmax_rows,
     // topk_rows), the bits decode(toks[b]) in that slot gives. Taps only with nb 1. The active slot stays the active one.
     void decode_batch(const int * slots, const int32_t * toks, int nb);
@@ -290,10 +298,12 @@ private:
     // KV: per layer K, V, the slots' one after the other; SWA layers a ring of W_ rows
     std::vector<DevBuf> kc_, vc_;
     int64_t kv_slot(int il) const { return (int64_t) (c_.is_swa[il] ? W_ : o_.n_ctx) * kvrow_; }   // halves a slot (fp16 rows)
-    size_t row_bytes(int il) const { return c_.n_head_kv * kv_rotor_row_bytes(lowbit(il) ? kvq_ : KvQuantType::F16, c_.head_dim); }
-    size_t kv_bytes(int il) const { return (size_t) (c_.is_swa[il] ? W_ : o_.n_ctx) * row_bytes(il); }   // a slot
-    void * Kc(int il) const { return kc_[il].as<char>() + slot_ * kv_bytes(il); }                     // the active slot's
-    void * Vc(int il) const { return vc_[il].as<char>() + slot_ * kv_bytes(il); }
+    size_t k_row_bytes(int il) const { return c_.n_head_kv * kv_rotor_row_bytes(lowbit(il) ? kv_rotor_k_type(kvq_) : KvQuantType::F16, c_.head_dim); }
+    size_t v_row_bytes(int il) const { return c_.n_head_kv * kv_rotor_row_bytes(lowbit(il) ? kv_rotor_v_type(kvq_) : KvQuantType::F16, c_.head_dim); }
+    size_t k_bytes(int il) const { return (size_t) (c_.is_swa[il] ? W_ : o_.n_ctx) * k_row_bytes(il); }   // a slot
+    size_t v_bytes(int il) const { return (size_t) (c_.is_swa[il] ? W_ : o_.n_ctx) * v_row_bytes(il); }
+    void * Kc(int il) const { return kc_[il].as<char>() + slot_ * k_bytes(il); }                          // the active slot's
+    void * Vc(int il) const { return vc_[il].as<char>() + slot_ * v_bytes(il); }
     // low-bit rows in the global layers (kvq_)
     KvQuantType kvq_ = KvQuantType::F16;
     bool lowbit() const { return kvq_ != KvQuantType::F16; }

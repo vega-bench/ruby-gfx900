@@ -607,7 +607,21 @@ static bool glimmer_drafter_split(int n_taps, int n, bool lm_split, int64_t n_vo
     return fit_extra >= s.whole;
 }
 
-FitPlan fit_glimmer_est(const GGUFFile & f, const GlimmerConfig & c0, int chunk, int n_taps, int rank, int n_cards) {
+KvQuantType fit_glimmer_kv(const std::string & arg) {
+    const char * eg = env_set("G9_GL_KV"), * ek = env_set("G9_KV");
+    const std::string v = !arg.empty() ? arg : eg ? eg : ek ? ek : "f16";
+    if (v == "f16") return KvQuantType::F16;
+    if (v == "q8_0") return KvQuantType::Q8_0;
+    if (v == "f16-q8_0") return KvQuantType::F16_Q8;
+    if (v == "rotor4") return KvQuantType::ROTOR4;
+    throw std::runtime_error((!arg.empty() ? "--kv " : eg ? "G9_GL_KV=" : "G9_KV=") + v + ": Muse Glimmer's KV cache is f16, q8_0, f16-q8_0 or rotor4");
+}
+
+const char * fit_glimmer_kv_name(KvQuantType t) {
+    return t == KvQuantType::Q8_0 ? "q8_0" : t == KvQuantType::F16_Q8 ? "f16-q8_0" : t == KvQuantType::ROTOR4 ? "rotor4" : "f16";
+}
+
+FitPlan fit_glimmer_est(const GGUFFile & f, const GlimmerConfig & c0, int chunk, int n_taps, int rank, int n_cards, int kv_type) {
     FitPlan p;   // its hints: fit_glimmer_ctx (not Inkling's, p.ink)
     const bool tied = f.find("output.weight") == nullptr;
     const int n = rank >= 0 ? n_cards : 1;
@@ -656,18 +670,16 @@ FitPlan fit_glimmer_est(const GGUFFile & f, const GlimmerConfig & c0, int chunk,
     big = std::max({2 * F * E, (2 * HQ + 2 * HK) * E, F * E});
     const size_t T = (size_t) std::max(chunk, 24), NMAX = 24;
     const size_t row = HK * 2 * 2;   // K + V of a position, f16
-    KvQuantType gl_kv = KvQuantType::F16;
-    if (const char * e = env_set("G9_GL_KV")) {
-        if (!strcmp(e, "q8_0")) gl_kv = KvQuantType::Q8_0;
-        else if (!strcmp(e, "rotor4")) gl_kv = KvQuantType::ROTOR4;
-    }
-    p.per_token = (size_t) c.n_global() * 2 * (size_t) c.n_head_kv * kv_rotor_row_bytes(gl_kv, c.head_dim);
+    const KvQuantType gl_kv = kv_type >= 0 ? static_cast<KvQuantType>(kv_type) : fit_glimmer_kv("");
+    p.per_token = (size_t) c.n_global() * (size_t) c.n_head_kv *
+                  (kv_rotor_k_row_bytes(gl_kv, c.head_dim) + kv_rotor_v_row_bytes(gl_kv, c.head_dim));
     // SWA layers: a window of n_swa - 1 rows plus a pass (chunk) and the shift scratch (glimmer.hip swa_slide)
     p.per_slot = (size_t) c.n_swa_layers() * (c.n_swa + T) * row + (size_t) c.n_swa * row;
     if (gl_kv != KvQuantType::F16) {
         KvRotorCache kc;
         kc.type = gl_kv; kc.D = c.head_dim; kc.n_kvh = c.n_head_kv;
-        p.per_slot += (size_t) c.n_global() * 2 * kv_rotor_window_bytes(kc);
+        kc.p.n_sink = 8; kc.p.n_ring = 96;   // LB_SINK, LB_RING (lbw_ + lbs_)
+        p.per_slot += (size_t) c.n_global() * 4 * kv_rotor_window_bytes(kc);
     }
     // pass buffers (T rows): residual x2, xn, t, q8, q / gate / ao, k / v, ffn gate / up; logits (NMAX rows, rank 0); taps;
     // attention partials; the prefill attention budget (G9_GL_ATTN_MB, 256); the GEMM's two weight slots (int8 + scales); CommN mailboxes (>2 cards)
@@ -686,17 +698,17 @@ FitPlan fit_glimmer_est(const GGUFFile & f, const GlimmerConfig & c0, int chunk,
     return p;
 }
 
-FitCards fit_glimmer_cards(const GGUFFile & f, const GlimmerConfig & c, int chunk, int n_taps, int n_dev, const FitRoom & room) {
+FitCards fit_glimmer_cards(const GGUFFile & f, const GlimmerConfig & c, int chunk, int n_taps, int n_dev, const FitRoom & room, int kv_type) {
     FitCards r;
     if (const char * ts = env_set("G9_TSPLIT")) {
         const std::vector<int> devs = parse_tsplit(ts, n_dev);
         const int n = (int) devs.size();
         r.kind = "tensor split";
-        add_rank(r, devs[0], 0, "rank 0", fit_glimmer_est(f, c, chunk, n_taps, 0, n));
-        const FitPlan p = fit_glimmer_est(f, c, chunk, n_taps, 1, n);   // the ranks past 0 hold the same
+        add_rank(r, devs[0], 0, "rank 0", fit_glimmer_est(f, c, chunk, n_taps, 0, n, kv_type));
+        const FitPlan p = fit_glimmer_est(f, c, chunk, n_taps, 1, n, kv_type);   // the ranks past 0 hold the same
         for (int k = 1; k < n; ++k) add_rank(r, devs[k], k, rank_name(k), p);
     } else {
-        r.c = {{-1, "one card", fit_glimmer_est(f, c, chunk, n_taps, -1), {0}}};
+        r.c = {{-1, "one card", fit_glimmer_est(f, c, chunk, n_taps, -1, 2, kv_type), {0}}};
     }
     for (FitCard & x : r.c) room(x.dev, x.p);
     return r;
@@ -706,10 +718,10 @@ FitCards fit_glimmer_cards(const GGUFFile & f, const GlimmerConfig & c, int chun
 struct FitHints { std::string model, ctx; };
 static int fit_ctx_hints(const FitPlan & p, int n_ctx, bool ctx_given, int n_slots, const std::string & model_path, const FitHints & hints);
 
-int fit_glimmer_ctx(const GGUFFile & f, const GlimmerConfig & c, int chunk, int n_taps, int n_ctx, bool ctx_given, int n_slots, const std::string & model_path) {
+int fit_glimmer_ctx(const GGUFFile & f, const GlimmerConfig & c, int chunk, int n_taps, int n_ctx, bool ctx_given, int n_slots, const std::string & model_path, int kv_type) {
     int nd = 0;
     G9_CK(hipGetDeviceCount(&nd));
-    const FitCards fc = fit_glimmer_cards(f, c, chunk, n_taps, nd, fit_room_gpu);
+    const FitCards fc = fit_glimmer_cards(f, c, chunk, n_taps, nd, fit_room_gpu, kv_type);
     if (fc.c.size() > 1) {
         std::string s;
         for (const FitCard & x : fc.c)

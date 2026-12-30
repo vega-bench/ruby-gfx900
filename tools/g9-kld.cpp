@@ -26,10 +26,15 @@
 using namespace g9;
 
 static int run(int argc, char ** argv) {
-    if (argc < 3) { fprintf(stderr, "usage: g9-kld MODEL.gguf BASE.kldbase [--chunks N]\n"); return 1; }
+    if (argc < 3) { fprintf(stderr, "usage: g9-kld MODEL.gguf BASE.kldbase [--chunks N] [--prefill] [--kv f16|q8_0|f16-q8_0|rotor4]\n"); return 1; }
     int max_chunks = 1 << 30;
     bool pf = false;   // --prefill: every chunk through Qwen35::prefill (GEMM), all logits from it
-    for (int i = 3; i < argc; ++i) { if (!strcmp(argv[i], "--chunks")) max_chunks = atoi(argv[++i]); else if (!strcmp(argv[i], "--prefill")) pf = true; }
+    std::string kv_arg;
+    for (int i = 3; i < argc; ++i) {
+        if (!strcmp(argv[i], "--chunks") && i + 1 < argc) max_chunks = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--prefill")) pf = true;
+        else if (!strcmp(argv[i], "--kv") && i + 1 < argc) kv_arg = argv[++i];
+    }
     std::ifstream in(argv[2], std::ios::binary);
     char magic[9] = {0};
     in.read(magic, 8);
@@ -61,15 +66,16 @@ static int run(int argc, char ** argv) {
         fm.reset(new Flint(f, mc.flint, o));
     } else if (mc.arch == Arch::GLIMMER) {
         GlimmerOptions o; o.n_ctx = (int) n_ctx; o.prefill_chunk = std::min((int) n_ctx, 1024);
+        o.kv_type = fit_glimmer_kv(kv_arg);
         gm.reset(new Glimmer(f, mc.glim, o));
     } else if (mc.arch == Arch::QWEN35) {
-        QwenOptions o; o.n_ctx = (int) n_ctx; o.load_mtp = false; o.prefill_chunk = pf ? 512 : 0;
+        QwenOptions o; o.n_ctx = (int) n_ctx; o.load_mtp = false; o.prefill_chunk = pf ? 512 : 0; o.kv_q8 = kv_arg == "q8_0";
         qm.reset(new Qwen35(f, mc.qwen, o));
     } else if (mc.arch == Arch::NEMOCHONK) {
         vram_limit_from_env();
         NemoOptions o; o.n_ubatch = fit_nemo_ubatch(); o.spec_max = 0;   // plain decode() / forward(): no verify buffers, no MTP block
         FitNemoOpts fo;
-        fo.kv = o.kv_type = fit_nemo_kv("");
+        fo.kv = o.kv_type = fit_nemo_kv(kv_arg);
         o.n_ctx = fit_nemo_ctx(f, mc.nemo, o.n_ubatch, (int) n_ctx, true, argv[1], fo);
         if (o.n_ctx < (int) n_ctx) throw std::runtime_error("the base's chunks of " + std::to_string(n_ctx) + " tokens exceed the model's context " + std::to_string(o.n_ctx));
         nm.reset(new NemoChonk(f, mc.nemo, o));
@@ -77,7 +83,7 @@ static int run(int argc, char ** argv) {
     } else if (mc.arch != Arch::INKLING) {
         throw std::runtime_error("unsupported architecture: " + f.arch());
     } else {
-        InkOptions o; o.n_ctx = (int) n_ctx; o.all_logits = true;   // --prefill: chunks of G9_INK_UB (1024) tokens through Inkling::forward
+        InkOptions o; o.n_ctx = (int) n_ctx; o.all_logits = true; o.kv_q8 = kv_arg == "q8_0";   // --prefill: chunks of G9_INK_UB (1024) tokens through Inkling::forward
         if (getenv("G9_INK_UB")) o.n_ubatch = atoi(getenv("G9_INK_UB"));
         im.reset(new Inkling(f, mc.ink, o));
     }

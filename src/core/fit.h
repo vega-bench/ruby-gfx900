@@ -102,11 +102,14 @@ FitPlan fit_ink(const GGUFFile & f, const InklingConfig & c, int n_ubatch, int c
 // rank -1: one card; else that rank of the tensor split G9_TSPLIT=a,b[,...] over n_cards (its share of each tensor
 // glimmer_ts_slice cuts; an lm head that is not cut is on rank 0 only). No card needed (free / total 0). The plan's per_token (the
 // global layers' rows) and per_slot (the sliding-window layers' rings) are one slot's: need() and max_ctx() take the slots.
-FitPlan fit_glimmer_est(const GGUFFile & f, const GlimmerConfig & c, int chunk, int n_taps, int rank, int n_cards = 2);
+// kv_type < 0: resolved from G9_GL_KV / G9_KV / f16 (fit_glimmer_kv("")).
+KvQuantType fit_glimmer_kv(const std::string & arg);   // --kv (empty: G9_GL_KV, else G9_KV, else f16): f16, q8_0, f16-q8_0 or rotor4
+const char * fit_glimmer_kv_name(KvQuantType t);
+FitPlan fit_glimmer_est(const GGUFFile & f, const GlimmerConfig & c, int chunk, int n_taps, int rank, int n_cards = 2, int kv_type = -1);
 // the cards of a Glimmer run: one, or the ranks of G9_TSPLIT=a,b[,...] (as fit_qwen_cards)
-FitCards fit_glimmer_cards(const GGUFFile & f, const GlimmerConfig & c, int chunk, int n_taps, int n_dev, const FitRoom & room);
+FitCards fit_glimmer_cards(const GGUFFile & f, const GlimmerConfig & c, int chunk, int n_taps, int n_dev, const FitRoom & room, int kv_type = -1);
 // fit_ctx over fit_glimmer_cards (the card with the least room decides); n_ctx: a slot's
-int fit_glimmer_ctx(const GGUFFile & f, const GlimmerConfig & c, int chunk, int n_taps, int n_ctx, bool ctx_given, int n_slots, const std::string & model_path);
+int fit_glimmer_ctx(const GGUFFile & f, const GlimmerConfig & c, int chunk, int n_taps, int n_ctx, bool ctx_given, int n_slots, const std::string & model_path, int kv_type = -1);
 
 // Flint: n_ubatch the prefill chunk, swa_keep the extra ring rows (FlintOptions), ckpt the checkpoints kept in VRAM (g9-server). Sets G9_LAYOUT=v4
 // (unless set) as Flint's constructor does, so the sizes are the ones it loads.
