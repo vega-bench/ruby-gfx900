@@ -48,6 +48,97 @@ static __device__ __forceinline__ float h2f_lo(uint32_t w) {
 }
 static __device__ __forceinline__ float h2f_hi(uint32_t w) { return h2f_lo(w >> 16); }
 
+// Packed-16 dot products for gfx900 (!G9_HAS_DOT): activations are pre-unpacked into signed 16-bit (even, odd) pairs
+// once in load_y_pk and reused across all R rows (and GATE), and for NC > 1 each chunk's weights are unpacked once
+// per half (8 VGPRs reused across halves A and B) across all NC columns. Gated by a compile-time VGPR budget so
+// long-K / multi-column shapes stay at 2+ waves/SIMD without spilling.
+#if !G9_HAS_DOT && !defined(G9_NO_PK16_ROW)
+#define G9_ROW_PK16 1
+#else
+#define G9_ROW_PK16 0
+#endif
+template <bool C, class A, class B> struct cond_t { using type = A; };
+template <class A, class B> struct cond_t<false, A, B> { using type = B; };
+
+// 4-dword half-chunk packed-16 dots (8 products/half):
+//  - pk_dot4_1:  |w| <= 31 (8*31*127 = 31496 <= 32767), 1 accumulator
+//  - pk_dot4_1b: centered q-32 (|q-32| <= 32 -> 8*32*127 = 32512 <= 32767), initial packed-16 bias a0
+//  - pk_dot4_2:  |w| <= 62 (4*62*127 = 31496 <= 32767), 2 biased accumulators + 2 v_sad_u16
+//  - pk_dot4_4:  |w| <= 128 (2*128*127 = 32512 <= 32767), 4 biased accumulators + 4 v_sad_u16
+static __device__ __forceinline__ int pk_dot4_1(const uint32_t (&e)[4], const uint32_t (&o)[4],
+                                                const uint32_t (&ye)[4], const uint32_t (&yo)[4]) {
+    uint32_t a = g9_pkmulv(e[0], ye[0]);
+    a = g9_pkmadv(o[0], yo[0], a);
+#pragma unroll
+    for (int k = 1; k < 4; ++k) { a = g9_pkmadv(e[k], ye[k], a); a = g9_pkmadv(o[k], yo[k], a); }
+    return g9_hadd16(a);
+}
+static __device__ __forceinline__ int pk_dot4_1b(const uint32_t (&e)[4], const uint32_t (&o)[4],
+                                                 const uint32_t (&ye)[4], const uint32_t (&yo)[4], uint32_t a0) {
+    uint32_t a = a0;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) { a = g9_pkmadv(e[k], ye[k], a); a = g9_pkmadv(o[k], yo[k], a); }
+    return g9_hadd16(a);
+}
+static __device__ __forceinline__ int pk_dot4_2(const uint32_t (&e)[4], const uint32_t (&o)[4],
+                                                const uint32_t (&ye)[4], const uint32_t (&yo)[4]) {
+    const uint32_t bias = g9_pkbias_s();
+    uint32_t a = g9_pkmadv(o[0], yo[0], g9_pkmadvs(e[0], ye[0], bias));
+    a = g9_pkmadv(o[1], yo[1], g9_pkmadv(e[1], ye[1], a));
+    uint32_t b = g9_pkmadv(o[2], yo[2], g9_pkmadvs(e[2], ye[2], bias));
+    b = g9_pkmadv(o[3], yo[3], g9_pkmadv(e[3], ye[3], b));
+    return (int) g9_sad_u16(b, g9_sad_u16(a, 0xFFFE0000u));
+}
+static __device__ __forceinline__ int pk_dot4_4(const uint32_t (&e)[4], const uint32_t (&o)[4],
+                                                const uint32_t (&ye)[4], const uint32_t (&yo)[4]) {
+    const uint32_t bias = g9_pkbias_s();
+    uint32_t sumu = 0xFFFC0000u;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) sumu = g9_sad_u16(g9_pkmadv(o[k], yo[k], g9_pkmadvs(e[k], ye[k], bias)), sumu);
+    return (int) sumu;
+}
+struct YK_pk { uint32_t ae[4], ao[4], be[4], bo[4]; float da, db; int16_t xa, xb; };   // 19 VGPRs
+struct Y4_pk { uint32_t ae[4], ao[4], be[4], bo[4]; float d; };                        // 17 VGPRs
+struct Y3_pk { uint32_t e[4][2], o[4][2]; float d[4]; int16_t s[4]; };                 // 22 VGPRs
+static __device__ __forceinline__ void load_yk_pk(const block_q8_1 * y, int c, YK_pk & Y) {
+    const int p = c >> 1, l0 = (c & 1) * 16;
+    const block_q8_1 * ya = y + 2 * p;
+    const u4v a = ld16(ya->qs + l0), b = ld16(ya[1].qs + l0);
+    uint32_t sa = 0u, sb = 0u;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        Y.ae[k] = g9_sx_even(a[k]); Y.ao[k] = g9_sx_odd(a[k]); sa = g9_pkadd(sa, g9_pkadd(Y.ae[k], Y.ao[k]));
+        Y.be[k] = g9_sx_even(b[k]); Y.bo[k] = g9_sx_odd(b[k]); sb = g9_pkadd(sb, g9_pkadd(Y.be[k], Y.bo[k]));
+    }
+    Y.da = __low2float(ya->ds);
+    Y.db = __low2float(ya[1].ds);
+    Y.xa = (int16_t) g9_hadd16(sa);
+    Y.xb = (int16_t) g9_hadd16(sb);
+}
+static __device__ __forceinline__ void load_y4_pk(const block_q8_1 * y, int c, Y4_pk & v) {
+    const block_q8_1 * yc = y + c;
+    const u4v a = ld16(yc->qs), b = ld16(yc->qs + 16);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        v.ae[k] = g9_sx_even(a[k]); v.ao[k] = g9_sx_odd(a[k]);
+        v.be[k] = g9_sx_even(b[k]); v.bo[k] = g9_sx_odd(b[k]);
+    }
+    v.d = __low2float(yc->ds);
+}
+static __device__ __forceinline__ void load_y3_pk(const block_q8_1 * y, int c, Y3_pk & v) {
+    const int hh = c >> 2, l0 = 8 * (c & 3);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const block_q8_1 * b = y + 4 * hh + j;
+        const uint32_t u0 = *(const uint32_t *) (b->qs + l0), u1 = *(const uint32_t *) (b->qs + l0 + 4);
+        v.e[j][0] = g9_sx_even(u0); v.o[j][0] = g9_sx_odd(u0);
+        v.e[j][1] = g9_sx_even(u1); v.o[j][1] = g9_sx_odd(u1);
+        v.d[j] = __low2float(b->ds);
+        const uint32_t ps = g9_pkadd(g9_pkadd(v.e[j][0], v.o[j][0]), g9_pkadd(v.e[j][1], v.o[j][1]));
+        v.s[j] = (int16_t) g9_hadd16(ps);
+    }
+}
+
 // K-quant activations for a chunk: 16 values of q8_1 block 2p (offset l0) and of block 2p+1, and their scales
 struct YK { u4v a, b; float da, db; };
 static __device__ __forceinline__ void load_yk(const block_q8_1 * y, int c, YK & Y) {
@@ -79,6 +170,10 @@ static __device__ __forceinline__ float fin_k(const SK & S, const YK & Y, int ia
     return Y.da * (S.d * (float) (S.sa * ia) - S.dmin * (float) (S.ma * xa)) +
            Y.db * (S.d * (float) (S.sb * ib) - S.dmin * (float) (S.mb * xb));
 }
+static __device__ __forceinline__ float fin_k_pk(const SK & S, const YK_pk & Y, int ia, int ib) {
+    return Y.da * (S.d * (float) (S.sa * ia) - S.dmin * (float) (S.ma * (int) Y.xa)) +
+           Y.db * (S.d * (float) (S.sb * ib) - S.dmin * (float) (S.mb * (int) Y.xb));
+}
 
 template <ggml_type type> struct kq;
 
@@ -87,10 +182,13 @@ template <ggml_type type> struct kq;
 template <> struct kq<GGML_TYPE_Q4_K> {
     static constexpr int BS = 144;
     typedef YK Y;
+    typedef YK_pk Y_pk;
+    static constexpr bool pk_nc1 = true;
     typedef SK S;
     struct W { u4v h, q; };
     static __device__ __forceinline__ void load_w(const uint8_t * blk, int c, W & w) { w.h = ldw16(blk); w.q = ldw16(blk + 16 + 16 * c); }
     static __device__ __forceinline__ void load_y(const block_q8_1 * y, int c, Y & v) { load_yk(y, c, v); }
+    static __device__ __forceinline__ void load_y_pk(const block_q8_1 * y, int c, Y_pk & v) { load_yk_pk(y, c, v); }
     static __device__ __forceinline__ void prep(const W & w, int c, S & s) { prep_k(w.h, c, s); }
     static __device__ __forceinline__ float dot(const W & w, const S & s, const Y & v, int) {
         int ia = 0, ib = 0;
@@ -102,18 +200,48 @@ template <> struct kq<GGML_TYPE_Q4_K> {
         }
         return fin_k(s, v, ia, ib);
     }
+    static __device__ __forceinline__ float dot_pk(const W & w, const S & s, const Y_pk & v, int) {
+        uint32_t aa = 0u, ab = 0u;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t q = w.q[k];
+            aa = k == 0 ? g9_pkmulv(q & 0x000F000Fu, v.ae[0]) : g9_pkmadv(q & 0x000F000Fu, v.ae[k], aa);
+            aa = g9_pkmadv((q >> 8) & 0x000F000Fu, v.ao[k], aa);
+            ab = k == 0 ? g9_pkmulv((q >> 4) & 0x000F000Fu, v.be[0]) : g9_pkmadv((q >> 4) & 0x000F000Fu, v.be[k], ab);
+            ab = g9_pkmadv(g9_pklshr(q, 12), v.bo[k], ab);
+        }
+        return fin_k_pk(s, v, g9_hadd16(aa), g9_hadd16(ab));
+    }
+    template <int NC> static __device__ __forceinline__ void dot_pk_n(const W & w, const S & s, int, const Y_pk (&Y)[NC], bool live, float (&acc)[NC]) {
+        uint32_t e[4], o[4];
+        int ia[NC];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) { e[k] = w.q[k] & 0x000F000Fu; o[k] = (w.q[k] >> 8) & 0x000F000Fu; }
+#pragma unroll
+        for (int j = 0; j < NC; ++j) ia[j] = pk_dot4_1(e, o, Y[j].ae, Y[j].ao);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) { e[k] = (w.q[k] >> 4) & 0x000F000Fu; o[k] = g9_pklshr(w.q[k], 12); }
+#pragma unroll
+        for (int j = 0; j < NC; ++j) {
+            const int ib = pk_dot4_1(e, o, Y[j].be, Y[j].bo);
+            acc[j] += live ? fin_k_pk(s, Y[j], ia[j], ib) : 0.0f;
+        }
+    }
 };
 
 // Q5_K: 176-byte super-block (dm, scales[12], qh[32], qs[128]); as Q4_K plus a 5th bit from qh[l0 + i] bits 2p / 2p+1.
 template <> struct kq<GGML_TYPE_Q5_K> {
     static constexpr int BS = 176;
     typedef YK Y;
+    typedef YK_pk Y_pk;
+    static constexpr bool pk_nc1 = true;
     typedef SK S;
     struct W { u4v h, qh, q; };
     static __device__ __forceinline__ void load_w(const uint8_t * blk, int c, W & w) {
         w.h = ldw16(blk); w.qh = ldw16(blk + 16 + (c & 1) * 16); w.q = ldw16(blk + 48 + 16 * c);
     }
     static __device__ __forceinline__ void load_y(const block_q8_1 * y, int c, Y & v) { load_yk(y, c, v); }
+    static __device__ __forceinline__ void load_y_pk(const block_q8_1 * y, int c, Y_pk & v) { load_yk_pk(y, c, v); }
     static __device__ __forceinline__ void prep(const W & w, int c, S & s) { prep_k(w.h, c, s); }
     static __device__ __forceinline__ float dot(const W & w, const S & s, const Y & v, int c) {
         const int ja = 2 * (c >> 1), jb = ja + 1;
@@ -126,6 +254,44 @@ template <> struct kq<GGML_TYPE_Q5_K> {
         }
         return fin_k(s, v, ia, ib);
     }
+    // 8 weights per half -> 8 * 31 * 127 = 31496 <= 32767: fits signed int16 directly with no bias
+    static __device__ __forceinline__ float dot_pk(const W & w, const S & s, const Y_pk & v, int c) {
+        const int ja = 2 * (c >> 1), jb = ja + 1;
+        uint32_t aa = 0u, ab = 0u;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t q = w.q[k], h = w.qh[k];
+            const uint32_t qa = (q & 0x0F0F0F0Fu) | (((h >> ja) & 0x01010101u) << 4);
+            const uint32_t qb = ((q >> 4) & 0x0F0F0F0Fu) | (((h >> jb) & 0x01010101u) << 4);
+            aa = k == 0 ? g9_pkmulv(qa & 0x00FF00FFu, v.ae[0]) : g9_pkmadv(qa & 0x00FF00FFu, v.ae[k], aa);
+            aa = g9_pkmadv(g9_pklshr(qa, 8), v.ao[k], aa);
+            ab = k == 0 ? g9_pkmulv(qb & 0x00FF00FFu, v.be[0]) : g9_pkmadv(qb & 0x00FF00FFu, v.be[k], ab);
+            ab = g9_pkmadv(g9_pklshr(qb, 8), v.bo[k], ab);
+        }
+        return fin_k_pk(s, v, g9_hadd16(aa), g9_hadd16(ab));
+    }
+    template <int NC> static __device__ __forceinline__ void dot_pk_n(const W & w, const S & s, int c, const Y_pk (&Y)[NC], bool live, float (&acc)[NC]) {
+        const int ja = 2 * (c >> 1), jb = ja + 1;
+        uint32_t e[4], o[4];
+        int ia[NC];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t qa = (w.q[k] & 0x0F0F0F0Fu) | (((w.qh[k] >> ja) & 0x01010101u) << 4);
+            e[k] = qa & 0x00FF00FFu; o[k] = g9_pklshr(qa, 8);
+        }
+#pragma unroll
+        for (int j = 0; j < NC; ++j) ia[j] = pk_dot4_1(e, o, Y[j].ae, Y[j].ao);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t qb = ((w.q[k] >> 4) & 0x0F0F0F0Fu) | (((w.qh[k] >> jb) & 0x01010101u) << 4);
+            e[k] = qb & 0x00FF00FFu; o[k] = g9_pklshr(qb, 8);
+        }
+#pragma unroll
+        for (int j = 0; j < NC; ++j) {
+            const int ib = pk_dot4_1(e, o, Y[j].be, Y[j].bo);
+            acc[j] += live ? fin_k_pk(s, Y[j], ia[j], ib) : 0.0f;
+        }
+    }
 };
 
 // IQ4_XS: 136-byte super-block (d, scales_h, scales_l[4], qs[128]); chunk c = sub-block c: 16 bytes at 8 + 16c, low
@@ -133,6 +299,8 @@ template <> struct kq<GGML_TYPE_Q5_K> {
 template <> struct kq<GGML_TYPE_IQ4_XS> {
     static constexpr int BS = 136;
     struct Y { u4v a, b; float d; };
+    typedef Y4_pk Y_pk;
+    static constexpr bool pk_nc1 = false;   // |w| <= 127: 1-col ties sdot4, multi-col wins by unpacking once
     struct S { float dl; };
     struct W { uint2 h; u4v q; };
     static __device__ __forceinline__ void load_w(const uint8_t * blk, int c, W & w) { w.h = ldw<uint2>(blk); w.q = ldw16(blk + 8 + 16 * c); }
@@ -140,6 +308,7 @@ template <> struct kq<GGML_TYPE_IQ4_XS> {
         const block_q8_1 * yc = y + c;
         v.a = ld16(yc->qs); v.b = ld16(yc->qs + 16); v.d = __low2float(yc->ds);
     }
+    static __device__ __forceinline__ void load_y_pk(const block_q8_1 * y, int c, Y_pk & v) { load_y4_pk(y, c, v); }
     static __device__ __forceinline__ void prep(const W & w, int c, S & s) {
         const int sh = (int) (w.h.x >> 16);
         const int sl = (int) ((w.h.y >> (8 * (c >> 1))) & 255u);
@@ -191,6 +360,31 @@ template <> struct kq<GGML_TYPE_IQ4_XS> {
         for (int k = 0; k < 4; ++k) { g[k] = lut_s(w.q[k]); g[4 + k] = lut_s(w.q[k] >> 4); }
     }
     static __device__ __forceinline__ float comb(int ra, int rb, const S & s, const Y & v) { return v.d * s.dl * (float) (ra + rb); }
+    static __device__ __forceinline__ float dot_pk(const W & w, const S & s, const Y_pk & v, int) {
+        uint32_t e[4], o[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) { const uint32_t g = (uint32_t) lut_s(w.q[k]); e[k] = g9_sx_even(g); o[k] = g9_sx_odd(g); }
+        const int ra = pk_dot4_4(e, o, v.ae, v.ao);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) { const uint32_t g = (uint32_t) lut_s(w.q[k] >> 4); e[k] = g9_sx_even(g); o[k] = g9_sx_odd(g); }
+        const int rb = pk_dot4_4(e, o, v.be, v.bo);
+        return v.d * s.dl * (float) (ra + rb);
+    }
+    template <int NC> static __device__ __forceinline__ void dot_pk_n(const W & w, const S & s, int, const Y_pk (&Y)[NC], bool live, float (&acc)[NC]) {
+        uint32_t e[4], o[4];
+        int ra[NC];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) { const uint32_t g = (uint32_t) lut_s(w.q[k]); e[k] = g9_sx_even(g); o[k] = g9_sx_odd(g); }
+#pragma unroll
+        for (int j = 0; j < NC; ++j) ra[j] = pk_dot4_4(e, o, Y[j].ae, Y[j].ao);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) { const uint32_t g = (uint32_t) lut_s(w.q[k] >> 4); e[k] = g9_sx_even(g); o[k] = g9_sx_odd(g); }
+#pragma unroll
+        for (int j = 0; j < NC; ++j) {
+            const int rb = pk_dot4_4(e, o, Y[j].be, Y[j].bo);
+            acc[j] += live ? Y[j].d * s.dl * (float) (ra[j] + rb) : 0.0f;
+        }
+    }
 };
 
 // ruby R4 (repack.h): V = 0 from IQ3_XXS (magnitudes {4, 12, ..., 52, 62}, value d (1 + 2 s) m / 4), 1 from IQ3_S
@@ -199,12 +393,15 @@ template <> struct kq<GGML_TYPE_IQ4_XS> {
 template <int V, bool H> struct kq_r4 {
     static constexpr int BS = H ? 144 : 136, QO = H ? 16 : 8;
     typedef kq<GGML_TYPE_IQ4_XS>::Y Y;
+    typedef Y4_pk Y_pk;
+    static constexpr bool pk_nc1 = true;
     struct W { uint32_t hx, s0, s1; u4v q; };
     struct S { float da, db; };
     static __device__ __forceinline__ void load_w(const uint8_t * blk, int c, W & w) {
         w.hx = ldw<uint32_t>(blk); w.s0 = ldw<uint32_t>(blk + 4); w.s1 = H ? ldw<uint32_t>(blk + 8) : 0u; w.q = ldw16(blk + QO + 16 * c);
     }
     static __device__ __forceinline__ void load_y(const block_q8_1 * y, int c, Y & v) { kq<GGML_TYPE_IQ4_XS>::load_y(y, c, v); }
+    static __device__ __forceinline__ void load_y_pk(const block_q8_1 * y, int c, Y_pk & v) { load_y4_pk(y, c, v); }
     static __device__ __forceinline__ void prep(const W & w, int c, S & s) {
         const float f = h2f_lo(w.hx) * (V == 0 ? 0.25f : V == 1 ? 1.0f : 0.125f);
         if constexpr (H) {
@@ -258,6 +455,35 @@ template <int V, bool H> struct kq_r4 {
         if constexpr (H) return v.d * (s.da * (float) ra + s.db * (float) rb);
         else             return v.d * s.da * (float) (ra + rb);
     }
+    static __device__ __forceinline__ float comb_pk(int ra, int rb, const S & s, const Y_pk & v) {
+        if constexpr (H) return v.d * (s.da * (float) ra + s.db * (float) rb);
+        else             return v.d * s.da * (float) (ra + rb);
+    }
+    static __device__ __forceinline__ float dot_pk(const W & w, const S & s, const Y_pk & v, int) {
+        uint32_t e[4], o[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) { const uint32_t g = (uint32_t) lut_s(w.q[k]); e[k] = g9_sx_even(g); o[k] = g9_sx_odd(g); }
+        const int ra = V == 1 ? pk_dot4_1(e, o, v.ae, v.ao) : pk_dot4_2(e, o, v.ae, v.ao);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) { const uint32_t g = (uint32_t) lut_s(w.q[k] >> 4); e[k] = g9_sx_even(g); o[k] = g9_sx_odd(g); }
+        const int rb = V == 1 ? pk_dot4_1(e, o, v.be, v.bo) : pk_dot4_2(e, o, v.be, v.bo);
+        return comb_pk(ra, rb, s, v);
+    }
+    template <int NC> static __device__ __forceinline__ void dot_pk_n(const W & w, const S & s, int, const Y_pk (&Y)[NC], bool live, float (&acc)[NC]) {
+        uint32_t e[4], o[4];
+        int ra[NC];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) { const uint32_t g = (uint32_t) lut_s(w.q[k]); e[k] = g9_sx_even(g); o[k] = g9_sx_odd(g); }
+#pragma unroll
+        for (int j = 0; j < NC; ++j) ra[j] = V == 1 ? pk_dot4_1(e, o, Y[j].ae, Y[j].ao) : pk_dot4_2(e, o, Y[j].ae, Y[j].ao);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) { const uint32_t g = (uint32_t) lut_s(w.q[k] >> 4); e[k] = g9_sx_even(g); o[k] = g9_sx_odd(g); }
+#pragma unroll
+        for (int j = 0; j < NC; ++j) {
+            const int rb = V == 1 ? pk_dot4_1(e, o, Y[j].be, Y[j].bo) : pk_dot4_2(e, o, Y[j].be, Y[j].bo);
+            acc[j] += live ? comb_pk(ra[j], rb, s, Y[j]) : 0.0f;
+        }
+    }
 };
 template <> struct kq<G9_R4X>  : kq_r4<0, false> {};
 template <> struct kq<G9_R4S>  : kq_r4<1, false> {};
@@ -271,6 +497,8 @@ template <> struct kq<G9_R42H> : kq_r4<2, true> {};
 template <> struct kq<GGML_TYPE_Q6_K> {
     static constexpr int BS = 210;
     struct Y { u4v a, b; float da, db; int sa, sb; };
+    struct Y_pk { uint32_t ae[4], ao[4], be[4], bo[4]; float da, db; uint32_t ia0, ib0; };   // 20 VGPRs
+    static constexpr bool pk_nc1 = true;
     struct S { float fa, fb; int sh; };
     struct W { u4v sc; uint32_t dd; u4v qh, q; };
     static __device__ __forceinline__ void load_w(const uint8_t * blk, int c, W & w) {
@@ -287,6 +515,20 @@ template <> struct kq<GGML_TYPE_Q6_K> {
 #pragma unroll
         for (int k = 0; k < 4; ++k) { sa = dot4(0x01010101, (int) v.a[k], sa); sb = dot4(0x01010101, (int) v.b[k], sb); }
         v.sa = sa; v.sb = sb;
+    }
+    static __device__ __forceinline__ void load_y_pk(const block_q8_1 * y, int c, Y_pk & v) {
+        const int n = c >> 2, sub = c & 3, off = 16 * (sub & 1);
+        const block_q8_1 * ya = y + 4 * n + (sub >> 1), * yb = ya + 2;
+        const u4v a = ld16(ya->qs + off), b = ld16(yb->qs + off);
+        uint32_t pa = 0u, pb = 0u;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            v.ae[k] = g9_sx_even(a[k]); v.ao[k] = g9_sx_odd(a[k]); pa = g9_pkadd(pa, g9_pkadd(v.ae[k], v.ao[k]));
+            v.be[k] = g9_sx_even(b[k]); v.bo[k] = g9_sx_odd(b[k]); pb = g9_pkadd(pb, g9_pkadd(v.be[k], v.bo[k]));
+        }
+        v.da = __low2float(ya->ds); v.db = __low2float(yb->ds);
+        auto neg32 = [](uint32_t x) { return __builtin_bit_cast(uint32_t, (g9_us2) ((g9_us2) {0, 0} - __builtin_bit_cast(g9_us2, x) * (g9_us2) {32, 32})); };
+        v.ia0 = neg32(pa); v.ib0 = neg32(pb);
     }
     static __device__ __forceinline__ void prep(const W & w, int c, S & s) {
         const int n = c >> 2, sub = c & 3;
@@ -305,6 +547,40 @@ template <> struct kq<GGML_TYPE_Q6_K> {
         }
         return v.da * s.fa * (float) (ia - 32 * v.sa) + v.db * s.fb * (float) (ib - 32 * v.sb);
     }
+    // ia0 / ib0 carry -32 * sum(y) per half, so each half holds sum((q - 32) * y) in [-32512, 32512]
+    static __device__ __forceinline__ float dot_pk(const W & w, const S & s, const Y_pk & v, int) {
+        uint32_t aa = v.ia0, ab = v.ib0;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t q = w.q[k], h = w.qh[k] >> s.sh;
+            const uint32_t qa = (q & 0x0F0F0F0Fu) | ((h & 0x03030303u) << 4);
+            const uint32_t qb = ((q >> 4) & 0x0F0F0F0Fu) | (((h >> 4) & 0x03030303u) << 4);
+            aa = g9_pkmadv(qa & 0x00FF00FFu, v.ae[k], aa); aa = g9_pkmadv(g9_pklshr(qa, 8), v.ao[k], aa);
+            ab = g9_pkmadv(qb & 0x00FF00FFu, v.be[k], ab); ab = g9_pkmadv(g9_pklshr(qb, 8), v.bo[k], ab);
+        }
+        return v.da * s.fa * (float) g9_hadd16(aa) + v.db * s.fb * (float) g9_hadd16(ab);
+    }
+    template <int NC> static __device__ __forceinline__ void dot_pk_n(const W & w, const S & s, int, const Y_pk (&Y)[NC], bool live, float (&acc)[NC]) {
+        uint32_t e[4], o[4];
+        int ia[NC];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t qa = (w.q[k] & 0x0F0F0F0Fu) | (((w.qh[k] >> s.sh) & 0x03030303u) << 4);
+            e[k] = qa & 0x00FF00FFu; o[k] = g9_pklshr(qa, 8);
+        }
+#pragma unroll
+        for (int j = 0; j < NC; ++j) ia[j] = pk_dot4_1b(e, o, Y[j].ae, Y[j].ao, Y[j].ia0);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t qb = ((w.q[k] >> 4) & 0x0F0F0F0Fu) | ((((w.qh[k] >> s.sh) >> 4) & 0x03030303u) << 4);
+            e[k] = qb & 0x00FF00FFu; o[k] = g9_pklshr(qb, 8);
+        }
+#pragma unroll
+        for (int j = 0; j < NC; ++j) {
+            const int ib = pk_dot4_1b(e, o, Y[j].be, Y[j].bo, Y[j].ib0);
+            acc[j] += live ? (Y[j].da * s.fa * (float) ia[j] + Y[j].db * s.fb * (float) ib) : 0.0f;
+        }
+    }
 };
 
 // Q3_K: 110-byte super-block (hmask[32], qs[64], scales[12], d). Weight 128h + 32j + l (h 0..1, j 0..3, l 0..31) =
@@ -314,6 +590,8 @@ template <> struct kq<GGML_TYPE_Q6_K> {
 template <> struct kq<GGML_TYPE_Q3_K> {
     static constexpr int BS = 110;
     struct Y { uint2 u[4]; float d[4]; int s[4]; };
+    typedef Y3_pk Y_pk;
+    static constexpr bool pk_nc1 = true;
     struct S { float d; int sc[4]; };
     struct W { uint32_t sc0, sc1, sc2, dd; uint2 q, h; };
     static __device__ __forceinline__ void load_y(const block_q8_1 * y, int c, Y & v) {
@@ -327,6 +605,7 @@ template <> struct kq<GGML_TYPE_Q3_K> {
             v.s[j] = dot4(0x01010101, (int) v.u[j].x, dot4(0x01010101, (int) v.u[j].y, 0));
         }
     }
+    static __device__ __forceinline__ void load_y_pk(const block_q8_1 * y, int c, Y_pk & v) { load_y3_pk(y, c, v); }
     static __device__ __forceinline__ void prep(const W & w, int c, S & s) {
         const int hh = c >> 2, hi = (c & 3) >> 1;
 #pragma unroll
@@ -350,6 +629,45 @@ template <> struct kq<GGML_TYPE_Q3_K> {
             acc += v.d[j] * (float) (si * s.sc[j]);
         }
         return s.d * acc;
+    }
+    static __device__ __forceinline__ float dot_pk(const W & w, const S & s, const Y_pk & v, int c) {
+        const int hb0 = 4 * (c >> 2);
+        float acc = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t q0 = ((w.q.x >> (2 * j)) & 0x03030303u) | (((w.h.x >> (hb0 + j)) & 0x01010101u) << 2);
+            const uint32_t q1 = ((w.q.y >> (2 * j)) & 0x03030303u) | (((w.h.y >> (hb0 + j)) & 0x01010101u) << 2);
+            uint32_t a = g9_pkmulv(q0 & 0x00FF00FFu, v.e[j][0]);
+            a = g9_pkmadv(g9_pklshr(q0, 8), v.o[j][0], a);
+            a = g9_pkmadv(q1 & 0x00FF00FFu, v.e[j][1], a);
+            a = g9_pkmadv(g9_pklshr(q1, 8), v.o[j][1], a);
+            const int si = g9_hadd16(a) - 4 * (int) v.s[j];
+            acc += v.d[j] * (float) (si * s.sc[j]);
+        }
+        return s.d * acc;
+    }
+    template <int NC> static __device__ __forceinline__ void dot_pk_n(const W & w, const S & s, int c, const Y_pk (&Y)[NC], bool live, float (&acc)[NC]) {
+        const int hb0 = 4 * (c >> 2);
+        float a_c[NC];
+#pragma unroll
+        for (int t = 0; t < NC; ++t) a_c[t] = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t q0 = ((w.q.x >> (2 * j)) & 0x03030303u) | (((w.h.x >> (hb0 + j)) & 0x01010101u) << 2);
+            const uint32_t q1 = ((w.q.y >> (2 * j)) & 0x03030303u) | (((w.h.y >> (hb0 + j)) & 0x01010101u) << 2);
+            const uint32_t e0 = q0 & 0x00FF00FFu, o0 = g9_pklshr(q0, 8), e1 = q1 & 0x00FF00FFu, o1 = g9_pklshr(q1, 8);
+#pragma unroll
+            for (int t = 0; t < NC; ++t) {
+                uint32_t a = g9_pkmulv(e0, Y[t].e[j][0]);
+                a = g9_pkmadv(o0, Y[t].o[j][0], a);
+                a = g9_pkmadv(e1, Y[t].e[j][1], a);
+                a = g9_pkmadv(o1, Y[t].o[j][1], a);
+                const int si = g9_hadd16(a) - 4 * (int) Y[t].s[j];
+                a_c[t] += Y[t].d[j] * (float) (si * s.sc[j]);
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < NC; ++t) acc[t] += live ? s.d * a_c[t] : 0.0f;
     }
 };
 
@@ -380,9 +698,12 @@ __shared__ uint32_t g906_iq3s_tab[512];
 template <> struct kq<GGML_TYPE_IQ3_S> {
     static constexpr int BS = 110;
     typedef kq<GGML_TYPE_IQ4_XS>::Y Y;
+    typedef Y4_pk Y_pk;
+    static constexpr bool pk_nc1 = true;
     struct S { float dl; uint32_t qh; };
     struct W { uint32_t d, sc, qhw, sg; uint2 q; };
     static __device__ __forceinline__ void load_y(const block_q8_1 * y, int c, Y & v) { kq<GGML_TYPE_IQ4_XS>::load_y(y, c, v); }
+    static __device__ __forceinline__ void load_y_pk(const block_q8_1 * y, int c, Y_pk & v) { load_y4_pk(y, c, v); }
     static __device__ __forceinline__ void prep(const W & w, int c, S & s) {
         s.dl = h2f_lo(w.d) * (float) (1 + 2 * (int) ((w.sc >> (4 * c)) & 15u));
         s.qh = (w.qhw >> (8 * (c & 3))) & 255u;
@@ -419,6 +740,44 @@ template <> struct kq<GGML_TYPE_IQ3_S> {
         }
     }
     static __device__ __forceinline__ float comb(int ra, int rb, const S & s, const Y & v) { return v.d * s.dl * (float) (ra + rb); }
+    static __device__ __forceinline__ void dec_half_pk(const W & w, const S & s, int m0, uint32_t (&e)[4], uint32_t (&o)[4]) {
+        const uint32_t qw = m0 == 0 ? w.q.x : w.q.y;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int m = m0 + k;
+            const uint32_t qb = (qw >> (8 * k)) & 255u;
+            const uint32_t gg = g906_iq3s_tab[qb | (((s.qh >> m) & 1u) << 8)];
+#if G906_IQ3S_SB
+            const uint2 sm = g906_sb_tab[(w.sg >> (8 * (m >> 1))) & 255u];
+            const uint32_t msk = (m & 1) ? sm.y : sm.x;
+#else
+            const uint32_t msk = ((((w.sg >> (4 * m)) & 15u) * 0x00204081u) & 0x01010101u) * 0xFFu;
+#endif
+            const uint32_t gv = (gg ^ msk) + (msk & 0x01010101u);
+            e[k] = g9_sx_even(gv); o[k] = g9_sx_odd(gv);
+        }
+    }
+    static __device__ __forceinline__ float dot_pk(const W & w, const S & s, const Y_pk & v, int) {
+        uint32_t e[4], o[4];
+        dec_half_pk(w, s, 0, e, o);
+        const int ra = pk_dot4_1(e, o, v.ae, v.ao);
+        dec_half_pk(w, s, 4, e, o);
+        const int rb = pk_dot4_1(e, o, v.be, v.bo);
+        return v.d * s.dl * (float) (ra + rb);
+    }
+    template <int NC> static __device__ __forceinline__ void dot_pk_n(const W & w, const S & s, int, const Y_pk (&Y)[NC], bool live, float (&acc)[NC]) {
+        uint32_t e[4], o[4];
+        int ra[NC];
+        dec_half_pk(w, s, 0, e, o);
+#pragma unroll
+        for (int j = 0; j < NC; ++j) ra[j] = pk_dot4_1(e, o, Y[j].ae, Y[j].ao);
+        dec_half_pk(w, s, 4, e, o);
+#pragma unroll
+        for (int j = 0; j < NC; ++j) {
+            const int rb = pk_dot4_1(e, o, Y[j].be, Y[j].bo);
+            acc[j] += live ? Y[j].d * s.dl * (float) (ra[j] + rb) : 0.0f;
+        }
+    }
 };
 // a per-type LDS table filled at the start of a block (N entries; 0 = none)
 template <ggml_type type> struct ktab { static constexpr int N = 0; static __device__ __forceinline__ void fill(int, int) {} };
@@ -534,9 +893,12 @@ __shared__ uint32_t g906_iq3xxs_tab[256];
 template <> struct kq<GGML_TYPE_IQ3_XXS> {
     static constexpr int BS = 98;
     typedef kq<GGML_TYPE_IQ4_XS>::Y Y;
+    typedef Y4_pk Y_pk;
+    static constexpr bool pk_nc1 = true;
     struct S { float dl; };
     struct W { uint32_t d, sg; uint2 q; };
     static __device__ __forceinline__ void load_y(const block_q8_1 * y, int c, Y & v) { kq<GGML_TYPE_IQ4_XS>::load_y(y, c, v); }
+    static __device__ __forceinline__ void load_y_pk(const block_q8_1 * y, int c, Y_pk & v) { load_y4_pk(y, c, v); }
     static __device__ __forceinline__ void prep(const W & w, int, S & s) {
         s.dl = h2f_lo(w.d) * (float) (2 * (int) (w.sg >> 28) + 1) * 0.25f;
     }
@@ -586,6 +948,51 @@ template <> struct kq<GGML_TYPE_IQ3_XXS> {
         }
     }
     static __device__ __forceinline__ float comb(int ra, int rb, const S & s, const Y & v) { return v.d * s.dl * (float) (ra + rb); }
+    static __device__ __forceinline__ void dec_half_pk(const W & w, int l0, uint32_t (&e)[4], uint32_t (&o)[4]) {
+        const uint32_t qw = l0 == 0 ? w.q.x : w.q.y;
+#pragma unroll
+        for (int ll = 0; ll < 2; ++ll) {
+            const int l = l0 + ll;
+            const uint32_t s7 = (w.sg >> (7 * l)) & 127u;
+#if G906_IQ_SGN
+            const uint2 sm = g906_ks_tab[s7];
+#else
+            const uint32_t s8 = s7 | (((uint32_t) __builtin_popcount(s7) & 1u) << 7);
+#endif
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int k = 2 * ll + h;
+                const uint32_t qb = (qw >> (8 * k)) & 255u;
+#if G906_IQ_SGN
+                const uint32_t gv = g906_sapply(G906_TAB(g906_iq3xxs_tab, iq3xxs_grid, uint32_t, qb), h ? sm.y : sm.x);
+#else
+                const uint32_t gv = g906_sflip(G906_TAB(g906_iq3xxs_tab, iq3xxs_grid, uint32_t, qb), s8 >> (4 * h));
+#endif
+                e[k] = g9_sx_even(gv); o[k] = g9_sx_odd(gv);
+            }
+        }
+    }
+    static __device__ __forceinline__ float dot_pk(const W & w, const S & s, const Y_pk & v, int) {
+        uint32_t e[4], o[4];
+        dec_half_pk(w, 0, e, o);
+        const int ra = pk_dot4_2(e, o, v.ae, v.ao);
+        dec_half_pk(w, 2, e, o);
+        const int rb = pk_dot4_2(e, o, v.be, v.bo);
+        return v.d * s.dl * (float) (ra + rb);
+    }
+    template <int NC> static __device__ __forceinline__ void dot_pk_n(const W & w, const S & s, int, const Y_pk (&Y)[NC], bool live, float (&acc)[NC]) {
+        uint32_t e[4], o[4];
+        int ra[NC];
+        dec_half_pk(w, 0, e, o);
+#pragma unroll
+        for (int j = 0; j < NC; ++j) ra[j] = pk_dot4_2(e, o, Y[j].ae, Y[j].ao);
+        dec_half_pk(w, 2, e, o);
+#pragma unroll
+        for (int j = 0; j < NC; ++j) {
+            const int rb = pk_dot4_2(e, o, Y[j].be, Y[j].bo);
+            acc[j] += live ? Y[j].d * s.dl * (float) (ra[j] + rb) : 0.0f;
+        }
+    }
 };
 template <> struct ktab<GGML_TYPE_IQ3_XXS> {
     static constexpr int N = G906_IQ_LDS ? 256 : 0;
@@ -599,9 +1006,12 @@ __shared__ uint2 g906_iq2s_tab[1024];
 template <> struct kq<GGML_TYPE_IQ2_S> {
     static constexpr int BS = 82;
     typedef kq<GGML_TYPE_IQ4_XS>::Y Y;
+    typedef Y4_pk Y_pk;
+    static constexpr bool pk_nc1 = true;
     struct S { float d0, d1; uint32_t qh; };
     struct W { uint32_t d, qhw, scw, q, sg; };
     static __device__ __forceinline__ void load_y(const block_q8_1 * y, int c, Y & v) { kq<GGML_TYPE_IQ4_XS>::load_y(y, c, v); }
+    static __device__ __forceinline__ void load_y_pk(const block_q8_1 * y, int c, Y_pk & v) { load_y4_pk(y, c, v); }
     static __device__ __forceinline__ void prep(const W & w, int c, S & s) {
         const float d = h2f_lo(w.d) * 0.125f;
         const uint32_t sc = (w.scw >> (8 * (c & 3))) & 255u;
@@ -642,6 +1052,44 @@ template <> struct kq<GGML_TYPE_IQ2_S> {
         }
     }
     static __device__ __forceinline__ float comb(int ra, int rb, const S & s, const Y & v) { return v.d * (s.d0 * (float) ra + s.d1 * (float) rb); }
+    static __device__ __forceinline__ void dec_half_pk(const W & w, const S & s, int l0, uint32_t (&e)[4], uint32_t (&o)[4]) {
+#pragma unroll
+        for (int ll = 0; ll < 2; ++ll) {
+            const int l = l0 + ll;
+            const uint32_t idx = ((w.q >> (8 * l)) & 255u) | (((s.qh >> (2 * l)) & 3u) << 8);
+            const uint2 gg = G906_TAB(g906_iq2s_tab, iq2s_grid, uint2, idx);
+            const uint32_t sb = (w.sg >> (8 * l)) & 255u;
+#if G906_IQ_SGN
+            const uint2 sm = g906_sb_tab[sb];
+            const uint32_t g0 = g906_sapply(gg.x, sm.x), g1 = g906_sapply(gg.y, sm.y);
+#else
+            const uint32_t g0 = g906_sflip(gg.x, sb), g1 = g906_sflip(gg.y, sb >> 4);
+#endif
+            e[2 * ll] = g9_sx_even(g0); o[2 * ll] = g9_sx_odd(g0);
+            e[2 * ll + 1] = g9_sx_even(g1); o[2 * ll + 1] = g9_sx_odd(g1);
+        }
+    }
+    static __device__ __forceinline__ float dot_pk(const W & w, const S & s, const Y_pk & v, int) {
+        uint32_t e[4], o[4];
+        dec_half_pk(w, s, 0, e, o);
+        const int ra = pk_dot4_2(e, o, v.ae, v.ao);
+        dec_half_pk(w, s, 2, e, o);
+        const int rb = pk_dot4_2(e, o, v.be, v.bo);
+        return v.d * (s.d0 * (float) ra + s.d1 * (float) rb);
+    }
+    template <int NC> static __device__ __forceinline__ void dot_pk_n(const W & w, const S & s, int, const Y_pk (&Y)[NC], bool live, float (&acc)[NC]) {
+        uint32_t e[4], o[4];
+        int ra[NC];
+        dec_half_pk(w, s, 0, e, o);
+#pragma unroll
+        for (int j = 0; j < NC; ++j) ra[j] = pk_dot4_2(e, o, Y[j].ae, Y[j].ao);
+        dec_half_pk(w, s, 2, e, o);
+#pragma unroll
+        for (int j = 0; j < NC; ++j) {
+            const int rb = pk_dot4_2(e, o, Y[j].be, Y[j].bo);
+            acc[j] += live ? Y[j].d * (s.d0 * (float) ra[j] + s.d1 * (float) rb) : 0.0f;
+        }
+    }
 };
 template <> struct ktab<GGML_TYPE_IQ2_S> {
     static constexpr int N = G906_IQ_LDS ? 1024 : 0;
@@ -660,9 +1108,12 @@ __shared__ uint2 g906_iq2xxs_tab[256];
 template <> struct kq<GGML_TYPE_IQ2_XXS> {
     static constexpr int BS = 66;
     typedef kq<GGML_TYPE_IQ4_XS>::Y Y;
+    typedef Y4_pk Y_pk;
+    static constexpr bool pk_nc1 = true;
     struct S { float dl; };
     struct W { uint32_t d; uint2 q; };
     static __device__ __forceinline__ void load_y(const block_q8_1 * y, int c, Y & v) { kq<GGML_TYPE_IQ4_XS>::load_y(y, c, v); }
+    static __device__ __forceinline__ void load_y_pk(const block_q8_1 * y, int c, Y_pk & v) { load_y4_pk(y, c, v); }
     static __device__ __forceinline__ void prep(const W & w, int, S & s) {
         s.dl = h2f_lo(w.d) * (float) (2 * (int) (w.q.y >> 28) + 1) * 0.125f;
     }
@@ -683,6 +1134,43 @@ template <> struct kq<GGML_TYPE_IQ2_XXS> {
         }
         return v.d * s.dl * (float) r;
     }
+    static __device__ __forceinline__ void dec_half_pk(const W & w, int l0, uint32_t (&e)[4], uint32_t (&o)[4]) {
+#pragma unroll
+        for (int ll = 0; ll < 2; ++ll) {
+            const int l = l0 + ll;
+            const uint2 g = G906_TAB(g906_iq2xxs_tab, iq2xxs_grid, uint2, (w.q.x >> (8 * l)) & 255u);
+#if G906_IQ_SGN
+            const uint2 sm = g906_ks_tab[(w.q.y >> (7 * l)) & 127u];
+            const uint32_t g0 = g906_sapply(g.x, sm.x), g1 = g906_sapply(g.y, sm.y);
+#else
+            const uint32_t s8 = g906_ks8(w.q.y >> (7 * l));
+            const uint32_t g0 = g906_sflip(g.x, s8), g1 = g906_sflip(g.y, s8 >> 4);
+#endif
+            e[2 * ll] = g9_sx_even(g0); o[2 * ll] = g9_sx_odd(g0);
+            e[2 * ll + 1] = g9_sx_even(g1); o[2 * ll + 1] = g9_sx_odd(g1);
+        }
+    }
+    static __device__ __forceinline__ float dot_pk(const W & w, const S & s, const Y_pk & v, int) {
+        uint32_t e[4], o[4];
+        dec_half_pk(w, 0, e, o);
+        const int ra = pk_dot4_2(e, o, v.ae, v.ao);
+        dec_half_pk(w, 2, e, o);
+        const int rb = pk_dot4_2(e, o, v.be, v.bo);
+        return v.d * s.dl * (float) (ra + rb);
+    }
+    template <int NC> static __device__ __forceinline__ void dot_pk_n(const W & w, const S & s, int, const Y_pk (&Y)[NC], bool live, float (&acc)[NC]) {
+        uint32_t e[4], o[4];
+        int ra[NC];
+        dec_half_pk(w, 0, e, o);
+#pragma unroll
+        for (int j = 0; j < NC; ++j) ra[j] = pk_dot4_2(e, o, Y[j].ae, Y[j].ao);
+        dec_half_pk(w, 2, e, o);
+#pragma unroll
+        for (int j = 0; j < NC; ++j) {
+            const int rb = pk_dot4_2(e, o, Y[j].be, Y[j].bo);
+            acc[j] += live ? Y[j].d * s.dl * (float) (ra[j] + rb) : 0.0f;
+        }
+    }
 };
 template <> struct ktab<GGML_TYPE_IQ2_XXS> {
     static constexpr int N = G906_IQ_LDS ? 256 : 0;
@@ -698,9 +1186,12 @@ __shared__ uint2 g906_iq2xs_tab[512];
 template <> struct kq<GGML_TYPE_IQ2_XS> {
     static constexpr int BS = 74;
     typedef kq<GGML_TYPE_IQ4_XS>::Y Y;
+    typedef Y4_pk Y_pk;
+    static constexpr bool pk_nc1 = true;
     struct S { float d0, d1; };
     struct W { uint32_t d, scw; uint2 q; };
     static __device__ __forceinline__ void load_y(const block_q8_1 * y, int c, Y & v) { kq<GGML_TYPE_IQ4_XS>::load_y(y, c, v); }
+    static __device__ __forceinline__ void load_y_pk(const block_q8_1 * y, int c, Y_pk & v) { load_y4_pk(y, c, v); }
     static __device__ __forceinline__ void prep(const W & w, int c, S & s) {
         const float d = h2f_lo(w.d) * 0.125f;
         const uint32_t sc = (w.scw >> (8 * (c & 3))) & 255u;
@@ -725,6 +1216,44 @@ template <> struct kq<GGML_TYPE_IQ2_XS> {
         }
         return v.d * (s.d0 * (float) r0 + s.d1 * (float) r1);
     }
+    static __device__ __forceinline__ void dec_half_pk(const W & w, int l0, uint32_t (&e)[4], uint32_t (&o)[4]) {
+        const uint32_t qw = l0 == 0 ? w.q.x : w.q.y;
+#pragma unroll
+        for (int ll = 0; ll < 2; ++ll) {
+            const uint32_t q = (qw >> (16 * ll)) & 0xFFFFu;
+            const uint2 g = G906_TAB(g906_iq2xs_tab, iq2xs_grid, uint2, q & 511u);
+#if G906_IQ_SGN
+            const uint2 sm = g906_ks_tab[q >> 9];
+            const uint32_t g0 = g906_sapply(g.x, sm.x), g1 = g906_sapply(g.y, sm.y);
+#else
+            const uint32_t s8 = g906_ks8(q >> 9);
+            const uint32_t g0 = g906_sflip(g.x, s8), g1 = g906_sflip(g.y, s8 >> 4);
+#endif
+            e[2 * ll] = g9_sx_even(g0); o[2 * ll] = g9_sx_odd(g0);
+            e[2 * ll + 1] = g9_sx_even(g1); o[2 * ll + 1] = g9_sx_odd(g1);
+        }
+    }
+    static __device__ __forceinline__ float dot_pk(const W & w, const S & s, const Y_pk & v, int) {
+        uint32_t e[4], o[4];
+        dec_half_pk(w, 0, e, o);
+        const int ra = pk_dot4_2(e, o, v.ae, v.ao);
+        dec_half_pk(w, 2, e, o);
+        const int rb = pk_dot4_2(e, o, v.be, v.bo);
+        return v.d * (s.d0 * (float) ra + s.d1 * (float) rb);
+    }
+    template <int NC> static __device__ __forceinline__ void dot_pk_n(const W & w, const S & s, int, const Y_pk (&Y)[NC], bool live, float (&acc)[NC]) {
+        uint32_t e[4], o[4];
+        int ra[NC];
+        dec_half_pk(w, 0, e, o);
+#pragma unroll
+        for (int j = 0; j < NC; ++j) ra[j] = pk_dot4_2(e, o, Y[j].ae, Y[j].ao);
+        dec_half_pk(w, 2, e, o);
+#pragma unroll
+        for (int j = 0; j < NC; ++j) {
+            const int rb = pk_dot4_2(e, o, Y[j].be, Y[j].bo);
+            acc[j] += live ? Y[j].d * (s.d0 * (float) ra[j] + s.d1 * (float) rb) : 0.0f;
+        }
+    }
 };
 template <> struct ktab<GGML_TYPE_IQ2_XS> {
     static constexpr int N = G906_IQ_LDS ? 512 : 0;
@@ -742,11 +1271,23 @@ __shared__ uint32_t g906_iq1s_tab[2048];
 template <> struct kq<GGML_TYPE_IQ1_S> {
     static constexpr int BS = 50;
     struct Y { u4v a, b; float d, s; };
+    struct Y_pk { uint32_t ae[4], ao[4], be[4], bo[4]; float d, s; };   // 18 VGPRs
+    static constexpr bool pk_nc1 = true;
     struct S { float dl, delta; };
     struct W { uint32_t d, q, qh; };
     static __device__ __forceinline__ void load_y(const block_q8_1 * y, int c, Y & v) {
         const block_q8_1 * yc = y + c;
         v.a = ld16(yc->qs); v.b = ld16(yc->qs + 16); v.d = __low2float(yc->ds); v.s = __high2float(yc->ds);
+    }
+    static __device__ __forceinline__ void load_y_pk(const block_q8_1 * y, int c, Y_pk & v) {
+        const block_q8_1 * yc = y + c;
+        const u4v a = ld16(yc->qs), b = ld16(yc->qs + 16);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            v.ae[k] = g9_sx_even(a[k]); v.ao[k] = g9_sx_odd(a[k]);
+            v.be[k] = g9_sx_even(b[k]); v.bo[k] = g9_sx_odd(b[k]);
+        }
+        v.d = __low2float(yc->ds); v.s = __high2float(yc->ds);
     }
     static __device__ __forceinline__ void prep(const W & w, int, S & s) {
         s.dl = h2f_lo(w.d) * (float) (((w.qh >> 11) & 0x0Eu) + 1);
@@ -768,6 +1309,36 @@ template <> struct kq<GGML_TYPE_IQ1_S> {
         for (int k = 0; k < 4; ++k) { r = dot4(g[k], (int) v.a[k], r); r = dot4(g[4 + k], (int) v.b[k], r); }
         return s.dl * (v.d * (float) r + v.s * s.delta);
     }
+    static __device__ __forceinline__ void dec_half_pk(const W & w, int l0, uint32_t (&e)[4], uint32_t (&o)[4]) {
+#pragma unroll
+        for (int ll = 0; ll < 2; ++ll) {
+            const int l = l0 + ll;
+            const uint32_t gr = G906_TAB(g906_iq1s_tab, iq1s_grid_gpu, uint32_t, ((w.q >> (8 * l)) & 255u) | (((w.qh >> (3 * l)) & 7u) << 8));
+            e[2 * ll] = gr & 0x000F000Fu; o[2 * ll] = (gr >> 8) & 0x000F000Fu;
+            e[2 * ll + 1] = (gr >> 4) & 0x000F000Fu; o[2 * ll + 1] = g9_pklshr(gr, 12);
+        }
+    }
+    static __device__ __forceinline__ float dot_pk(const W & w, const S & s, const Y_pk & v, int) {
+        uint32_t e[4], o[4];
+        dec_half_pk(w, 0, e, o);
+        const int ra = pk_dot4_1(e, o, v.ae, v.ao);
+        dec_half_pk(w, 2, e, o);
+        const int rb = pk_dot4_1(e, o, v.be, v.bo);
+        return s.dl * (v.d * (float) (ra + rb) + v.s * s.delta);
+    }
+    template <int NC> static __device__ __forceinline__ void dot_pk_n(const W & w, const S & s, int, const Y_pk (&Y)[NC], bool live, float (&acc)[NC]) {
+        uint32_t e[4], o[4];
+        int ra[NC];
+        dec_half_pk(w, 0, e, o);
+#pragma unroll
+        for (int j = 0; j < NC; ++j) ra[j] = pk_dot4_1(e, o, Y[j].ae, Y[j].ao);
+        dec_half_pk(w, 2, e, o);
+#pragma unroll
+        for (int j = 0; j < NC; ++j) {
+            const int rb = pk_dot4_1(e, o, Y[j].be, Y[j].bo);
+            acc[j] += live ? s.dl * (Y[j].d * (float) (ra[j] + rb) + Y[j].s * s.delta) : 0.0f;
+        }
+    }
 };
 template <> struct ktab<GGML_TYPE_IQ1_S> {
     static constexpr int N = G906_IQ_LDS ? 2048 : 0;
@@ -781,6 +1352,8 @@ template <> struct ktab<GGML_TYPE_IQ1_S> {
 template <> struct kq<GGML_TYPE_Q2_K> {
     static constexpr int BS = 84;
     struct Y { uint2 a[4]; float d[4]; int s[4]; };
+    typedef Y3_pk Y_pk;
+    static constexpr bool pk_nc1 = true;
     struct S { float d, dmin; };
     struct W { uint32_t dm, s0, s1; uint2 q; };
     static __device__ __forceinline__ void load_y(const block_q8_1 * y, int c, Y & v) {
@@ -793,6 +1366,7 @@ template <> struct kq<GGML_TYPE_Q2_K> {
             v.s[j] = dot4(0x01010101, (int) v.a[j].x, dot4(0x01010101, (int) v.a[j].y, 0));
         }
     }
+    static __device__ __forceinline__ void load_y_pk(const block_q8_1 * y, int c, Y_pk & v) { load_y3_pk(y, c, v); }
     static __device__ __forceinline__ void prep(const W & w, int, S & s) { s.d = h2f_lo(w.dm); s.dmin = h2f_hi(w.dm); }
     static __device__ __forceinline__ float dot(const W & w, const S & s, const Y & v, int c) {
         const int hb = (c & 3) >> 1;
@@ -806,6 +1380,46 @@ template <> struct kq<GGML_TYPE_Q2_K> {
             acc += v.d[j] * (s.d * (float) ((int) (sc & 15u) * qi) - s.dmin * (float) ((int) (sc >> 4) * v.s[j]));
         }
         return acc;
+    }
+    static __device__ __forceinline__ float dot_pk(const W & w, const S & s, const Y_pk & v, int c) {
+        const int hb = (c & 3) >> 1;
+        float acc = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int k = hb + 2 * j;
+            const uint32_t sc = ((k < 4 ? w.s0 : w.s1) >> (8 * (k & 3))) & 255u;
+            uint32_t a = g9_pkmulv((w.q.x >> (2 * j)) & 0x00030003u, v.e[j][0]);
+            a = g9_pkmadv((w.q.x >> (8 + 2 * j)) & 0x00030003u, v.o[j][0], a);
+            a = g9_pkmadv((w.q.y >> (2 * j)) & 0x00030003u, v.e[j][1], a);
+            a = g9_pkmadv((w.q.y >> (8 + 2 * j)) & 0x00030003u, v.o[j][1], a);
+            const int qi = g9_hadd16(a);
+            acc += v.d[j] * (s.d * (float) ((int) (sc & 15u) * qi) - s.dmin * (float) ((int) (sc >> 4) * (int) v.s[j]));
+        }
+        return acc;
+    }
+    template <int NC> static __device__ __forceinline__ void dot_pk_n(const W & w, const S & s, int c, const Y_pk (&Y)[NC], bool live, float (&acc)[NC]) {
+        const int hb = (c & 3) >> 1;
+        float a_c[NC];
+#pragma unroll
+        for (int t = 0; t < NC; ++t) a_c[t] = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int k = hb + 2 * j;
+            const uint32_t sc = ((k < 4 ? w.s0 : w.s1) >> (8 * (k & 3))) & 255u;
+            const uint32_t e0 = (w.q.x >> (2 * j)) & 0x00030003u, o0 = (w.q.x >> (8 + 2 * j)) & 0x00030003u;
+            const uint32_t e1 = (w.q.y >> (2 * j)) & 0x00030003u, o1 = (w.q.y >> (8 + 2 * j)) & 0x00030003u;
+#pragma unroll
+            for (int t = 0; t < NC; ++t) {
+                uint32_t a = g9_pkmulv(e0, Y[t].e[j][0]);
+                a = g9_pkmadv(o0, Y[t].o[j][0], a);
+                a = g9_pkmadv(e1, Y[t].e[j][1], a);
+                a = g9_pkmadv(o1, Y[t].o[j][1], a);
+                const int qi = g9_hadd16(a);
+                a_c[t] += Y[t].d[j] * (s.d * (float) ((int) (sc & 15u) * qi) - s.dmin * (float) ((int) (sc >> 4) * (int) Y[t].s[j]));
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < NC; ++t) acc[t] += live ? a_c[t] : 0.0f;
     }
 };
 template <ggml_type type> struct kq2;
@@ -1063,6 +1677,15 @@ template <int M, int O> struct rs_red {
 #else
 #define G906_WPE_ATTR
 #endif
+template <class Q, class = void> struct has_pk { static constexpr bool value = false; };
+template <class Q> struct has_pk<Q, decltype((void) sizeof(typename Q::Y_pk))> { static constexpr bool value = G9_ROW_PK16 != 0; };
+template <class Q, bool HPK> struct pk_info { using Y_t = typename Q::Y; static constexpr bool nc1 = false; static constexpr int yregs = 0; };
+template <class Q> struct pk_info<Q, true> {
+    using Y_t = typename Q::Y_pk;
+    static constexpr bool nc1 = Q::pk_nc1;
+    static constexpr int yregs = (int) ((sizeof(typename Q::Y_pk) + 3) / 4);
+};
+
 template <ggml_type type, int NC, bool GATE, bool BIAS, int R, int CPT, int MAXT = 256>
 __global__ void __launch_bounds__(MAXT) G906_WPE_ATTR mmvq1_kernel(const void * vx, const void * vgate, const float * bias, const block_q8_1 * y,
                                                     float * dst, int nch, int nrows, int stride_row_bytes, int stride_col_y,
@@ -1070,12 +1693,18 @@ __global__ void __launch_bounds__(MAXT) G906_WPE_ATTR mmvq1_kernel(const void * 
 #if G906_DEVICE
     using Q = kq<type>;
     using Q2 = kq2<type>;
+    constexpr bool hpk = has_pk<Q>::value;
+    using PI = pk_info<Q, hpk>;
+    constexpr int pk_est_vgpr = (int) ((sizeof(typename Q2::Wr) + 3) / 4) * R * CPT * (GATE ? 2 : 1)
+                              + PI::yregs * CPT * NC + R * (NC + (GATE ? 1 : 0)) + (NC > 1 ? 16 : 12);
+    constexpr bool PK = hpk && (NC > 1 || PI::nc1) && (CPT * NC <= 4) && (pk_est_vgpr <= 124);
+    using Y_t = typename cond_t<PK, typename PI::Y_t, typename Q::Y>::type;
     const int t = threadIdx.x, lane = t & 63, base = lane & ~7;
     constexpr bool RS = row_rs<NC>();
     const int TPB = RS ? ((nch + CPT - 1) / CPT + 7) / 8 * 8 : (int) blockDim.x;   // RS: the chunk stride (block = whole waves)
     const int row0 = blockIdx.x * R;
     if constexpr (ktab<type>::N > 0) ktab<type>::fill(t, blockDim.x);
-    typename Q::Y Y[CPT][NC];
+    Y_t Y[CPT][NC];
     int cc[CPT], sbk[CPT];
     bool live[CPT];
 #pragma unroll
@@ -1086,7 +1715,10 @@ __global__ void __launch_bounds__(MAXT) G906_WPE_ATTR mmvq1_kernel(const void * 
         cc[k] = ic & 7;
         sbk[k] = ic >> 3;
 #pragma unroll
-        for (int j = 0; j < NC; ++j) Q::load_y(y + (size_t) j * stride_col_y + sbk[k] * 8, cc[k], Y[k][j]);
+        for (int j = 0; j < NC; ++j) {
+            if constexpr (PK) Q::load_y_pk(y + (size_t) j * stride_col_y + sbk[k] * 8, cc[k], Y[k][j]);
+            else              Q::load_y(y + (size_t) j * stride_col_y + sbk[k] * 8, cc[k], Y[k][j]);
+        }
     }
     typename Q2::Wr W[R][CPT], WG[GATE ? R : 1][GATE ? CPT : 1];
 #pragma unroll
@@ -1101,7 +1733,7 @@ __global__ void __launch_bounds__(MAXT) G906_WPE_ATTR mmvq1_kernel(const void * 
             for (int k = 0; k < CPT; ++k) Q2::load(wg + (size_t) sbk[k] * Q::BS, cc[k], WG[r][k]);
         }
     }
-    if constexpr (ktab<type>::N > 0) __syncthreads();
+    if constexpr (ktab<type>::N > 0) g9_lsync();
     float acc[R][NC], accg[GATE ? R : 1];
 #pragma unroll
     for (int r = 0; r < R; ++r) {
@@ -1114,7 +1746,14 @@ __global__ void __launch_bounds__(MAXT) G906_WPE_ATTR mmvq1_kernel(const void * 
             typename Q::S sc;
             Q2::full(W[r][k], base, cc[k], w);
             Q::prep(w, cc[k], sc);
-            if constexpr (NC > 1 && has_dec<Q>::value) {
+            if constexpr (PK) {
+                if constexpr (NC > 1) {
+                    Q::template dot_pk_n<NC>(w, sc, cc[k], Y[k], live[k], acc[r]);
+                } else {
+                    const float v = Q::dot_pk(w, sc, Y[k][0], cc[k]);
+                    acc[r][0] += live[k] ? v : 0.0f;
+                }
+            } else if constexpr (NC > 1 && has_dec<Q>::value) {
                 int g[8];
                 Q::dec(w, sc, g);
 #pragma unroll
@@ -1132,7 +1771,9 @@ __global__ void __launch_bounds__(MAXT) G906_WPE_ATTR mmvq1_kernel(const void * 
             if constexpr (GATE) {
                 Q2::full(WG[r][k], base, cc[k], w);
                 Q::prep(w, cc[k], sc);
-                const float vg = Q::dot(w, sc, Y[k][0], cc[k]);
+                float vg;
+                if constexpr (PK) vg = Q::dot_pk(w, sc, Y[k][0], cc[k]);
+                else              vg = Q::dot(w, sc, Y[k][0], cc[k]);
                 accg[r] += live[k] ? vg : 0.0f;
             }
         }
@@ -1213,10 +1854,16 @@ __global__ void __launch_bounds__(MAXT) G906_WPE_ATTR mmvq1_persist(const void *
 #if G906_DEVICE
     using Q = kq<type>;
     using Q2 = kq2<type>;
+    constexpr bool hpk = has_pk<Q>::value;
+    using PI = pk_info<Q, hpk>;
+    constexpr int pk_est_vgpr = (int) ((sizeof(typename Q2::Wr) + 3) / 4) * R * CPT * (GATE ? 2 : 1)
+                              + PI::yregs * CPT * NC + R * (NC + (GATE ? 1 : 0)) + (NC > 1 ? 16 : 12);
+    constexpr bool PK = hpk && (NC > 1 || PI::nc1) && (CPT * NC <= 4) && (pk_est_vgpr <= 124);
+    using Y_t = typename cond_t<PK, typename PI::Y_t, typename Q::Y>::type;
     const int t = threadIdx.x, lane = t & 63, base = lane & ~7;
     const int TPB = blockDim.x;
     if constexpr (ktab<type>::N > 0) { ktab<type>::fill(t, TPB); __syncthreads(); }
-    typename Q::Y Y[CPT][NC];
+    Y_t Y[CPT][NC];
     int cc[CPT], sbk[CPT];
     bool live[CPT];
 #pragma unroll
@@ -1227,7 +1874,10 @@ __global__ void __launch_bounds__(MAXT) G906_WPE_ATTR mmvq1_persist(const void *
         cc[k] = ic & 7;
         sbk[k] = ic >> 3;
 #pragma unroll
-        for (int j = 0; j < NC; ++j) Q::load_y(y + (size_t) j * stride_col_y + sbk[k] * 8, cc[k], Y[k][j]);
+        for (int j = 0; j < NC; ++j) {
+            if constexpr (PK) Q::load_y_pk(y + (size_t) j * stride_col_y + sbk[k] * 8, cc[k], Y[k][j]);
+            else              Q::load_y(y + (size_t) j * stride_col_y + sbk[k] * 8, cc[k], Y[k][j]);
+        }
     }
     constexpr int NV = NC + (GATE ? 1 : 0);
     __shared__ float part[2][MAXT / 64][R][NV];
@@ -1258,15 +1908,26 @@ __global__ void __launch_bounds__(MAXT) G906_WPE_ATTR mmvq1_persist(const void *
             typename Q::S sc;
             Q2::full(W[r][k], base, cc[k], w);
             Q::prep(w, cc[k], sc);
+            if constexpr (PK) {
+                if constexpr (NC > 1) {
+                    Q::template dot_pk_n<NC>(w, sc, cc[k], Y[k], live[k], acc[r]);
+                } else {
+                    const float v = Q::dot_pk(w, sc, Y[k][0], cc[k]);
+                    acc[r][0] += live[k] ? v : 0.0f;
+                }
+            } else {
 #pragma unroll
             for (int j = 0; j < NC; ++j) {
                 const float v = Q::dot(w, sc, Y[k][j], cc[k]);
                 acc[r][j] += live[k] ? v : 0.0f;
             }
+            }
             if constexpr (GATE) {
                 Q2::full(WG[r][k], base, cc[k], w);
                 Q::prep(w, cc[k], sc);
-                const float vg = Q::dot(w, sc, Y[k][0], cc[k]);
+                float vg;
+                if constexpr (PK) vg = Q::dot_pk(w, sc, Y[k][0], cc[k]);
+                else              vg = Q::dot(w, sc, Y[k][0], cc[k]);
                 accg[r] += live[k] ? vg : 0.0f;
             }
         }

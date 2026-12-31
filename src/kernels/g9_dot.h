@@ -124,6 +124,27 @@ static __device__ __forceinline__ void g9_lsync() {
 template <int CTRL> static __device__ __forceinline__ float g9_dppf(float v) {
     return __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), CTRL, 0xf, 0xf, false));
 }
+static __device__ __forceinline__ float g9_sum16(float v) {
+    v += g9_dppf<0x128>(v);
+    v += g9_dppf<0x124>(v);
+    v += g9_dppf<0x4E>(v);
+    v += g9_dppf<0xB1>(v);
+    return v;
+}
+static __device__ __forceinline__ float g9_max32(float v) {
+    v = fmaxf(v, g9_dppf<0xB1>(v));
+    v = fmaxf(v, g9_dppf<0x4E>(v));
+    v = fmaxf(v, g9_dppf<0x124>(v));
+    v = fmaxf(v, g9_dppf<0x128>(v));
+    return fmaxf(v, __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), 0x401F)));
+}
+static __device__ __forceinline__ int g9_sum32(int v) {
+    v += __builtin_amdgcn_update_dpp(0, v, 0xB1, 0xf, 0xf, false);
+    v += __builtin_amdgcn_update_dpp(0, v, 0x4E, 0xf, 0xf, false);
+    v += __builtin_amdgcn_update_dpp(0, v, 0x124, 0xf, 0xf, false);
+    v += __builtin_amdgcn_update_dpp(0, v, 0x128, 0xf, 0xf, false);
+    return v + __builtin_amdgcn_ds_swizzle(v, 0x401F);
+}
 static __device__ __forceinline__ float g9_sum64(float v) {
     v += __shfl_xor(v, 32, 64);
     v += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), 0x401F));
@@ -187,6 +208,16 @@ static __device__ __forceinline__ uint32_t g9_pkmadv(uint32_t w, uint32_t y, uin
     return __builtin_bit_cast(uint32_t, (g9_us2) (__builtin_bit_cast(g9_us2, w) * __builtin_bit_cast(g9_us2, y) + __builtin_bit_cast(g9_us2, c)));
 #endif
 }
+// w y + c with w, y in vector registers and c in a scalar register (e.g. 0x80008000 bias)
+static __device__ __forceinline__ uint32_t g9_pkmadvs(uint32_t w, uint32_t y, uint32_t c) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    uint32_t r;
+    asm("v_pk_mad_u16 %0, %1, %2, %3" : "=v"(r) : "v"(w), "v"(y), "s"(c));
+    return r;
+#else
+    return __builtin_bit_cast(uint32_t, (g9_us2) (__builtin_bit_cast(g9_us2, w) * __builtin_bit_cast(g9_us2, y) + __builtin_bit_cast(g9_us2, c)));
+#endif
+}
 static __device__ __forceinline__ uint32_t g9_pkmul(uint32_t w, uint32_t y) {
 #if defined(__HIP_DEVICE_COMPILE__)
     uint32_t r;
@@ -196,11 +227,58 @@ static __device__ __forceinline__ uint32_t g9_pkmul(uint32_t w, uint32_t y) {
     return __builtin_bit_cast(uint32_t, (g9_us2) (__builtin_bit_cast(g9_us2, w) * __builtin_bit_cast(g9_us2, y)));
 #endif
 }
+static __device__ __forceinline__ uint32_t g9_pkmulv(uint32_t w, uint32_t y) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    uint32_t r;
+    asm("v_pk_mul_lo_u16 %0, %1, %2" : "=v"(r) : "v"(w), "v"(y));
+    return r;
+#else
+    return __builtin_bit_cast(uint32_t, (g9_us2) (__builtin_bit_cast(g9_us2, w) * __builtin_bit_cast(g9_us2, y)));
+#endif
+}
 static __device__ __forceinline__ uint32_t g9_pkadd(uint32_t a, uint32_t b) { return __builtin_bit_cast(uint32_t, (g9_us2) (__builtin_bit_cast(g9_us2, a) + __builtin_bit_cast(g9_us2, b))); }
+static __device__ __forceinline__ uint32_t g9_pksub(uint32_t a, uint32_t b) { return __builtin_bit_cast(uint32_t, (g9_us2) (__builtin_bit_cast(g9_us2, a) - __builtin_bit_cast(g9_us2, b))); }
 static __device__ __forceinline__ uint32_t g9_pklshr(uint32_t a, int n) { return __builtin_bit_cast(uint32_t, (g9_us2) (__builtin_bit_cast(g9_us2, a) >> (unsigned short) n)); }
-// bytes 0, 2 and bytes 1, 3 of w, sign-extended to 16 bits
+// bytes 0, 2 and bytes 1, 3 of w, sign-extended to 16 bits (VALU)
 static __device__ __forceinline__ uint32_t g9_sx_even(uint32_t w) { return __builtin_bit_cast(uint32_t, (g9_ss2) (__builtin_bit_cast(g9_ss2, w << 8) >> (short) 8)); }
 static __device__ __forceinline__ uint32_t g9_sx_odd(uint32_t w) { return __builtin_bit_cast(uint32_t, (g9_ss2) (__builtin_bit_cast(g9_ss2, w) >> (short) 8)); }
+// the same in pure 32-bit integer ops so wave-uniform values stay in SGPRs (SALU, 0 VALU ops / 0 VGPRs):
+// (u & 0x00800080) * 0x01FE maps bit 7 -> 0xFF00 and bit 23 -> 0xFF000000 with no cross-half carry.
+static __device__ __forceinline__ uint32_t g9_sx_even_s(uint32_t w) {
+    const uint32_t u = w & 0x00FF00FFu;
+    return u | ((u & 0x00800080u) * 0x01FEu);
+}
+static __device__ __forceinline__ uint32_t g9_sx_odd_s(uint32_t w) {
+    const uint32_t u = (w >> 8) & 0x00FF00FFu;
+    return u | ((u & 0x00800080u) * 0x01FEu);
+}
+// 0x80008000 bias for biased packed-16 sums (keeps both halves in [0, 65535] for g9_sad_u16)
+static __device__ __forceinline__ uint32_t g9_pkbias_s() {
+#if defined(__HIP_DEVICE_COMPILE__)
+    uint32_t b;
+    asm("s_mov_b32 %0, 0x80008000" : "=s"(b));
+    return b;
+#else
+    return 0x80008000u;
+#endif
+}
+static __device__ __forceinline__ uint32_t g9_pkbias_v() {
+#if defined(__HIP_DEVICE_COMPILE__)
+    uint32_t b;
+    asm("v_mov_b32 %0, 0x80008000" : "=v"(b));
+    return b;
+#else
+    return 0x80008000u;
+#endif
+}
+// c + unsigned low half + unsigned high half of a (1 op: v_sad_u16)
+static __device__ __forceinline__ uint32_t g9_sad_u16(uint32_t a, uint32_t c) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_amdgcn_sad_u16(a, 0u, c);
+#else
+    return c + (a & 0xFFFFu) + (a >> 16);
+#endif
+}
 // the two signed halves added
 static __device__ __forceinline__ int g9_hadd16(uint32_t a) {
 #if defined(__HIP_DEVICE_COMPILE__) && G9_HAS_PERM
