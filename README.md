@@ -35,7 +35,7 @@
 
 ---
 
-## At a Glance (Dual $120 AMD Instinct MI25 · 32 GiB HBM2 · 196K Context)
+## At a Glance (Dual AMD Instinct MI25 · 32 GiB HBM2 · 196K Context)
 
 | Qwen4-35B-A3B (MoE + MTP) | Muse Glimmer 1.5 30B (Dense + DFlash-2) | NemoChonk-Nano-95B (95B MXFP4 MoE) | Qwen3.8-27B (Dense + MTP) | Total GPU Cost & Memory |
 | :---: | :---: | :---: | :---: | :---: |
@@ -51,7 +51,7 @@ AMD dropped official ROCm support for `gfx900` (Vega 10) years ago, and `gfx900`
 
 ---
 
-## Live Demo (1.0× Real-Time, Dual $120 MI25)
+## Live Demo (1.0× Real-Time, Dual MI25)
 
 [![455 tok/s Live Dual-MI25 Claude Code Edit Demo (1.0× Real-Time)](charts/demo-455tps.gif)](https://github.com/vega-bench/ruby-gfx900/releases/download/v0.9-wave9/demo-455tps.mp4)
 
