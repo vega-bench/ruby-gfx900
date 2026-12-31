@@ -19,6 +19,7 @@
 //   stack.offer_stacked(ix, alt, h, n, out, nmax, c)         a cycle's drafts, in place of LookupTrail::offer
 //   stack.observe_tokens(tokens, n)                          the tokens a pass committed
 #include "spec_ctl.h"
+#include "repo_index.h"
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -211,11 +212,11 @@ struct NgramPools {
 
 // One slot's lookup drafts. Not for two threads at once itself; the pools it shares are
 struct NgramStack {
-    enum Source { NONE, TRAIL, MOD, MAP };
+    enum Source { NONE, TRAIL, MOD, MAP, REPO };
     bool on = SpecCtl::envi("G9_NGRAM_STACK", 1) != 0;
     LookupTrail trail;                     // this reply's copy
     Source src = NONE;                     // where the last offer's drafts are from
-    long n_offer[4] = {};                  // offers by source
+    long n_offer[5] = {};                  // offers by source
 
     explicit NgramStack(std::shared_ptr<NgramPools> p = nullptr) { share(std::move(p)); }
     // the engine's pools (none: its own)
@@ -225,6 +226,9 @@ struct NgramStack {
         text_.reset(*pools_); alt_.reset(*pools_);
     }
     const NgramPools * pools() const { return pools_.get(); }
+    // optional shared whole-repo / cross-session index queried after local pools miss (non-owning; null: off)
+    void set_repo_index(const RepoNgramIndex * r) { repo_ = r; }
+    const RepoNgramIndex * repo_index() const { return repo_; }
 
     // a reply starts: the slot's tokens so far, and the prompt's lines without their numbers (Job::alt.tok, lookup_strip)
     void begin_reply(const std::vector<int32_t> & prompt, const std::vector<int32_t> & alt = {}) {
@@ -258,14 +262,25 @@ struct NgramStack {
     // the tables alone (LookupTrail::offer_stacked's fallback; for an engine with a long lookup of its own)
     template <class H> int offer_pools(const H & h, int n, int32_t * out, int nmax, int & c) {
         c = 0; src = NONE;
-        if (!on) return 0;
-        std::lock_guard<std::mutex> lk(pools_->mu);
-        int len = pools_->mod.N;
-        if ((c = pools_->mod.offer(h, n, out, nmax)) > 0) src = MOD;
-        else if ((c = pools_->map.offer(h, n, out, nmax)) > 0) { src = MAP; len = pools_->map.K; }
-        if (c == 0) return 0;
-        ++n_offer[src];
-        return len;
+        if (on) {
+            std::lock_guard<std::mutex> lk(pools_->mu);
+            int len = pools_->mod.N;
+            if ((c = pools_->mod.offer(h, n, out, nmax)) > 0) src = MOD;
+            else if ((c = pools_->map.offer(h, n, out, nmax)) > 0) { src = MAP; len = pools_->map.K; }
+            if (c > 0) {
+                ++n_offer[src];
+                return len;
+            }
+        }
+        if (repo_ && nmax > 0) {
+            const int rlen = repo_->offer(h, n, out, nmax, c);
+            if (rlen > 0 && c > 0) {
+                src = REPO;
+                ++n_offer[REPO];
+                return rlen;
+            }
+        }
+        return 0;
     }
 
 private:
@@ -287,6 +302,7 @@ private:
         }
     };
     std::shared_ptr<NgramPools> pools_;
+    const RepoNgramIndex * repo_ = nullptr;
     Feed text_, alt_;
 
     void sync(Feed & f, const std::vector<int32_t> & all, bool count) {
