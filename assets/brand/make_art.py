@@ -224,5 +224,5 @@ if __name__ == "__main__":
     for name, t in THEMES.items():
         write(os.path.join(HERE, f"banner-{name}.svg"), banner(t))
         write(os.path.join(DOCS, f"architecture-{name}.svg"), architecture(t))
-    write(os.path.join(HERE, "social-preview.svg"), social())
+    # social-preview.svg / .png are drawn separately now (the README pictures in assets/look)
     print("ok")

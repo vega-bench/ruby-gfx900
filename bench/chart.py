@@ -2,7 +2,7 @@
 """Draw Ruby's benchmark history from bench/results.csv. No dependencies.
 
 Writes bench/charts/<metric>-light.svg and -dark.svg (small multiples: one panel per model, Ruby vs the
-llama.cpp number from the same session, context 0 only) and bench/README.md (per-model tables and full history).
+llama.cpp number from the same session, context 0 only) and bench/history.md (per-model tables and full history).
 Usage: python3 bench/chart.py [results.csv]
 """
 import csv
@@ -372,7 +372,7 @@ def main():
             with open(os.path.join(OUT, f"headline-{theme}.svg"), "w", encoding="utf-8", newline="\n") as f:
                 f.write(headline(pairs, t))
         print("headline:", ", ".join(f"{p}: {len(g)}" for p, g in pairs))
-    with open(os.path.join(HERE, "README.md"), "w", encoding="utf-8", newline="\n") as f:
+    with open(os.path.join(HERE, "history.md"), "w", encoding="utf-8", newline="\n") as f:
         f.write(page(data, load_all()))
 
 

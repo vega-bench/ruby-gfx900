@@ -40,7 +40,7 @@ MAIN = [{"role": "system", "content": "You are a coding agent."}, {"role": "user
         "\n\nWrite a very long and detailed design document for the code above: every file, every function, in many sections."}]
 TEXT = [(cut(a.sub), [cut(READ[i % 6]) for i in range(a.turns)]) for _ in range(a.subs)]
 class Run:   # one streamed request: text pieces with their arrival times
-    def __init__(s, msgs, n, seed): s.msgs, s.n, s.seed, s.ev, s.stop, s.t0, s.err = msgs, n, seed, [], False, time.time(), None
+    def __init__(s, msgs, n, seed): s.msgs, s.n, s.seed, s.ev, s.stop, s.t0, s.err, s.done = msgs, n, seed, [], False, time.time(), None, False
     def go(s):
         try:
             b = {"model": "m", "messages": s.msgs, "max_tokens": s.n, "ignore_eos": True, "stream": True, "chat_template_kwargs": {"enable_thinking": False}}
@@ -49,11 +49,13 @@ class Run:   # one streamed request: text pieces with their arrival times
                 for l in r:
                     if s.stop: return s
                     l = l.decode().strip()
-                    if not l.startswith("data:") or l == "data: [DONE]": continue
+                    if l == "data: [DONE]": s.done = True
+                    if not l.startswith("data:") or s.done: continue
                     j = json.loads(l[5:])
                     if "error" in j: raise RuntimeError(j["error"])
                     c = (j.get("choices") or [{}])[0].get("delta", {}).get("content")
                     if c: s.ev.append((time.time(), c))
+            if not s.done and not s.stop: raise RuntimeError("the stream ended early")
         except Exception as e: s.err = repr(e)
         return s
     def text(s): return "".join(c for _, c in s.ev)
@@ -100,7 +102,9 @@ bad = 0
 if not a.no_solo:
     n = min(a.main_max, len(toks(m.text())) + 8)
     q, th = main_bg(n); th.join()
-    x, y = m.text(), q.text(); k = min(len(x), len(y)); ok = x[:k] == y[:k] and k > 0; bad += not ok
+    if q.err or len(q.ev) < 2: print("ERROR solo main:", q.err or "no text"); sys.exit(1)
+    # the shared reply is cut off when the subagents finish; the solo one is complete, so it must hold all of it
+    x, y = m.text(), q.text(); k = min(len(x), len(y)); ok = bool(x) and y.startswith(x); bad += not ok
     i = next((i for i in range(k) if x[i] != y[i]), k)
     d = q.ev[-1][0] - q.ev[0][0]
     res["main_solo_tps"] = q.count(q.ev[0][0], q.ev[-1][0]) / d

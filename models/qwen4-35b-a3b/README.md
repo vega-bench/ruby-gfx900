@@ -7,8 +7,11 @@ Text, MTP speculative decoding (the MTP head is in the file; for Qwen's newer 20
 UD-Q5_K_XL: see [Quants](#quants). Context goes past 2051 tokens with QSA block selection, as in llama.cpp, and up
 to 1M tokens with the KV cache in host RAM: see [Context and memory](#context-and-memory).
 
-Several requests at once: up to 8 (`SLOTS=8`), each slot with its own KV cache in host RAM. With more than one
-slot, MTP is off (one request at a time keeps it). One card or two: see [docs/multi-gpu.md](../../docs/multi-gpu.md).
+Several requests at once: up to 8 (`SLOTS=8`), each slot with its own KV cache. Replies written at the same time use MTP or
+batched steps, whichever is faster. One card or two: see [docs/multi-gpu.md](../../docs/multi-gpu.md).
+
+All seven files use a set of [faster decode kernels](../../docs/env.md#faster-qwen4-kernels): UD-Q4_K_XL and UD-Q5_K_XL since 2.2.2, the other five since 2.2.3.
+`G9_FAST=0` turns them off. The tables below were measured before that. [2.2.2 tests](../../bench/2.2.2.md#faster-qwen4-by-default)
 
 The server warms itself up at load (a second or two), so the first request is as fast as the rest.
 `G9_WARMUP=0` skips it.
@@ -31,7 +34,8 @@ to a junction of 40 C or less before every run), build 3a2578e, 2026-12-05:
 | Prefill, 512 tokens | 1150 tok/s | **1807 tok/s** | **1.6×** |
 
 - llama.cpp runs with `-ngl 99 -fa 1 -ot per_layer_token_embd=CPU` (the per-layer embeddings on the host, as in Ruby).
-- MTP speed depends on how often the draft is accepted, so on the text.
+- MTP speed depends on how often the draft is accepted, so on the text. An edit repeats much of its input, so MTP drafts more of it.
+- llama.cpp wrote at about 67 tok/s in later runs on 5 and 9 December, at 190 W and with other prompts. Its speed hardly changes with the text.
 
 Log: [bench-mi50.txt](bench-mi50.txt).
 
@@ -48,7 +52,7 @@ not counted in VRAM. Raw logs for each quant: [quants/](quants).
 | UD-Q3_K_XL | 30.9 GB | 99.9 (1.8×) | 138.1 (2.4×) | 56.9 | 1767 (1.7×) | 1044 | 660,480 / 1,241,088 |
 | UD-IQ4_XS | 32.0 GB | 87.7 (1.5×) | 122.6 (2.1×) | 58.9 | 1649 (1.5×) | 1123 | 612,352 / 1,150,976 |
 | UD-Q4_K_M | 35.2 GB | 121.3 (2.0×) | 152.5 (2.6×) | 59.8 | 1748 (1.6×) | 1100 | 459,776 / 863,232 |
-| **UD-Q4_K_XL** (v1.1 headline) | 36.2 GB | 127.2 (2.1×) | 160.9 (2.7×) | 59.9 | 1807 (1.6×) | 1150 | 405,504 / – |
+| **UD-Q4_K_XL** (headline) | 36.2 GB | 127.2 (2.1×) | 160.9 (2.7×) | 59.9 | 1807 (1.6×) | 1150 | 405,504 / – |
 | UD-Q5_K_XL | 43.2 GB | 109.9 (1.8×) | 132.7 (2.2×) | 59.8 | 1606 (1.4×) | 1126 | 265,216 / 497,664 |
 
 - All tokens per second. MTP is depth 1.
@@ -93,16 +97,16 @@ Past 2051 tokens Qwen4 attends to a selected set of past blocks (QSA, the model'
 selection as llama.cpp. The KV cache lives in one place, chosen when the model loads:
 
 - **In VRAM** (default): up to about 405K tokens on a 32 GB card (UD-Q4_K_XL, f16 KV).
-- **In system RAM** (`--kv-host`): the whole KV cache moves to pinned host RAM and VRAM stays at about 26 GB, up to
+- **In system RAM** (`G9_KV_HOST=1`): the whole KV cache moves to pinned host RAM and VRAM stays at about 26 GB, up to
   1,048,576 tokens. Past about 405K this is the only way. Output is identical either way.
 
-Ruby doesn't move part of the cache once VRAM fills up; pick `--kv-host` for contexts bigger than VRAM holds.
+Ruby doesn't move part of the cache once VRAM fills up; set `G9_KV_HOST=1` for contexts bigger than VRAM holds.
 Details and gates: [docs/qwen4-long-context.md](../../docs/qwen4-long-context.md).
 
 Measured on UD-Q4_K_XL, one MI50 32 GB (single runs, 128 tokens decoded after the prompt). System RAM is what Ruby
 itself uses: the per-layer embeddings (11.5 GB, in system RAM in both modes) plus the KV cache when it's on the host.
 
-| Context | KV in VRAM: VRAM | System RAM | Decode | `--kv-host`: VRAM | System RAM (KV + embeddings) | Decode |
+| Context | KV in VRAM: VRAM | System RAM | Decode | KV in system RAM: VRAM | System RAM (KV + embeddings) | Decode |
 |--:|--:|--:|--:|--:|--:|--:|
 | 32K | 25.9 GB | 11.5 GB | 115.1 tok/s | 25.8 GB | 12.3 GB (0.8 + 11.5) | 110.2 tok/s |
 | 64K | 26.6 GB | 11.5 GB | 109.6 tok/s | 25.8 GB | 13.0 GB (1.5 + 11.5) | 104.0 tok/s |
@@ -116,8 +120,8 @@ itself uses: the per-layer embeddings (11.5 GB, in system RAM in both modes) plu
 - Without MTP. MTP adds about 0.7 to 1.3 GB of VRAM, and about 10 % more host RAM for the KV cache.
 - Leave room for the OS and anything else running: for 1M, a machine with 48 GB or more.
 - Prefill gets slower with length: a 1M-token prompt takes 29.6 minutes (590 tok/s); 256K takes under 5.
-- Server (Docker): `-e CTX=524288 -e G9_KV_HOST=1`; tested to 796K tokens, and a chat's follow-up turn reuses
-  the conversation (1 s to start at 482K tokens). `g9-gen`: `--ctx 1048576 --kv-host`. Details:
+- Server (Docker): `--ulimit memlock=-1 -e CTX=524288 -e G9_KV_HOST=1`; tested to 796K tokens, and a chat's follow-up turn reuses
+  the conversation (1 s to start at 482K tokens). For native `g9-gen`, set `G9_KV_HOST=1` and pass `--ctx 1048576`. Details:
   [docs/qwen4-long-context.md](../../docs/qwen4-long-context.md#use).
 
 ## Reproduce

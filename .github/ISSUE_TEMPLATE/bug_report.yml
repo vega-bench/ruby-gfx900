@@ -28,8 +28,8 @@ body:
   - type: input
     id: commit
     attributes:
-      label: Ruby commit
-      description: "`git rev-parse --short HEAD` in your checkout"
+      label: Ruby version or commit
+      description: "Docker: the image tag, such as 2.2.2. Source build: `git rev-parse --short HEAD` in your checkout"
     validations: { required: true }
 
   - type: textarea
@@ -46,7 +46,7 @@ body:
       label: g9-info output
       description: |
         Output of `g9-info MODEL.gguf` on the model file. Docker:
-        `docker run --rm -v ~/models:/models ruby g9-info /models/MODEL.gguf`
+        `docker run --rm -v ~/models:/models ghcr.io/g0ldd1/ruby-gfx906:latest g9-info /models/MODEL.gguf`
       render: text
     validations: { required: true }
 

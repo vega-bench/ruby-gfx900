@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 250" width="960" height="250" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
+<title>Ruby 2.2.2 key takeaways</title>
+<rect x="0.5" y="0.5" width="959" height="249" rx="8" fill="#FCFCFB" stroke="#E1E0D9"/>
+<rect x="0" y="0" width="6" height="250" rx="3" fill="#D4143F"/>
+<text x="28" y="38" font-size="12" font-weight="600" letter-spacing="1.2" fill="#D4143F">RUBY 2.2.2   /   KEY TAKEAWAYS</text>
+<text x="28" y="70" font-size="28" font-weight="700" fill="#0B0B0B">Chats that resume, slots that fit</text>
+<text x="932" y="38" font-size="13" text-anchor="end" fill="#52514E">Before → 2.2.2</text>
+<rect x="28" y="92" width="214" height="118" rx="6" fill="#F4F3EF"/>
+<text x="44" y="120" font-size="13" font-weight="600" fill="#52514E">Qwen4 chat after a picture</text>
+<text x="44" y="164" fill="#0B0B0B"><tspan font-size="27" font-weight="700">0 → 10,073</tspan><tspan font-size="15" font-weight="600" fill="#52514E" dx="6"></tspan></text>
+<text x="44" y="192" font-size="12" fill="#898781">tokens reused of 10,074</text>
+<rect x="254" y="92" width="214" height="118" rx="6" fill="#F4F3EF"/>
+<text x="270" y="120" font-size="13" font-weight="600" fill="#52514E">Six slots, two 32 GB cards</text>
+<text x="270" y="164" fill="#0B0B0B"><tspan font-size="27" font-weight="700">41.0 → 30.9</tspan><tspan font-size="15" font-weight="600" fill="#52514E" dx="6">GB</tspan></text>
+<text x="270" y="192" font-size="12" fill="#898781">estimate per card; now loads</text>
+<rect x="480" y="92" width="214" height="118" rx="6" fill="#F4F3EF"/>
+<text x="496" y="120" font-size="13" font-weight="600" fill="#52514E">Slot free after a disconnect</text>
+<text x="496" y="164" fill="#0B0B0B"><tspan font-size="34" font-weight="700">0.81</tspan><tspan font-size="15" font-weight="600" fill="#52514E" dx="6">s</tspan></text>
+<text x="496" y="192" font-size="12" fill="#898781">before: still busy at 20 s</text>
+<rect x="706" y="92" width="214" height="118" rx="6" fill="#F4F3EF"/>
+<text x="722" y="120" font-size="13" font-weight="600" fill="#52514E">Clef-2 schema</text>
+<text x="722" y="164" fill="#0B0B0B"><tspan font-size="27" font-weight="700">64 → 128</tspan><tspan font-size="15" font-weight="600" fill="#52514E" dx="6">fields</tspan></text>
+<text x="722" y="192" font-size="12" fill="#898781">options: 128 → 256</text>
+<text x="28" y="233" font-size="12" fill="#898781">Each tile is its own test on MI50 32 GB cards. Disconnect: the forced forward_n prompt path, against 2.2.0. Settings: bench/2.2.2.md</text>
+</svg>

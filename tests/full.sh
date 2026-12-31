@@ -12,7 +12,7 @@ KLDD=${G9_KLD:-$HOME/LLMs/gfx906-engine/kld}
 NODE=${G9_TEST_NODE:-$(command -v node || echo $HOME/.local/opt/node/bin/node)}
 export G9_TEST_OPENAI=${G9_TEST_OPENAI:-$HOME/.local/opt/node/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/openai/index.mjs}
 export G9_TEST_ANTHROPIC=${G9_TEST_ANTHROPIC:-$HOME/.local/opt/node/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/@anthropic-ai/sdk/index.mjs}
-[ -x build/bin/g9-kld ] || bash scripts/build.sh g9-kld > "$OUT/G-build.log" 2>&1 || res G.build FAIL "g9-kld did not build (G-build.log)"
+! part G || [ -x build/bin/g9-kld ] || bash scripts/build.sh g9-kld > "$OUT/G-build.log" 2>&1 || res G.build FAIL "g9-kld did not build (G-build.log)"
 gate() { awk -v n="$1" -v c="$2" '$1 == n { print $c }' "$GATE"; }
 # G9_GATE_PAPER=FILE: the previous release's recorded figures ("name test value": tools = tool-call failures of 287;
 # pp, d0, d1, d3 = tok/s). A check with a figure there does not run the previous image; one without runs it as before.
@@ -49,54 +49,79 @@ print(("PASS %s all %d replies equal to the previous release" % (c, len(B))) if 
 PY
 }
 SRV_IMG_SAVE=$IMG
+declare -A ENDED
 while read -r name dir file env; do
   case "$name" in ""|\#*) continue ;; esac
   [ -z "$ONLY" ] || [[ ",$ONLY," == *",$name,"* ]] || continue
   M=$(models_dir)/$dir/$file; [ -f "$M" ] || { res D.$name.model FAIL "model file missing: $M"; continue; }
   mp=$(gate $name 2); kb=$(gate $name 3); kmax=$(gate $name 4)
 
+  if part D || part T; then
   layer D "tool calls: $name"
-  for k in tools chat sdk; do skips $name $k; done
+  for k in tools chat sdk; do if [ $k = tools ]; then part T; else part D; fi && skips $name $k; done
   tq=; scope quick $name tools > /dev/null && tq=--quick; rt=$(recorded "D-$name-tools-cur.json")
-  [ -n "$tq" ] && [ -z "$rt" ] && { res D.$name.tools FAIL "the short tool run needs the recorded one (G9_GATE_RECORDED)"; tq=; }
-  ptools=$(paper $name tools); dws="cur prev"; [ -n "$ptools" ] && dws=cur   # a figure on paper: this image only
+  ptools=$(paper $name tools); dws="cur prev"
+  if [ -n "$tq" ]; then
+    if [ -n "$rt" ]; then dws=cur
+    else rt="$OUT/D-$name-tools-prev.json"
+    fi
+  elif [ -n "$ptools" ]; then dws=cur
+  fi
+  ENDED=(); ra=0; rc=0; rs=0; rt2=0
   for w in $dws; do
     IMG=$SRV_IMG_SAVE; [ $w = prev ] && IMG=$PREV
     if ! srv_start "$name-D-$w" "$(dirname "$M")" "$(basename "$M")" $env; then res D.$name.start-$w FAIL "server did not come up"; srv_stop "$name-D-$w"; continue; fi
-    skips $name tools q || timeout 5400 python3 -I "$T/tools.py" $PORT "$OUT/D-$name-tools-$w.json" $tq > "$OUT/D-$name-tools-$w.txt" 2>&1
-    timeout 1800 python3 -I "$T/agent.py" $PORT "$OUT" "D-$name-agent-$w" > "$OUT/D-$name-agent-$w.txt" 2>&1
-    skips $name chat q || timeout 2700 python3 -I "$T/chatdemo.py" $PORT "$OUT" "D-$name-chat-$w" > "$OUT/D-$name-chat-$w.txt" 2>&1
-    skips $name sdk q || [ ! -x "$NODE" ] || timeout 1800 "$NODE" "$T/sdk.mjs" $PORT > "$OUT/D-$name-sdk-$w.txt" 2>&1
-    skips $name sdk q || [ ! -x "$NODE" ] || timeout 1800 "$NODE" "$T/sdk-anthropic.mjs" $PORT >> "$OUT/D-$name-sdk-$w.txt" 2>&1
+    ! part T || skips $name tools q || timeout 5400 python3 -I "$T/tools.py" $PORT "$OUT/D-$name-tools-$w.json" $tq ${TPART:+--part $TPART} > "$OUT/D-$name-tools-$w.txt" 2>&1
+    ! part D || timeout 1800 python3 -I "$T/agent.py" $PORT "$OUT" "D-$name-agent-$w" > "$OUT/D-$name-agent-$w.txt" 2>&1; ra=$?
+    ! part D || skips $name chat q || timeout 2700 python3 -I "$T/chatdemo.py" $PORT "$OUT" "D-$name-chat-$w" > "$OUT/D-$name-chat-$w.txt" 2>&1; rc=$?
+    ! part D || skips $name sdk q || [ ! -x "$NODE" ] || timeout 1800 "$NODE" "$T/sdk.mjs" $PORT > "$OUT/D-$name-sdk-$w.txt" 2>&1; rs=$?
+    ! part D || skips $name sdk q || [ ! -x "$NODE" ] || timeout 1800 "$NODE" "$T/sdk-anthropic.mjs" $PORT >> "$OUT/D-$name-sdk-$w.txt" 2>&1; rt2=$?
+    [ "$w" = cur ] && { ENDED[agent]=$ra; ENDED[chat]=$rc; ENDED[sdk]=$(( rs > rt2 ? rs : rt2 )); }
+    if part D && [ "$w" = cur ] && ! skips "$name" sdk q && [ -x "$NODE" ]; then
+      responses_log="$OUT/D-$name-responses-cur.txt"
+      if ! timeout 1800 "$NODE" "$T/sdk-responses.mjs" "$PORT" > "$responses_log" 2>&1 ||
+         [ "$(grep -c '^PASS D.sdk-responses[.]' "$responses_log")" != 6 ] || grep -q '^FAIL ' "$responses_log"; then
+        res "D.$name.responses" FAIL "missing or failed Responses SDK checks in $responses_log"
+      else
+        res "D.$name.responses" PASS "6 Responses SDK checks"
+      fi
+    fi
     srv_stop "$name-D-$w"; gpu_clean "after $name D $w" || break 2
   done
   IMG=$SRV_IMG_SAVE
   fc=$(grep -oE '[0-9]+ FAILED' "$OUT/D-$name-tools-cur.txt" | grep -oE '^[0-9]+'); fp=$(grep -oE '[0-9]+ FAILED' "$OUT/D-$name-tools-prev.txt" 2>/dev/null | grep -oE '^[0-9]+')
   [ -n "$ptools" ] && fp=$ptools
-  if skips $name tools q; then :
+  if ! part T || skips $name tools q; then :
+  elif [ -n "$TPART" ] && [ -z "$tq" ]; then
+    if grep -q "^SUM" "$OUT/D-$name-tools-cur.txt" 2>/dev/null; then res D.$name.tools-part PASS "part $TPART ran, judged with the others (tools_merge.py): $(grep SUM "$OUT/D-$name-tools-cur.txt" | cut -c6-90)"
+    else res D.$name.tools-part FAIL "no result (D-$name-tools-cur.txt)"; fi
   elif [ -n "$tq" ]; then while read -r st c detail; do res "$c" "$st" "$detail"; done < <(python3 -I "$T/tools_same.py" D.$name.tools-quick "$OUT/D-$name-tools-cur.json" "$rt" 2>&1 || echo "FAIL D.$name.tools-quick no comparison")
   elif [ -z "$fc" ] || [ -z "$fp" ]; then res D.$name.tools FAIL "no result (cur '${fc}', prev '${fp}'; D-$name-tools-*.txt)"
   elif [ "$fc" -le "$fp" ]; then res D.$name.tools PASS "$(grep SUM "$OUT/D-$name-tools-cur.txt" | cut -c1-90) (prev: $fp failed)"
   else res D.$name.tools FAIL "$fc failed, the previous release $fp ($(grep SUM "$OUT/D-$name-tools-cur.txt" | cut -c6-90))"; fi
   for k in agent sdk chat; do
+    part D || break
     skips $name $k q && continue
-    [ -s "$OUT/D-$name-$k-cur.txt" ] || { res D.$name.$k FAIL "no output (D-$name-$k-cur.txt)"; continue; }
+    ended D.$name.$k-end "$OUT/D-$name-$k-cur.txt" "${ENDED[$k]:-1}"
     while read -r st c detail; do   # a check failing here and on the previous release is not a regression: PASS, noted
       [ "$st" = FAIL ] && grep -q "^FAIL $c " "$OUT/D-$name-$k-prev.txt" 2>/dev/null && { st=PASS; detail="fails on the previous release too: $detail"; }
       res "${c/D./D.$name.}" "$st" "$detail"
     done < <(grep -E '^(PASS|FAIL) ' "$OUT/D-$name-$k-cur.txt")
   done
+  fi
 
   si=$(scope image $name)
-  if [ -n "$si" ]; then   # the short image check
+  if ! part E; then :
+  elif [ -n "$si" ]; then   # the short image check
     layer E "images, short: $name"; skips $name vision; skips $name video
     al=alone; [ $name = qwen4 ] && al=
     pj=$(recorded "E-$name-cur.json"); ws=cur; [ -z "$pj" ] && { ws="cur prev"; pj="$OUT/E-$name-image-prev.json"; }
     for w in $ws; do
       IMG=$SRV_IMG_SAVE; [ $w = prev ] && { IMG=$PREV; al=alone; }
       if SRV_VOL="-v $(models_dir):/all:ro" srv_start "$name-E-$w" "$(dirname "$M")" "$(basename "$M")" $env $([ -z "$al" ] && echo SLOTS=2 CTX=16384) MMPROJ="/all/$si"; then
-        timeout 1800 python3 -I "$T/vision_busy.py" $PORT "$OUT/E-$name-image-$w.json" "$T/img" $al > "$OUT/E-$name-image-$w.txt" 2>&1
-        [ $w = cur ] && while read -r st c detail; do res "${c/E./E.$name.}" "$st" "$detail"; done < <(grep -E '^(PASS|FAIL) ' "$OUT/E-$name-image-cur.txt" || echo "FAIL E.image no result")
+        timeout 1800 python3 -I "$T/vision_busy.py" $PORT "$OUT/E-$name-image-$w.json" "$T/img" $al > "$OUT/E-$name-image-$w.txt" 2>&1; rc=$?
+        [ $w = cur ] && while read -r st c detail; do res "${c/E./E.$name.}" "$st" "$detail"; done < <(grep -E '^(PASS|FAIL) ' "$OUT/E-$name-image-cur.txt")
+        [ $w != cur ] || ended E.$name.image-end "$OUT/E-$name-image-cur.txt" $rc
       else res E.$name.start-$w FAIL "server did not come up"; fi
       srv_stop "$name-E-$w"; gpu_clean "after $name E $w" || break 2
     done
@@ -108,22 +133,26 @@ while read -r name dir file env; do
     for w in cur prev; do
       IMG=$SRV_IMG_SAVE; [ $w = prev ] && IMG=$PREV
       if ! SRV_VOL="-v $(models_dir):/all:ro" srv_start "$name-E-$w" "$(dirname "$M")" "$(basename "$M")" $env MMPROJ="/all/$mp"; then res E.$name.start-$w FAIL "server did not come up"; srv_stop "$name-E-$w"; continue; fi
-      timeout 1800 python3 -I "$T/vision.py" $PORT "$OUT/E-$name-$w.json" "$T/img" > "$OUT/E-$name-$w.txt" 2>&1
-      timeout 900 python3 -I "$T/chatdemo.py" $PORT "$OUT" "E-$name-chat-$w" image > "$OUT/E-$name-chat-$w.txt" 2>&1
-      [ $w = cur ] && [[ $name == qwen* ]] && timeout 1800 python3 -I "$T/video.py" $PORT "$OUT/E-$name-video.json" "$T/img" > "$OUT/E-$name-video.txt" 2>&1
+      timeout 1800 python3 -I "$T/vision.py" $PORT "$OUT/E-$name-$w.json" "$T/img" > "$OUT/E-$name-$w.txt" 2>&1; rc=$?
+      [ $w != cur ] || ENDED[vision]=$rc
+      timeout 900 python3 -I "$T/chatdemo.py" $PORT "$OUT" "E-$name-chat-$w" image > "$OUT/E-$name-chat-$w.txt" 2>&1; rc=$?
+      [ $w != cur ] || ENDED[vchat]=$rc
+      [ $w = cur ] && [[ $name == qwen* ]] && { timeout 1800 python3 -I "$T/video.py" $PORT "$OUT/E-$name-video.json" "$T/img" > "$OUT/E-$name-video.txt" 2>&1; ENDED[video]=$?; }
       srv_stop "$name-E-$w"; gpu_clean "after $name E $w" || break 2
     done
     IMG=$SRV_IMG_SAVE
     while read -r st c detail; do res "${c/E./E.$name.}" "$st" "$detail"; done < <(grep -E '^(PASS|FAIL) ' "$OUT/E-$name-cur.txt")
     while read -r st c detail; do res "${c/D.chat./E.$name.chat-}" "$st" "$detail"; done < <(grep -E '^(PASS|FAIL) ' "$OUT/E-$name-chat-cur.txt")
+    ended E.$name.vision-end "$OUT/E-$name-cur.txt" "${ENDED[vision]:-1}"
+    ended E.$name.chat-end "$OUT/E-$name-chat-cur.txt" "${ENDED[vchat]:-1}"
     if [[ $name == qwen* ]]; then   # video (new in 2.0: no previous-release comparison; the checks are exact on their own)
-      grep -qE '^(PASS|FAIL) ' "$OUT/E-$name-video.txt" 2>/dev/null || res E.$name.video FAIL "no result (E-$name-video.txt)"
+      ended E.$name.video-end "$OUT/E-$name-video.txt" "${ENDED[video]:-1}"
       while read -r st c detail; do res "${c/V./E.$name.video.}" "$st" "$detail"; done < <(grep -E '^(PASS|FAIL) ' "$OUT/E-$name-video.txt" 2>/dev/null)
     fi
     read -r st c detail < <(cmpjson E.$name.same-as-prev "$OUT/E-$name-cur.json" "$OUT/E-$name-prev.json"); res "$c" "$st" "$detail"
   fi
 
-  if skips $name numerics; then :; else
+  if ! part G || skips $name numerics; then :; else
   layer G "numerics: $name"
   P="The history of the Roman Empire, from the founding of the city to the fall of Constantinople, is long"
   rt=$(recorded "G-$name-text-cur.txt"); ws="cur prev"; [ -n "$rt" ] && { ws=cur; cp "$rt" "$OUT/G-$name-text-prev.txt"; }
@@ -173,7 +202,7 @@ while read -r name dir file env; do
   fi
   fi
 
-  if [ $name = inkling ]; then   # --edit-checkpoint with slots: edits reuse the prompt, the first prompt again gives the same reply
+  if part IE && [ $name = inkling ]; then   # --edit-checkpoint with slots: edits reuse the prompt, the first prompt again gives the same reply
     layer I "edited prompts with slots: $name"
     for sl in 2 4; do
       if srv_start $name-I-edit$sl "$(dirname "$M")" "$(basename "$M")" $env CTX=16384 SLOTS=$sl G9_EDIT_CHECKPOINT=1; then
@@ -183,7 +212,7 @@ while read -r name dir file env; do
       srv_stop $name-I-edit$sl; gpu_clean "after $name edit$sl" || break 2
     done
   fi
-  if so=$(scope soak $name); then
+  if part IS && so=$(scope soak $name); then
     read -r sl sc <<< "$so"; layer I "slots soak: $name"
     if srv_start $name-I-soak "$(dirname "$M")" "$(basename "$M")" $env CTX=$sc SLOTS=$sl; then
       timeout 3600 python3 -I "$T/soak.py" $PORT "$OUT/I-$name-soak.json" 48 $sl "$T/longprompt.txt" > "$OUT/I-$name-soak.txt" 2>&1
@@ -193,7 +222,7 @@ while read -r name dir file env; do
     srv_stop $name-I-soak; gpu_clean "after $name soak" || break
   fi
 
-  if skips $name speed; then :; else
+  if ! part H || skips $name speed; then :; else
   layer H "speed (cool GPU): $name"
   for run in pp:"--pp 512" d0:"-p \"$P\" --temp 0 -n 256 --mtp 0" d1:"-p \"$P\" --temp 0 -n 256 --mtp 1" d3:"-p \"$P\" --temp 0 -n 256 --mtp 3"; do
     t=${run%%:*}; a=${run#*:}
@@ -221,12 +250,15 @@ PY
 done < <(models_conf)
 IMG=$SRV_IMG_SAVE
 
-layer I "long context and load (Qwen4)"
-if [ -n "$ONLY" ] && [[ ",$ONLY," != *",qwen4,"* ]]; then res I.skipped PASS "qwen4 not in --models $ONLY (layer I runs in the qwen4 job)"; else
+ipart() { part IL || part I4 || part I8 || part IA || part ID || part IK; }
+ipart && layer I "long context and load (Qwen4)"
+if ! ipart; then :
+elif [ -n "$ONLY" ] && [[ ",$ONLY," != *",qwen4,"* ]]; then res I.skipped PASS "qwen4 not in --models $ONLY (layer I runs in the qwen4 job)"; else
 read -r _ dir file env < <(models_conf | awk '$1 == "qwen4"')
 M=$(models_dir)/$dir/$file
 if [ ! -f "$M" ]; then res I.model FAIL "no qwen4 model in models.conf"
 else
+  if part IL; then
   if srv_start qwen4-I-long "$(dirname "$M")" "$(basename "$M")" $env CTX=262144 G9_KV_HOST=1; then
     if [ -x "$NODE" ]; then
       timeout 3600 "$NODE" "$T/longka.mjs" $PORT "$T/longprompt.txt" 37 > "$OUT/I-long.txt" 2>&1
@@ -234,19 +266,25 @@ else
     else res I.long-keepalive FAIL "no node"; fi
   else res I.long.start FAIL "server did not come up with CTX=262144 G9_KV_HOST=1"; fi
   srv_stop qwen4-I-long; gpu_clean "after I long" || finish
+  fi
+  if part I4; then
   if srv_start qwen4-I-soak "$(dirname "$M")" "$(basename "$M")" $env CTX=16384 SLOTS=4; then
     timeout 3600 python3 -I "$T/soak.py" $PORT "$OUT/I-soak.json" 48 4 "$T/longprompt.txt" > "$OUT/I-soak.txt" 2>&1
     l=$(grep -E '^soak:' "$OUT/I-soak.txt")
     [[ "$l" == *" 0 failures, 0 text mismatches"* ]] && res I.soak PASS "$l" || res I.soak FAIL "${l:-no result} (I-soak.txt)"
   else res I.soak.start FAIL "server did not come up with SLOTS=4"; fi
   srv_stop qwen4-I-soak; gpu_clean "after I soak" || finish
+  fi
+  if part I8; then
   if srv_start qwen4-I-soak8 "$(dirname "$M")" "$(basename "$M")" $env CTX=16384 SLOTS=8; then
     timeout 3600 python3 -I "$T/soak.py" $PORT "$OUT/I-soak8.json" 64 8 "$T/longprompt.txt" > "$OUT/I-soak8.txt" 2>&1
     l=$(grep -E '^soak:' "$OUT/I-soak8.txt")
     [[ "$l" == *" 0 failures, 0 text mismatches"* ]] && res I.soak8 PASS "$l" || res I.soak8 FAIL "${l:-no result} (I-soak8.txt)"
   else res I.soak8.start FAIL "server did not come up with SLOTS=8"; fi
   srv_stop qwen4-I-soak8; gpu_clean "after I soak8" || finish
+  fi
   # a main chat and 3 subagents on one card (bench/agent_slots.py): every reply equal to its solo one, no pause over 1.5 s
+  if part IA; then
   if srv_start qwen4-I-agents "$(dirname "$M")" "$(basename "$M")" $env CTX=32768 SLOTS=4; then
     rm -f "$OUT/I-agents.json"
     timeout 1800 python3 -I bench/agent_slots.py http://127.0.0.1:$PORT --doc third_party/llama.cpp/src --main 8000 --sub 6000 --subs 3 --turns 6 --main-max 8000 --json "$OUT/I-agents.json" > "$OUT/I-agents.txt" 2>&1
@@ -256,8 +294,9 @@ else
     else res I.agents FAIL "a pause over 1.5 s: $l"; fi
   else res I.agents.start FAIL "server did not come up with SLOTS=4"; fi
   srv_stop qwen4-I-agents; gpu_clean "after I agents" || finish
+  fi
   # the same beside one agent with host KV in the pinned pool (a long-context desk setup): 2 slots, about 10 minutes
-  if skips qwen4 desk; then :; else
+  if ! part ID || skips qwen4 desk; then :; else
   if srv_start qwen4-I-desk "$(dirname "$M")" "$(basename "$M")" $env CTX=262144 SLOTS=2 G9_KV_HOST=1; then
     rm -f "$OUT/I-desk.json"
     timeout 2400 python3 -I bench/agent_slots.py http://127.0.0.1:$PORT --doc third_party/llama.cpp/src --main 20000 --sub 8000 --subs 1 --turns 40 --main-max 30000 --json "$OUT/I-desk.json" > "$OUT/I-desk.txt" 2>&1
@@ -285,16 +324,17 @@ else
   fi
   # prompt checkpoints spilling to host RAM in a container with a memory limit: a failed host allocation drops
   # checkpoints and the server keeps going (PR 16)
+  if part IK; then
   if SRV_DOCKER="--memory=8g" srv_start qwen4-I-ckpt "$(dirname "$M")" "$(basename "$M")" $env; then
-    timeout 2400 python3 -I "$T/ckpt_spill.py" $PORT > "$OUT/I-ckpt.txt" 2>&1
-    while read -r st c detail; do res "$c" "$st" "$detail"; done < <(grep -E '^(PASS|FAIL) ' "$OUT/I-ckpt.txt")
+    checks I.ckpt.end "$OUT/I-ckpt.txt" "" timeout 2400 python3 -I "$T/ckpt_spill.py" $PORT
     s=$(docker inspect -f '{{.State.Running}} oom={{.State.OOMKilled}} exit={{.State.ExitCode}}' $TPRE-qwen4-I-ckpt 2>&1)
     [[ "$s" == "true oom=false"* ]] && res I.ckpt.alive PASS "server still up under --memory=8g" || res I.ckpt.alive FAIL "server state after: $s"
   else res I.ckpt.start FAIL "server did not come up under --memory=8g"; fi
   srv_stop qwen4-I-ckpt; gpu_clean "after I ckpt" || finish
+  fi
 fi
 
 fi
 # S: tests/split.sh. G9_GATE_NO_S=1 leaves it to its own two-GPU job (release.sh with G9_GATE_ONLY_S=1).
 if [ -n "${G9_GATE_NO_S:-}" ]; then echo "-- S. layer split: runs in its own two-GPU job (G9_GATE_ONLY_S)" | tee -a "$OUT/SUMMARY.txt"
-else . "$T/split.sh"; fi
+elif part S; then . "$T/split.sh"; fi

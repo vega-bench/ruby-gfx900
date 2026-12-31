@@ -1,7 +1,7 @@
 # Fine-tunes
 
-Ruby runs fine-tunes of its two base models when they use the same architecture and weight types it already
-supports. The table lists the files that passed every check. Other files may work too, but they are not tested.
+Ruby runs fine-tunes of its base models when they use the same architecture and weight types it already
+supports. The table lists the Qwen3.8-27B and Inkling 2 Mini files that passed every check. Other files may work too, but they are not tested.
 
 **Checks**, run per file against llama.cpp on the same GGUF file and in the same session (llama.cpp-gfx906 for
 Qwen, upstream llama.cpp for Inkling):
@@ -28,10 +28,10 @@ other files on the build of 2026-12-03, before the last Qwen change (GDN alpha /
 did not run llama.cpp's MTP on these files: compare the MTP column with llama.cpp's plain decode.
 
 Seven more Qwen3.8-27B fine-tunes were tested before that change and failed only because the build did not yet take
-their GDN weight types. Their accuracy already passed; they will be retested on the release build and added here.
+their GDN weight types. Their accuracy passed. I have not run them again since, so they are not in the table.
 
 The fine-tunes run on the same kernels and backend as the base model. Their smaller speed-ups mean the weight
 types they use haven't had the model-specific tuning the main files have had, not that they take a different code
-path. That tuning is on hold for now: a Qwen4 27B model is expected soon, and the tuning time goes there first.
+path.
 
 To check a file yourself, see [troubleshooting](troubleshooting.md) and the KLD gate in [CONTRIBUTING](../CONTRIBUTING.md).

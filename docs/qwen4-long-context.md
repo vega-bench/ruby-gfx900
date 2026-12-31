@@ -2,10 +2,10 @@
 
 Qwen4's attention layers use QSA. An indexer scores every 4-token block of the past, and each query attends only to its top 2048 tokens (512 blocks) plus its own unfinished block. Up to 2051 tokens this covers the whole past, so the result is the same as dense attention.
 
-Ruby now implements the selection, so prompts can go past 2051 tokens. Before this change Ruby stopped with an error. Two paths share the same selection and attention kernel:
+Ruby implements the same selection. Two paths share it and the attention kernel:
 
 - **In VRAM** (default): K/V for every token are in VRAM. Fits up to about 405K tokens with f16 KV on 32 GB.
-- **Host KV** (`--kv-host`, `G9_KV_HOST=1`, option `kv_host`):
+- **Host KV** (`G9_KV_HOST=1`):
   - Pinned host RAM holds the full K/V and the raw indexer keys.
   - VRAM keeps the indexer, a ring of the newest rows, and a cache of selected blocks (8192 blocks per layer).
   - Missing blocks are read from host RAM zero-copy.
@@ -66,7 +66,7 @@ For reference, the Reddit post's numbers on an RTX 3090:
 ## Use
 
 ```
-scripts/run.sh build/bin/g9-gen MODEL.gguf -f prompt.txt --ctx 1048576 --kv-host
+G9_ENV="-e G9_KV_HOST=1" scripts/run.sh build/bin/g9-gen MODEL.gguf -f prompt.txt --ctx 1048576
 ```
 
 Through the server (Docker), set the context and `G9_KV_HOST`:

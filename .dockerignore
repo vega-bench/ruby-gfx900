@@ -4,13 +4,20 @@
 !CMakeLists.txt
 !third_party
 !src
+!engines
 !tools
 !tests
 !tune
 !docker/entrypoint.sh
+!docker/healthcheck.sh
+!docker/runtime-files.sh
 !harness
 harness/dist
-**/__pycache__
 !scripts/ruby.py
 !scripts/ruby_router.py
+!scripts/ruby_ops.py
+!scripts/ruby_models_api.py
+!scripts/ruby_kit
 !models/manifest.json
+# last: a later "!" line would bring them back
+**/__pycache__

@@ -4,7 +4,7 @@ out("think" | "text", piece) as pieces arrive, and returns the assistant message
 and stats (usage, timings, finish, t_first). Register another with h.add_provider("name", Class) and --provider name."""
 import json, re, time
 
-from .core import ServerError, http, sse
+from .core import ServerError, cut_off, http, sse
 
 KEEP = ("role", "content", "tool_calls", "tool_call_id", "name")
 
@@ -40,8 +40,9 @@ class OpenAI:
         if self.fmt == "chat-template": body["chat_template_kwargs"] = {"enable_thinking": req["think"]}
         elif self.fmt == "openai" and req["think"]: body["reasoning_effort"] = "medium"
         elif self.fmt == "openrouter": body["reasoning"] = {"enabled": req["think"]}
-        st, reasoning, content, calls = {}, "", "", {}
-        for _, d in sse(http(self.h.url, "/v1/chat/completions", body, self.headers())):
+        st, reasoning, content, calls, done = {}, "", "", {}, False
+        for event, d in sse(http(self.h.url, "/v1/chat/completions", body, self.headers())):
+            if event == "done": done = True; break
             if "error" in d:
                 e = d["error"]
                 raise ServerError("the server said: %s" % (e.get("message") if isinstance(e, dict) else e))
@@ -60,6 +61,7 @@ class OpenAI:
                 fn = tc.get("function") or {}
                 call["function"]["name"] += fn.get("name") or ""
                 call["function"]["arguments"] += fn.get("arguments") or ""
+        if not (done or st.get("finish")): raise cut_off()   # some servers send a finish reason and no [DONE]
         msg = {"role": "assistant", "content": content}
         if reasoning: msg["reasoning_content"] = reasoning
         if calls:
@@ -122,9 +124,10 @@ class Anthropic:
             body["tools"] = [{"name": t["function"]["name"], "description": t["function"]["description"],
                               "input_schema": t["function"]["parameters"]} for t in req["tools"]]
         if req["think"]: body["thinking"] = {"type": "enabled", "budget_tokens": min(4096, body["max_tokens"] // 2)}
-        blocks, st, u = {}, {}, {}
-        for _, d in sse(http(self.h.url, "/v1/messages", body, self.headers())):
-            t = d.get("type")
+        blocks, st, u, done = {}, {}, {}, False
+        for event, d in sse(http(self.h.url, "/v1/messages", body, self.headers())):
+            t = d.get("type") if d else "message_stop"
+            if t == "message_stop": done = True; break
             if t == "error": raise ServerError("the server said: %s" % d.get("error", {}).get("message"))
             if t == "message_start":
                 mu = d["message"].get("usage", {})
@@ -144,6 +147,7 @@ class Anthropic:
             elif t == "message_delta":
                 st["finish"] = d.get("delta", {}).get("stop_reason")
                 u["completion_tokens"] = d.get("usage", {}).get("output_tokens", 0)
+        if not (done or st.get("finish")): raise cut_off()
         u["total_tokens"] = u.get("prompt_tokens", 0) + u.get("completion_tokens", 0)
         st["usage"] = u
         bl = [blocks[i] for i in sorted(blocks)]

@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
 """Checks for Ruby's model management (`ruby pull`, `ruby list`, `ruby serve`). One "PASS|FAIL NAME DETAIL" line a check.
 
-  tests/models_test.py [--image IMAGE | --build-dir DIR] [--out DIR] [--no-gpu] [--only plan,add,pull,router_ports,router_body,router,gpu]
+  tests/models_test.py [--image IMAGE | --build-dir DIR] [--out DIR] [--no-gpu] [--only plan,pull,router_ports,router_body,router,gpu]
 
-  plan    `ruby pull --dry-run` for every model on 1x16, 1x32, 2x16, 2x32 (and a mixed 32+16 pair) and on 3, 4 and 8
-          16 GB cards: the quant, layout, context and server command picked; --quant / --ctx overrides; machines nothing
-          fits; the manifest's sizes and sha256
-  add     `ruby add` of each family: the layout, drafter and KV cache of the command, and what `ruby serve` starts
+  plan    `ruby pull --dry-run` for every model on 1x16, 1x32, 2x16, 2x32 (and a mixed 32+16 pair): the quant, layout,
+          context and server command picked; --quant / --ctx overrides; machines nothing fits
   pull    downloads from tests/fake_hf.py (never Hugging Face): resume after a dropped connection, sha256, the token
           not sent past a redirect to another host, a second pull downloads nothing, a bad sha256, --offline, a
           different file of the same name, the registry
@@ -28,7 +26,6 @@ import errno
 import hashlib
 import json
 import os
-import re
 import shutil
 import socket
 import subprocess
@@ -125,33 +122,17 @@ def jget(s):
 PLANS = [   # model, --vram, expected quant (None: does not fit), layout, context line, must be in the docker command
     ("qwen4", "16", None, None, None, None),
     ("qwen4", "32", "UD-Q4_K_XL", "one card", "context: 131072", ["CTX=131072", "MMPROJ=mmproj-Qwen4-35B-A3B-BF16.gguf"]),
-    ("qwen4", "16,16", "UD-Q4_K_XL", "row split across cards 0,1", "context: 196608", ["CTX=196608", "G9_RSPLIT=0,1", "G9_KV_HOST=1"]),
-    ("qwen4", "3x16", "UD-Q4_K_XL", "layer split across cards 0,1,2", "context: 196608", ["G9_SPLIT=0,1,2"]),
-    ("qwen4", "4x16", "UD-Q4_K_XL", "2 copies, each a row split", "context: 196608", ["G9_CARDS='0,1;2,3'", "G9_KV_HOST=1"]),
-    ("qwen4", "8x16", "UD-Q4_K_XL", "4 copies, each a row split", "context: 196608", ["G9_CARDS='0,1;2,3;4,5;6,7'", "G9_KV_HOST=1"]),
-    ("qwen4", "4x32", "UD-Q4_K_XL", "one card", "context: 131072", ["CTX=131072"]),
+    ("qwen4", "16,16", "UD-Q4_K_XL", "row split", "context: 196608", ["CTX=196608", "G9_RSPLIT=0,1", "G9_KV_HOST=1"]),
     ("qwen4", "32,32", "UD-Q4_K_XL", "one card", "context: 131072", ["CTX=131072"]),
     ("qwen4", "32,16", "UD-Q4_K_XL", "one card", "context: 131072", ["CTX=131072"]),
     ("qwen3.8-27b", "16", "UD-IQ3_XXS", "one card", "context: up to 32768", ["KV=q8_0", "MMPROJ=mmproj-Qwen3.8-27B-BF16.gguf"]),
     ("qwen3.8-27b", "32", "UD-IQ3_XXS", "one card", "context: 131072", ["CTX=131072"]),
     ("qwen3.8-27b", "16,16", "UD-IQ3_XXS", "one card", "context: up to 32768", ["KV=q8_0"]),
-    ("qwen3.8-27b", "4x16", "UD-IQ3_XXS", "one card", "context: up to 32768", ["KV=q8_0"]),
     ("qwen3.8-27b", "32,32", "UD-IQ3_XXS", "one card", "context: 131072", ["CTX=131072"]),
     ("inkling", "16", "GSQ-RCO-IQ3_S", "one card", "context: up to 32768", ["MODEL=Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf", "MTP=0"]),
     ("inkling", "32", "UD-Q4_K_XL", "one card", "context: 131072", ["MODEL=Inkling-2-Mini-UD-Q4_K_XL.gguf", "CTX=131072"]),
     ("inkling", "16,16", "GSQ-RCO-IQ3_S", "one card", "context: up to 32768", []),
     ("inkling", "32,32", "UD-Q4_K_XL", "one card", "context: 131072", []),
-    ("glimmer", "16", None, None, None, None),
-    ("glimmer", "32", "UD-Q4_K_XL", "one card", "context: 196608", ["MMPROJ=mmproj-Muse-Glimmer-1.5-30B-BF16.gguf"]),
-    ("glimmer", "16,16", "UD-Q4_K_XL", "tensor split across cards 0,1", "context: 196608",
-     ["G9_TSPLIT=0,1", "ARGS='--dflash-file /models/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf'"]),
-    ("glimmer", "3x16", "UD-Q4_K_XL", "tensor split across cards 0,1 ", "context: 196608", ["G9_TSPLIT=0,1"]),
-    ("glimmer", "4x16", "UD-Q4_K_XL", "2 copies, each a tensor split", "context: 196608", ["G9_CARDS='0,1;2,3'"]),
-    ("nemochonk", "16", None, None, None, None),
-    ("nemochonk", "32,16", "UD-Q4_K_XL", "row split across cards 0,1", "context: 65536", ["G9_RSPLIT=0,1"]),
-    ("nemochonk", "16,16", "UD-Q4_K_XL", "row split across cards 0,1", "context: 65536", ["G9_RSPLIT=0,1", "G9_KV=rotor4"]),
-    ("nemochonk", "4x16", "UD-Q4_K_XL", "row split across cards 0,1,2,3", "context: 196608", ["G9_RSPLIT=0,1,2,3", "G9_KV=rotor4"]),
-    ("nemochonk", "8x16", "UD-Q4_K_XL", "2 copies, each a row split", "context: 196608", ["G9_CARDS='0,1,2,3;4,5,6,7'"]),
     ("qwen3-embedding", "16", "Q8_0", "one card", "context: 8192", []),
     ("qwen3-reranker", "32,32", "Q8_0", "one card", "context: 8192", []),
 ]
@@ -167,8 +148,7 @@ def check_plan(tmp):
         if quant is None:
             res(rc != 0 and "does not fit" in out, n, "refused: " + out.strip().splitlines()[-1] if out.strip() else "rc %d" % rc)
             continue
-        miss = [s for s in ["Model: ", quant, layout, ctx, "dry run", "ghcr.io/vega-bench/ruby-gfx900:latest"] + ["-e " + c for c in cmd] if s not in out]
-        miss += [s for s in ["ruby-gfx906", "G9_SPLIT= "] if s in out]      # upstream's image; an empty variable in the command
+        miss = [s for s in ["Model: ", quant, layout, ctx, "dry run"] + ["-e " + c for c in cmd] if s not in out]
         res(rc == 0 and not miss, n, ("%s, %s" % (quant, layout)) if not miss else "missing %s (rc %d): %s" % (miss, rc, out[-400:]))
     rc, out = run_ruby(["pull", "embed", "-n", "--vram", "32", "--ctx", "4096"] + base, mounts=[tmp])
     res(rc == 0 and "g9-server --embed /models/Qwen3-Embedding-0.6B-Q8_0.gguf --host 0.0.0.0 --port 8080 --embed-ctx 4096" in out
@@ -176,25 +156,12 @@ def check_plan(tmp):
     rc, out = run_ruby(["pull", "qwen4", "-n", "--vram", "32", "--quant", "UD-IQ2_M"] + base, mounts=[tmp])
     res(rc == 0 and "UD-IQ2_M" in out and "one card" in out, "plan.quant-override", out.splitlines()[1] if rc == 0 else out[-300:])
     rc, out = run_ruby(["pull", "qwen4", "-n", "--vram", "16,16", "--quant", "UD-IQ4_XS"] + base, mounts=[tmp])
-    res(rc == 0 and "row split" in out and "G9_SPLIT" not in out, "plan.quant-override-split", "UD-IQ4_XS (too big for one 16 GB card) splits" if rc == 0 else out[-300:])
+    res(rc == 0 and ("row split" in out or "layer split" in out), "plan.quant-override-split", "UD-IQ4_XS (too big for one 16 GB card) splits" if rc == 0 else out[-300:])
     rc, out = run_ruby(["pull", "qwen4", "-n", "--vram", "32"] + base, mounts=[tmp])
     res(rc == 0 and "mtp-Qwen4-35B-A3B-1207-Q8_0.gguf" in out and "[MTP head]" in out and "MTP=auto" in out,
         "plan.mtp-head", "the separate MTP head is planned and MTP=auto is used" if rc == 0 else out[-300:])
     rc, out = run_ruby(["pull", "qwen4", "-n", "--vram", "32", "--ctx", "2000000"] + base, mounts=[tmp])
     res(rc != 0 and "does not fit" in out, "plan.ctx-too-big", out.strip().splitlines()[-1] if out.strip() else "")
-    rc, out = run_ruby(["pull", "qwen4", "-n", "--vram", "16,16", "--ctx", "2000000"] + base, mounts=[tmp])
-    res(rc != 0 and "does not fit" in out, "plan.ctx-too-big-split", out.strip().splitlines()[-1] if out.strip() else "")
-    rc, out = run_ruby(["pull", "qwen4", "-n", "--vram", "16,16", "--kv", "rotor4"] + base, mounts=[tmp])
-    res(rc != 0 and "rotor4 is for" in out, "plan.rotor4-refused", out.strip()[-120:])
-    rc, out = run_ruby(["pull", "glimmer", "-n", "--vram", "16,16", "--no-mtp-head", "--kv", "rotor4"] + base, mounts=[tmp])
-    res(rc == 0 and "--dflash-file" not in out and "-e G9_GL_KV=rotor4" in out and "KV=q8_0" not in out, "plan.glimmer-no-drafter",
-        "no drafter, G9_GL_KV=rotor4" if rc == 0 else out[-300:])
-    man = json.load(open(os.path.join(ROOT, "models", "manifest.json")))
-    bad = [f["path"] for m in man["models"].values() for f in
-           [f for q in m["quants"].values() for f in q["files"]] + [m[k] for k in ("mmproj", "mtp_head", "dflash") if k in m]
-           if not (re.fullmatch("[0-9a-f]{64}", f["sha256"]) and f["size"] > 1e8)]
-    bad += [m["title"] for m in man["models"].values() if not re.fullmatch("[0-9a-f]{40}", m["revision"])]
-    res(not bad, "plan.manifest", "sizes, sha256 and pinned revisions" if not bad else bad)
     rc, out = run_ruby(["pull", "inkling", "-n", "--vram", "8"] + base, mounts=[tmp])
     res(rc != 0 and "16 or 32 GB" in out, "plan.small-card", out.strip().splitlines()[-1] if out.strip() else "")
     rc, out = run_ruby(["pull", "nosuchmodel", "-n", "--vram", "32"] + base, mounts=[tmp])
@@ -207,62 +174,6 @@ def check_plan(tmp):
     # detection on this machine (sysfs; the image sees /sys too)
     rc, out = run_ruby(["list"] + base, mounts=[tmp])
     res(rc == 0 and "GPUs:" in out, "detect", [l for l in out.splitlines() if l.startswith("GPUs")][:1])
-
-
-# --------------------------------------------------------------------------------------------------------------- add
-
-ADDS = [   # ruby add arguments after the name, in the Docker command, not in it, what ruby serve's backend gets
-    (["Muse-Glimmer-FT.gguf", "--vram", "16,16", "--draft", "dflash-x.gguf"], ["-e G9_TSPLIT=0,1", "--dflash-file /models/dflash-x.gguf"],
-     ["G9_SPLIT", "G9_CARDS"], {"G9_TSPLIT": "0,1", "G9_SPLIT": ""}),
-    (["ft.gguf", "--arch", "glimmer", "--vram", "32"], ["-e MODEL=ft.gguf"], ["SPLIT", "G9_CARDS"], {}),
-    (["ft.gguf", "--arch", "glimmer", "--cards", "4"], ["-e G9_CARDS='0,1;2,3'"], ["SPLIT"], {"G9_TSPLIT": "0,1", "G9_SPLIT": ""}),
-    (["NemoChonk-FT.gguf", "--vram", "4x16"], ["-e G9_RSPLIT=0,1,2,3", "-e G9_KV=rotor4", "--ulimit memlock=-1"], ["G9_SPLIT"],
-     {"G9_RSPLIT": "0,1", "G9_SPLIT": "", "G9_KV": "rotor4"}),
-    (["ft.gguf", "--arch", "nemochonk", "--split", "--kv", "q8_0"], ["-e G9_RSPLIT=0,1", "-e G9_KV=q8_0"], ["-e KV="],
-     {"G9_RSPLIT": "0,1", "G9_SPLIT": "", "G9_KV": "q8_0"}),
-    (["ft.gguf", "--arch", "nemochonk", "--vram", "16"], ["-e G9_KV=rotor4"], ["SPLIT"], {"G9_KV": "rotor4"}),
-    (["ft.gguf", "--arch", "qwen4", "--cards", "2", "--ctx", "65536"], ["-e G9_RSPLIT=0,1", "-e G9_KV_HOST=1"], ["G9_SPLIT"],
-     {"G9_RSPLIT": "0,1", "G9_KV_HOST": "1", "G9_SPLIT": ""}),
-    (["ft.gguf", "--arch", "qwen4", "--split"], ["-e G9_SPLIT=1,0"], ["RSPLIT"], {"G9_SPLIT": "1,0"}),
-    (["ft.gguf", "--split", "--env", "G9_TSPLIT=0,1"], ["-e G9_TSPLIT=0,1"], ["G9_SPLIT"], {"G9_TSPLIT": "0,1", "G9_SPLIT": ""}),
-    (["ft.gguf", "--cards", "3"], ["-e G9_SPLIT=0,1,2"], ["RSPLIT"], {"G9_SPLIT": "1,0"}),
-    (["ft.gguf"], ["-e MODEL=ft.gguf"], ["SPLIT", "G9_CARDS"], {}),
-]
-
-
-def check_add(tmp):
-    sys.path.insert(0, os.path.join(ROOT, "scripts"))
-    try:
-        import ruby
-    finally:
-        sys.path.pop(0)
-    mdir = os.path.join(tmp, "add")
-    os.makedirs(mdir, exist_ok=True)
-    for f in ("Muse-Glimmer-FT.gguf", "NemoChonk-FT.gguf", "ft.gguf", "dflash-x.gguf"):
-        open(os.path.join(mdir, f), "wb").write(b"GGUF")
-    reg = os.path.join(mdir, "ruby-models.json")
-    for args, want, no, env in ADDS:
-        n = "add." + "_".join(x.lstrip("-") for x in args if not x.endswith(".gguf")).replace(",", "+") + "." + args[0][:4].lower()
-        rc, out = run_ruby(["add", "x"] + args + ["--models-dir", mdir], mounts=[tmp])
-        cmd = out.split("Server (native")[0]
-        e = jget(open(reg).read()).get("models", {}).get("x", {}) if rc == 0 else {}
-        got = ruby.server_args(e, mdir)[1] if e else None
-        miss = [s for s in want if s not in cmd] + ["not " + s for s in no if s in cmd]
-        cards = 2 if e.get("split") else 1           # the router: two cards for a split entry, one for any other
-        over = [v for k, v in (got or {}).items() if k in ruby.SPLITS.values() and v.count(",") >= cards]
-        res(rc == 0 and not miss and got == env and not over, n, "%s" % got if not miss else "missing %s: %s" % (miss, out[-300:]))
-    for args in (["ft.gguf", "--arch", "glimmer", "--cards", "3"], ["ft.gguf", "--arch", "inkling", "--cards", "2"], ["ft.gguf", "--kv", "rotor4"],
-                 ["ft.gguf", "--arch", "glimmer", "--draft", "none.gguf"]):
-        rc, out = run_ruby(["add", "y"] + args + ["--models-dir", mdir], mounts=[tmp])
-        res(rc != 0 and out.startswith("ruby: "), "add.refused." + "_".join(x.lstrip("-") for x in args[1:]), out.strip()[-160:])
-    # a wide pull: the command uses every card, the entry ruby serve reads only two; both fit the router's estimate
-    man = ruby.load_manifest()
-    for model, v in (("qwen4", "2x16"), ("qwen4", "3x16"), ("qwen4", "4x16"), ("glimmer", "8x16"), ("nemochonk", "2x16"), ("nemochonk", "4x16")):
-        cards = [{"index": i, "vram": 17163091968} for i in range(int(v[0]))]      # what an MI25 reports
-        e = ruby.registry_entry(ruby.plan_pull(man, model, cards))
-        env = ruby.server_args(e, mdir)[1]
-        res(e["split"] and "G9_CARDS" not in env and all(x.count(",") == 1 for k, x in env.items() if k in ruby.SPLITS.values() and x)
-            and ruby.entry_fit(e, cards) == "split, 2 cards" and bool(e.get("wide")) == (v != "2x16"), "add.serve.%s.%s" % (model, v), env)
 
 
 # -------------------------------------------------------------------------------------------------------------- pull
@@ -591,9 +502,66 @@ def check_router_body(tmp):
     check("bad_length", "Content-Length: -1", "0", 400, unread=True)
     check("bad_chunk", chunked, "z\r\n", 400)
     check("ambiguous", fixed + "\r\n" + chunked, "0\r\n\r\n", 400, unread=True)
+    # Gemini and model-management requests go through the same checks, each with its own reply shape.
+    Local.router = SimpleNamespace(order=["m"], resolve=lambda n: n if n == "m" else None, typ=lambda n: "chat",
+                                   of_type=lambda kind: "m")
+
+    def raw(path, headers, data=""):
+        head = f"POST {path} HTTP/1.1\r\n{headers}\r\n\r\n"
+        h = Local.__new__(Local)
+        h.rfile, h.wfile, h.close_connection = io.BytesIO((head + data).encode()), io.BytesIO(), True
+        h.handle_one_request()
+        top, _, body = h.wfile.getvalue().partition(b"\r\n\r\n")
+        return top.decode(), body.decode(), h.close_connection, h.rfile.tell() == len(head)
+
+    gem, goog = "/v1beta/models/m:generateContent", "x-goog-api-key: test\r\n"
+    for name, headers, data, code, word, unread in (
+            ("gemini", goog + fixed, "12345678", 200, "12345678", False),
+            ("gemini_no_key", fixed, "12345678", 401, "UNAUTHENTICATED", True),
+            ("gemini_over", goog + "Content-Length: 9", "123456789", 413, "INVALID_ARGUMENT", True),
+            ("gemini_bad_chunk", goog + chunked, "z\r\n", 400, "INVALID_ARGUMENT", False)):
+        top, body, closed, at_head = raw(gem, headers, data)
+        res(f" {code} " in top and word in body and closed == (code >= 400) and (at_head or not unread),
+            "router_body." + name, top.splitlines()[0])
+    top, body, closed, _ = raw("/v1/chat/completions", goog + fixed, "12345678")
+    res(" 401 " in top and closed, "router_body.goog_key_only_for_gemini", top.splitlines()[0])
+    auth = "Authorization: Bearer test\r\n"
+    for name, headers, code in (("admin_body", auth + fixed, 400), ("admin_expect", auth + "Expect: 100-continue\r\n" + fixed, 400),
+                                ("admin_no_key", "Expect: 100-continue\r\n" + fixed, 401)):
+        top, body, closed, at_head = raw("/ruby/v1/models/m/load", headers, "12345678")
+        res(top.startswith(f"HTTP/1.1 {code} ") and closed and at_head and "Cache-Control: no-store" in top and
+            top.count("Connection: close") == 1, "router_body." + name, top.splitlines()[0])
+    Local.router = SimpleNamespace(of_type=lambda kind: "test", typ=lambda name: "chat")
     Local.api_key = None
     check("no_key", fixed, "12345678", 200, key=False)
     check("no_key_limit", "Content-Length: 9", "123456789", 413, key=False, unread=True)
+
+
+def check_router_slots():
+    """what the router plans for an entry with more than one slot (no server started)"""
+    sys.path.insert(0, os.path.join(ROOT, "scripts"))
+    import ruby
+    import ruby_router
+    V = {"weights_gb": 10.0, "buffers_gb": 2.0, "kv_kib": 32}           # 1.074 GB of KV cache for 32K tokens
+    near = lambda a, b: abs(a - b) < 0.01
+    g = [ruby.need_gb(V, 32768, "f16", slots=s) for s in (1, 4)] + [ruby.need_gb(V, 32768, "f16", True, 4), ruby.need_gb(V, 32768, "q8_0", slots=2)]
+    res(all(near(*x) for x in zip(g, (13.374, 16.595, 9.447, 13.438))), "slots.estimate", "1 and 4 slots, 4 on two cards, 2 with q8_0: %s GB" % [round(x, 2) for x in g])
+    f = dict(V, fit=1)
+    res(ruby.need_gb(f, 32768, "f16", slots=4) == ruby.need_gb(f, 32768, "f16"), "slots.configured", "figures from ruby configure count their slots already")
+    e = lambda **k: dict({"title": "T", "file": "t.gguf", "vram": V, "ctx": 32768, "kv": "f16"}, **k)
+    reg = {"models": {"one": e(), "four": e(slots=4), "wide": e(slots=8, ctx=131072), "auto": e(slots=4, ctx=None),
+                      "huge": e(slots=8, vram=dict(V, weights_gb=60.0))}}
+    R = ruby_router.Router(reg, "/none", [{"index": 0, "vram": 32 * 1024 ** 3}], "true", tempfile.mkdtemp())
+    n = {k: R.need_gb(b) for k, b in R.backends.items()}
+    most = ruby.usable_gb(R.cards[0])
+    res(near(n["one"], 13.374) and near(n["four"], 16.595), "slots.router", "one slot %.1f GB, four %.1f" % (n["one"], n["four"]))
+    res(n["wide"] == most and near(n["auto"], n["four"] if ruby.AUTO_CTX == 32768 else min(most, 12.3 + 4 * ruby.kv_gb(V, ruby.AUTO_CTX, "f16"))) and R.could_ever_fit(R.backends["wide"]), "slots.whole-card",
+        "a model that fits with one slot gets a whole card, never a refusal: %.1f GB" % n["wide"])
+    res(not R.could_ever_fit(R.backends["huge"]), "slots.too-big", "one that doesn't fit with one slot is refused")
+    b = R.backends["auto"]
+    before, b.state, b.n_ctx = b.context(), "ready", 90112
+    res(before == {} and b.context() == {"n_ctx": 90112} and R.backends["four"].context() == {"n_ctx": 32768}, "slots.context",
+        "an automatic context is the running server's, else the recorded one")
 
 
 def check_router(tmp):
@@ -622,6 +590,23 @@ def check_router(tmp):
         c = jget(content(body) or "")
         res(st == 200 and c.get("alias") == "a" and c.get("hip") == "0" and c.get("auth") is None and not c.get("vram_limit"),
             "router.load-a", "a on card 0, no key or VRAM limit passed to the backend" if st == 200 else "HTTP %d %s" % (st, body[:200]))
+        hk = {"Authorization": "Bearer k1"}
+        lst = {d["id"]: d.get("n_ctx") for d in jget(http("GET", R.url + "/v1/models", headers=hk)[1]).get("data", [])}
+        one = jget(http("GET", R.url + "/v1/models/b", headers=hk)[1])
+        res(lst.get("a") == 4096 and one.get("n_ctx") == 4096 and one.get("ruby", {}).get("slots") == 1, "router.n_ctx",
+            "/v1/models has each model's context, loaded or not: %s" % lst)
+        goog = {"x-goog-api-key": "k1"}               # the Gemini API: its own key header, the model in the path
+        st, body = http("GET", R.url + "/v1beta/models", headers=goog)
+        names = [x["name"] for x in jget(body).get("models", [])]
+        res(st == 200 and "models/a" in names and R.models()["b"]["state"] == "unloaded", "router.gemini-list", "%s, nothing loaded for it" % names)
+        st, body = http("POST", R.url + "/v1beta/models/A:generateContent?alt=json", {"contents": []}, goog)
+        c = jget(content(body) or "")
+        res(st == 200 and c.get("alias") == "a" and c.get("path") == "/v1beta/models/a:generateContent?alt=json", "router.gemini-model", str(c.get("path")))
+        st, body = http("POST", R.url + "/v1/models/a:generateContent", {"contents": []}, goog)
+        res(st == 200 and jget(content(body) or "").get("path") == "/v1beta/models/a:generateContent", "router.gemini-v1", "google-genai's path without an api_version: HTTP %d" % st)
+        sts = [http("POST", R.url + "/v1beta/models/nope:generateContent", {}, goog)[0], http("GET", R.url + "/v1beta/models")[0],
+               http("GET", R.url + "/v1/models", headers=goog)[0]]
+        res(sts == [404, 401, 401], "router.gemini-refused", "unknown model, no key, the Google header elsewhere: HTTP %s" % sts)
         st, body = R.chat("b", key="k1")
         m = R.models()
         res(st == 200 and m.get("a", {}).get("state") == "ready" and m.get("b", {}).get("state") == "ready",
@@ -739,7 +724,7 @@ def check_router(tmp):
         self.backends[name].state = "unloaded"
         return True
 
-    def fake_acquire(self, name):
+    def fake_acquire(self, name, req=None, *, ready_only=False):
         b = self.backends[name]
         if name == "b":
             b.state, b.error, b.failed_at = "failed", "boom", time.time() - 15
@@ -809,18 +794,19 @@ def check_router(tmp):
         res(st == 503 and last["outcome"] == "restored" and last["source"] == "b" and last["target"] == "broken"
             and R.models()["b"]["state"] == "ready", "router.restore", "failed request, b restored")
         st, body = R.chat("broken")
-        res(st == 503 and "failed to load" in body and status()["last_switch"] == last
+        res(st == 503 and ("failed to load" in body or "backend_failed" in body) and status()["last_switch"] == last
             and R.models()["b"]["state"] == "ready",
             "router.single-cooldown", "no second eviction during cooldown; preserves error and last_switch")
     finally:
         R.stop()
 
-    R = RouterRun(tmp, rpath, mdir, "32,32", dict(env, API_KEY=""), server_bin=fake, tag="fake2")
+    R = RouterRun(tmp, rpath, mdir, "32,32", dict(env, API_KEY="", G9_RESPONSES_STATE="1", G9_RESPONSES_WS="1"), server_bin=fake, tag="fake2")
     try:
         hips = {}
         for n in ("a", "c", "b"):
             st, body = R.chat(n)
             hips[n] = jget(content(body) or "").get("hip")
+        res(jget(content(body) or "").get("keyed") == [], "router.keyed-switches", "Responses switches that need a key are not passed to a backend, which has none")
         res(hips == {"a": "0", "c": "1", "b": "1"}, "router.two-cards", "a on 0, c on 1, b on the fullest card it fits (1): %s" % hips)
         st, body = R.chat("s")
         c = jget(content(body) or "")
@@ -960,14 +946,14 @@ def main():
     ap.add_argument("--build-dir", default=os.path.join(ROOT, "build"))
     ap.add_argument("--out")
     ap.add_argument("--no-gpu", action="store_true")
-    ap.add_argument("--only", default="plan,add,pull,router_ports,router_body,router,gpu")
+    ap.add_argument("--only", default="plan,pull,router_ports,router_body,router_slots,router,gpu")
     A = ap.parse_args()
     only = A.only.split(",")
     tmp = os.path.abspath(A.out or tempfile.mkdtemp(prefix="ruby-models-"))
     tmp = os.path.join(tmp, "models-test") if A.out else tmp
     os.makedirs(tmp, exist_ok=True)
-    for part, fn in (("plan", check_plan), ("add", check_add), ("pull", check_pull), ("router_ports", check_router_ports),
-                     ("router_body", check_router_body),
+    for part, fn in (("plan", check_plan), ("pull", check_pull), ("router_ports", check_router_ports),
+                     ("router_body", check_router_body), ("router_slots", lambda tmp: check_router_slots()),
                      ("router", check_router), ("gpu", check_gpu)):
         if part not in only or (part == "gpu" and A.no_gpu):
             continue

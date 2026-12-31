@@ -25,4 +25,5 @@ for k, c in CASES.items():
         a = ""; print("FAIL E.%s error %s" % (k, str(e)[:150]))
     res[k] = a
     if not a.strip() or any(x in a for x in BAD): print("FAIL E.%s.reply %r" % (k, a[:100]))
+    else: print("PASS E.%s.reply %d characters" % (k, len(a)))
 json.dump(res, open(out, "w"), indent=1, ensure_ascii=False)

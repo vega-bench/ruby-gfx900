@@ -1,14 +1,20 @@
 # Inkling 2 Mini on gfx906
 
 [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF), file `Inkling-2-Mini-UD-Q4_K_XL.gguf`.
-Text, one sequence at a time. Image input isn't in Ruby yet; for Inkling with images, use
-[mi50-playground](https://github.com/G0ldd1/mi50-playground) for now.
+Text and still images, up to 8 requests at once (`SLOTS=8`). For images, download `mmproj-BF16.gguf` from the same page
+and set `MMPROJ` (`--mmproj`). There is no MTP for this model.
 
 The code is in [src/models/inkling-2-mini](../../src/models/inkling-2-mini): `inkling.hip` holds the depth attention
 residuals, the short convs with state, the relative-bias attention with a sink logit, the sigmoid-routed MoE and
 the looped core layers, with decode and chunked prefill through the same kernels. Decode runs the selected experts
 in grouped launches without a host sync; prefill groups the tokens by expert and runs each expert's matrices once
 for all its tokens (`mv_mmq.inc` in [src/kernels](../../src/kernels)).
+
+## Optional expert reuse
+
+When two to eight chats are generating tokens together, [Abe Indoria’s #77](https://github.com/G0ldd1/ruby-gfx906/pull/77) lets writers that select the same expert share weight reads. This applies to supported NVFP4 and Q8_0 matrices with eight experts selected out of 128. Other matrices use the usual path.
+
+For Docker, add `-e G9_INK_GROUP_MASK=3` for both projections, `1` for gate/up only or `2` for down only. Leave it unset or set it to `0` to disable reuse. Group size defaults to two with two writers and up to four otherwise. `G9_INK_GROUP=2` or `4` overrides the size without enabling reuse.
 
 ## Results (one MI50 32 GB)
 
@@ -57,7 +63,7 @@ Method and notes: [docs/fine-tunes.md](../../docs/fine-tunes.md).
 
 The fine-tunes run on the same kernels and backend as the base model. Their smaller speed-ups mean the weight
 types they use haven't had the model-specific tuning the main files have had, not that they take a different code
-path. That tuning is on hold for now: a Qwen4 27B model is expected soon, and the tuning time goes there first.
+path.
 
 ## Reproduce
 

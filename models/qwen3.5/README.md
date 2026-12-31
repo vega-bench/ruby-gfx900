@@ -12,8 +12,10 @@ Use the 9B for the stronger tool result or the 4B for faster plain decode. On th
 
 ## Run eight slots
 
-Put the model GGUF in its own folder, for example `~/models/qwen35-9b`. Set `MODEL` to the name of the file you have.
-The example uses a local filename. You can also pass a GGUF path directly to `g9-server`.
+Download the IQ4_XS file and, for images and video, `mmproj-BF16.gguf` from
+[unsloth/Qwen3.5-9B-GGUF](https://huggingface.co/unsloth/Qwen3.5-9B-GGUF) or
+[unsloth/Qwen3.5-4B-GGUF](https://huggingface.co/unsloth/Qwen3.5-4B-GGUF). Put each model in its own folder, for example
+`~/models/qwen35-9b`, and set `MODEL` to the name of the file. You can also pass a GGUF path directly to `g9-server`.
 
 ```bash
 docker run --rm -it --name ruby \
@@ -21,7 +23,7 @@ docker run --rm -it --name ruby \
   --group-add "$(getent group render | cut -d: -f3)" --security-opt seccomp=unconfined \
   -p 127.0.0.1:8080:8080 -v "$HOME/models/qwen35-9b:/models:ro" \
   -e MODEL=Qwen3.5-9B-IQ4_XS.gguf -e CTX=8192 -e SLOTS=8 -e MTP=0 \
-  ghcr.io/g0ldd1/ruby-gfx906:2.2.0
+  ghcr.io/g0ldd1/ruby-gfx906:2.2.4
 ```
 
 For 4B change the folder and set `MODEL=Qwen3.5-4B-IQ4_XS.gguf`. Neither size needs a separate server per agent.

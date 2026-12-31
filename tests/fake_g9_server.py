@@ -38,7 +38,7 @@ print("fake g9-server: loading %s (HIP_VISIBLE_DEVICES=%s G9_SPLIT=%s)" % (model
 time.sleep(float(os.environ.get("FAKE_LOAD_S", "0.5")))
 info = {"alias": alias, "hip": os.environ.get("HIP_VISIBLE_DEVICES"), "split": os.environ.get("G9_SPLIT"),
         "ctx": opt("--ctx"), "pid": os.getpid(), "vram_limit": os.environ.get("G9_VRAM_LIMIT_GB"), "mode": mode,
-        "embed_ctx": opt("--embed-ctx")}
+        "embed_ctx": opt("--embed-ctx"), "keyed": sorted(k for k in os.environ if k.startswith("G9_RESPONSES_"))}
 
 
 class H(http.server.BaseHTTPRequestHandler):
@@ -59,7 +59,7 @@ class H(http.server.BaseHTTPRequestHandler):
         if self.path in ("/", "/health"):
             return self.js({"status": "ok"})
         if self.path == "/v1/models":
-            return self.js({"object": "list", "data": [{"id": alias, "object": "model"}]})
+            return self.js({"object": "list", "data": [{"id": alias, "object": "model", "n_ctx": int(opt("--ctx", 0)) or 90112}]})
         if self.path == "/props":
             return self.js(info)
         self.js({"error": {"message": "not found"}}, 404)

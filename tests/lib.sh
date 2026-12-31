@@ -2,8 +2,13 @@
 PORT=${G9_TEST_PORT:-18190}
 # G9_GATE_LABEL: this run's container label and name prefix (two gate jobs at once, one a GPU, each its own)
 TLAB=${G9_GATE_LABEL:-1}; TPRE=ruby-test${G9_GATE_LABEL:+-$G9_GATE_LABEL}
-UNIT="g9-clef-test g9-api-test g9-stream-test g9-inkstream-test g9-inktools-test g9-grammar-test g9-q4tools-test g9-q4fuzz g9-q4bool-test g9-loader-test"
+UNIT="g9-fast-test g9-iq3-items-test g9-read-order-test g9-read-cuts-test g9-sampler-test g9-release-units g9-clef-test g9-api-test g9-stream-test g9-inkstream-test g9-inktools-test g9-grammar-test g9-q4tools-test g9-q4fuzz g9-q4bool-test g9-loader-test g9-native-runtime-test g9-responses-ws-test g9-pipe-test g9-fit-test"
 FAILS=0
+# G9_GATE_PART: only these parts of the gate run, "A,B,T" (unset: all), so one gate can be many small jobs on two cards.
+# A B C M R as the layers; D agent, SDKs, chat; T tools.py ("T:1/2": half its requests, judged by tools_merge.py); E G H;
+# IE edits with slots, IS soak a model; IL long prompt, I4 I8 soaks, IA agents, ID desk, IK checkpoint spill; S.
+part() { [ -z "${G9_GATE_PART:-}" ] || [[ ",$G9_GATE_PART," == *",$1,"* || ",$G9_GATE_PART," == *",$1:"* ]]; }
+TPART=$(echo ",${G9_GATE_PART:-}," | grep -oE ",T:[0-9]+/[0-9]+," | tr -d ",T:")
 
 res() {   # res NAME PASS|FAIL DETAIL: a FAIL that tests/waivers.txt lists (unexpired) becomes WAIVED
   local name=$1 st=$2 w; shift 2; local d="$*"   # w local: the D and E loops call res inside their own "for w"
@@ -15,6 +20,18 @@ res() {   # res NAME PASS|FAIL DETAIL: a FAIL that tests/waivers.txt lists (unex
 waiver() {   # "check  YYYY-MM-DD(expiry)  reason" lines; prints the reason of an unexpired match
   [ -f "$T/waivers.txt" ] || return 1
   awk -v c="$1" -v today="$(date +%F)" '$1 == c && $2 >= today { $1 = ""; $2 = ""; sub(/^ +/, ""); print; f = 1; exit } END { exit !f }' "$T/waivers.txt"
+}
+# A check program's lines count only when it also ended properly: a crash, a timeout or an empty log is a FAIL by itself.
+ended() {   # ended NAME LOG EXIT
+  local name=$1 log=$2 rc=$3
+  if ! grep -qE '^(PASS|FAIL) ' "$log" 2>/dev/null; then res "$name" FAIL "no results, exit $rc ($(basename "$log"))"
+  elif [ "$rc" -ge 124 ] || { [ "$rc" != 0 ] && ! grep -q '^FAIL ' "$log"; }; then res "$name" FAIL "stopped before its end, exit $rc ($(basename "$log"))"; fi
+}
+checks() {   # checks NAME LOG PREFIX COMMAND...: run it, report its lines as PREFIX<check>, and that it ended
+  local name=$1 log=$2 pre=$3 rc st c detail; shift 3
+  "$@" > "$log" 2> "$log.err" < /dev/null; rc=$?
+  while read -r st c detail; do res "$pre$c" "$st" "$detail"; done < <(grep -E '^[A-Z]+ ' "$log")
+  ended "$name" "$log" "$rc"
 }
 layer() { echo "-- $1. $2" | tee -a "$OUT/SUMMARY.txt"; }
 finish() {

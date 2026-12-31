@@ -1,7 +1,8 @@
 # Qwen4-35B-A3B: the separate MTP head
 
-On 2026-12-07 Qwen updated the MTP weights of Qwen4-35B-A3B. GGUF files made before that date, including unsloth's
-UD quants, carry the old MTP head. Ruby ships the new head as a separate small file. Put it next to the model and Ruby
+On 2026-12-07 Qwen updated the MTP weights of Qwen4-35B-A3B. GGUF files made before that date carry the old MTP head.
+unsloth has since uploaded its UD quants again with the new one. `ruby pull` still fetches the earlier upload, the one Ruby is
+measured on. Ruby ships the new head as a separate small file. Put it next to the model and Ruby
 drafts with it; the model file itself stays as it is.
 
 | | |
@@ -41,6 +42,8 @@ g9-server: MTP head: /models/mtp-Qwen4-35B-A3B-1207-Q8_0.gguf (found next to the
   rather than loaded.
 - **`--mtp-file none`** turns auto-pickup off; a head built into the model is then used, as before.
 - With a separate head in use, the model's built-in head is not loaded.
+- The [faster Qwen4 kernels](env.md#faster-qwen4-kernels) stay on with this exact file. With any other separate head they turn off, and the
+  log says so.
 - Tensor split (`G9_TSPLIT`) doesn't support a separate head yet. Auto-pickup is off there and the log says so.
 
 ### Settings the head brings
@@ -50,7 +53,7 @@ this head is in use; each one can be overridden:
 
 | Setting | From the head | Override |
 |---|---|---|
-| Draft depth | 3 | `--mtp D` (`MTP=D` in docker), `--mtp 0` turns MTP off |
+| Draft depth | 3, raised to 4 by Ruby since 2.1.1 (`G9_MV_NC6=0` keeps 3) | `--mtp D` (`MTP=D` in docker), `--mtp 0` turns MTP off |
 | Adaptive depth gap | 4: draft k+1 only while draft k's top-1 logit leads its top-2 by at least 4 | `--mtp-gap G`, `G9_MTP_GAP` (0 = always draft to depth D) |
 | Draft vocab | 65536: the draft scores the first 65536 token ids only | `--draft-vocab N`, `G9_MTP_VOCAB` (0 = full) |
 
@@ -66,7 +69,7 @@ without MTP.
 
 One MI50, Qwen4-35B-A3B UD-Q4_K_XL. g9-gen with 5 prompts (two chats, code, maths, a long context), 384 greedy tokens
 each, 3 rounds; every arm ran in the same job. The card was at a 190 W power cap here, so compare the rows with each
-other; the headline numbers elsewhere in this repo are measured at the default cap.
+other, not with numbers taken at another cap. They were taken before Ruby raised the depth to 4.
 
 | MTP | tok/s (median of 3) | vs the built-in head | chat / chat / code / maths / long ctx | tokens a cycle |
 |---|---|---|---|---|
@@ -127,7 +130,7 @@ controller off. The `G9_NGRAM*` and `G9_SPEC_*` variables in docs/env.md tune it
 
 A head file that records a depth (`ruby.mtp.depth`, as `scripts/mtp-head.py` writes) turns the controller off: `--mtp auto`
 then runs the file's depth, gap and draft vocab as in 2.0. For the 12-07 Qwen4 head (depth 3, gap 4, vocab 65536) those
-settings beat the controller on code, edits and tool calls. To run the controller with a head file anyway, pass
+settings, measured before Ruby raised the depth to 4, beat the controller on code, edits and tool calls. To run the controller with a head file anyway, pass
 `--mtp 2 --mtp-gap 0 --draft-vocab 0`.
 
 With no draft vocab fixed (by `--draft-vocab`, `G9_MTP_VOCAB` or a head file), the controller also chooses the

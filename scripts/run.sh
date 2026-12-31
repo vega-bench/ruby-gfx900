@@ -8,7 +8,11 @@ cd "$(dirname "$0")/.."
 ROOT=$(pwd)
 [ -f scripts/local.env ] && . scripts/local.env
 MNT=${G9_MOUNT:-$(dirname "$ROOT")}
-RENDER=$(getent group render | cut -d: -f3)
-exec docker run --rm --user "$(id -u):$(id -g)" --device=/dev/kfd --device=/dev/dri --group-add video ${RENDER:+--group-add $RENDER} \
+DEVICES=()
+if [ "${G9_CPU_TEST:-0}" != 1 ]; then
+  RENDER=$(getent group render | cut -d: -f3)
+  DEVICES=(--device=/dev/kfd --device=/dev/dri --group-add video ${RENDER:+--group-add $RENDER})
+fi
+exec docker run --rm --user "$(id -u):$(id -g)" "${DEVICES[@]}" \
   --ipc=host --security-opt seccomp=unconfined --ulimit core=0 --ulimit memlock=${G9_MEMLOCK:--1:-1} -e HOME=/tmp ${G9_ENV} -v "$MNT:$MNT" -w "$ROOT" \
   ${G9_IMAGE:-mixa3607/rocm-gfx906:7.14-complete} "$@"

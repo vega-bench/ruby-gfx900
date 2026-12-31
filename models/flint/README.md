@@ -8,7 +8,7 @@
 
 Thanks to @aberthondeleo for the [gfx906 forward pass and server](https://github.com/G0ldd1/ruby-gfx906/pull/45).
 
-Run a local UD-Q4_K_XL GGUF on one 32 GB card. From a source build with the model in the current directory, run
+Download `flint-UD-Q4_K_XL.gguf` from [unsloth/flint-GGUF](https://huggingface.co/unsloth/flint-GGUF). It needs one 32 GB card. From a source build with the model in the current directory, run
 
 ```bash
 G9_FLINT_SPEC=7 build/bin/g9-server ./flint-UD-Q4_K_XL.gguf --host 127.0.0.1 --port 8080 --ctx 32768 --slots 1

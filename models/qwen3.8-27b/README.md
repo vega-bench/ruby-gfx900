@@ -60,12 +60,11 @@ These Qwen3.8-27B files pass the same KLD gate, a speed check against llama.cpp-
 | [peculiar-ragdoll Dirk UD-Q4_K_M](https://huggingface.co/peculiar-ragdoll/Dirk-Qwen3.8-27B-GGUF) | 0.00080 (98.3 %) | 35.5 vs 30.5 (1.16×) | 42.6 (63 % accepted) | 285.9 vs 217.2 (1.32×) |
 | [unsloth UD-Q4_K_M](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) | 0.00080 (98.3 %) | 35.5 vs 30.5 (1.16×) | 45.0 (73 % accepted) | same weight types as Dirk |
 
-RVN was measured on the v1.0 build, the other two on the build of 2026-12-03. Seven more Qwen3.8-27B fine-tunes are
-waiting for a retest on the release build. Method and notes: [docs/fine-tunes.md](../../docs/fine-tunes.md).
+RVN was measured on the v1.0 build, the other two on the build of 2026-12-03. Method and notes: [docs/fine-tunes.md](../../docs/fine-tunes.md).
 
 The fine-tunes run on the same kernels and backend as the base model. Their smaller speed-ups mean the weight
 types they use haven't had the model-specific tuning the main files have had, not that they take a different code
-path. That tuning is on hold for now: a Qwen4 27B model is expected soon, and the tuning time goes there first.
+path.
 
 ## Reproduce
 

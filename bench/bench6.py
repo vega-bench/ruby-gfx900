@@ -5,7 +5,7 @@
 
 One warm-up request, then two passes of the six requests; only the second pass counts. Speed is the server's own decode
 rate (timings.predicted_per_second); the total is the second pass's tokens over its decode time. Each reply's SHA-256 is
-printed so that two builds can be compared. The prompts are in French, as run for the Qwen4 "server bench, 6 tasks"
+printed so that two builds can be compared; "reply" is the same without the ids the server makes up for tool calls. The prompts are in French, as run for the Qwen4 "server bench, 6 tasks"
 figures (g9-server --ctx 147456 --chat-resume 8192 --sys-checkpoint, UD-Q5_K_XL + MTP head)."""
 import glob, hashlib, json, sys, time, urllib.request
 
@@ -56,21 +56,24 @@ def ask(prompt, n, think, tools):
     wall = time.time() - t0
     m = r["choices"][0]["message"]
     txt = (m.get("reasoning_content") or "") + "\n" + (m.get("content") or "") + "\n" + json.dumps(m.get("tool_calls") or [], ensure_ascii=False)
-    return r.get("timings") or {}, r.get("usage") or {}, txt, wall
+    calls = [{k: v for k, v in c.items() if k != "id"} for c in m.get("tool_calls") or []]   # the server makes the ids up
+    same = json.dumps([m.get("reasoning_content") or "", m.get("content") or "", calls], ensure_ascii=False)
+    return r.get("timings") or {}, r.get("usage") or {}, txt, same, wall
 
 ask("Bonjour", 8, False, None)  # warm-up
 res = {}
 for rep in (1, 2):
     for name, p, n, think, tools in TESTS:
-        tm, us, txt, wall = ask(p, n, think, tools)
+        tm, us, txt, same, wall = ask(p, n, think, tools)
         tps = tm.get("predicted_per_second") or 0
         k = f"{name}#{rep}"
         res[k] = {"tps": tps, "n": tm.get("predicted_n") or us.get("completion_tokens"), "wall": wall,
-                  "sha": hashlib.sha256(txt.encode()).hexdigest()[:16], "timings": tm}
+                  "sha": hashlib.sha256(txt.encode()).hexdigest()[:16],
+                  "reply": hashlib.sha256(same.encode()).hexdigest()[:16], "timings": tm}
         extra = ""
         if tm.get("draft_n"):
             extra = f" | drafts accepted {100 * (tm.get('draft_n_accepted') or 0) / tm['draft_n']:.0f}%"
-        print(f"{label:8} {k:10} {res[k]['n']:>5} tokens | {tps:6.1f} t/s | {wall:5.1f} s | sha {res[k]['sha']}{extra}", flush=True)
+        print(f"{label:8} {k:10} {res[k]['n']:>5} tokens | {tps:6.1f} t/s | {wall:5.1f} s | sha {res[k]['sha']} | reply {res[k]['reply']}{extra}", flush=True)
 json.dump(res, open(out, "w"), ensure_ascii=False, indent=1)
 p2 = [v for k, v in res.items() if k.endswith("#2")]  # second pass only
 print(f"{label}: total {sum(v['n'] for v in p2) / sum(v['n'] / v['tps'] for v in p2):.1f} t/s")

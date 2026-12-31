@@ -1,0 +1,17 @@
+# per-file expectations for the pinned corpus, generated from tests/gguf_scan.py CORPUS_EXPECT.
+# names are relative to the model root; findings are the exact bound texts, ';'-separated.
+# this file restates the in-tree bindings and is validated against them at run time.
+# a clean row still carries its third tab: the findings column is empty, never absent,
+# because tests/gguf_scan.py needs as many columns on every line as the header has.
+file	scan	findings
+muse-glimmer-1.5-30b/Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf	clean	
+muse-glimmer-1.5-30b/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf	clean	
+muse-glimmer-1.5-30b/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf	clean	
+muse-glimmer-1.5-30b/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf	clean	
+nemotron-cascade-2-30b-a3b/nvidia_Nemotron-Cascade-2-30B-A3B-IQ2_S.gguf	review	signal: template tokenizer.chat_template: overrides-instructions matched "do not tell the user"
+nemochonk-nano-95b-a7b/NemoChonk-Nano-95B-A7B-Preview-IQ1_S/NemoChonk-Nano-95B-A7B-Preview-IQ1_S.gguf	clean	
+nemochonk-nano-95b-a7b/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf	clean	
+nemotron-cascade-2-30b-a3b/nvidia_Nemotron-Cascade-2-30B-A3B-Q4_K_M.gguf	review	signal: template tokenizer.chat_template: overrides-instructions matched "do not tell the user"
+nemochonk-nano-95b-a7b/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf	clean	
+muse-glimmer-1.5-30b/IQ2_XXS/Muse-Glimmer-1.5-30B-IQ2_XXS.gguf	clean	
+muse-glimmer-1.5-30b/IQ3_XXS/Muse-Glimmer-1.5-30B-IQ3_XXS.gguf	clean	

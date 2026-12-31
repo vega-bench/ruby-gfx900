@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 250" width="960" height="250" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
+<title>Ruby 2.2.2: Qwen4-35B-A3B on one MI50 at 150 W, Editing 349 tok/s (2.2.1: 313), Code 233 tok/s (2.2.1: 202), Chat 172 tok/s (2.2.1: 151), All six tasks 257 tok/s (2.2.1: 224)</title>
+<rect x="0.5" y="0.5" width="959" height="249" rx="8" fill="#FCFCFB" stroke="#E1E0D9"/>
+<rect x="0" y="0" width="6" height="250" rx="3" fill="#D4143F"/>
+<text x="28" y="38" font-size="12" font-weight="600" letter-spacing="1.2" fill="#D4143F">RUBY 2.2.2</text>
+<text x="28" y="70" font-size="28" font-weight="700" fill="#0B0B0B">Qwen4-35B-A3B at up to 349 tok/s on one MI50</text>
+<text x="932" y="38" font-size="13" text-anchor="end" fill="#52514E">UD-Q4_K_XL · MI50 32 GB · 150 W · against Ruby 2.2.1</text>
+<rect x="28" y="92" width="214" height="118" rx="6" fill="#F4F3EF"/>
+<text x="46" y="120" font-size="13" font-weight="600" fill="#52514E">Editing</text>
+<text x="46" y="164" fill="#0B0B0B"><tspan font-size="40" font-weight="700">349</tspan><tspan font-size="15" font-weight="600" fill="#52514E" dx="6">tok/s</tspan></text>
+<text x="46" y="192" font-size="12" fill="#898781">Ruby 2.2.1: 313 tok/s</text>
+<text x="226" y="120" font-size="14" font-weight="700" text-anchor="end" fill="#1A7F4B">+12 %</text>
+<rect x="254" y="92" width="214" height="118" rx="6" fill="#F4F3EF"/>
+<text x="272" y="120" font-size="13" font-weight="600" fill="#52514E">Code</text>
+<text x="272" y="164" fill="#0B0B0B"><tspan font-size="40" font-weight="700">233</tspan><tspan font-size="15" font-weight="600" fill="#52514E" dx="6">tok/s</tspan></text>
+<text x="272" y="192" font-size="12" fill="#898781">Ruby 2.2.1: 202 tok/s</text>
+<text x="452" y="120" font-size="14" font-weight="700" text-anchor="end" fill="#1A7F4B">+15 %</text>
+<rect x="480" y="92" width="214" height="118" rx="6" fill="#F4F3EF"/>
+<text x="498" y="120" font-size="13" font-weight="600" fill="#52514E">Chat</text>
+<text x="498" y="164" fill="#0B0B0B"><tspan font-size="40" font-weight="700">172</tspan><tspan font-size="15" font-weight="600" fill="#52514E" dx="6">tok/s</tspan></text>
+<text x="498" y="192" font-size="12" fill="#898781">Ruby 2.2.1: 151 tok/s</text>
+<text x="678" y="120" font-size="14" font-weight="700" text-anchor="end" fill="#1A7F4B">+14 %</text>
+<rect x="706" y="92" width="214" height="118" rx="6" fill="#F4F3EF"/>
+<text x="724" y="120" font-size="13" font-weight="600" fill="#52514E">All six tasks</text>
+<text x="724" y="164" fill="#0B0B0B"><tspan font-size="40" font-weight="700">257</tspan><tspan font-size="15" font-weight="600" fill="#52514E" dx="6">tok/s</tspan></text>
+<text x="724" y="192" font-size="12" fill="#898781">Ruby 2.2.1: 224 tok/s</text>
+<text x="904" y="120" font-size="14" font-weight="700" text-anchor="end" fill="#1A7F4B">+15 %</text>
+<text x="28" y="234" font-size="13" fill="#52514E">Default settings, MTP depth 4 with the separate 1207 head, one chat. Same replies as 2.2.1.</text>
+</svg>

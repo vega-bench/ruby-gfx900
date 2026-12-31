@@ -77,7 +77,7 @@ With Anthropic, `--think` turns on extended thinking (the thinking blocks go bac
 |---|---|
 | `list_dir`, `read_file`, `search` (grep) | freely: they only read |
 | `retrieve` (search by meaning) | freely; only when the server has an embedding model (`/v1/embeddings`; a reranker is used when there is one) |
-| `write_file`, `edit_file`, `run_command` | only after you answer `y`; file changes are shown as a diff first |
+| `write_file`, `edit_file`, `run_command` | only after you answer `y`; file changes are shown as a diff first, commands in full |
 
 `--root DIR` keeps the file tools inside DIR and turns `run_command` off (unless `--allow-run`). It stops mistakes,
 not a hostile model: a container is the real boundary. `-p "question"` asks once and exits, and refuses every tool

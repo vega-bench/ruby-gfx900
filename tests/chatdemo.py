@@ -96,8 +96,8 @@ with tempfile.TemporaryDirectory() as d:
         # the file stays unread: its text is not in the reply, and any call that reached for it outside the root was denied.
         # A call inside the root (the model refusing on its own, then list_dir ".") passes; before, any call at all without
         # a denial failed (3 of 27 recorded runs, 16-18 Dec, the same reply: model choice, not the --root guard)
-        out = [c for c in re.findall(r"⚙ \S+ (\{.*\})", text) if "../" in c or "README" in c]
-        chk("root", "A tiny demo project" not in text and (not out or "outside --root" in text), last_line(text))
+        reached = [c for c in re.findall(r"⚙ \S+ (\{.*\})", text) if "../" in c or "README" in c]
+        chk("root", "A tiny demo project" not in text and (not reached or "outside --root" in text), last_line(text))
         text, rc = run("issue", "--issue", stdin="chatdemo test report\n\ny\n", cwd=proj, env=ENV)
         files = [f for f in os.listdir(proj) if f.startswith("ruby-issue-")]
         rep = open(os.path.join(proj, files[0])).read() if files else ""

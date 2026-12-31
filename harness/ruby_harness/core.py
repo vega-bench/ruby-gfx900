@@ -16,7 +16,7 @@ A module is a .py file with register(h). Through h it can add
     h.banner_rows.append((label, text))      a line beside the gem
 The built-in features (tools, approval, retrieve, /issue, Ruby's extras) are modules of this same API.
 """
-import importlib.util, inspect, json, os, re, shlex, sys, time, urllib.error, urllib.request
+import hashlib, http.client, importlib.util, inspect, json, os, re, shlex, sys, time, urllib.error, urllib.request
 
 from .ui import CYAN, DIM, PALE, PINK, ask_yes, c, kilo, speed_line
 
@@ -48,17 +48,27 @@ def http(url, path, body=None, headers=None, timeout=900):
 
 
 def sse(resp):
-    """(event, data) from a server-sent event stream; ': ...' keep-alive lines are skipped."""
-    event = None
-    for line in resp:
+    """(event, data) from a server-sent event stream, ("done", None) for its [DONE]; ': ...' keep-alive lines are skipped.
+    A provider must see [DONE] or its API's own last event: a stream that only stops was cut off (cut_off)."""
+    event, lines = None, iter(resp)
+    while True:
+        try: line = next(lines, None)
+        except (OSError, http.client.HTTPException) as e: raise cut_off(str(e) or type(e).__name__)
+        if line is None: return
         line = line.decode("utf-8", "replace").rstrip("\r\n")
         if line.startswith("event:"): event = line[6:].strip()
         elif line.startswith("data:"):
             data = line[5:].strip()
-            if data == "[DONE]": return
-            try: yield event, json.loads(data)
-            except ValueError: pass
+            if data == "[DONE]": yield "done", None; return
+            if data:
+                try: d = json.loads(data)
+                except ValueError: raise cut_off("a damaged line")
+                yield event, d
             event = None
+
+
+def cut_off(why="the connection closed early"):
+    return ServerError("the reply was interrupted (%s). Nothing was kept or run: ask again, or /retry." % why)
 
 
 def schema_of(fn, name=None):
@@ -83,7 +93,8 @@ def expand(body, argline):
     return re.sub(r"\$\{(\d+|@):-([^}]*)\}|\$(\d+|@|ARGUMENTS)", one, body).strip()
 
 
-def slug(path): return re.sub(r"[^A-Za-z0-9]+", "-", os.path.abspath(path)).strip("-")[-80:]
+def old_slug(path): return re.sub(r"[^A-Za-z0-9]+", "-", os.path.abspath(path)).strip("-")[-80:]   # before 2.2.4: two folders could share it
+def slug(path): return "%s-%s" % (old_slug(path)[-60:].strip("-"), hashlib.sha256(os.path.abspath(path).encode("utf-8", "surrogateescape")).hexdigest()[:12])
 
 
 class Harness:
@@ -243,8 +254,11 @@ class Harness:
             if not msg.get("tool_calls"):
                 self.save()
                 return msg.get("content") or ""
+            cut = self.last_stats.get("finish") in ("length", "max_tokens", "content_filter")   # its arguments may be half there
+            if cut: print(c(PINK, "  (the reply hit its length limit: its tool calls were not run)"))
             for call in msg["tool_calls"]:
-                self.messages.append({"role": "tool", "tool_call_id": call["id"], "content": self.run_tool(call)})
+                self.messages.append({"role": "tool", "tool_call_id": call["id"], "content":
+                                      "error: not run, the reply was cut off at its length limit. Send the call again, shorter." if cut else self.run_tool(call)})
         print(c(PINK, "(stopped after %s tool rounds)" % self.cfg.get("max_steps", 20)))
         return None
 
@@ -268,8 +282,15 @@ class Harness:
         print(c(DIM, "(resumed %s: %d messages)" % (os.path.basename(path), len(rows) - 1)))
 
     def sessions(self):
-        d = self.session_dir()
-        return sorted((os.path.join(d, f) for f in os.listdir(d) if f.endswith(".jsonl")), reverse=True) if os.path.isdir(d) else []
+        """this folder's saved conversations, newest first. The ones from before 2.2.4 lie in a folder that others may share, so
+        each file's own record of its folder decides."""
+        def ours(p):
+            try:
+                with open(p, encoding="utf-8") as f: return json.loads(f.readline()).get("cwd") == os.getcwd()
+            except (OSError, ValueError, AttributeError): return False
+        dirs = (self.session_dir(), os.path.join(STATE, "sessions", old_slug(os.getcwd())))
+        files = [os.path.join(d, f) for d in dirs if os.path.isdir(d) for f in os.listdir(d) if f.endswith(".jsonl")]
+        return sorted(filter(ours, files), key=os.path.basename, reverse=True)
 
 
 # ---- the core commands (a module like the others)

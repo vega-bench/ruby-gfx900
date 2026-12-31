@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """tests/api.py PORT NAME: the other APIs of a running g9-server (layer C, next to contract.py).
 Prints one line a check: PASS|FAIL C.NAME.api.check detail. Exact checks, temperature 0, thinking off unless said:
-- Ollama (/api/chat, /api/generate, /api/tags, /api/show, /api/ps, /api/version) and Anthropic Messages (/v1/messages,
-  /v1/messages/count_tokens): the reply equal to the OpenAI endpoint's for the same chat, streamed equal to not
-  streamed, a tool round trip (call, then the answer after the tool result), each API's own error format;
+- Ollama (/api/chat, /api/generate, /api/tags, /api/show, /api/ps, /api/version), Anthropic Messages (/v1/messages,
+  /v1/messages/count_tokens) and OpenAI Responses (/v1/responses, /v1/responses/input_tokens): the reply equal to the
+  OpenAI chat endpoint's for the same chat, streamed equal to not streamed, a tool round trip (call, then the answer
+  after the tool result), each API's own error format;
 - OpenAI extras: response_format json_schema (the reply must validate, Inkling too) and json_object, logprobs, a stop
   sequence, tool_choice naming a function, /tokenize and /detokenize."""
 import http.client, json, sys
@@ -433,3 +434,220 @@ def oa_logprobs():
 
 for c, f in [("openai.json-schema", oa_schema), ("openai.logprobs", oa_logprobs), ("openai.stop", oa_stop), ("openai.tool-choice-named", oa_tool_choice), ("tokenize", oa_tokenize)]:
     run(c, f)
+
+
+# ------------------------------------------------------------------ OpenAI Responses
+def resp(body, stream=False):
+    st, ctype, d = req("POST", "/v1/responses", dict(body, stream=stream))
+    if st != 200:
+        raise RuntimeError(f"HTTP {st}: {d[:200]!r}")
+    if not stream:
+        return json.loads(d)
+    ev, cur = [], None
+    for line in d.split(b"\n"):
+        if line.startswith(b"event: "):
+            cur = line[7:].decode()
+        elif line.startswith(b"data: "):
+            ev.append((cur, json.loads(line[6:])))
+    return ev
+
+
+DELTAS = {"response.output_text.delta": "message", "response.reasoning_text.delta": "reasoning",
+          "response.function_call_arguments.delta": "function_call", "response.custom_tool_call_input.delta": "custom_tool_call"}
+
+
+def item_text(it):   # what an item's deltas spell
+    if it["type"] in ("message", "reasoning"):
+        return "".join(c.get("text", "") for c in it.get("content") or [])
+    return it.get("arguments", it.get("input", ""))
+
+
+def rfold(ev):   # events -> the final response, plus a list of what is wrong with the order, the ids or the deltas
+    bad, out, open_, final = [], [], None, None
+    for i, (e, d) in enumerate(x for x in ev if x[0] != "keepalive"):   # a keep-alive has no place in the order
+        if e != d.get("type"):
+            bad.append(f"event {e} carries type {d.get('type')}")
+        if d.get("sequence_number") != i:
+            bad.append(f"event {i} has sequence_number {d.get('sequence_number')}")
+        if i < 2 and e != ("response.created", "response.in_progress")[i]:
+            bad.append(f"event {i} is {e}")
+        if e == "response.output_item.added":
+            if open_ is not None or d["output_index"] != len(out):
+                bad.append(f"item {d['output_index']} added out of order")
+            open_ = d["output_index"]
+            out.append(dict(d["item"], _text=""))
+        elif e in DELTAS:
+            it = out[open_] if open_ is not None else {}
+            if d.get("output_index") != open_ or d.get("item_id") != it.get("id") or it.get("type") != DELTAS[e]:
+                bad.append(f"{e} for an item that is not open")
+            else:
+                it["_text"] += d["delta"]
+        elif e == "response.output_item.done":
+            if d["output_index"] != open_:
+                bad.append("done for an item that is not open")
+            else:
+                spelled = out[open_]["_text"]
+                if d["item"]["id"] != out[open_]["id"] or item_text(d["item"]) != (spelled or item_text(d["item"]) if d["item"]["type"] == "function_call" else spelled):
+                    bad.append(f"item {open_}: its deltas spell {spelled!r}, not the item's text")
+                out[open_], open_ = d["item"], None
+        elif e in ("response.completed", "response.incomplete", "response.failed"):
+            final = d["response"]
+            if (e, d) != ev[-1]:
+                bad.append(f"{e} is not the last event")
+    if final is None:
+        bad.append("no response.completed / incomplete / failed event")
+    elif [x.get("id") for x in final["output"]] != [x.get("id") for x in out]:
+        bad.append("the final response's output is not the items of the stream")
+    return final, bad
+
+
+def rtext(r):
+    return "".join(c.get("text", "") for it in r["output"] if it["type"] == "message" for c in it["content"])
+
+
+def rs_disconnect():
+    # End a live response after its first nonempty text delta. The same
+    # single-slot server must recover and produce the earlier greedy reply.
+    control = {"model": "m", "temperature": 0, "reasoning": {"effort": "none"},
+               "input": Q, "max_output_tokens": 128}
+    expected = rtext(resp(control))
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+    try:
+        req_body = dict(control, stream=True, max_output_tokens=2048,
+                        input="Write a very long story about a lighthouse.")
+        conn.request("POST", "/v1/responses", json.dumps(req_body), {"Content-Type": "application/json"})
+        with conn.getresponse() as stream:
+            if stream.status != 200 or not stream.getheader("Content-Type", "").startswith("text/event-stream"):
+                raise RuntimeError(f"expected SSE, got HTTP {stream.status}")
+            for line in stream:
+                if not line.startswith(b"data: "):
+                    continue
+                event = json.loads(line[6:])
+                if event.get("type") == "response.output_text.delta" and event.get("delta"):
+                    break
+            else:
+                raise RuntimeError("no text delta before end of stream")
+    finally:
+        conn.close()
+    status, _, data = req("POST", "/v1/responses", control, timeout=60)
+    result = json.loads(data)
+    say(status == 200 and result.get("status") == "completed" and expected.strip() and rtext(result) == expected,
+        "responses.disconnect", "greedy recovery after a mid-stream disconnect")
+
+
+def rs_basic():
+    base = {"model": "m", "input": Q, "temperature": 0, "max_output_tokens": 256, "reasoning": {"effort": "none"}}
+    a = resp(base)
+    say(a.get("object") == "response" and a.get("status") == "completed" and a["id"].startswith("resp_") and a.get("store") is False
+        and a.get("error") is None, "responses.response", f"{a.get('status')}: {rtext(a)!r}")
+    m, _ = oai([{"role": "user", "content": Q}], reasoning_effort="none")
+    say(rtext(a) == (m.get("content") or "") and clean(rtext(a)), "responses.equals-openai", f"{rtext(a)!r} vs {m.get('content')!r}")
+    u = a.get("usage") or {}
+    say(u.get("output_tokens", 0) > 0 and u.get("input_tokens", 0) > 0 and u.get("total_tokens") == u["input_tokens"] + u["output_tokens"]
+        and 0 <= u.get("input_tokens_details", {}).get("cached_tokens", -1) <= u["input_tokens"], "responses.usage", f"{u}")
+    f, bad = rfold(resp(base, True))
+    say(not bad, "responses.stream-events", "; ".join(bad) or "created, in_progress, items in order, completed")
+    say(f is not None and rtext(f) == rtext(a) and f.get("status") == a["status"] and f["id"].startswith("resp_"), "responses.stream-equal", f"{rtext(f) if f else None!r}")
+    say(f is not None and (f.get("usage") or {}).get("output_tokens") == u.get("output_tokens"), "responses.stream-usage", f"{f.get('usage') if f else None}")
+    st, _, d = req("POST", "/v1/responses/input_tokens", {"model": "m", "input": Q, "reasoning": {"effort": "none"}})
+    n = json.loads(d).get("input_tokens") if st == 200 else None
+    say(st == 200 and n == u.get("input_tokens"), "responses.input-tokens", f"count {n}, usage {u}")
+    b = resp(dict(base, input=[{"role": "user", "content": [{"type": "input_text", "text": Q}]}], instructions=None, store=True))
+    say(rtext(b) == rtext(a) and b.get("store") is False, "responses.item-list-input", repr(rtext(b)))
+
+
+def rs_limit():
+    base = {"model": "m", "input": "Write a long story about a lighthouse.", "temperature": 0, "max_output_tokens": 3, "reasoning": {"effort": "none"}}
+    a = resp(base)
+    say(a["status"] == "incomplete" and (a.get("incomplete_details") or {}).get("reason") == "max_output_tokens" and a["usage"]["output_tokens"] == 3
+        and all(it.get("status") == "incomplete" for it in a["output"][-1:]), "responses.max-output-tokens", f"{a['status']} {a.get('incomplete_details')} {a['usage']}")
+    ev = resp(base, True)
+    f, bad = rfold(ev)
+    say(not bad and ev[-1][0] == "response.incomplete" and f["status"] == "incomplete" and [item_text(it) for it in f["output"]] == [item_text(it) for it in a["output"]],
+        "responses.max-output-tokens-stream", "; ".join(bad) or ev[-1][0])
+
+
+def rs_think():
+    base = {"model": "m", "input": "What is 17 + 25? Reply with the number only.", "temperature": 0, "max_output_tokens": 2048, "reasoning": {"effort": "high"}}
+    a = resp(base)
+    rs = [it for it in a["output"] if it["type"] == "reasoning"]
+    say(rs and a["output"][0]["type"] == "reasoning" and item_text(rs[0]).strip() and rs[0]["content"][0]["type"] == "reasoning_text" and "42" in rtext(a)
+        and clean(rtext(a)) and clean(item_text(rs[0])), "responses.reasoning", f"{len(rs)} reasoning item(s), text {rtext(a)!r}")
+    f, bad = rfold(resp(base, True))
+    say(not bad and f and [it["type"] for it in f["output"]] == [it["type"] for it in a["output"]] and rtext(f) == rtext(a)
+        and item_text(f["output"][0]) == item_text(a["output"][0]), "responses.reasoning-stream-equal", "; ".join(bad) or rtext(f))
+    # the reply's items sent back, reasoning included: the next turn reads them
+    b = resp(dict(base, input=[{"role": "user", "content": base["input"]}] + a["output"] + [{"role": "user", "content": "Add 1 to that. Reply with the number only."}]))
+    say(b["status"] == "completed" and "43" in rtext(b), "responses.reasoning-sent-back", repr(rtext(b)[:120]))
+
+
+def rs_tools():
+    tools = [dict(WEATHER, type="function", strict=False), {"type": "web_search"}]
+    base = {"model": "m", "temperature": 0, "max_output_tokens": 512, "reasoning": {"effort": "none"}, "tools": tools}
+    q = [{"role": "user", "content": TOOL_Q}]
+    a = resp(dict(base, input=q))
+    fc = [it for it in a["output"] if it["type"] == "function_call"]
+    say(a["status"] == "completed" and fc and fc[0]["name"] == "get_weather" and "paris" in str((jload(fc[0]["arguments"]) or {}).get("city", "")).lower()
+        and fc[0]["call_id"] and fc[0]["id"] != fc[0]["call_id"], "responses.function-call", f"{a['status']} {fc}")
+    f, bad = rfold(resp(dict(base, input=q), True))
+    sfc = [it for it in (f or {}).get("output", []) if it["type"] == "function_call"]
+    say(not bad and f["status"] == "completed" and [(it["name"], jload(it["arguments"])) for it in sfc] == [(it["name"], jload(it["arguments"])) for it in fc],
+        "responses.function-call-stream-equal", "; ".join(bad) or f"{sfc}")
+    if not fc:
+        return
+    r = resp(dict(base, input=q + a["output"] + [{"type": "function_call_output", "call_id": fc[0]["call_id"], "output": TOOL_RESULT}]))
+    t = rtext(r)
+    say(r["status"] == "completed" and t.strip() and clean(t) and "18" in t, "responses.tool-round-trip", repr(t[:120]))
+    r2 = resp(dict(base, input=q + a["output"] + [{"type": "function_call_output", "call_id": fc[0]["call_id"], "output": [{"type": "input_text", "text": TOOL_RESULT}]}]))
+    say(rtext(r2) == t, "responses.tool-output-list-equal", repr(rtext(r2)[:120]))
+    c = resp(dict(base, input="Say hello.", tool_choice={"type": "function", "name": "get_weather"}))
+    say(any(it["type"] == "function_call" and it["name"] == "get_weather" for it in c["output"]), "responses.tool-choice-named", f"{[it['type'] for it in c['output']]}")
+    cu = resp(dict(base, input="Use the note tool to write down the single word hello.",
+                   tools=[{"type": "custom", "name": "note", "description": "Write a note. The input is the note's text."}], tool_choice="required"))
+    ct = [it for it in cu["output"] if it["type"] == "custom_tool_call"]
+    say(ct and ct[0]["name"] == "note" and isinstance(ct[0].get("input"), str) and "hello" in ct[0]["input"].lower() and "arguments" not in ct[0],
+        "responses.custom-tool-call", f"{ct or [it['type'] for it in cu['output']]}")
+
+
+def rs_schema():
+    fmt = {"format": {"type": "json_schema", "name": "person", "schema": SCHEMA, "strict": True}}
+    a = resp({"model": "m", "input": SCHEMA_Q, "temperature": 0, "max_output_tokens": 1024, "reasoning": {"effort": "none"}, "text": fmt})
+    say(a["status"] == "completed" and valid(jload(rtext(a)), SCHEMA), "responses.json-schema", f"{a['status']} {rtext(a)[:120]!r}")
+    f, bad = rfold(resp({"model": "m", "input": SCHEMA_Q, "temperature": 0, "max_output_tokens": 1024, "reasoning": {"effort": "none"}, "text": fmt}, True))
+    say(not bad and rtext(f) == rtext(a), "responses.json-schema-stream-equal", "; ".join(bad) or rtext(f)[:120])
+
+
+def rs_errors():
+    for check, body in [("responses.error-bad-json", b"{not json"),
+                        ("responses.error-no-input", {"model": "m"}),
+                        ("responses.error-empty-input", {"model": "m", "input": []}),
+                        ("responses.error-previous-response-id", {"model": "m", "input": "x", "previous_response_id": "resp_1"}),
+                        ("responses.error-conversation", {"model": "m", "input": "x", "conversation": "conv_1"}),
+                        ("responses.error-background", {"model": "m", "input": "x", "background": True}),
+                        ("responses.error-bad-item", {"model": "m", "input": [{"type": "item_reference", "id": "msg_1"}]}),
+                        ("responses.error-tool-choice-skipped-tool", {"model": "m", "input": "x", "tools": [{"type": "web_search"}], "tool_choice": {"type": "web_search"}}),
+                        ("responses.error-tool-choice-unknown", {"model": "m", "input": "x", "tools": [dict(WEATHER, type="function")], "tool_choice": {"type": "function", "name": "nope"}})]:
+        st, _, d = req("POST", "/v1/responses", body)
+        j = json.loads(d) if d.startswith(b"{") else {}
+        say(st == 400 and j.get("error", {}).get("type") == "invalid_request_error" and j["error"].get("message"), check, f"HTTP {st} {d[:100]!r}")
+    st, _, d = req("GET", "/v1/responses/resp_1")
+    say(st == 404 and json.loads(d).get("error", {}).get("message"), "responses.error-nothing-stored", f"HTTP {st} {d[:80]!r}")
+
+
+for c, f in [("responses.basic", rs_basic), ("responses.limit", rs_limit), ("responses.reasoning", rs_think), ("responses.tools", rs_tools),
+             ("responses.json-schema", rs_schema), ("responses.errors", rs_errors), ("responses.disconnect", rs_disconnect)]:
+    run(c, f)
+
+
+# Optional API81 client checks share the running layer C server.
+def api81_warm():
+    import os
+    import runpy
+    from pathlib import Path
+    features = os.environ.get("G9_API81_FEATURES")
+    if features and name == os.environ.get("G9_API81_MODEL", "qwen4"):
+        suite = runpy.run_path(str(Path(__file__).with_name("api81_smoke.py")))["suite"]
+        say(True, "api81.warm", suite(port, features))
+
+
+run("api81.warm", api81_warm)

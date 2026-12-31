@@ -32,9 +32,9 @@ if [ "${1:-}" = ruby-harness ] || [ "${1:-}" = chat ]; then
     exec python3 "${RUBY_HARNESS:-/usr/local/share/ruby/ruby-harness.pyz}" --url "http://127.0.0.1:${PORT:-8080}" "$@"
 fi
 
-# ---- model management (docs/models.md): docker run ... IMAGE pull MODEL | list | add | remove | serve
+# ---- model management & kit (docs/models.md, docs/utilities.md): docker run ... IMAGE pull MODEL | list | ...
 case "${1:-}" in
-    pull|list|add|remove|serve) exec python3 /usr/local/lib/ruby/ruby.py "$@" ;;
+    pull|list|add|remove|serve|bench|catalog|client|compare|configure|doctor|inspect|library|plan|profile|top|transcript|update) exec python3 /usr/local/lib/ruby/ruby.py "$@" ;;
 esac
 # ---- end model management
 

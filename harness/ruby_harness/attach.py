@@ -85,6 +85,10 @@ def read_document(path):
                 for row in _xml(z, s).iter(S + "row"):
                     cells = []
                     for cell in row.iter(S + "c"):
+                        # empty cells are left out of the file: the reference ("C2") says which column this one is
+                        at = 0
+                        for ch in re.match(r"[A-Z]{0,3}", cell.get("r") or "").group(): at = at * 26 + ord(ch) - 64
+                        if len(cells) < at <= 16384: cells += [""] * (at - 1 - len(cells))
                         v, t = cell.find(S + "v"), cell.get("t")
                         if t == "s" and v is not None: cells.append(shared[int(v.text)])
                         elif t == "inlineStr": cells.append("".join(x.text or "" for x in cell.iter(S + "t")))
