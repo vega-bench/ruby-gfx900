@@ -56,7 +56,7 @@ set(LCPP ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp)
 
 # ---- our library ----
 set(G9_SOURCES src/core/gguf_file.cpp src/core/config.cpp src/core/repack.cpp src/core/fit.cpp src/core/mtp_head.cpp)
-foreach(f src/core/planner.cpp src/core/ckpt.cpp src/core/device.hip src/core/dgraph.hip src/core/exp_cache.hip src/core/exp_offload_cpu.cpp src/core/comm_n.hip src/kernels/gemm.hip src/kernels/kv_rotor.hip src/core/model.cpp
+foreach(f src/core/planner.cpp src/core/ckpt.cpp src/core/device.hip src/core/dgraph.hip src/core/exp_cache.hip src/core/exp_offload_cpu.cpp src/core/comm_n.hip src/kernels/kv_rotor.hip src/core/model.cpp
           src/models/qwen3.8-27b/qwen35.hip src/models/qwen4-35b-a3b/dflash2.hip src/models/inkling-2-mini/inkling.hip src/models/flint/flint.hip
           src/models/nemochonk/nemochonk.hip
           src/models/nemotron-cascade3/cascade.hip
@@ -66,6 +66,14 @@ foreach(f src/core/planner.cpp src/core/ckpt.cpp src/core/device.hip src/core/dg
         list(APPEND G9_SOURCES ${f})
     endif()
 endforeach()
+# prefill GEMMs: gemm.hip (dispatch + FP16 dequant + attention) and parallel kernel units (gemm_common.cuh)
+set(G9_GEMM_UNITS
+    src/kernels/gemm.hip
+    src/kernels/gemm_f16_fused.hip
+    src/kernels/gemm_skinny.hip
+    src/kernels/gemm_mmqk_pk.hip
+    src/kernels/gemm_i8.hip)
+list(APPEND G9_SOURCES ${G9_GEMM_UNITS})
 # the matvecs: mv.hip (dispatch) and one unit a kernel family and quant type (or a few cheap ones), so that they compile in
 # parallel. A kernel is instantiated in exactly one of them (mv_common.cuh).
 set(G9_MV_UNITS src/kernels/mv.hip src/kernels/mv_wide.hip)
