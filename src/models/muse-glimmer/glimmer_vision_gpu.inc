@@ -216,63 +216,141 @@ public:
     using Desc = GlimmerVisionGpuDesc;
     struct Part { int t0 = 0, T = 0; std::vector<std::pair<int, int>> segs; };   // this card's tokens [t0, t0 + T) in window order; its windows, from t0
 
-    GlvRank(const Desc & d, int id, int dev, bool resident) : d_(d), id_(id), dev_(dev), res_(resident) {
+    GlvRank(const Desc & d, int id, int dev, bool resident, bool lazy = false)
+        : d_(d), id_(id), dev_(dev), res_(lazy ? false : resident), lazy_(lazy) {
+        units(d_, id_, units_);
+        for (auto & u : units_) ub_ = std::max(ub_, u.bytes);
+        // pack norms/biases and transposed patch weights on host (uploaded eagerly when !lazy_, transiently during run() when lazy_)
+        auto put = [&](const float * p, int n) { const size_t o = vec_host_.size(); vec_host_.insert(vec_host_.end(), p, p + n); return o; };
+        const int D = d_.D;
+        for (auto & L : d_.layers)
+            vec_offs_.push_back({put(L.ln1_w, D), put(L.ln1_b, D), put(L.bq, D), put(L.bk, D), put(L.bv, D), put(L.bo, D),
+                                 put(L.ln2_w, D), put(L.ln2_b, D), put(L.bup, d_.F), put(L.bdown, D)});
+        pre_off_ = put(d_.pre_w, D); preb_off_ = put(d_.pre_b, D); post_off_ = put(d_.post_w, D); postb_off_ = put(d_.post_b, D);
+        const int PK = 6 * d_.patch * d_.patch;
+        patch_host_.resize((size_t) PK * D);
+        for (int o = 0; o < D; ++o) for (int k = 0; k < PK; ++k) patch_host_[(size_t) k * D + o] = d_.patch_w[(size_t) o * PK + k];
+        if (lazy_) return;   // 0 bytes idle VRAM: GPU streams, handle, weight slots and scratch allocated transiently on encode()
+
         GlvDev dv(dev_);
         G9_CK(hipStreamCreateWithFlags(&st_, hipStreamNonBlocking));
         G9_CK(hipStreamCreateWithFlags(&su_, hipStreamNonBlocking));
         GL_RB(rocblas_create_handle(&h_));
         GL_RB(rocblas_set_stream(h_, st_));
         GL_RB(rocblas_set_atomics_mode(h_, rocblas_atomics_not_allowed));   // the same bits every run
-        units(d_, id_, units_);
-        size_t ub = 0;
-        for (auto & u : units_) ub = std::max(ub, u.bytes);
-        raw_.alloc(ub);
+        raw_.alloc(ub_);
         for (int i = 0; i < 2; ++i) {
-            G9_CK(hipHostMalloc((void **) &stage_[i], ub));
+            G9_CK(hipHostMalloc((void **) &stage_[i], ub_));
             G9_CK(hipEventCreateWithFlags(&ev_stage_[i], hipEventDisableTiming));
             G9_CK(hipEventCreateWithFlags(&ev_w_[i], hipEventDisableTiming));
             G9_CK(hipEventCreateWithFlags(&ev_use_[i], hipEventDisableTiming));
         }
-        // norms and biases: always on the card
-        std::vector<float> v;
-        auto put = [&](const float * p, int n) { const size_t o = v.size(); v.insert(v.end(), p, p + n); return o; };
-        const int D = d_.D;
-        std::vector<std::array<size_t, 10>> of;
-        for (auto & L : d_.layers)
-            of.push_back({put(L.ln1_w, D), put(L.ln1_b, D), put(L.bq, D), put(L.bk, D), put(L.bv, D), put(L.bo, D), put(L.ln2_w, D), put(L.ln2_b, D),
-                          put(L.bup, d_.F), put(L.bdown, D)});
-        const size_t pre = put(d_.pre_w, D), preb = put(d_.pre_b, D), post = put(d_.post_w, D), postb = put(d_.post_b, D);
-        vec_.alloc(v.size() * 4);
-        G9_CK(hipMemcpy(vec_.p, v.data(), v.size() * 4, hipMemcpyHostToDevice));
-        for (auto & o : of) { lv_.emplace_back(); for (int i = 0; i < 10; ++i) lv_.back()[i] = vec_.as<float>() + o[i]; }
-        pre_w_ = vec_.as<float>() + pre; pre_b_ = vec_.as<float>() + preb; post_w_ = vec_.as<float>() + post; post_b_ = vec_.as<float>() + postb;
-        // the patch embedding, fp32 [K][D]: always on the card (7 MB)
-        const int PK = 6 * d_.patch * d_.patch;
-        std::vector<float> pw((size_t) PK * D);
-        for (int o = 0; o < D; ++o) for (int k = 0; k < PK; ++k) pw[(size_t) k * D + o] = d_.patch_w[(size_t) o * PK + k];
+        vec_.alloc(vec_host_.size() * 4);
+        G9_CK(hipMemcpy(vec_.p, vec_host_.data(), vec_host_.size() * 4, hipMemcpyHostToDevice));
+        bind_vecs();
         patch_.alloc(patch_bytes(d_));
-        G9_CK(hipMemcpy(patch_.p, pw.data(), pw.size() * 4, hipMemcpyHostToDevice));
+        G9_CK(hipMemcpy(patch_.p, patch_host_.data(), patch_host_.size() * 4, hipMemcpyHostToDevice));
         for (auto & b : buf_sizes(d_, id_)) scratch_.emplace_back(b);
         if (res_) {
             for (size_t i = 0; i < units_.size(); ++i) { w_.emplace_back(units_[i].bytes); upload((int) i, w_.back().as<uint16_t>()); }
             G9_CK(hipStreamSynchronize(su_));
-        } else for (int i = 0; i < 2; ++i) w_.emplace_back(ub);
+        } else for (int i = 0; i < 2; ++i) w_.emplace_back(ub_);
+        vec_host_.clear(); vec_host_.shrink_to_fit();
+        patch_host_.clear(); patch_host_.shrink_to_fit();
     }
-    ~GlvRank() {
-        int prev = 0; (void) hipGetDevice(&prev); (void) hipSetDevice(dev_);
-        sync();
-        for (int i = 0; i < 2; ++i) { (void) hipHostFree(stage_[i]); (void) hipEventDestroy(ev_stage_[i]); (void) hipEventDestroy(ev_w_[i]); (void) hipEventDestroy(ev_use_[i]); }
-        rocblas_destroy_handle(h_);
-        scratch_.clear(); w_.clear(); raw_.release(); vec_.release(); patch_.release();
-        (void) hipStreamDestroy(su_); (void) hipStreamDestroy(st_);
-        (void) hipSetDevice(prev);
-    }
+    ~GlvRank() { release_transient(); }
     GlvRank(const GlvRank &) = delete;
     GlvRank & operator=(const GlvRank &) = delete;
 
     int dev() const { return dev_; }
     bool resident() const { return res_; }
-    void sync() { (void) hipStreamSynchronize(su_); (void) hipStreamSynchronize(st_); }
+    bool lazy() const { return lazy_; }
+    size_t idle_vram_bytes() const {
+        if (lazy_) return 0;
+        size_t total = raw_.n + vec_.n + patch_.n;
+        for (const auto & b : scratch_) total += b.n;
+        for (const auto & b : w_) total += b.n;
+        return total;
+    }
+    void sync() {
+        if (su_) (void) hipStreamSynchronize(su_);
+        if (st_) (void) hipStreamSynchronize(st_);
+    }
+
+    // Transiently allocate streaming weight slots (2-slot double buffer) + activation workspace for one image encode (G9_GL_VISION_LAZY=1).
+    // Throws std::runtime_error on OOM (never aborts/exits) so GlimmerVisionEncoder cleanly falls back to CPU.
+    void acquire_transient(int A, int T_tok, int n_pos, int n_out, int n_pool) {
+        if (!lazy_) return;
+        GlvDev dv(dev_);
+        const std::vector<size_t> bs = buf_sizes_for(d_, id_, (size_t) A, (size_t) T_tok, (size_t) n_pos, (size_t) n_out, (size_t) std::max(1, n_pool));
+        size_t need_b = ub_ + 2 * ub_ + vec_host_.size() * 4 + patch_bytes(d_) + ((size_t) 64 << 20);
+        for (size_t b : bs) need_b += b;
+        const size_t free_b = device_free_bytes();
+        if (free_b < need_b) {
+            throw std::runtime_error("glimmer vision lazy: " + std::to_string(need_b >> 20) + " MB transient VRAM needed, " +
+                                     std::to_string(free_b >> 20) + " MB free on card " + std::to_string(dev_));
+        }
+        auto try_alloc = [](DevBuf & b, size_t n) {
+            b.release();
+            if (!n) return;
+            const hipError_t e = hipMalloc(&b.p, n);
+            if (e != hipSuccess) {
+                (void) hipGetLastError();
+                throw std::runtime_error("glimmer vision lazy: hipMalloc(" + std::to_string(n >> 20) + " MB) failed: " + hipGetErrorString(e));
+            }
+            b.n = n;
+        };
+        try {
+            n_up_ = 0;
+            G9_CK(hipStreamCreateWithFlags(&st_, hipStreamNonBlocking));
+            G9_CK(hipStreamCreateWithFlags(&su_, hipStreamNonBlocking));
+            GL_RB(rocblas_create_handle(&h_));
+            GL_RB(rocblas_set_stream(h_, st_));
+            GL_RB(rocblas_set_atomics_mode(h_, rocblas_atomics_not_allowed));
+            try_alloc(raw_, ub_);
+            for (int i = 0; i < 2; ++i) {
+                const hipError_t he = hipHostMalloc((void **) &stage_[i], ub_);
+                if (he != hipSuccess) {
+                    (void) hipGetLastError();
+                    throw std::runtime_error("glimmer vision lazy: hipHostMalloc(" + std::to_string(ub_ >> 20) + " MB) failed: " + hipGetErrorString(he));
+                }
+                G9_CK(hipEventCreateWithFlags(&ev_stage_[i], hipEventDisableTiming));
+                G9_CK(hipEventCreateWithFlags(&ev_w_[i], hipEventDisableTiming));
+                G9_CK(hipEventCreateWithFlags(&ev_use_[i], hipEventDisableTiming));
+            }
+            try_alloc(vec_, vec_host_.size() * 4);
+            G9_CK(hipMemcpyAsync(vec_.p, vec_host_.data(), vec_host_.size() * 4, hipMemcpyHostToDevice, st_));
+            bind_vecs();
+            try_alloc(patch_, patch_bytes(d_));
+            G9_CK(hipMemcpyAsync(patch_.p, patch_host_.data(), patch_host_.size() * 4, hipMemcpyHostToDevice, st_));
+            scratch_.resize(bs.size());
+            for (size_t i = 0; i < bs.size(); ++i) try_alloc(scratch_[i], bs[i]);
+            w_.resize(2);
+            for (int i = 0; i < 2; ++i) try_alloc(w_[i], ub_);
+        } catch (...) {
+            release_transient();
+            throw;
+        }
+    }
+
+    void release_transient() {
+        int prev = 0; (void) hipGetDevice(&prev); (void) hipSetDevice(dev_);
+        sync();
+        for (int i = 0; i < 2; ++i) {
+            if (stage_[i]) { (void) hipHostFree(stage_[i]); stage_[i] = nullptr; }
+            if (ev_stage_[i]) { (void) hipEventDestroy(ev_stage_[i]); ev_stage_[i] = nullptr; }
+            if (ev_w_[i]) { (void) hipEventDestroy(ev_w_[i]); ev_w_[i] = nullptr; }
+            if (ev_use_[i]) { (void) hipEventDestroy(ev_use_[i]); ev_use_[i] = nullptr; }
+        }
+        if (h_) { (void) rocblas_destroy_handle(h_); h_ = nullptr; }
+        scratch_.clear(); w_.clear(); raw_.release(); vec_.release(); patch_.release();
+        lv_.clear();
+        pre_w_ = pre_b_ = post_w_ = post_b_ = nullptr;
+        if (su_) { (void) hipStreamDestroy(su_); su_ = nullptr; }
+        if (st_) { (void) hipStreamDestroy(st_); st_ = nullptr; }
+        (void) hipSetDevice(prev);
+    }
+
     // tokens of a picture that rank 1 takes at most: half of the largest one's
     static int peer_cap(const Desc & d) { return (d.max_patches + 1) / 2; }
     // global layers: one exchange of K and V each
@@ -291,7 +369,9 @@ public:
     static size_t room(const Desc & d, int id, bool resident) { return need(d, id, resident) + std::min(spare(), (size_t) 256 << 20); }
     static size_t spare() { return (size_t) std::max(0, env_int("G9_VISION_SPARE_MB", 1024)) << 20; }
     // the form card dev has the room for; false: none, said in why
-    static bool fits(const Desc & d, int id, int dev, bool & resident, std::string & why) {
+    static bool fits(const Desc & d, int id, int dev, bool & resident, bool & lazy, std::string & why) {
+        lazy = gl_env_vision_lazy();
+        if (lazy) { resident = false; return true; }   // 0 idle VRAM; transient VRAM is checked per encode()
         GlvDev dv(dev);
         const size_t free = device_free_bytes();
         const int want = env_int("G9_VISION_RESIDENT", -1);
@@ -440,24 +520,35 @@ private:
     static size_t patch_bytes(const Desc & d) { return (size_t) 6 * d.patch * d.patch * d.D * 4; }
     // Two cards need no more on the home card than one: K and V hold this card's rows and behind them the other's, both together at most
     // T; QKV, free once they are made from it, holds all tokens' keys and values in one piece.
-    static std::vector<size_t> buf_sizes(const Desc & d, int id) {
-        const size_t A = d.max_patches, D = d.D;          // the picture's tokens
-        const size_t T = id ? peer_cap(d) : d.max_patches;   // this card's
+    static std::vector<size_t> buf_sizes_for(const Desc & d, int id, size_t A, size_t T, size_t n_pos, size_t n_out, size_t n_pool) {
+        const size_t D = d.D;
         const size_t PK = (size_t) 6 * d.patch * d.patch;   // floats a patch (two frames): the picture's pixels go through U, its im2col rows through QKV
         std::vector<size_t> b(NBUF);
-        b[X] = b[Q] = b[Y] = b[H] = T * D * 4; b[K] = b[V] = A * D * 4;
+        b[X] = (id ? T : A) * D * 4;
+        b[Q] = b[Y] = b[H] = T * D * 4; b[K] = b[V] = A * D * 4;
         b[QKV] = std::max(T * std::max(3 * D, PK), 2 * A * D) * 4;
         b[S] = T * (A + 16) * HG * 4;   // score_ld(nk) * nq of any nq <= T queries, nk <= A keys
         b[U] = std::max(T * d.F, A * PK) * 4;
         for (size_t x : {3 * D * D, D * d.F}) b[W] = std::max(b[W], x * 4);   // one matmul's weights
-        b[CS] = (A + 2) * (D / d.NH / 4) * 8; b[PW] = b[PH] = b[PERM] = T * 4;
+        b[CS] = std::max<size_t>(A + 2, n_pos) * (D / d.NH / 4) * 8; b[PW] = b[PH] = b[PERM] = T * 4;
         if (id == 0) {   // the adapter
-            const size_t n_out = T / 4, din = D * 4, N1 = d.mm0.N, N2 = d.mm1.N, N3 = d.mm2.N;
+            const size_t din = D * 4, N1 = d.mm0.N, N2 = d.mm1.N, N3 = d.mm2.N;
             b[Y] = std::max(b[Y], n_out * std::max(din, N2) * 4); b[H] = std::max(b[H], n_out * N3 * 4); b[U] = std::max(b[U], n_out * std::max(N1, N2) * 4);
             for (size_t x : {din * N1, N1 * N2, N2 * N3}) b[W] = std::max(b[W], x * 4);
-            b[SRC] = T * 4;
+            b[SRC] = std::max<size_t>(T, n_out * 4 * std::max<size_t>(1, n_pool)) * 4;
         }
         return b;
+    }
+    static std::vector<size_t> buf_sizes(const Desc & d, int id) {
+        const size_t A = d.max_patches;
+        const size_t T = id ? peer_cap(d) : d.max_patches;
+        return buf_sizes_for(d, id, A, T, A + 2, T / 4, 1);
+    }
+    void bind_vecs() {
+        lv_.clear();
+        for (auto & o : vec_offs_) { lv_.emplace_back(); for (int i = 0; i < 10; ++i) lv_.back()[i] = vec_.as<float>() + o[i]; }
+        pre_w_ = vec_.as<float>() + pre_off_; pre_b_ = vec_.as<float>() + preb_off_;
+        post_w_ = vec_.as<float>() + post_off_; post_b_ = vec_.as<float>() + postb_off_;
     }
     float * F(int i) const { return scratch_[i].as<float>(); }
 
@@ -587,12 +678,16 @@ private:
 
     const Desc & d_;
     const int id_, dev_;
-    const bool res_;
+    const bool res_, lazy_;
+    size_t ub_ = 0;
     hipStream_t st_ = nullptr, su_ = nullptr;
     rocblas_handle h_ = nullptr;
     std::vector<Unit> units_;
     std::vector<DevBuf> w_, scratch_;
     DevBuf raw_, vec_, patch_;
+    std::vector<float> vec_host_, patch_host_;
+    std::vector<std::array<size_t, 10>> vec_offs_;
+    size_t pre_off_ = 0, preb_off_ = 0, post_off_ = 0, postb_off_ = 0;
     char * stage_[2] = {};
     hipEvent_t ev_stage_[2] = {}, ev_w_[2] = {}, ev_use_[2] = {};
     int n_up_ = 0;
@@ -604,10 +699,12 @@ class GlvGpu final : public GlimmerVisionGpu {
 public:
     using Desc = GlimmerVisionGpuDesc;
     // dev1 < 0: one card; note: why, when a second one was asked for
-    GlvGpu(const Desc & d, int dev0, bool res0, int dev1, bool res1, const std::string & note) : d_(d), note_(note) {
-        if (dev1 < 0) { r_[0] = std::make_unique<GlvRank>(d_, 0, dev0, res0); return; }
+    GlvGpu(const Desc & d, int dev0, bool res0, bool lazy0, int dev1, bool res1, bool lazy1, const std::string & note)
+        : d_(d), note_(note), lazy_(lazy0) {
+        if (dev1 < 0) { r_[0] = std::make_unique<GlvRank>(d_, 0, dev0, res0, lazy0); return; }
         // each card's weights from a thread of its own
-        both([&] { r_[0] = std::make_unique<GlvRank>(d_, 0, dev0, res0); }, [&] { r_[1] = std::make_unique<GlvRank>(d_, 1, dev1, res1); });
+        both([&] { r_[0] = std::make_unique<GlvRank>(d_, 0, dev0, res0, lazy0); },
+             [&] { r_[1] = std::make_unique<GlvRank>(d_, 1, dev1, res1, lazy1); });
         const int dev[2] = {dev0, dev1}, n = GlvRank::n_global(d_) + 1;   // the last one: the finished rows
         for (int r = 0; r < 2; ++r) {
             GlvDev dv(dev[r]);
@@ -625,8 +722,9 @@ public:
         if (link_.host) (void) hipHostFree(link_.host);
     }
     int max_patches() const override { return d_.max_patches; }
+    size_t vram_bytes() const { return r_[0]->idle_vram_bytes() + (r_[1] ? r_[1]->idle_vram_bytes() : 0); }
     std::string info() const override {
-        const auto w = [&](int r) { return std::string(r_[r]->resident() ? "resident" : "streamed"); };
+        const auto w = [&](int r) { return std::string(r_[r]->lazy() ? "lazy (0 MiB idle)" : r_[r]->resident() ? "resident" : "streamed"); };
         if (!r_[1]) return "card " + std::to_string(r_[0]->dev()) + ", weights " + w(0) + (note_.empty() ? "" : " (one card: " + note_ + ")");
         return "cards " + std::to_string(r_[0]->dev()) + "+" + std::to_string(r_[1]->dev()) + ", weights " + w(0) + "+" + w(1) +
                (link_.p2p ? ", P2P" : ", exchanges through host memory");
@@ -668,14 +766,38 @@ private:
         if (j.gw < 1 || T % j.gw) throw std::runtime_error("glimmer vision: not a whole grid of patches");
         const auto t0 = std::chrono::steady_clock::now();
         // small pictures, and the debug taps (which want whole layers), on the home card alone
-        const int s = r_[1] && !j.debug ? glimmer_vision_split(j.segs, GlvRank::peer_cap(d_)) : 0;
-        if (!s) r_[0]->run<R>(j, {0, T, j.segs}, nullptr, nullptr);
-        else {
-            GlvRank::Part p[2];
+        int s = r_[1] && !j.debug ? glimmer_vision_split(j.segs, GlvRank::peer_cap(d_)) : 0;
+        // G9_GL_VISION_LAZY=1: allocate transient 2-slot streaming buffers + workspace for this encode only, then release all VRAM before returning
+        struct LazyGuard {
+            GlvRank * r0 = nullptr, * r1 = nullptr;
+            ~LazyGuard() {
+                if (r0) { GlvDev dv(r0->dev()); r0->sync(); }
+                if (r1) { GlvDev dv(r1->dev()); r1->sync(); }
+                if (r0) r0->release_transient();
+                if (r1) r1->release_transient();
+            }
+        } lazy_guard;
+        GlvRank::Part p[2];
+        if (s) {
             p[1].t0 = j.segs[s].first;
             p[0].T = p[1].t0;
             p[1].T = T - p[1].t0;
             for (int i = 0; i < (int) j.segs.size(); ++i) p[i >= s].segs.push_back({j.segs[i].first - p[i >= s].t0, j.segs[i].second});
+        }
+        if (lazy_) {
+            if (s) {
+                try {
+                    r_[1]->acquire_transient(T, p[1].T, j.n_pos, 0, 1);
+                    lazy_guard.r1 = r_[1].get();
+                } catch (const std::exception &) {
+                    s = 0;   // card 1 tight: fall back to home card alone
+                }
+            }
+            r_[0]->acquire_transient(T, s ? p[0].T : T, j.n_pos, j.n_out, j.n_pool);
+            lazy_guard.r0 = r_[0].get();
+        }
+        if (!s) r_[0]->run<R>(j, {0, T, j.segs}, nullptr, nullptr);
+        else {
             link_.start();
             both([&] { link_.guard([&] { r_[0]->run<R>(j, p[0], &link_, r_[1].get()); }); },
                  [&] { link_.guard([&] { r_[1]->run<R>(j, p[1], &link_, r_[0].get()); }); });
@@ -698,6 +820,7 @@ private:
 
     const Desc d_;
     const std::string note_;
+    const bool lazy_ = false;
     std::mutex mu_;
     GlvLink link_;
     std::unique_ptr<GlvRank> r_[2];   // [1]: null with one card
@@ -712,13 +835,14 @@ std::unique_ptr<GlimmerVisionGpu> glimmer_vision_gpu_make(const GlimmerVisionGpu
     for (auto & L : d.layers) if (bad(L.q) || bad(L.k) || bad(L.v) || bad(L.o) || bad(L.up) || bad(L.down)) { why = "a weight matrix is not bf16"; return nullptr; }
     if (bad(d.mm0) || bad(d.mm1) || bad(d.mm2)) { why = "a projector matrix is not bf16"; return nullptr; }
     if (d.D % 256 || d.D > 8192 || d.D / d.NH % 4 || d.n_merge != 2 || d.patch < 1 || !d.patch_w) { why = "an unknown shape"; return nullptr; }
-    bool res0 = false, res1 = false;
-    if (!GlvRank::fits(d, 0, dev, res0, why)) return nullptr;
+    bool res0 = false, res1 = false, lazy0 = false, lazy1 = false;
+    if (!GlvRank::fits(d, 0, dev, res0, lazy0, why)) return nullptr;
     std::string note;   // why the second card stays out
     if (dev1 == dev) dev1 = -1;
     if (dev1 >= n_dev) { note = "no card " + std::to_string(dev1); dev1 = -1; }
-    if (dev1 >= 0 && !GlvRank::fits(d, 1, dev1, res1, note)) dev1 = -1;
-    return std::make_unique<GlvGpu>(d, dev, res0, dev1, res1, note);
+    if (dev1 >= 0 && !GlvRank::fits(d, 1, dev1, res1, lazy1, note)) dev1 = -1;
+    if (lazy0) fprintf(stderr, "glimmer: G9_GL_VISION_LAZY=1 (0 MiB idle VRAM on card %d; streaming buffers allocated transiently on encode)\n", dev);
+    return std::make_unique<GlvGpu>(d, dev, res0, lazy0, dev1, res1, lazy1, note);
 }
 
 size_t glimmer_vision_gpu_need_bytes(const std::string & mmproj_path, int max_tokens) {
@@ -747,5 +871,6 @@ size_t glimmer_vision_gpu_need_bytes(const std::string & mmproj_path, int max_to
         d.layers.push_back(l);
     }
     d.mm0 = m("mm.0.weight"); d.mm1 = m("mm.1.weight"); d.mm2 = m("mm.2.weight");
-    return GlvRank::room(d, 0, env_int("G9_VISION_RESIDENT", 0) != 0);   // the same with a second card, which itself takes less
+    const size_t eager = GlvRank::room(d, 0, env_int("G9_VISION_RESIDENT", 0) != 0);   // the same with a second card, which itself takes less
+    return gl_vision_idle_vram_bytes(gl_env_vision_lazy(), eager);
 }
