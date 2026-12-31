@@ -72,6 +72,84 @@ inline ExpCacheCfg exp_cache_cfg_from(const std::function<const char * (const ch
     return c;
 }
 
+// ---- NemoChonk HBM2-only self-speculation ("Resident-Expert Drafting") + Oracle Prefetch + Tail Pruning ----
+
+struct NemoHbmDraftCfg {
+    bool enabled = false;        // G9_NEMO_HBM_DRAFT=1 (opt-in default 0)
+    int draft_k = 6;             // G9_NEMO_HBM_DRAFT_K (default 6, range 1..15)
+    int hbm_topk = 0;            // G9_NEMO_HBM_TOPK (default 0 = full model top-K; >0 caps draft top-K)
+    bool oracle_prefetch = true; // G9_NEMO_ORACLE_PREFETCH (default 1 when HBM_DRAFT=1)
+    int oracle_slots = 48;       // G9_NEMO_ORACLE_SLOTS (default 48, range 0..128)
+    float prune_thresh = 0.0f;   // G9_NEMO_PRUNE_THRESH (default 0.0f; >0 zeros routed experts with norm weight < thresh)
+};
+
+inline NemoHbmDraftCfg nemo_hbm_draft_cfg_from(const std::function<const char * (const char *)> & get) {
+    NemoHbmDraftCfg c;
+    auto env = [&](const char * name) { const char * e = get(name); return e && *e ? e : nullptr; };
+    if (const char * e = env("G9_NEMO_HBM_DRAFT")) c.enabled = atoi(e) != 0;
+    if (const char * e = env("G9_NEMO_HBM_DRAFT_K")) c.draft_k = std::max(1, std::min(15, atoi(e)));
+    if (const char * e = env("G9_NEMO_HBM_TOPK")) c.hbm_topk = std::max(0, atoi(e));
+    c.oracle_prefetch = c.enabled;
+    if (const char * e = env("G9_NEMO_ORACLE_PREFETCH")) c.oracle_prefetch = atoi(e) != 0;
+    if (const char * e = env("G9_NEMO_ORACLE_SLOTS")) c.oracle_slots = std::max(0, std::min(128, atoi(e)));
+    if (const char * e = env("G9_NEMO_PRUNE_THRESH")) {
+        const float v = (float) atof(e);
+        c.prune_thresh = (std::isfinite(v) && v > 0.0f) ? std::min(0.99f, v) : 0.0f;
+    }
+    return c;
+}
+
+// Oracle prefetch candidate selected from true unmasked draft-burst routing.
+struct ExpOracleReq {
+    int layer_idx = 0;
+    int expert_id = -1;
+    int count = 0;       // appearances across draft steps
+    int first_step = 0;  // earliest draft step (0 = committed tok0, guaranteed verified)
+};
+
+// Deduplicate and prioritize cold experts recorded across draft steps for async oracle prefetch.
+// `step_ids` holds `n_steps * n_layers * top_k` expert IDs (stride per step = n_layers * top_k; negative IDs ignored).
+// Prioritizes multi-step cold experts first (most verify_n reads saved per DMA), then earliest step, then forward layer order.
+inline std::vector<ExpOracleReq> exp_oracle_select(const int * step_ids, int n_steps, int n_layers, int top_k,
+                                                   const std::vector<int> & layer_indices,
+                                                   const std::function<bool(int layer_idx, int expert_id)> & is_cold,
+                                                   int max_slots) {
+    std::vector<ExpOracleReq> out;
+    if (!step_ids || n_steps <= 0 || n_layers <= 0 || top_k <= 0 || max_slots <= 0 ||
+        (int) layer_indices.size() != n_layers) return out;
+
+    std::vector<ExpOracleReq> uniq;
+    uniq.reserve((size_t) std::min(n_steps * n_layers * top_k, 1024));
+    for (int s = 0; s < n_steps; ++s) {
+        const int * s_base = step_ids + (size_t) s * (size_t) n_layers * (size_t) top_k;
+        for (int k = 0; k < top_k; ++k) {
+            for (int li = 0; li < n_layers; ++li) {
+                const int e = s_base[(size_t) li * (size_t) top_k + (size_t) k];
+                if (e < 0) continue;
+                const int layer_idx = layer_indices[(size_t) li];
+                if (is_cold && !is_cold(layer_idx, e)) continue;
+                int found = -1;
+                for (size_t i = 0; i < uniq.size(); ++i) {
+                    if (uniq[i].layer_idx == layer_idx && uniq[i].expert_id == e) { found = (int) i; break; }
+                }
+                if (found >= 0) {
+                    ++uniq[(size_t) found].count;
+                } else {
+                    uniq.push_back(ExpOracleReq{layer_idx, e, 1, s});
+                }
+            }
+        }
+    }
+    std::stable_sort(uniq.begin(), uniq.end(), [](const ExpOracleReq & a, const ExpOracleReq & b) {
+        if (a.count != b.count) return a.count > b.count;
+        if (a.first_step != b.first_step) return a.first_step < b.first_step;
+        if (a.layer_idx != b.layer_idx) return a.layer_idx < b.layer_idx;
+        return a.expert_id < b.expert_id;
+    });
+    if ((int) uniq.size() > max_slots) uniq.resize((size_t) max_slots);
+    return uniq;
+}
+
 // ---- frequency profile files ----
 // Little-endian: "G9EXPROF", u32 version, u32 layers; a layer: i32 layer_idx, i32 ne, float score[ne]; then the u64 FNV-1a
 // hash of everything before it.

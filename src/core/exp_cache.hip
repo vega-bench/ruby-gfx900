@@ -122,6 +122,9 @@ void ExpCache::print_stats() const {
     if (stat_la_enqueued_)
         fprintf(stderr, " | lookahead: %llu enq, %llu bound, %llu late",
                 (unsigned long long) stat_la_enqueued_, (unsigned long long) stat_la_bound_, (unsigned long long) stat_la_late_);
+    if (stat_oracle_enqueued_)
+        fprintf(stderr, " | oracle: %llu enq, %llu bound",
+                (unsigned long long) stat_oracle_enqueued_, (unsigned long long) stat_oracle_bound_);
     if (cfg_.elastic)
         fprintf(stderr, " | elastic: %.2f GiB released, %.2f GiB reclaimed (%.1f ms)", gib((double) stat_freed_), gib((double) stat_reclaimed_),
                 stat_elastic_ms_);
@@ -891,6 +894,61 @@ void ExpCache::flush_lookahead_n(hipStream_t st, const std::vector<ExpCache *> &
     if (!peers.empty()) check_peers(peers, peer_sts);
     flush_lookahead(st);
     for (size_t i = 0; i < peers.size(); ++i) peers[i]->flush_lookahead(peer_sts[i]);
+}
+
+int ExpCache::oracle_prefetch(int target_layer_idx, const int * cold_ids, int count) {
+    if (!active() || !gtt_host_ || !cold_ids || count <= 0) return 0;
+    if (!lookahead_enabled()) {
+        if (enable_lookahead(std::max(16, 2 * cfg_.lookahead_slots)) <= 0) return 0;
+    }
+    const int enq = prefetch_layer(target_layer_idx, cold_ids, count);
+    stat_oracle_enqueued_ += (uint64_t) enq;
+    return enq;
+}
+
+int ExpCache::oracle_prefetch_n(int target_layer_idx, const int * cold_ids, int count, const std::vector<ExpCache *> & peers) {
+    const int n = oracle_prefetch(target_layer_idx, cold_ids, count);
+    for (ExpCache * p : peers) {
+        if (p) (void) p->oracle_prefetch(target_layer_idx, cold_ids, count);
+    }
+    return n;
+}
+
+int ExpCache::oracle_prefetch_batch_n(const std::vector<ExpOracleReq> & reqs, const std::vector<ExpCache *> & peers) {
+    if (reqs.empty()) return 0;
+    int total = 0;
+    for (const ExpOracleReq & r : reqs) {
+        if (r.expert_id < 0) continue;
+        total += oracle_prefetch_n(r.layer_idx, &r.expert_id, 1, peers);
+    }
+    return total;
+}
+
+int ExpCache::bind_oracle_all(hipStream_t compute_st, bool wait_for_dma) {
+    if (!lookahead_enabled()) return 0;
+    int bound = 0;
+    for (const Layer & L : layers_) bound += bind_prefetch(L.layer_idx, compute_st, wait_for_dma);
+    stat_oracle_bound_ += (uint64_t) bound;
+    return bound;
+}
+
+int ExpCache::bind_oracle_all_n(hipStream_t st, const std::vector<ExpCache *> & peers,
+                                const std::vector<hipStream_t> & peer_sts, bool wait_for_dma) {
+    if (!peers.empty()) check_peers(peers, peer_sts);
+    const int n = bind_oracle_all(st, wait_for_dma);
+    for (size_t i = 0; i < peers.size(); ++i) {
+        if (peers[i]->lookahead_enabled()) (void) peers[i]->bind_oracle_all(peer_sts[i], wait_for_dma);
+    }
+    return n;
+}
+
+void ExpCache::release_oracle_all(hipStream_t compute_st) {
+    flush_lookahead(compute_st);
+}
+
+void ExpCache::release_oracle_all_n(hipStream_t st, const std::vector<ExpCache *> & peers,
+                                    const std::vector<hipStream_t> & peer_sts) {
+    flush_lookahead_n(st, peers, peer_sts);
 }
 
 void ExpCache::check_peers(const std::vector<ExpCache *> & peers, const std::vector<hipStream_t> & peer_sts) const {

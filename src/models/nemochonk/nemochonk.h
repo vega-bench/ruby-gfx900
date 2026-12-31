@@ -20,6 +20,7 @@
 #include "ckpt.h"
 #include "config.h"
 #include "device.h"
+#include "exp_cache_plan.h"
 #include "gguf_file.h"
 #include "kv_rotor.h"
 #include "model.h"
@@ -40,6 +41,17 @@ struct NemoOptions {
 };
 
 constexpr int NEMO_SPEC_COLS = 16;
+
+struct NemoHbmDraftStats {
+    uint64_t bursts = 0;
+    uint64_t draft_steps = 0;
+    uint64_t draft_cold_saved = 0;   // cold GTT expert reads skipped during HBM2-only drafting
+    uint64_t oracle_enqueued = 0;    // unique cold experts asynchronously DMA'd on copy_st
+    uint64_t oracle_bound = 0;       // oracle-prefetched experts bound into HBM2 for verify_n
+    uint64_t oracle_hits = 0;        // (token, slot) verify_n MoE lookups that hit an oracle-prefetched expert
+    double draft_ms = 0.0;           // cumulative HBM2 draft burst wall time (ms)
+    double oracle_bind_ms = 0.0;     // cumulative oracle bind/unbind time (ms)
+};
 
 struct NemoCard;
 class CommN;
@@ -113,6 +125,21 @@ public:
     // rows pos0 .. pos0 + n - 1 (n <= the prefill chunk): next[i] = token pos0 + i + 1, h[r] = card r's n rows of n_embd floats
     void mtp_ingest(int pos0, const int32_t * next, const float * const * h, int n);
 
+    // ---- HBM2-only self-speculation ("Resident-Expert Drafting") + Oracle Prefetch + Opt-in MoE Tail Pruning ----
+    // Controlled by G9_NEMO_HBM_DRAFT=1 (default 0), G9_NEMO_HBM_DRAFT_K (default 6, 1..15),
+    // G9_NEMO_HBM_TOPK (default 0 = full model top-K), G9_NEMO_ORACLE_PREFETCH (default 1 when HBM_DRAFT=1),
+    // G9_NEMO_ORACLE_SLOTS (default 48), and G9_NEMO_PRUNE_THRESH (default 0.0f).
+    const NemoHbmDraftCfg & hbm_draft_cfg() const { return hbm_draft_cfg_; }
+    bool hbm_draft_enabled() const { return hbm_draft_cfg_.enabled; }
+    // Single HBM2-only draft step at current n_past_ (advances n_past_ by 1; zero GTT/PCIe reads).
+    int32_t decode_hbm_draft(int32_t token, float * lead = nullptr);
+    // Snapshot GDP state, run up to k_max HBM2-only draft steps from tok0 (recording true unmasked cold experts
+    // for async copy_st oracle prefetch), then roll back GDP state and n_past_ to pre-draft.
+    // Returns drafts.size() (<= k_max). Follow with exact verify_n([tok0, drafts...]) + commit_verify() for 0-diff output.
+    int draft_hbm_burst(int32_t tok0, int k_max, std::vector<int32_t> & drafts, std::vector<float> * leads = nullptr);
+    NemoHbmDraftStats hbm_draft_stats() const;
+    void reset_hbm_draft_stats();
+
 private:
     const GGUFFile & f_;
     NemoChonkConfig c_;
@@ -160,6 +187,12 @@ private:
     std::vector<int32_t> vf_tok_;                 // the tokens of a verify_n that is not committed yet
     int logits_row_ = -1;                         // the row of the last verify the current logits are (-1: NemoCard::logits)
     void * h_top_[G9_MAX_CARDS] = {};             // mapped: top-2 parts of verify_n's rows, then of an MTP draft
+    NemoHbmDraftCfg hbm_draft_cfg_{};
+    int * h_oracle_ids_ = nullptr;                // mapped pinned [n_trunk * n_expert_used] true unmasked router ids (rank 0)
+    bool oracle_bound_ = false;
+    bool oracle_has_done_ev_ = false;
+    NemoHbmDraftStats hbm_stats_{};
+    uint64_t oracle_hits_base_ = 0;
     struct Mtp;                                   // host state of the MTP block
     std::unique_ptr<Mtp> mtp_;
     void no_verify(const char * what) const;      // throws between verify_n and commit_verify
@@ -167,6 +200,10 @@ private:
     void row_to_host(int row, float * out) const;
     void topk_row(int row, int k, int32_t * ids, float * vals) const;
     void top2_rows(int row0, int n, int32_t * ids, float * lead) const;
+    int32_t decode_hbm_draft_step(int32_t token, int pos, bool record_oracle, float * lead);
+    void oracle_prefetch_step();
+    void bind_oracle_slots();
+    void unbind_oracle_slots();
     // one step of all cards: rec's kernels, captured once a key and replayed (DGraphs), d_pos = pos
     void launch_step(uint64_t key, int pos, const std::function<void(NemoCard &)> & rec);
     void run_moe_cpu_tier(int il, int T, const std::function<MoeBufs(const NemoCard &)> & get_bufs);

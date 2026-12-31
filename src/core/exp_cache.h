@@ -94,6 +94,8 @@ public:
     uint64_t lookahead_enqueued() const { return stat_la_enqueued_; }
     uint64_t lookahead_bound() const { return stat_la_bound_; }
     uint64_t lookahead_late() const { return stat_la_late_; }
+    uint64_t oracle_enqueued() const { return stat_oracle_enqueued_; }
+    uint64_t oracle_bound() const { return stat_oracle_bound_; }
 
     // Fixed HBM2 uint32_t[NE] atomic hit-counter array for model layer `layer_idx` (or nullptr if not cached).
     uint32_t * hits_ptr(int layer_idx) const;
@@ -131,6 +133,20 @@ public:
     void release_prefetch_n(int layer_idx, hipStream_t st, const std::vector<ExpCache *> & peers,
                             const std::vector<hipStream_t> & peer_sts);
     void flush_lookahead_n(hipStream_t st, const std::vector<ExpCache *> & peers, const std::vector<hipStream_t> & peer_sts);
+
+    // Oracle Async Prefetch (used by HBM2-only self-speculation):
+    // Enqueues non-blocking H2D copies of true unmasked cold expert IDs recorded during HBM2 drafting onto copy_st_,
+    // automatically enabling the HBM2 prefetch ring if needed, then binds all ready slots across layers before verify_n
+    // and releases them afterward (graph-safe via k_exp_patch).
+    int oracle_prefetch(int target_layer_idx, const int * cold_ids, int count);
+    int oracle_prefetch_n(int target_layer_idx, const int * cold_ids, int count, const std::vector<ExpCache *> & peers);
+    int oracle_prefetch_batch_n(const std::vector<ExpOracleReq> & reqs, const std::vector<ExpCache *> & peers);
+    int bind_oracle_all(hipStream_t compute_st, bool wait_for_dma = false);
+    int bind_oracle_all_n(hipStream_t st, const std::vector<ExpCache *> & peers,
+                          const std::vector<hipStream_t> & peer_sts, bool wait_for_dma = false);
+    void release_oracle_all(hipStream_t compute_st);
+    void release_oracle_all_n(hipStream_t st, const std::vector<ExpCache *> & peers,
+                              const std::vector<hipStream_t> & peer_sts);
 
     // Elastic HBM2 (G9_EXP_ELASTIC=1; else both do nothing and return 0). Call on rank 0 between steps, with all peers of a row
     // split: every card then moves the same experts and frees or allocates the same bytes. No other stream may be reading the
@@ -257,6 +273,8 @@ private:
     uint64_t stat_la_enqueued_ = 0;
     uint64_t stat_la_bound_ = 0;
     uint64_t stat_la_late_ = 0;
+    uint64_t stat_oracle_enqueued_ = 0;
+    uint64_t stat_oracle_bound_ = 0;
     double stat_promote_ms_ = 0.0;
     size_t hbm_limit_ = 0;                 // elastic: expert bytes reclaim_hbm may reach
     size_t stat_freed_ = 0, stat_reclaimed_ = 0;   // elastic: bytes in all
