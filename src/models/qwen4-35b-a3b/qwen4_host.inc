@@ -134,7 +134,8 @@ void Qwen35::q4_coop_warmup() {
         for (int n = 2; n <= 16; ++n) (void) coop_max_resident(dev, q4_hcfn_kern(n), 256);
         (void) coop_max_resident(dev, (const void *) k_q4_hcf<3>, 256);
         (void) coop_max_resident(dev, (const void *) k_q4_router_b, 256);
-        (void) coop_max_resident(dev, (const void *) k_q4_router_r5, 256);
+        (void) coop_max_resident(dev, (const void *) k_q4_router_r5<false>, 256);
+        (void) coop_max_resident(dev, (const void *) k_q4_router_r5<true>, 256);
         (void) coop_max_resident(dev, q4_r6_kern(1, false), 256);
         for (int n = 1; n <= 3; ++n) (void) coop_max_resident(dev, q4_r6_kern(n, true), 256);
     };
@@ -452,7 +453,10 @@ void Qwen35::q4_embed(const float * rows, int nt) {
         G9_CK(hipMemcpyAsync(xn_.p, pin, (size_t) nt * E * 4, hipMemcpyHostToDevice, st_));
         G9_CK(hipEventRecord(pin_ev_, st_));
     } else G9_CK(hipMemcpyAsync(xn_.p, rows, (size_t) nt * E * 4, hipMemcpyHostToDevice, st_));
-    if (q4g_on()) k_q4g_bcast<<<dim3((E + 255) / 256, nt), 256, 0, st_>>>(xn_.as<float>(), hres_.as<float>(), E, c_.hc, q4g_->m9, q4g_->v);
+    if (q4g_on()) {
+        if (q4g_->batched) k_q4g_bcast_b<<<dim3((E + 255) / 256, nt), 256, 0, st_>>>(xn_.as<float>(), hres_.as<float>(), E, c_.hc, q4g_->m9, q4g_->v, q4g_->bv);
+        else k_q4g_bcast<<<dim3((E + 255) / 256, nt), 256, 0, st_>>>(xn_.as<float>(), hres_.as<float>(), E, c_.hc, q4g_->m9, q4g_->v);
+    }
     else k_hc_bcast<<<dim3((E + 255) / 256, nt), 256, 0, st_>>>(xn_.as<float>(), hres_.as<float>(), E, c_.hc);
     q8_src_ = nullptr;
 }
@@ -595,14 +599,54 @@ void Qwen35::ple_in(int nt) {
     }
 }
 
+struct PleBTab { const float * hist[8]; int pcp[8]; };
+__global__ void k_ple_conv_b(PleBTab tab, const float * __restrict__ pn, const float * __restrict__ pg,
+                             const float * __restrict__ w, float * __restrict__ R, int C, int KC, int D, bool bstep) {
+    const int c = blockIdx.x * 256 + threadIdx.x, b = blockIdx.y;
+    if (c >= C) return;
+    const int HN = (KC - 1) * D;
+    const int pcp = bstep ? dint_base(g_q4_bstep.pcp[b]) : tab.pcp[b];
+    const float * hist = tab.hist[b] + (int64_t) pcp * HN * C;
+    const int64_t o = (int64_t) b * C;
+    float y = 0.0f;
+    for (int k = 0; k < KC; ++k) {
+        const int off = -(KC - 1 - k) * D;
+        const float x = off >= 0 ? pn[o + c] : hist[(int64_t) (HN + off) * C + c];
+        y += w[(int64_t) c * KC + k] * x;
+    }
+    R[o + c] += pg[o + c] + y / (1.0f + expf(-y));
+}
+
 void Qwen35::ple_apply(int nt, const int * slots) {
     const QwenConfig & c = c_;
     const int E = c.n_embd, HW = c.hcw(), HN = (c.ple_conv - 1) * c.ple_ngram;
     const std::string p = L(c.ple_layer, "ple_");
-    if (!q4g_on()) ple_in(nt);   // a decode graph's pass: q4_body did, before the graph
+    if (!q4g_on()) ple_in(nt);   // a decode graph's pass: q4_body / q4_decode_batch did, before the graph
     k_ple_gate<256><<<dim3(c.hc, nt), 256, 0, st_>>>(pkey_.as<float>(), pval_.as<float>(), hres_.as<float>(), Vv(p + "norm_key.weight"),
         Vv(p + "norm_query.weight"), Vv(p + "norm_conv.weight"), pg_.as<float>(), pn_.as<float>(), E, c.eps);
-    if (slots) {   // decode_batch: each column's conv over its own slot's history
+    if (slots) {   // decode_batch / verify_batch: each slot's conv over its own history
+        if (vseg_n_ > 0) {
+            const int keep = slot_;
+            for (int g = 0; g < vseg_n_; ++g) {
+                use_slot(vseg_slot_[g]);
+                const size_t o = (size_t) vseg_col_[g] * HW;
+                k_ple_conv<<<(HW + 255) / 256, 256, 0, st_>>>(pn_.as<float>() + o, pg_.as<float>() + o, pconv_.as<float>() + (size_t) pcp_ * HN * HW,
+                    Vv(p + "conv1d.weight"), hres_.as<float>() + o, vseg_len_[g], HW, c.ple_conv, c.ple_ngram);
+            }
+            use_slot(keep);
+            return;
+        }
+        if (vc_ == 1 && nt <= BMAX) {
+            PleBTab pt{};
+            const bool dg = q4g_on();
+            for (int b = 0; b < nt; ++b) {
+                pt.hist[b] = st_pconv(slots[b]).as<float>();
+                pt.pcp[b] = dg ? 0 : st_pcp(slots[b]);
+            }
+            k_ple_conv_b<<<dim3((HW + 255) / 256, nt), 256, 0, st_>>>(pt, pn_.as<float>(), pg_.as<float>(), Vv(p + "conv1d.weight"),
+                hres_.as<float>(), HW, c.ple_conv, c.ple_ngram, dg);
+            return;
+        }
         const int keep = slot_;
         for (int b = 0; b < nt; b += vc_) {
             use_slot(slots[b]);
@@ -1017,25 +1061,35 @@ bool Qwen35::q4_moe(int il, int nt) {
         static const bool rb = !getenv("G9_ROUTER_B") || atoi(getenv("G9_ROUTER_B")) != 0;
         const int nrb = (NE + (ws ? 1 : 0) + 3) / 4;
         const int rdev = comm_ ? ts_dev_ : (split_ && stage_ >= 0 ? stages_[stage_]->dev : coop_dev_);
-        static const bool r5 = getenv("G9_R5_ROUTER") && atoi(getenv("G9_R5_ROUTER")) == 1;
-        if (r5 && NE == 256 && ws && !o_.reader && !split_ && !comm_ && !g_q4_slots &&
-                (nt == 1 || (nt > 1 && nt <= 8 && rb && q4_cols())) &&
-                coop_max_resident(rdev, (const void *) k_q4_router_r5, 256) >= nt + 1) {
-            static const bool check = getenv("G9_R5_CHECK") && atoi(getenv("G9_R5_CHECK")) == 1;
-            static const int logged = fprintf(stderr, "qwen4: G9_R5_ROUTER=1 active (first layer %d, nt=%d, bit check=%d)\n",
-                                              il, nt, (int) check);
-            (void) logged;
+        static const bool r5 = [] {
+            if (const char * e = getenv("G9_R5_ROUTER")) return atoi(e) != 0;
+            int d = 0; hipDeviceProp_t pr; G9_CK(hipGetDevice(&d)); G9_CK(hipGetDeviceProperties(&pr, d));
+            return strncmp(pr.gcnArchName, "gfx900", 6) == 0;
+        }();
+        if (r5 && NE == 256 && ws && !o_.reader && !split_ && !comm_ && !card_shared &&
+                (nt == 1 || (nt > 1 && nt <= 8 && rb && q4_cols()))) {
             const float * W = Vv(L(il, "ffn_gate_inp.weight"));
-            k_q4_router_r5<<<64 + nt, 256, 0, st_>>>(W, x, mlog_.as<float>(), c.expert_weights_scale, ws, ids, wts, sg, nt);
-            if (check) q4_r5_check(W, x, mlog_.as<float>(), c.expert_weights_scale, ws, ids, wts, sg, msh_.as<int>(), il, nt, st_);
+            const uint4 * Wb = q4_r5_bf16(rdev, il, W, ws, st_);
+            const void * k_r5 = Wb ? (const void *) k_q4_router_r5<true> : (const void *) k_q4_router_r5<false>;
+            if (coop_max_resident(rdev, k_r5, 256) >= nt + 1) {
+                static const bool check = getenv("G9_R5_CHECK") && atoi(getenv("G9_R5_CHECK")) == 1;
+                static const int logged = fprintf(stderr, "qwen4: G9_R5_ROUTER=1 active (first layer %d, nt=%d, bf16=%d, bit check=%d)\n",
+                                                  il, nt, (int) (Wb != nullptr), (int) check);
+                (void) logged;
+                if (Wb) k_q4_router_r5<true><<<64 + nt, 256, 0, st_>>>(W, Wb, x, mlog_.as<float>(), c.expert_weights_scale, ws, ids, wts, sg, nt);
+                else k_q4_router_r5<false><<<64 + nt, 256, 0, st_>>>(W, nullptr, x, mlog_.as<float>(), c.expert_weights_scale, ws, ids, wts, sg, nt);
+                if (check) q4_r5_check(W, x, mlog_.as<float>(), c.expert_weights_scale, ws, ids, wts, sg, msh_.as<int>(), il, nt, st_);
+                goto router_done;
+            }
         }
-        else if (rb && !o_.reader && q4_cols() && nt > 1 && nt <= 8 &&
+        if (rb && !o_.reader && q4_cols() && nt > 1 && nt <= 8 &&
                  coop_max_resident(rdev, (const void *) k_q4_router_b, 256) >= nt + 1)
             k_q4_router_b<<<nrb + nt, 256, 0, st_>>>(Vv(L(il, "ffn_gate_inp.weight")), x, NE, mlog_.as<float>(), K, c.expert_weights_scale, ws,
                                                      ids, wts, sg, nrb, nt);
         else
         k_q4_router<<<dim3(nrb, nt), 256, 0, st_>>>(Vv(L(il, "ffn_gate_inp.weight")), x, NE, mlog_.as<float>(), K,
                                                                            c.expert_weights_scale, ws, ids, wts, sg, o_.reader ? 64 : 0);
+        router_done:;
     }
     else {
         k_router_f32<<<dim3((NE + 3) / 4, nt), 256, 0, st_>>>(Vv(L(il, "ffn_gate_inp.weight")), x, E, NE, mlog_.as<float>());

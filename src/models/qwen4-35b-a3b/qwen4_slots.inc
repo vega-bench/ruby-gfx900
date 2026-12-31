@@ -19,10 +19,13 @@ __global__ void __launch_bounds__(256) k_q4_router_b(const float * __restrict__ 
         const int n = blockIdx.x * 4 + threadIdx.x / 64, l = threadIdx.x % 64;
         const float * wr = n < N ? W + (int64_t) n * Q4_E : (n == N ? ws : nullptr);
         if (wr) {
-            const float4 * w4 = (const float4 *) wr;
+            const Q4G q4u4 * w4 = (const Q4G q4u4 *) wr;
             float4 a4[Q4_E / 256];
 #pragma unroll
-            for (int k = 0; k < Q4_E / 256; ++k) a4[k] = w4[k * 64 + l];
+            for (int k = 0; k < Q4_E / 256; ++k) {
+                const q4u4 v = __builtin_nontemporal_load(w4 + k * 64 + l);
+                a4[k] = make_float4(__uint_as_float(v.x), __uint_as_float(v.y), __uint_as_float(v.z), __uint_as_float(v.w));
+            }
             for (int t = 0; t < nt; ++t) {
                 const float4 * x4 = (const float4 *) (x + (int64_t) t * Q4_E);
                 float4 b4[Q4_E / 256];
@@ -31,8 +34,7 @@ __global__ void __launch_bounds__(256) k_q4_router_b(const float * __restrict__ 
                 float a = 0.0f;
 #pragma unroll
                 for (int k = 0; k < Q4_E / 256; ++k) { a += a4[k].x * b4[k].x; a += a4[k].y * b4[k].y; a += a4[k].z * b4[k].z; a += a4[k].w * b4[k].w; }
-#pragma unroll
-                for (int o = 32; o > 0; o >>= 1) a += __shfl_xor(a, o, 64);
+                a = g9_sum64(a);
                 if (l == 0) {
                     if (n < N) lg[(int64_t) t * N + n] = a;
                     else sg[t] = 1.0f / (1.0f + expf(-a));
@@ -52,17 +54,20 @@ __global__ void __launch_bounds__(256) k_q4_router_b(const float * __restrict__ 
     __syncthreads();
     __threadfence();
     // k_q4_router's route for column t (copied: the same operations in the same order)
-    __shared__ float sh[4];
+    __shared__ float sh[8];
     const int e = threadIdx.x;
     const float * lgt = lg + (int64_t) t * N;
     ids += t * K; wts += t * K;
     const float l = e < N ? __hip_atomic_load(lgt + e, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) : -INFINITY;
-    const float mx = block_max<256>(l, sh);
+    const float wmx = g9_max64(l);
+    if ((e & 63) == 0) sh[e >> 6] = wmx;
+    g9_lsync();
+    const float mx = fmaxf(fmaxf(sh[0], sh[1]), fmaxf(sh[2], sh[3]));
     const float ex = e < N ? expf(l - mx) : 0.0f;
-    const float p = ex * (1.0f / block_sum<256>(ex, sh));
+    const float p = ex * (1.0f / g9_block_sum256(ex, sh + 4));
     __shared__ float pv[256];
     pv[e] = e < N ? p : -INFINITY;
-    __syncthreads();
+    g9_lsync();
     if (e < 64) {
         float kv[4];
 #pragma unroll
@@ -125,7 +130,7 @@ __global__ void __launch_bounds__(256) k_hc_norm_b(const float * __restrict__ R,
     float ss = 0.0f;
 #pragma unroll
     for (int k = 0; k < 8; ++k) ss += v[k] * v[k];
-    ss = block_sum<256>(ss, sh);
+    ss = g9_block_sum256(ss, sh);
     const float sc = rsqrtf(ss / Q4_E + eps);
     if (tid == 0) scb[t * Q4_HC + s] = sc;
     float y[8];
@@ -161,7 +166,7 @@ __global__ void __launch_bounds__(256) k_hc_down_b(const uint8_t * __restrict__ 
         }
         red[t][wave][lane] = acc;
     }
-    __syncthreads();
+    g9_lsync();
     if (wave == 0) {
         const int row = blockIdx.x * 64 + lane;
         if (row < NL) {
@@ -188,10 +193,12 @@ __global__ void __launch_bounds__(256, 2) k_hc_up_h(const uint8_t * __restrict__
     __shared__ block_q8_1 yl[NC][Q4_RK / 32];
     __shared__ float gs[NC][Q4_HC][64];
     const int tid = threadIdx.x, s = tid / 64, lane = tid % 64, c = blockIdx.x * 64 + lane, t0 = blockIdx.y * NC;
+    const uint32_t cpf = g9_code_pf<4>(blockIdx.x * 256 + tid);
     const uint8_t * base = Wu + (size_t) (s * (Q4_E / 64) + blockIdx.x) * rg_bytes;
     uint32_t wv[NH][17];
 #pragma unroll
     for (int j = 0; j < NH; ++j) q8v4_load(base + (size_t) j * 17 * 256, lane, wv[j]);
+    g9_code_pf_done(cpf);
     float x[NC], bov[NC], g[NC];
     const float wc = w[(int64_t) s * Q4_E + c];
 #pragma unroll
@@ -223,7 +230,7 @@ __global__ void __launch_bounds__(256, 2) k_hc_up_h(const uint8_t * __restrict__
             inj_new[t * Q4_HC + tid] = ci * (1.0f / (float) Q4_HC);
         }
     }
-    __syncthreads();
+    g9_lsync();
 #pragma unroll
     for (int i = 0; i < NC; ++i) {
         if (t0 + i >= nt) break;
@@ -251,7 +258,7 @@ __global__ void __launch_bounds__(256, 2) k_hc_up_h(const uint8_t * __restrict__
         const float xn = scb[t * Q4_HC + s] * xv * wc;
         gs[i][s][lane] = xn * (1.0f / (1.0f + expf(-g[i])));
     }
-    __syncthreads();
+    g9_lsync();
 #pragma unroll
     for (int i0 = 0; i0 < NC; i0 += Q4_HC) {
         const int i = i0 + s, t = t0 + i;

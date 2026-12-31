@@ -544,7 +544,7 @@ public:
             } else fprintf(stderr, "g9-server: chat resume off: host KV or a split (the KV rows are not one card's)\n");
         }
         warmup();
-        for (int h : {0, 1}) { pl_ms_[h].assign(n_slots + 1, 0); pl_n_[h].assign(n_slots + 1, 0); }
+        for (int h : {0, 1}) { pl_ms_[h].assign(n_slots + 1, 0); pl_n_[h].assign(n_slots + 1, 0); pr_ms_[h].assign(n_slots + 1, 0); pr_tok_[h].assign(n_slots + 1, 0); pr_n_[h].assign(n_slots + 1, 0); }
         if (mtp_d_ > 0) for (auto & S : S_) S.hb.alloc((size_t) HBC * m_->h_width() * 4);
         // while a prompt is read: is its client still there (between two chunks, and between two layers on one card), and with
         // several slots the steps of the other chats
@@ -976,8 +976,8 @@ private:
             }
             while (a < e) {
                 // Unlike GEMM prefill, this loop does not call the chunk-boundary yield hook.
-                // All row-split ranks have finished the preceding forward, commit and MTP calls.
-                if (m.rsplit()) gone_edge(s, m);
+                // All split ranks have finished the preceding forward, commit and MTP calls.
+                if (m.tsplit()) gone_edge(s, m);
                 const int n = std::min(NM, e - a);
                 m.forward_n(&T[a], n);
                 m.commit(n);
@@ -1368,43 +1368,111 @@ private:
         S.pt.assign(d.begin(), d.begin() + a); S.pt.push_back(nxt);
     }
 
-    // 1 or 2 drafts for each of 2 slots, both verified in one pass (Qwen35::verify_batch, 4 or 6 columns). A slot's second
-    // draft is made while its first one's top-1 logit leads the top-2 by G9_PAIR_GAP (< 0: never); the pass has 3 columns a
-    // slot when either has two (the other's third column is a filler that is never accepted)
+    // Multi-slot batched speculative verification for 2 .. bmax_ slots (Qwen35::verify_batch, up to NMAX = 24 columns in
+    // one trunk forward pass, G9_Q4_BATCH_SPEC=1 default). Each MTP slot gets at least 1 draft (head or lookup), plus extra
+    // drafts from the remaining column budget while top-1 leads top-2 by G9_PAIR_GAP; any non-MTP slot in act gets 1 column.
     bool can_pair(const std::vector<int> & act, const std::vector<int> & mt) {
-        if (act.size() != 2 || mt.size() != 2 || !m_->can_verify_batch(2, 2)) return false;
+        const int B = (int) act.size(), M = (int) mt.size();
+        if (B < 2 || B > bmax_ || M < 2 || !m_->can_verify_batch_n(B + M, 2)) return false;
         for (int s : act) if ((int) S_[s].cur.size() + 4 >= n_ctx_) return false;
         return true;
     }
     void mtp_pair(const std::vector<int> & sl) {
         Qwen35 & m = *m_;
+        const int ns = (int) sl.size();
         stash();
-        std::vector<int32_t> d[2], in;
         static const float gap2 = getenv("G9_PAIR_GAP") ? (float) atof(getenv("G9_PAIR_GAP")) : 1.0f;
-        const bool deep = gap2 >= 0 && mtp_d_ >= 2 && m.can_verify_batch(2, 3);
-        for (int g = 0; g < 2; ++g) {
+        static const int batch_cols = getenv("G9_Q4_BATCH_COLS") ? std::max(4, std::min((int) Qwen35::NMAX, atoi(getenv("G9_Q4_BATCH_COLS")))) : (int) Qwen35::NMAX;
+        static const bool lk_on = !getenv("G9_LOOKUP") || atoi(getenv("G9_LOOKUP")) != 0;
+        const int budget = std::min((int) Qwen35::NMAX, batch_cols);
+        bool is_mt[Qwen35::BMAX] = {};
+        int n_mt = 0;
+        for (int g = 0; g < ns; ++g) {
+            const Slot & S = S_[sl[g]];
+            is_mt[g] = S.mode != 0 && S.bl_ok;
+            if (is_mt[g]) ++n_mt;
+        }
+        int extra_budget = std::max(0, budget - ns - n_mt);
+        std::vector<int32_t> d[Qwen35::BMAX], in;
+        int32_t md0[Qwen35::BMAX] = {};
+        int ng_used[Qwen35::BMAX] = {};
+        const int per_mt_extra = n_mt > 0 ? extra_budget / n_mt : 0;
+        int rem_extra = n_mt > 0 ? extra_budget % n_mt : 0;
+        int left_mt = n_mt;
+        for (int g = 0; g < ns; ++g) {
+            if (!is_mt[g]) continue;
             Slot & S = S_[sl[g]];
             m.use_slot(sl[g]);
             if ((int) S.pt.size() > Qwen35::NMAX) feed_pairs(sl[g], Qwen35::NMAX);
             const int np = (int) S.pt.size();
-            d[g].resize(1);
+            const int take_rem = rem_extra > 0 ? (rem_extra + left_mt - 1) / left_mt : 0;
+            rem_extra -= take_rem;
+            --left_mt;
+            const int share = 1 + per_mt_extra + take_rem;
+            const int ctx_room = std::max(0, n_ctx_ - (int) S.cur.size() - 3);
+            const int max_d = std::min({share, ctx_room, (int) Qwen35::NMAX - ns});
+            if (max_d < 1) continue;
+            // Check lookup n-gram drafts first (confirmed against head draft 0 below)
+            std::vector<int32_t> nd(max_d);
+            const int nh = (int) S.cur.size() + 1;
+            int ng = lk_on ? S.ctl.lookup([&](int i) { return i < nh - 1 ? S.cur[i] : S.y; }, nh, nd.data(), max_d) : 0;
+            if (ng > max_d) ng = max_d;
             float v[2];
             int32_t t[2];
             m.mtp_vocab = S.ctl.draft_vocab();
             m.topk_rows(m.mtp(S.ph, S.pt.data(), np, m.n_past() - np + 1, true), 0, 1, 2, t, v, m.mtp_nlog());
-            d[g][0] = t[0];
-            if (deep && v[0] - v[1] >= gap2) {
-                m.topk_rows(m.mtp(m.mtp_h(), t, 1, m.n_past() + 1, true), 0, 1, 1, &t[1], v, m.mtp_nlog());
-                d[g].push_back(t[1]);
+            md0[g] = t[0];
+            ng = S.ctl.take(ng, nd.data(), md0[g]);
+            if (ng > 0 && ng <= max_d && m.can_verify_batch_n(budget, 1 + ng)) {
+                d[g].assign(nd.begin(), nd.begin() + ng);
+                ng_used[g] = ng;
+            } else {
+                d[g].push_back(t[0]);
+                const int hlim = std::min({max_d, mtp_d_, S.ctl.mtp_depth()});
+                float lead = v[0] - v[1];
+                for (int k = 1; k < hlim && gap2 >= 0 && m.can_verify_batch_n(budget, 1 + k + 1); ++k) {
+                    const int more = S.stop.on ? S.stop.see(k - 1, lead) : (lead >= gap2 ? 2 : 1);
+                    if (more < 2) break;
+                    int32_t tk[2]; float tv[2];
+                    m.topk_rows(m.mtp(m.mtp_h(), &d[g][k - 1], 1, m.n_past() + k, true), 0, 1, 2, tk, tv, m.mtp_nlog());
+                    d[g].push_back(tk[0]);
+                    lead = tv[0] - tv[1];
+                }
+            }
+            // Give any unused extra columns from this slot to later slots in the batch
+            const int unused = share - (int) d[g].size();
+            if (unused > 0) rem_extra += unused;
+        }
+        int off[Qwen35::BMAX], n[Qwen35::BMAX], total = 0;
+        for (int g = 0; g < ns; ++g) {
+            off[g] = total;
+            n[g] = 1 + (int) d[g].size();
+            in.push_back(S_[sl[g]].y);
+            for (int32_t dk : d[g]) in.push_back(dk);
+            total += n[g];
+        }
+        m.verify_batch(sl.data(), n, in.data(), ns);
+        for (int g = 0; g < ns; ++g) {
+            if (is_mt[g] && !d[g].empty()) {
+                settle(sl[g], d[g], (int) d[g].size(), md0[g], ng_used[g], off[g]);
+            } else {
+                Slot & S = S_[sl[g]];
+                const float * row = m.logits_n(off[g]);
+                const int32_t nxt = pick(S, row);
+                m.commit_col(sl[g], off[g], 1);
+                S.cur.push_back(S.y);
+                if (S.learn) S.stack.observe_tokens(&S.y, 1);
+                S.y = nxt;
+                if (S.bl_ok && S.pt.size() < (size_t) HBC) {
+                    own(S);
+                    const size_t HW = m.h_width();
+                    G9_CK(hipMemcpyAsync(S.hb.as<float>() + S.pt.size() * HW, m.h_n(off[g]), HW * 4, hipMemcpyDeviceToDevice, m.stream()));
+                    S.pt.push_back(nxt);
+                    S.ctl.tok(nxt);
+                } else { S.bl_ok = false; S.pt.clear(); S.in_model = false; }
+                if (emit(S, nxt, row) && (int) S.cur.size() + 1 >= n_ctx_) { S.job->out.finish = "length"; S.done = true; }
             }
         }
-        const int C = 1 + (int) std::max(d[0].size(), d[1].size());
-        for (int g = 0; g < 2; ++g) {
-            in.push_back(S_[sl[g]].y);
-            for (int k = 0; k + 1 < C; ++k) in.push_back(k < (int) d[g].size() ? d[g][k] : d[g].back());
-        }
-        m.verify_batch(sl.data(), 2, in.data(), C);
-        for (int g = 0; g < 2; ++g) settle(sl[g], d[g], (int) d[g].size(), d[g][0], 0, C * g);
     }
 
     // pairs still in the model's h rows to their slot's own buffer: before any model call for another slot
@@ -1603,9 +1671,9 @@ private:
         // how many drafts hold varies a lot from pass to pass: 4 of them misjudge PAIR by 10 % and more, and then it was not tried
         // again for seconds. 24 first; while another kind leads by less than a quarter, 8 of 128 rounds stay PAIR (G9_PAIR_TRY=0: 4, none)
         static const bool try_ = !getenv("G9_PAIR_TRY") || atoi(getenv("G9_PAIR_TRY")) != 0;
-        if (pair && pr_n_[h] < (try_ ? 24 : 4)) return PAIR;
+        if (pair && pr_n_[h][B] < (try_ ? 24 : 4)) return PAIR;
         if (const size_t r = B - mt.size()) { ms += pl_n[r] ? pl_ms[r] : pl_ms[B]; tok += (double) r; }
-        const double v[3] = {B / pl_ms[B], tok / ms, pair ? pr_tok_[h] / pr_ms_[h] : 0.0};
+        const double v[3] = {B / pl_ms[B], tok / ms, pair && pr_ms_[h][B] > 0 ? pr_tok_[h][B] / pr_ms_[h][B] : 0.0};
         const Round best = v[PAIR] > v[PLAIN] && v[PAIR] > v[TURNS] ? PAIR : v[TURNS] > v[PLAIN] ? TURNS : PLAIN;
         const unsigned k = ++rounds_ % 768;   // now and then the others, so their times stay current
         if (try_ && pair && best != PAIR && k % 128 >= 120 && v[PAIR] * 1.25 > v[best]) return PAIR;
@@ -1636,17 +1704,19 @@ private:
         sw_.begin();
         if (what == PLAIN) plain(act);
         else if (what == PAIR) {
+            const size_t B = act.size();
             auto held = [&] { size_t n = 0; for (int s : act) n += S_[s].cur.size(); return n; };
-            const bool timed = (int) std::max(S_[act[0]].pt.size(), S_[act[1]].pt.size()) <= Qwen35::NMAX;
+            bool timed = true;
+            for (int s : act) if ((int) S_[s].pt.size() > Qwen35::NMAX) timed = false;
             const size_t n0 = held();
             const auto t0 = clk::now();
             run(act, [&] { mtp_pair(act); });
             const size_t n1 = held();
             if (timed && n1 > n0) {
-                ++pr_n_[h];
-                mean(pr_ms_[h], std::chrono::duration<double, std::milli>(clk::now() - t0).count(), pr_n_[h]);
+                ++pr_n_[h][B];
+                mean(pr_ms_[h][B], std::chrono::duration<double, std::milli>(clk::now() - t0).count(), pr_n_[h][B]);
                 static const int win = getenv("G9_PAIR_TRY") && atoi(getenv("G9_PAIR_TRY")) == 0 ? 16 : 48;
-                pr_tok_[h] += ((double) (n1 - n0) - pr_tok_[h]) / std::min(pr_n_[h], win);
+                pr_tok_[h][B] += ((double) (n1 - n0) - pr_tok_[h][B]) / std::min(pr_n_[h][B], win);
             }
         }
         else {
@@ -1929,7 +1999,8 @@ private:
     clk::time_point mark_;
     std::vector<double> pl_ms_[2];         // plain steps of B slots (alone, beside the reader): running mean time, steps timed
     std::vector<int> pl_n_[2];
-    double pr_ms_[2] = {0, 0}, pr_tok_[2] = {0, 0}; int pr_n_[2] = {0, 0};   // MTP cycles of 2 slots together
+    std::vector<double> pr_ms_[2], pr_tok_[2];   // batched MTP verify of B slots together (2 .. bmax_)
+    std::vector<int> pr_n_[2];
     unsigned rounds_ = 0;
     SlowWatch sw_;
     // ---- the reader
