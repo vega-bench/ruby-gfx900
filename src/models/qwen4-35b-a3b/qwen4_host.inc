@@ -959,6 +959,7 @@ const float * Qwen35::q4_prefill(const int32_t * toks, int n, bool mtp_pairs, fl
         kvh_flush();
     }
     last_n_ = 0;
+    if (gemm_) gemm_->end_prefill();
     return logits_.as<float>();
 }
 

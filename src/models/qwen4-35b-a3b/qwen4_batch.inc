@@ -443,12 +443,14 @@ static bool q4_batch_spec_on() {
 }
 
 bool Qwen35::can_verify_batch(int S, int C) const {
-    return q4_batch_spec_on() && c_.qwen4 && mtp_on_ && S >= 1 && S <= BMAX && C >= 1 && S * C <= NMAX &&
+    return q4_batch_spec_on() && c_.qwen4 && mtp_on_ && !kv_rotor_ && !qsa_ip_q8_ &&
+           S >= 1 && S <= BMAX && C >= 1 && S * C <= NMAX &&
            !split_ && (!comm_ || rs_) && (!kvh_ || qsa_S_ >= C * qsa_kb_);
 }
 
 bool Qwen35::can_verify_batch_n(int total, int max_c) const {
-    return q4_batch_spec_on() && c_.qwen4 && mtp_on_ && total >= 1 && total <= NMAX && max_c >= 1 &&
+    return q4_batch_spec_on() && c_.qwen4 && mtp_on_ && !kv_rotor_ && !qsa_ip_q8_ &&
+           total >= 1 && total <= NMAX && max_c >= 1 &&
            !split_ && (!comm_ || rs_) && (!kvh_ || qsa_S_ >= max_c * qsa_kb_);
 }
 

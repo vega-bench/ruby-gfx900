@@ -196,7 +196,11 @@ static FitPlan fit_est(const GGUFFile & f, const QwenConfig & c0, bool load_mtp,
         for (auto & t : m.tensors()) if (t.name.rfind(pre, 0) == 0) p.weights += rs ? rs_bytes(t) : mat_bytes(t);
         n_attn += 1;
     }
-    const size_t rb = kv_q8 ? 16 + c.head_dim : 2 * c.head_dim;
+    const VramCapCfg vcap = vram_cap_cfg();
+    const char * kve = getenv("G9_KV");
+    const bool kv_rot = !kv_q8 && kve && !strcmp(kve, "rotor4");
+    const size_t rb = kv_rot ? kv_rotor_row_bytes(KvQuantType::ROTOR4, c.head_dim)
+                             : (kv_q8 ? 16 + c.head_dim : 2 * c.head_dim);
     p.per_token = (size_t) n_attn * 2 * c.n_head_kv * rb;
     p.per_token_all = (size_t) c.n_head * 4;
     size_t host_slot = 0;
@@ -205,9 +209,14 @@ static FitPlan fit_est(const GGUFFile & f, const QwenConfig & c0, bool load_mtp,
         const bool host = kh && atoi(kh) != 0;
         const size_t DI = c.idx_dim, P = c.idx_pool, H = 2048;
         const size_t QG = getenv("G9_QSA_QG") ? std::max(5, atoi(getenv("G9_QSA_QG"))) : 64;
-        const size_t S = getenv("G9_KV_SLOTS") ? std::max(4096, atoi(getenv("G9_KV_SLOTS"))) : 12288;   // matches qsa_slots() with NMAX=24
-        p.per_token += (size_t) n_attn * DI * 2 / P + QG * 4 / P + (host ? 8 / P : (size_t) n_attn * DI * 2);
-        p.fixed += std::max((size_t) 65 * QG * c.n_head * (c.head_dim + 2) * 4, (size_t) (kv_q8 || host ? 0 : 512) * c.n_head * 2310 * 4);   // attention partials / the prompt kernels (qwen4_qsread.inc)
+        size_t S = 12288;
+        if (const char * se = getenv("G9_KV_SLOTS"); se && *se) {
+            if (!strcmp(se, "auto")) S = 4096;   // tight-VRAM auto floor (qsa_slots() picks 4096 if < 2 GiB free)
+            else S = (size_t) std::max(2048, atoi(se));
+        }
+        const size_t ip_bytes = vcap.qsa_ip_q8 ? 136u : DI * 2u;   // G9_QSA_IP_Q8=1: 136 B/block vs 256 B fp16
+        p.per_token += (size_t) n_attn * ip_bytes / P + QG * 4 / P + (host ? 8 / P : (size_t) n_attn * DI * 2);
+        p.fixed += std::max((size_t) 65 * QG * c.n_head * (c.head_dim + 2) * 4, (size_t) (kv_q8 || kv_rot || host ? 0 : 512) * c.n_head * 2310 * 4);   // attention partials / the prompt kernels (qwen4_qsread.inc)
         if (host) {
             p.per_token -= (size_t) n_attn * 2 * c.n_head_kv * rb;   // K / V rows in host RAM
             host_slot = (size_t) n_attn * ((2 * H + P * S) * 2 * c.n_head_kv * rb + 2 * H * DI * 2);   // ring + cache, raw-key ring (a slot)
@@ -229,7 +238,8 @@ static FitPlan fit_est(const GGUFFile & f, const QwenConfig & c0, bool load_mtp,
     // G9_FIT_QSA (default 1): keep the QSA buffers counted above; 0: overwritten as in 2.1.2 (they were never counted)
     static const bool qsa = !getenv("G9_FIT_QSA") || atoi(getenv("G9_FIT_QSA")) != 0;
     if (!qsa) p.fixed = 0;
-    p.fixed += (size_t) CHUNK * row + 2 * (2 * FW * E * 2) + (size_t) 7 * c.n_expert * c.moe_row_bytes() + 512 * MB + SPARE + MISC;
+    const size_t gslots = (size_t) vram_cap_gemm_slot_factor(vcap);
+    p.fixed += (size_t) CHUNK * row + gslots * (2 * FW * E * 2) + (size_t) 7 * c.n_expert * c.moe_row_bytes() + 512 * MB + SPARE + MISC;
     return p;
 }
 
@@ -645,10 +655,19 @@ FitPlan fit_glimmer_est(const GGUFFile & f, const GlimmerConfig & c0, int chunk,
     }
     const bool lm_split = rank >= 0 && !tied && glimmer_ts_lm_on() && c.n_vocab % n == 0;   // else the lm head is rank 0's
     size_t big = 0;   // the largest prefill GEMM group (int8 weights + scales)
+    const VramCapCfg vcap = vram_cap_cfg();
+    const int host_layers = vcap.gl_host_layers > 0 ? std::min(vcap.gl_host_layers, c0.n_layer) : 0;
+    const int host_first = c0.n_layer - host_layers;
     for (auto & t0 : f.tensors()) {
         const bool lm = t0.name == "output.weight";
         if (t0.name == "token_embd.weight" && (!tied || rank > 0)) continue;   // looked up on the host; tied: also the lm head
         if (lm && rank > 0 && !lm_split) continue;
+        if (host_layers > 0 && t0.name.rfind("blk.", 0) == 0) {
+            const int il = std::stoi(t0.name.substr(4));
+            if (il >= host_first && (t0.name.find(".ffn_gate.weight") != std::string::npos ||
+                                     t0.name.find(".ffn_up.weight") != std::string::npos ||
+                                     t0.name.find(".ffn_down.weight") != std::string::npos)) continue;   // G9_GL_HOST_LAYERS
+        }
         TensorInfo t = t0;
         if (rank >= 0) {
             const bool is_ffn = t.name.find(".ffn_gate.weight") != std::string::npos ||
@@ -669,12 +688,12 @@ FitPlan fit_glimmer_est(const GGUFFile & f, const GlimmerConfig & c0, int chunk,
     const size_t E = c.n_embd, F = c.n_ff, HQ = (size_t) c.n_head * c.head_dim, HK = (size_t) c.n_head_kv * c.head_dim;
     big = std::max({2 * F * E, (2 * HQ + 2 * HK) * E, F * E});
     const size_t T = (size_t) std::max(chunk, 24), NMAX = 24;
-    const size_t row = HK * 2 * 2;   // K + V of a position, f16
+    const size_t swa_row = vcap.gl_swa_q8 ? ((size_t) c.n_head_kv * 2 * 136u) : (HK * 2 * 2);   // K + V of an SWA position (G9_GL_SWA_KV=q8_0 vs f16)
     const KvQuantType gl_kv = kv_type >= 0 ? static_cast<KvQuantType>(kv_type) : fit_glimmer_kv("");
     p.per_token = (size_t) c.n_global() * (size_t) c.n_head_kv *
                   (kv_rotor_k_row_bytes(gl_kv, c.head_dim) + kv_rotor_v_row_bytes(gl_kv, c.head_dim));
     // SWA layers: a window of n_swa - 1 rows plus a pass (chunk) and the shift scratch (glimmer.hip swa_slide)
-    p.per_slot = (size_t) c.n_swa_layers() * (c.n_swa + T) * row + (size_t) c.n_swa * row;
+    p.per_slot = (size_t) c.n_swa_layers() * (c.n_swa + T) * swa_row + (size_t) c.n_swa * swa_row;
     if (gl_kv != KvQuantType::F16) {
         KvRotorCache kc;
         kc.type = gl_kv; kc.D = c.head_dim; kc.n_kvh = c.n_head_kv;
@@ -682,11 +701,12 @@ FitPlan fit_glimmer_est(const GGUFFile & f, const GlimmerConfig & c0, int chunk,
         p.per_slot += (size_t) c.n_global() * 4 * kv_rotor_window_bytes(kc);
     }
     // pass buffers (T rows): residual x2, xn, t, q8, q / gate / ao, k / v, ffn gate / up; logits (NMAX rows, rank 0); taps;
-    // attention partials; the prefill attention budget (G9_GL_ATTN_MB, 256); the GEMM's two weight slots (int8 + scales); CommN mailboxes (>2 cards)
+    // attention partials; the prefill attention budget (G9_GL_ATTN_MB, 256); the GEMM's weight slots (1 or 2); CommN mailboxes (>2 cards)
     const size_t lg_bytes = lm_split ? NMAX * (size_t) (c.n_vocab / n) * 4 : (rank > 0 ? 0 : NMAX * (size_t) c.n_vocab * 4);
     const size_t q8 = (size_t) (std::max(E, F) / 32) * 36;
+    const size_t gslots = (size_t) vram_cap_gemm_slot_factor(vcap);
     p.fixed = T * (4 * E * 4 + q8 + 3 * HQ * 4 + 2 * HK * 4 + 2 * F * 4) + lg_bytes +
-              T * (size_t) n_taps * E * 4 + (size_t) 1024 * 16 * 130 * 4 + ((size_t) 256 << 20) + 2 * (big * 3 / 2) +
+              T * (size_t) n_taps * E * 4 + (size_t) 1024 * 16 * 130 * 4 + ((size_t) 256 << 20) + gslots * (big * 3 / 2) +
               (n > 2 ? ((size_t) 64 << 20) : 0) + SPARE + MISC;
     if (rank <= 0) p.weights += fit_extra;   // beside it on the home card: g9-server's DFlash2 drafter (weights, ring, scratch), the vision tower
     if (DFlash2Drafter::Split s; glimmer_drafter_split(n_taps, n, lm_split, c.n_vocab, s)) {
@@ -876,9 +896,12 @@ FitPlan fit_nemo_est(const GGUFFile & f, const NemoChonkConfig & c, int n_ubatch
     const size_t n_attn = c.n_attn_layers(), n_gdp = c.n_layer - n_attn, n_moe = c.n_moe_layers();
     if (n_cards >= 2) p.weights += n_gdp * conv * 4 * 4;
 
-    // K and V rows (o.kv) and indexer keys (fp16) a token, the MTP block's (fp16); the decode step's indexer scores (fp32)
-    p.per_token = n_attn * (2 * kv_rotor_row_bytes(o.kv, (int) hd) + c.idx_dim * 2);
-    if (mtp) p.per_token += (2 * hd + c.idx_dim) * 2;
+    // K and V rows (o.kv; 0 in HBM2 when G9_NEMO_KV_HOST=1) and indexer keys (f16 or G9_NEMO_IK_Q8=1; 0 in HBM2 when G9_NEMO_IK_HOST=1),
+    // for the trunk's Sparse-MQA layers and the MTP block; plus the decode step's indexer scores (fp32)
+    const VramCapCfg vcap = vram_cap_cfg();
+    const size_t kv_tok = vcap.nemo_kv_host ? 0u : 2 * kv_rotor_row_bytes(o.kv, (int) hd);
+    const size_t ik_tok = vcap.nemo_ik_host ? 0u : (vcap.nemo_ik_q8 ? 136u : (size_t) c.idx_dim * 2);
+    p.per_token = (n_attn + (mtp ? 1u : 0u)) * (kv_tok + ik_tok);
     p.per_token_all = 4;
     // recurrent state: 3 rows of the convolution, the delta product's v x k a head
     p.per_slot = n_gdp * 3 * conv * 4 + n_gdp * gh * c.ssm_v_dim() * c.ssm_state * 4;
@@ -917,13 +940,15 @@ FitPlan fit_nemo_est(const GGUFFile & f, const NemoChonkConfig & c, int n_ubatch
     u += ff + 2 * D;                                       // pf_sh_h, pf_sh_out, pf_lat_up
     const size_t U = std::max<size_t>(std::max(1, n_ubatch), vmax);
     if (mtp) p.fixed += (U * D + D + NEMO_MTP_COLS * 3 * D + c.n_vocab / n_cards) * 4;   // mt_h, mt_hin, mt_eh, mt_x, mt_logits
-    p.fixed += U * u * 4 + (U * KU + NE) * 18 * sizeof(int) + 4 * MB;   // pf_grps (18 ints), pf_scores (capped at 4 MiB)
+    const size_t pf_bytes = vcap.nemo_pf_slim ? (U * u * 4 / 2) : (U * u * 4);
+    p.fixed += pf_bytes + (U * KU + NE) * 18 * sizeof(int) + 4 * MB;   // pf_grps (18 ints), pf_scores (capped at 4 MiB)
     p.fixed += (n_moe + mtp) * NE * (2 * sizeof(uint8_t *) + (rank == 0 ? sizeof(uint32_t) : 0));   // d_up_ptrs, d_dn_ptrs, d_hits
     const int n_pool = nemo_pool_layers(c, o);
     const int hot = nemo_pool_set() ? nemo_experts_hbm(c, n_cards, 0, n_pool) : 0;
     const size_t slab = nemo_expert_bytes(c, n_cards);
     p.weights += (size_t) n_pool * hot * slab;
-    p.fixed += nemo_staged() ? NEMO_STAGE_RESERVE : NEMO_MARGIN;
+    const size_t nemo_margin = vcap.nemo_pf_slim ? (384 * MB) : NEMO_MARGIN;
+    p.fixed += nemo_staged() ? NEMO_STAGE_RESERVE : nemo_margin;
     // Auto-fit must leave room for one cold layer, even with no hot pool.
     if (nemo_staged() && (hot < c.n_expert || n_pool < n_moe + mtp))
         p.fixed += (size_t) c.n_expert * slab;
@@ -957,7 +982,9 @@ FitNemoExperts fit_nemo_experts(const NemoChonkConfig & c, const FitCards & fc, 
     const bool staged = nemo_staged();
     const bool cold_mtp = e.n_moe < c.n_moe_layers() + !o.mtp_path.empty();
     const size_t scratch = (size_t) e.n_expert * nemo_expert_bytes(c, n_cards);
-    const size_t margin = staged ? NEMO_STAGE_RESERVE + scratch : NEMO_MARGIN;
+    const VramCapCfg vcap = vram_cap_cfg();
+    const size_t nemo_margin = vcap.nemo_pf_slim ? (384 * MB) : NEMO_MARGIN;
+    const size_t margin = staged ? NEMO_STAGE_RESERVE + scratch : nemo_margin;
     size_t left = SIZE_MAX;   // the least a rank has free once all but the experts is allocated
     if (!e.set) for (const FitCard & x : fc.c) {
         const size_t k = std::max<size_t>(1, x.ranks.size());   // ranks on the card, each with its margin

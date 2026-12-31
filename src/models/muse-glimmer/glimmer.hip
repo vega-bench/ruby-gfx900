@@ -4115,6 +4115,7 @@ const float * Glimmer::prefill_any(const int32_t * toks, const float * rows, int
     }
     last_n_ = 0;
     lb_keep();
+    if (gemm_) gemm_->end_prefill();
     return lg;
 }
 

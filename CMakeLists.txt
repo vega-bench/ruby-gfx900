@@ -335,4 +335,21 @@ if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests)
     add_executable(test_glimmer_tree EXCLUDE_FROM_ALL tests/test_glimmer_tree.cpp)
     target_include_directories(test_glimmer_tree PRIVATE src/core src/models/muse-glimmer)
     set_target_properties(test_glimmer_tree PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+
+    # Wave 23 CPU-only unit tests: VRAM model/context capacity (NemoChonk, Glimmer, Qwen4 ROTOR4, CoW KV Arena)
+    add_executable(test_nemo_kv_cap EXCLUDE_FROM_ALL tests/test_nemo_kv_cap.cpp)
+    target_include_directories(test_nemo_kv_cap PRIVATE src/core src/models/nemochonk)
+    set_target_properties(test_nemo_kv_cap PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+
+    add_executable(test_glimmer_vram_cap EXCLUDE_FROM_ALL tests/test_glimmer_vram_cap.cpp)
+    target_include_directories(test_glimmer_vram_cap PRIVATE src/core src/models/muse-glimmer)
+    set_target_properties(test_glimmer_vram_cap PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+
+    add_executable(test_qwen4_rotor4 EXCLUDE_FROM_ALL tests/test_qwen4_rotor4.cpp)
+    target_include_directories(test_qwen4_rotor4 PRIVATE src/core src/kernels)
+    set_target_properties(test_qwen4_rotor4 PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+
+    add_executable(test_kv_arena EXCLUDE_FROM_ALL tests/test_kv_arena.cpp)
+    target_include_directories(test_kv_arena PRIVATE src/core)
+    set_target_properties(test_kv_arena PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 endif()

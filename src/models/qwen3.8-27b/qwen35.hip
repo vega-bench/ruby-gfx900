@@ -5294,6 +5294,7 @@ const float * Qwen35::prefill(const int32_t * toks, int n, bool mtp_pairs, float
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count(), gemm_->dq_ms, gemm_->mm_ms);
         gemm_->dq_ms = gemm_->mm_ms = 0;
     }
+    if (gemm_) gemm_->end_prefill();
     return logits_.as<float>();
 }
 
