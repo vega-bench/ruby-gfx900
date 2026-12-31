@@ -32,6 +32,10 @@ struct ExpCacheCfg {
     bool profile_weight = true;   // G9_EXP_PROFILE_WEIGHT=0: the same HBM2 share for every layer even with a profile
     bool elastic = false;     // G9_EXP_ELASTIC=1: HBM2 experts in releasable chunks, with pinned room for all that may leave
     double elastic_gb = -1.0; // G9_EXP_ELASTIC_GB: pinned room for only this many GiB a card of evictions (> 0 turns elastic on)
+    bool async_swap = true;   // G9_EXP_ASYNC=1 (default 1): overlap promotion H2D/D2H on a dedicated copy stream
+    bool lookahead = false;   // G9_EXP_LOOKAHEAD=1: prefetch predicted cold experts onto copy_st_ into dedicated HBM2 slots
+    int lookahead_slots = 4;  // G9_EXP_LOOKAHEAD_SLOTS: dedicated HBM2 prefetch slots per active layer window (1..32)
+    bool cpu_tier = false;    // G9_CPU_TIER=1: execute cold expert misses on host CPU OpenMP pool
     bool enabled() const { return pct >= 0.0 || hbm_gb >= 0.0 || auto_fit; }
 };
 
@@ -49,6 +53,10 @@ inline ExpCacheCfg exp_cache_cfg_from(const std::function<const char * (const ch
     if (const char * e = env("G9_EXP_PROFILE_WEIGHT")) c.profile_weight = atoi(e) != 0;
     if (const char * e = env("G9_EXP_ELASTIC_GB"); e && atof(e) > 0.0) { c.elastic_gb = atof(e); c.elastic = true; }
     if (const char * e = env("G9_EXP_ELASTIC")) c.elastic = atoi(e) != 0;   // an explicit 0 wins over _GB
+    if (const char * e = env("G9_EXP_ASYNC")) c.async_swap = atoi(e) != 0;
+    if (const char * e = env("G9_EXP_LOOKAHEAD")) c.lookahead = atoi(e) != 0;
+    if (const char * e = env("G9_EXP_LOOKAHEAD_SLOTS")) c.lookahead_slots = std::max(1, std::min(32, atoi(e)));
+    if (const char * e = env("G9_CPU_TIER")) c.cpu_tier = atoi(e) != 0;
     if (const char * e = env("G9_EXP_CACHE")) {
         c.auto_fit = (strcmp(e, "auto") == 0 || strcmp(e, "AUTO") == 0 || atoi(e) != 0);
         char * end = nullptr;
@@ -56,6 +64,7 @@ inline ExpCacheCfg exp_cache_cfg_from(const std::function<const char * (const ch
         if (zero || strcmp(e, "off") == 0 || strcmp(e, "OFF") == 0) {   // an explicit off wins over every other variable
             c.pct = c.hbm_gb = c.elastic_gb = -1.0;
             c.elastic = false;
+            c.lookahead = false;
             c.profile.clear();
         }
     }
@@ -478,5 +487,348 @@ inline std::vector<int> exp_elastic_spill(const std::vector<int> & ne, const std
     for (size_t i = 0; i < ne.size(); ++i) r[i] = s[i].tail_slots(take[i]);
     return r;
 }
+
+// ---- online cross-layer Markov routing predictor (zero VRAM, O(1) update) ----
+// Tracks the top-M decaying co-occurring successor experts in layer (l+1) for each active expert in layer l.
+// Any MoE model can predict next-layer cold experts immediately without extra router weight matrices.
+class ExpTransitionPredictor {
+public:
+    static constexpr int kTopTrack = 16;
+
+    ExpTransitionPredictor() = default;
+    ExpTransitionPredictor(int n_layers, int n_experts, float decay = 0.96f) { init(n_layers, n_experts, decay); }
+
+    void init(int n_layers, int n_experts, float decay = 0.96f) {
+        n_layers_ = std::max(0, n_layers);
+        n_experts_ = std::max(0, n_experts);
+        decay_ = std::max(0.5f, std::min(0.9999f, decay));
+        const size_t n_trans = n_layers_ > 1 ? (size_t) (n_layers_ - 1) * (size_t) n_experts_ : 0;
+        table_.assign(n_trans, Row{});
+        prev_ids_.clear();
+        prev_li_ = -1;
+        obs_count_ = 0;
+    }
+
+    void reset() {
+        for (Row & r : table_) r = Row{};
+        prev_ids_.clear();
+        prev_li_ = -1;
+        obs_count_ = 0;
+    }
+
+    bool active() const { return n_layers_ > 1 && n_experts_ > 0; }
+    int n_layers() const { return n_layers_; }
+    int n_experts() const { return n_experts_; }
+    uint64_t observations() const { return obs_count_; }
+    size_t memory_bytes() const { return table_.size() * sizeof(Row); }
+
+    // O(1) per (src, dst) pair: updates P(e_{src_li + 1} | e_{src_li}) from co-occurring active experts.
+    void observe(int src_li, const int * src_ids, int n_src, const int * dst_ids, int n_dst) {
+        if (!active() || src_li < 0 || src_li >= n_layers_ - 1 || !src_ids || !dst_ids || n_src <= 0 || n_dst <= 0) return;
+        const size_t base = (size_t) src_li * (size_t) n_experts_;
+        for (int i = 0; i < n_src; ++i) {
+            const int s = src_ids[i];
+            if (s < 0 || s >= n_experts_) continue;
+            Row & row = table_[base + (size_t) s];
+            // Decay existing entries once per visit to source expert s so the table adapts to domain/topic shifts.
+            for (int m = 0; m < kTopTrack; ++m) {
+                if (row.dst[m] >= 0) {
+                    row.w[m] *= decay_;
+                    if (row.w[m] < 1e-4f) { row.dst[m] = -1; row.w[m] = 0.0f; }
+                }
+            }
+            for (int j = 0; j < n_dst; ++j) {
+                const int d = dst_ids[j];
+                if (d < 0 || d >= n_experts_) continue;
+                int hit = -1, empty = -1, min_i = 0;
+                float min_w = row.w[0];
+                for (int m = 0; m < kTopTrack; ++m) {
+                    if (row.dst[m] == d) { hit = m; break; }
+                    if (row.dst[m] < 0 && empty < 0) empty = m;
+                    if (row.w[m] < min_w) { min_w = row.w[m]; min_i = m; }
+                }
+                if (hit >= 0) {
+                    row.w[hit] += 1.0f;
+                } else if (empty >= 0) {
+                    row.dst[empty] = (int16_t) d;
+                    row.w[empty] = 1.0f;
+                } else if (min_w <= 1.0f) {
+                    row.dst[min_i] = (int16_t) d;
+                    row.w[min_i] = 1.0f;
+                } else {
+                    // Frequent-items decrement so new strong transitions eventually replace stale ones.
+                    row.w[min_i] -= 0.5f;
+                }
+            }
+        }
+        ++obs_count_;
+    }
+
+    // Convenience streaming observer: call sequentially for layers 0, 1, ..., n_layers - 1 on each token.
+    void observe_layer(int li, const int * ids, int k) {
+        if (!active() || li < 0 || li >= n_layers_ || !ids || k <= 0) return;
+        if (prev_li_ == li - 1 && !prev_ids_.empty()) {
+            observe(prev_li_, prev_ids_.data(), (int) prev_ids_.size(), ids, k);
+        }
+        prev_li_ = li;
+        prev_ids_.assign(ids, ids + k);
+    }
+
+    void reset_stream() {
+        prev_li_ = -1;
+        prev_ids_.clear();
+    }
+
+    // Predict top `max_out` experts for layer `src_li + 1` given active experts `src_ids[0..n_src)` in layer `src_li`.
+    // Optional `filter(e)` restricts candidates (e.g. only cold experts currently in GTT). Zero heap allocations.
+    int predict(int src_li, const int * src_ids, int n_src, int * out_ids, int max_out,
+                const std::function<bool(int)> & filter = {}, float min_score = 0.0f, float * out_scores = nullptr) const {
+        if (!active() || src_li < 0 || src_li >= n_layers_ - 1 || !src_ids || !out_ids || n_src <= 0 || max_out <= 0) return 0;
+        constexpr int kMaxCand = 256;
+        int cand_id[kMaxCand];
+        float cand_sc[kMaxCand];
+        int n_cand = 0;
+        const size_t base = (size_t) src_li * (size_t) n_experts_;
+        for (int i = 0; i < n_src; ++i) {
+            const int s = src_ids[i];
+            if (s < 0 || s >= n_experts_) continue;
+            const Row & row = table_[base + (size_t) s];
+            float row_sum = 0.0f;
+            for (int m = 0; m < kTopTrack; ++m) {
+                if (row.dst[m] >= 0 && row.w[m] > 0.0f) row_sum += row.w[m];
+            }
+            if (row_sum <= 0.0f) continue;
+            // Laplace-smoothed conditional probability P(dst | src) so high-frequency generic experts
+            // do not drown out high-specificity Markov transitions.
+            const float inv_norm = 1.0f / (row_sum + 1.0f);
+            for (int m = 0; m < kTopTrack; ++m) {
+                const int d = row.dst[m];
+                if (d < 0 || row.w[m] <= 0.0f) continue;
+                if (filter && !filter(d)) continue;
+                const float prob = row.w[m] * inv_norm;
+                int pos = -1;
+                for (int c = 0; c < n_cand; ++c) {
+                    if (cand_id[c] == d) { pos = c; break; }
+                }
+                if (pos >= 0) {
+                    cand_sc[pos] += prob;
+                } else if (n_cand < kMaxCand) {
+                    cand_id[n_cand] = d;
+                    cand_sc[n_cand] = prob;
+                    ++n_cand;
+                }
+            }
+        }
+        int out_n = 0;
+        const int lim = std::min(max_out, n_cand);
+        for (int k = 0; k < lim; ++k) {
+            int best = k;
+            for (int c = k + 1; c < n_cand; ++c) {
+                if (cand_sc[c] > cand_sc[best] || (cand_sc[c] == cand_sc[best] && cand_id[c] < cand_id[best])) best = c;
+            }
+            if (cand_sc[best] <= min_score) break;
+            if (best != k) {
+                std::swap(cand_id[k], cand_id[best]);
+                std::swap(cand_sc[k], cand_sc[best]);
+            }
+            out_ids[out_n] = cand_id[k];
+            if (out_scores) out_scores[out_n] = cand_sc[k];
+            ++out_n;
+        }
+        return out_n;
+    }
+
+private:
+    struct Row {
+        int16_t dst[kTopTrack] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+        float w[kTopTrack] = {};
+    };
+    int n_layers_ = 0;
+    int n_experts_ = 0;
+    float decay_ = 0.96f;
+    std::vector<Row> table_;
+    std::vector<int> prev_ids_;
+    int prev_li_ = -1;
+    uint64_t obs_count_ = 0;
+};
+
+// ---- layer-major prefill staging planner ----
+// Groups prefill tokens across multiple attention sub-chunks for cold experts in a layer so each cold expert is DMA-staged
+// ONCE per prompt (or per activation-bounded window) rather than once per chunk, respecting NEMO_STAGE_RESERVE / HBM2 budget.
+
+constexpr size_t EXP_STAGE_RESERVE = size_t{2} << 30;   // matches NEMO_STAGE_RESERVE (2 GiB safety reserve)
+
+struct ExpStageItem {
+    int expert_id = -1;
+    int stage_slot = -1;                 // HBM2 staging slot index in [0, stage_slots)
+    std::vector<int> token_slots;        // packed (token_idx * top_k + slot_idx) across all chunks in the window
+};
+
+struct ExpStageWave {
+    int buf_idx = 0;                     // 0 or 1 for double-buffered async DMA / compute overlap
+    std::vector<ExpStageItem> experts;   // cold experts staged in this wave (sorted by expert_id for coalesced DMA)
+    size_t dma_bytes = 0;                // exact bytes staged in this wave
+};
+
+struct ExpLayerMajorWindow {
+    int token_begin = 0;
+    int token_end = 0;
+    int chunk_begin = 0;
+    int chunk_end = 0;
+    int hot_items = 0;                   // (token, k) assignments served directly from HBM2
+    int cold_items = 0;                  // (token, k) assignments served via staged waves
+    int unique_cold_experts = 0;
+    std::vector<ExpStageWave> waves;
+    size_t dma_bytes = 0;
+};
+
+struct ExpLayerMajorResult {
+    size_t usable_hbm_bytes = 0;         // HBM2 bytes available after reserve_bytes
+    int stage_slots = 0;                 // total HBM2 staging slots fitting inside usable_hbm_bytes
+    int wave_slots = 0;                  // slots per wave (stage_slots / 2 when double-buffered)
+    bool double_buffered = false;
+    int n_chunks = 0;
+    std::vector<ExpLayerMajorWindow> windows;
+    size_t chunk_major_dma_bytes = 0;    // baseline: staging unique cold experts independently per chunk
+    size_t layer_major_dma_bytes = 0;    // actual: staging unique cold experts once per grouped window
+    size_t bytes_saved = 0;
+
+    double reduction_ratio() const {
+        return layer_major_dma_bytes > 0 ? (double) chunk_major_dma_bytes / (double) layer_major_dma_bytes : 1.0;
+    }
+};
+
+struct ExpLayerMajorPlan {
+    // Compute usable staging slot count respecting reserve_bytes (default EXP_STAGE_RESERVE = 2 GiB).
+    static int capacity_slots(size_t hbm_free_bytes, size_t slot_bytes, size_t reserve_bytes = EXP_STAGE_RESERVE,
+                              size_t extra_scratch_bytes = 0) {
+        if (slot_bytes == 0 || hbm_free_bytes <= reserve_bytes) return 0;
+        const size_t after_res = hbm_free_bytes - reserve_bytes;
+        if (after_res <= extra_scratch_bytes) return 0;
+        return (int) ((after_res - extra_scratch_bytes) / slot_bytes);
+    }
+
+    // Build a layer-major staging schedule across `n_tokens` grouped from `chunk_size` attention chunks.
+    // `is_cold[e] != 0` marks experts resident in GTT (not HBM2). `routed_ids` has `n_tokens * top_k` expert IDs.
+    // Optional `act_bytes_per_token` + `max_act_bytes` splits huge prompts into maximal multi-chunk windows that fit VRAM.
+    static ExpLayerMajorResult plan(int n_experts, const uint8_t * is_cold, size_t slot_bytes,
+                                    size_t hbm_free_bytes, int chunk_size, int n_tokens, int top_k,
+                                    const int * routed_ids, size_t reserve_bytes = EXP_STAGE_RESERVE,
+                                    size_t act_bytes_per_token = 0, size_t max_act_bytes = 0,
+                                    bool allow_double_buffer = true) {
+        ExpLayerMajorResult res;
+        if (n_experts <= 0 || !is_cold || slot_bytes == 0 || chunk_size <= 0 || n_tokens <= 0 || top_k <= 0 || !routed_ids) return res;
+
+        res.n_chunks = (n_tokens + chunk_size - 1) / chunk_size;
+
+        // Determine maximum chunks per layer-major window respecting activation memory budget.
+        int chunks_per_win = res.n_chunks;
+        size_t win_act_bytes = 0;
+        if (act_bytes_per_token > 0) {
+            const size_t cap = max_act_bytes > 0
+                ? max_act_bytes
+                : (hbm_free_bytes > reserve_bytes ? (hbm_free_bytes - reserve_bytes) / 2 : 0);
+            const size_t chunk_act = (size_t) chunk_size * act_bytes_per_token;
+            if (chunk_act > 0) {
+                chunks_per_win = std::max(1, (int) (cap / chunk_act));
+                chunks_per_win = std::min(chunks_per_win, res.n_chunks);
+            }
+            win_act_bytes = (size_t) std::min(n_tokens, chunks_per_win * chunk_size) * act_bytes_per_token;
+        }
+
+        const size_t after_res = hbm_free_bytes > reserve_bytes ? hbm_free_bytes - reserve_bytes : 0;
+        res.usable_hbm_bytes = after_res > win_act_bytes ? after_res - win_act_bytes : 0;
+        res.stage_slots = (int) (res.usable_hbm_bytes / slot_bytes);
+        if (res.stage_slots <= 0) return res;
+
+        res.double_buffered = allow_double_buffer && res.stage_slots >= 2;
+        res.wave_slots = res.double_buffered ? (res.stage_slots / 2) : res.stage_slots;
+
+        // Baseline chunk-major DMA bytes: each chunk independently stages every cold expert it touches.
+        std::vector<uint8_t> seen((size_t) n_experts, 0);
+        for (int c = 0; c < res.n_chunks; ++c) {
+            const int t0 = c * chunk_size;
+            const int t1 = std::min(n_tokens, t0 + chunk_size);
+            std::fill(seen.begin(), seen.end(), 0);
+            int uniq = 0;
+            for (int t = t0; t < t1; ++t) {
+                const int * row = routed_ids + (size_t) t * top_k;
+                for (int k = 0; k < top_k; ++k) {
+                    const int e = row[k];
+                    if (e >= 0 && e < n_experts && is_cold[e] && !seen[(size_t) e]) {
+                        seen[(size_t) e] = 1;
+                        ++uniq;
+                    }
+                }
+            }
+            res.chunk_major_dma_bytes += (size_t) uniq * slot_bytes;
+        }
+
+        // Layer-major grouped windows: each cold expert touched in a window is DMA-staged ONCE across all chunks in that window.
+        std::vector<std::vector<int>> buckets((size_t) n_experts);
+        for (int c0 = 0; c0 < res.n_chunks; c0 += chunks_per_win) {
+            const int c1 = std::min(res.n_chunks, c0 + chunks_per_win);
+            const int t0 = c0 * chunk_size;
+            const int t1 = std::min(n_tokens, c1 * chunk_size);
+
+            ExpLayerMajorWindow win;
+            win.token_begin = t0;
+            win.token_end = t1;
+            win.chunk_begin = c0;
+            win.chunk_end = c1;
+
+            for (auto & b : buckets) b.clear();
+            for (int t = t0; t < t1; ++t) {
+                const int * row = routed_ids + (size_t) t * top_k;
+                for (int k = 0; k < top_k; ++k) {
+                    const int e = row[k];
+                    if (e < 0 || e >= n_experts) continue;
+                    if (is_cold[e]) {
+                        buckets[(size_t) e].push_back(t * top_k + k);
+                        ++win.cold_items;
+                    } else {
+                        ++win.hot_items;
+                    }
+                }
+            }
+
+            std::vector<int> cold_order;
+            cold_order.reserve((size_t) n_experts);
+            for (int e = 0; e < n_experts; ++e) {
+                if (!buckets[(size_t) e].empty()) cold_order.push_back(e);
+            }
+            win.unique_cold_experts = (int) cold_order.size();
+            win.dma_bytes = (size_t) win.unique_cold_experts * slot_bytes;
+
+            // Partition into staging waves of <= wave_slots (ping-ponging buf 0 / buf 1 when double-buffered).
+            int wave_idx = 0;
+            for (size_t i0 = 0; i0 < cold_order.size(); i0 += (size_t) res.wave_slots, ++wave_idx) {
+                const size_t i1 = std::min(cold_order.size(), i0 + (size_t) res.wave_slots);
+                ExpStageWave wave;
+                wave.buf_idx = res.double_buffered ? (wave_idx & 1) : 0;
+                const int slot_base = wave.buf_idx * res.wave_slots;
+                wave.experts.reserve(i1 - i0);
+                for (size_t i = i0; i < i1; ++i) {
+                    const int e = cold_order[i];
+                    ExpStageItem item;
+                    item.expert_id = e;
+                    item.stage_slot = slot_base + (int) (i - i0);
+                    item.token_slots = std::move(buckets[(size_t) e]);
+                    wave.experts.push_back(std::move(item));
+                }
+                wave.dma_bytes = wave.experts.size() * slot_bytes;
+                win.waves.push_back(std::move(wave));
+            }
+
+            res.layer_major_dma_bytes += win.dma_bytes;
+            res.windows.push_back(std::move(win));
+        }
+
+        res.bytes_saved = res.chunk_major_dma_bytes > res.layer_major_dma_bytes
+                              ? (res.chunk_major_dma_bytes - res.layer_major_dma_bytes)
+                              : 0;
+        return res;
+    }
+};
 
 } // namespace g9
