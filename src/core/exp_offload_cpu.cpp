@@ -276,8 +276,17 @@ void q6k_block_dots_portable(const uint8_t * blk, const CpuBlockQ8_1 * y_cols,
     }
 }
 
-// ---- Runtime-dispatched x86-64 AVX2 + FMA kernels (RUBY_PORTABLE safe) ----
+// ---- Runtime-dispatched x86-64 AVX2/FMA & AVX-512F/BW/VL kernels (RUBY_PORTABLE safe) ----
 #if G9_CPU_HAS_X86_AVX2_TARGET
+
+__attribute__((target("avx2,fma")))
+inline float e8m0_half_f32_avx2(uint8_t x) {
+    const uint32_t bits = (uint32_t) x << 23;
+    const uint32_t clamped = bits > 0x00400000u ? bits : 0x00400000u;
+    float sc;
+    std::memcpy(&sc, &clamped, 4);
+    return 0.5f * sc;
+}
 
 __attribute__((target("avx2,fma")))
 inline float hsum256_ps(__m256 v) {
@@ -324,6 +333,14 @@ void mx4_rg_avx2_nc(const uint8_t * rg_p, int nsb,
         for (int b = 0; b < 4; ++b) {
             const uint8_t * qp = sbp + (size_t) b * 1024;
             const int k_off = sb * 128 + b * 32;
+            __m256 x0[kMaxUnionCols], x1[kMaxUnionCols], x2[kMaxUnionCols], x3[kMaxUnionCols];
+            for (int c = 0; c < nc; ++c) {
+                const float * xc = x_cols + (size_t) c * K + k_off;
+                x0[c] = _mm256_loadu_ps(xc + 0);
+                x1[c] = _mm256_loadu_ps(xc + 8);
+                x2[c] = _mm256_loadu_ps(xc + 16);
+                x3[c] = _mm256_loadu_ps(xc + 24);
+            }
             for (int lane = 0; lane < 64; ++lane) {
                 const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i *>(qp + lane * 16));
                 const __m128i lo_i8 = _mm_shuffle_epi8(lut2x, _mm_and_si128(raw, mask_lo));
@@ -334,18 +351,164 @@ void mx4_rg_avx2_nc(const uint8_t * rg_p, int nsb,
                 const __m256 w2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi_i8));
                 const __m256 w3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi_i8, 8)));
 
-                const float half_sc = 0.5f * cpu_e8m0_to_f32(ep[lane * 4 + b]);
+                const float half_sc = e8m0_half_f32_avx2(ep[lane * 4 + b]);
                 float * dst = acc_64xC + lane * nc;
                 for (int c = 0; c < nc; ++c) {
-                    const float * xc = x_cols + (size_t) c * K + k_off;
-                    __m256 s0 = _mm256_mul_ps(w0, _mm256_loadu_ps(xc + 0));
-                    __m256 s1 = _mm256_mul_ps(w1, _mm256_loadu_ps(xc + 8));
-                    s0 = _mm256_fmadd_ps(w2, _mm256_loadu_ps(xc + 16), s0);
-                    s1 = _mm256_fmadd_ps(w3, _mm256_loadu_ps(xc + 24), s1);
+                    __m256 s0 = _mm256_mul_ps(w0, x0[c]);
+                    __m256 s1 = _mm256_mul_ps(w1, x1[c]);
+                    s0 = _mm256_fmadd_ps(w2, x2[c], s0);
+                    s1 = _mm256_fmadd_ps(w3, x3[c], s1);
                     dst[c] += half_sc * hsum256_ps(_mm256_add_ps(s0, s1));
                 }
             }
         }
+    }
+}
+
+__attribute__((target("avx512f,avx512bw,avx512vl")))
+inline float e8m0_half_f32_avx512(uint8_t x) {
+    const uint32_t bits = (uint32_t) x << 23;
+    const uint32_t clamped = bits > 0x00400000u ? bits : 0x00400000u;
+    float sc;
+    std::memcpy(&sc, &clamped, 4);
+    return 0.5f * sc;
+}
+
+__attribute__((target("avx512f,avx512bw,avx512vl")))
+inline float hsum512_ps(__m512 v) {
+    // Pure AVX-512F reduction (no AVX-512DQ needed): extract upper 256b via extractf64x4.
+    const __m256 lo = _mm512_castps512_ps256(v);
+    const __m256 hi = _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(v), 1));
+    const __m256 s256 = _mm256_add_ps(lo, hi);
+    const __m128 s128_lo = _mm256_castps256_ps128(s256);
+    const __m128 s128_hi = _mm256_extractf128_ps(s256, 1);
+    __m128 s = _mm_add_ps(s128_lo, s128_hi);
+    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+    return _mm_cvtss_f32(s);
+}
+
+// AVX-512F/BW/VL MX4 row-group matvec: processes 4 lanes (1 full 64B cache line) per iteration via
+// 512-bit vpshufb E2M1 LUT + 16-wide FP32 FMA, deferring horizontal reduction outside the K loop for NC <= 4.
+template <int NC>
+__attribute__((target("avx512f,avx512bw,avx512vl")))
+void mxfp4_matvec_row_avx512_nc(const uint8_t * rg_p, int nsb,
+                                const float * x_cols, int K, int n_cols,
+                                float * acc_64xC) {
+    const int nc = NC > 0 ? NC : n_cols;
+    const __m128i lut2x_128 = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+    const __m512i lut2x_512 = _mm512_broadcast_i32x4(lut2x_128);
+    const __m512i mask_lo_512 = _mm512_set1_epi8(0x0F);
+
+    if constexpr (NC >= 1 && NC <= 4) {
+        alignas(64) __m512 acc_v[64][NC];
+        const __m512 z = _mm512_setzero_ps();
+        for (int lane = 0; lane < 64; ++lane) {
+            for (int c = 0; c < NC; ++c) acc_v[lane][c] = z;
+        }
+
+        for (int sb = 0; sb < nsb; ++sb) {
+            const uint8_t * sbp = rg_p + (size_t) sb * CPU_MX4_SB_BYTES;
+            const uint8_t * ep = sbp + 4 * 1024;
+            for (int b = 0; b < 4; ++b) {
+                const uint8_t * qp = sbp + (size_t) b * 1024;
+                const int k_off = sb * 128 + b * 32;
+                __m512 x_lo[NC], x_hi[NC];
+                for (int c = 0; c < NC; ++c) {
+                    const float * xc = x_cols + (size_t) c * K + k_off;
+                    x_lo[c] = _mm512_loadu_ps(xc + 0);
+                    x_hi[c] = _mm512_loadu_ps(xc + 16);
+                }
+                for (int lane = 0; lane < 64; lane += 4) {
+                    const __m512i raw4 = _mm512_loadu_si512(reinterpret_cast<const void *>(qp + lane * 16));
+                    const __m512i lo4 = _mm512_shuffle_epi8(lut2x_512, _mm512_and_si512(raw4, mask_lo_512));
+                    const __m512i hi4 = _mm512_shuffle_epi8(lut2x_512, _mm512_and_si512(_mm512_srli_epi16(raw4, 4), mask_lo_512));
+
+                    const __m128i lo_arr[4] = {
+                        _mm512_castsi512_si128(lo4),
+                        _mm512_extracti32x4_epi32(lo4, 1),
+                        _mm512_extracti32x4_epi32(lo4, 2),
+                        _mm512_extracti32x4_epi32(lo4, 3),
+                    };
+                    const __m128i hi_arr[4] = {
+                        _mm512_castsi512_si128(hi4),
+                        _mm512_extracti32x4_epi32(hi4, 1),
+                        _mm512_extracti32x4_epi32(hi4, 2),
+                        _mm512_extracti32x4_epi32(hi4, 3),
+                    };
+                    for (int k = 0; k < 4; ++k) {
+                        const __m512 w_lo = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(lo_arr[k]));
+                        const __m512 w_hi = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(hi_arr[k]));
+                        const __m512 sc_v = _mm512_set1_ps(e8m0_half_f32_avx512(ep[(lane + k) * 4 + b]));
+                        for (int c = 0; c < NC; ++c) {
+                            const __m512 prod = _mm512_fmadd_ps(w_hi, x_hi[c], _mm512_mul_ps(w_lo, x_lo[c]));
+                            acc_v[lane + k][c] = _mm512_fmadd_ps(sc_v, prod, acc_v[lane + k][c]);
+                        }
+                    }
+                }
+            }
+        }
+        for (int lane = 0; lane < 64; ++lane) {
+            float * dst = acc_64xC + lane * NC;
+            for (int c = 0; c < NC; ++c) dst[c] = hsum512_ps(acc_v[lane][c]);
+        }
+    } else {
+        std::memset(acc_64xC, 0, (size_t) 64 * (size_t) nc * sizeof(float));
+        for (int sb = 0; sb < nsb; ++sb) {
+            const uint8_t * sbp = rg_p + (size_t) sb * CPU_MX4_SB_BYTES;
+            const uint8_t * ep = sbp + 4 * 1024;
+            for (int b = 0; b < 4; ++b) {
+                const uint8_t * qp = sbp + (size_t) b * 1024;
+                const int k_off = sb * 128 + b * 32;
+                __m512 x_lo[kMaxUnionCols], x_hi[kMaxUnionCols];
+                for (int c = 0; c < nc; ++c) {
+                    const float * xc = x_cols + (size_t) c * K + k_off;
+                    x_lo[c] = _mm512_loadu_ps(xc + 0);
+                    x_hi[c] = _mm512_loadu_ps(xc + 16);
+                }
+                for (int lane = 0; lane < 64; lane += 4) {
+                    const __m512i raw4 = _mm512_loadu_si512(reinterpret_cast<const void *>(qp + lane * 16));
+                    const __m512i lo4 = _mm512_shuffle_epi8(lut2x_512, _mm512_and_si512(raw4, mask_lo_512));
+                    const __m512i hi4 = _mm512_shuffle_epi8(lut2x_512, _mm512_and_si512(_mm512_srli_epi16(raw4, 4), mask_lo_512));
+
+                    const __m128i lo_arr[4] = {
+                        _mm512_castsi512_si128(lo4),
+                        _mm512_extracti32x4_epi32(lo4, 1),
+                        _mm512_extracti32x4_epi32(lo4, 2),
+                        _mm512_extracti32x4_epi32(lo4, 3),
+                    };
+                    const __m128i hi_arr[4] = {
+                        _mm512_castsi512_si128(hi4),
+                        _mm512_extracti32x4_epi32(hi4, 1),
+                        _mm512_extracti32x4_epi32(hi4, 2),
+                        _mm512_extracti32x4_epi32(hi4, 3),
+                    };
+                    for (int k = 0; k < 4; ++k) {
+                        const __m512 w_lo = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(lo_arr[k]));
+                        const __m512 w_hi = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(hi_arr[k]));
+                        const float half_sc = e8m0_half_f32_avx512(ep[(lane + k) * 4 + b]);
+                        float * dst = acc_64xC + (lane + k) * nc;
+                        for (int c = 0; c < nc; ++c) {
+                            const __m512 prod = _mm512_fmadd_ps(w_hi, x_hi[c], _mm512_mul_ps(w_lo, x_lo[c]));
+                            dst[c] += half_sc * hsum512_ps(prod);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+__attribute__((target("avx512f,avx512bw,avx512vl")))
+void mxfp4_matvec_row_avx512(const uint8_t * rg_p, int nsb,
+                             const float * x_cols, int K, int n_cols,
+                             float * acc_64xC) {
+    switch (n_cols) {
+        case 1: mxfp4_matvec_row_avx512_nc<1>(rg_p, nsb, x_cols, K, 1, acc_64xC); break;
+        case 2: mxfp4_matvec_row_avx512_nc<2>(rg_p, nsb, x_cols, K, 2, acc_64xC); break;
+        case 4: mxfp4_matvec_row_avx512_nc<4>(rg_p, nsb, x_cols, K, 4, acc_64xC); break;
+        case 8: mxfp4_matvec_row_avx512_nc<8>(rg_p, nsb, x_cols, K, 8, acc_64xC); break;
+        default: mxfp4_matvec_row_avx512_nc<0>(rg_p, nsb, x_cols, K, n_cols, acc_64xC); break;
     }
 }
 
@@ -498,13 +661,26 @@ void q6k_block_dots_avx2(const uint8_t * blk, const CpuBlockQ8_1 * y_cols,
 
 #endif // G9_CPU_HAS_X86_AVX2_TARGET
 
+enum class Mx4Simd { Portable, Avx2, Avx512 };
+
+Mx4Simd pick_mx4_simd(bool force_portable) {
+    if (force_portable) return Mx4Simd::Portable;
+    const char * no_simd = std::getenv("G9_CPU_NO_SIMD");
+    if (no_simd && *no_simd && std::atoi(no_simd) != 0) return Mx4Simd::Portable;
+    const char * no_512 = std::getenv("G9_CPU_NO_AVX512");
+    if (!(no_512 && *no_512 && std::atoi(no_512) != 0) && cpu_tier_has_avx512()) return Mx4Simd::Avx512;
+    if (cpu_tier_has_avx2()) return Mx4Simd::Avx2;
+    return Mx4Simd::Portable;
+}
+
 void mx4_rg_dispatch(const uint8_t * rg_p, int nsb,
                      const float * x_cols, int K, int n_cols,
-                     float * acc_64xC, bool use_avx2) {
+                     float * acc_64xC, Mx4Simd simd) {
 #if G9_CPU_HAS_X86_AVX2_TARGET
-    if (use_avx2) { mx4_rg_avx2(rg_p, nsb, x_cols, K, n_cols, acc_64xC); return; }
+    if (simd == Mx4Simd::Avx512) { mxfp4_matvec_row_avx512(rg_p, nsb, x_cols, K, n_cols, acc_64xC); return; }
+    if (simd == Mx4Simd::Avx2)   { mx4_rg_avx2(rg_p, nsb, x_cols, K, n_cols, acc_64xC); return; }
 #else
-    (void) use_avx2;
+    (void) simd;
 #endif
     mx4_rg_portable(rg_p, nsb, x_cols, K, n_cols, acc_64xC);
 }
@@ -644,10 +820,27 @@ bool cpu_tier_has_avx2() {
 #endif
 }
 
+bool cpu_tier_has_avx512() {
+#if G9_CPU_HAS_X86_AVX2_TARGET
+    static const bool ok = ([] {
+        __builtin_cpu_init();
+        return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512vl");
+    })();
+    return ok;
+#else
+    return false;
+#endif
+}
+
 bool cpu_tier_simd_active() {
     const char * e = std::getenv("G9_CPU_NO_SIMD");
     if (e && *e && std::atoi(e) != 0) return false;
-    return cpu_tier_has_avx2();
+    return cpu_tier_has_avx512() || cpu_tier_has_avx2();
+}
+
+const char * cpu_tier_simd_name() {
+    const Mx4Simd s = pick_mx4_simd(false);
+    return s == Mx4Simd::Avx512 ? "AVX-512" : s == Mx4Simd::Avx2 ? "AVX2+FMA" : "portable";
 }
 
 void cpu_repack_mxfp4_slice(const uint8_t * raw_mat, int full_K, int row0, int k0, int K, int N, uint8_t * dst) {
@@ -703,7 +896,7 @@ void cpu_mv_mx4(const uint8_t * mat_mx4, int K, int N,
                 float * out_cols, int out_stride,
                 bool round_x_f16, bool force_portable) {
     if (!mat_mx4 || !x_cols || !out_cols || K <= 0 || N <= 0 || n_cols <= 0) return;
-    const bool use_avx2 = !force_portable && cpu_tier_simd_active();
+    const Mx4Simd simd = pick_mx4_simd(force_portable);
     const int nsb = K / 128;
     const int nrg = N / 64;
     const size_t rg_bytes = (size_t) nsb * CPU_MX4_SB_BYTES;
@@ -724,7 +917,7 @@ void cpu_mv_mx4(const uint8_t * mat_mx4, int K, int N,
         #pragma omp parallel for schedule(static) if (nrg >= 4)
         for (int rg = 0; rg < nrg; ++rg) {
             float acc[64 * kMaxUnionCols];
-            mx4_rg_dispatch(mat_mx4 + (size_t) rg * rg_bytes, nsb, x_sub, K, nc, acc, use_avx2);
+            mx4_rg_dispatch(mat_mx4 + (size_t) rg * rg_bytes, nsb, x_sub, K, nc, acc, simd);
             for (int c = 0; c < nc; ++c) {
                 float * dst = o_sub + (size_t) c * out_stride + rg * 64;
                 for (int lane = 0; lane < 64; ++lane) dst[lane] = acc[lane * nc + c];
@@ -1067,61 +1260,82 @@ void CpuExpTier::execute_mailbox_request() {
 
     if (groups.empty()) return;
 
+    const Mx4Simd mx4_simd = pick_mx4_simd(cfg_.force_portable);
     const bool use_avx2 = !cfg_.force_portable && cpu_tier_simd_active();
     uint64_t bytes_read = 0;
 
     if (L.kind == CpuExpKind::MXFP4_RELU2) {
         // Optional fp16 activation rounding once per column for tight GPU pk_vperm parity.
-        std::vector<float> x_buf;
         const float * x_src = mb_.inputs;
         if (cfg_.round_x_f16) {
-            x_buf.resize((size_t) n_cols * L.k_in);
-            for (size_t i = 0; i < x_buf.size(); ++i) x_buf[i] = cpu_fp16_to_fp32(cpu_fp32_to_fp16(mb_.inputs[i]));
-            x_src = x_buf.data();
+            const size_t x_sz = (size_t) n_cols * (size_t) L.k_in;
+            if (scr_x_f16_.size() < x_sz) scr_x_f16_.resize(x_sz);
+            for (size_t i = 0; i < x_sz; ++i) scr_x_f16_[i] = cpu_fp16_to_fp32(cpu_fp32_to_fp16(mb_.inputs[i]));
+            x_src = scr_x_f16_.data();
         }
 
+        const int n_slices = std::max(1, L.n_slices);
         const int up_nsb = L.k_in / 128, up_nrg = L.n_ff / 64;
         const int dn_nsb = L.n_ff / 128, dn_nrg = L.k_out / 64;
         const size_t up_rg_bytes = (size_t) up_nsb * CPU_MX4_SB_BYTES;
         const size_t dn_rg_bytes = (size_t) dn_nsb * CPU_MX4_SB_BYTES;
-        const size_t exp_bytes = cpu_mx4_mat_bytes(L.k_in, L.n_ff) + cpu_mx4_mat_bytes(L.n_ff, L.k_out);
+        const size_t slice_exp_bytes = cpu_mx4_mat_bytes(L.k_in, L.n_ff) + cpu_mx4_mat_bytes(L.n_ff, L.k_out);
         const float inv_c = L.clamp_c > 0.0f ? (1.0f / L.clamp_c) : 0.0f;
 
         const int ng = (int) groups.size();
-        // Pack gathered inputs and intermediate h buffers per unique expert group.
-        std::vector<float> grp_x((size_t) ng * kMaxUnionCols * L.k_in);
-        std::vector<float> grp_h((size_t) ng * kMaxUnionCols * L.n_ff);
-        std::vector<float> grp_out((size_t) ng * kMaxUnionCols * L.k_out);
-        std::vector<const uint8_t *> up_ptrs((size_t) ng, nullptr), dn_ptrs((size_t) ng, nullptr);
+        const int ng_s = ng * n_slices;
+        // Reuse persistent scratch buffers across MoE layers (zero steady-state heap allocations).
+        const size_t need_gx  = (size_t) ng * kMaxUnionCols * (size_t) L.k_in;
+        const size_t need_gh  = (size_t) ng_s * kMaxUnionCols * (size_t) L.n_ff;
+        const size_t need_go  = (size_t) ng_s * kMaxUnionCols * (size_t) L.k_out;
+        if (scr_grp_x_.size() < need_gx) scr_grp_x_.resize(need_gx);
+        if (scr_grp_h_.size() < need_gh) scr_grp_h_.resize(need_gh);
+        if (scr_grp_out_.size() < need_go) scr_grp_out_.resize(need_go);
+        if (scr_p0_.size() < (size_t) ng_s) scr_p0_.resize((size_t) ng_s);
+        if (scr_p1_.size() < (size_t) ng_s) scr_p1_.resize((size_t) ng_s);
+
+        float * grp_x = scr_grp_x_.data();
+        float * grp_h = scr_grp_h_.data();
+        float * grp_out = scr_grp_out_.data();
+        const uint8_t ** up_ptrs = scr_p0_.data();
+        const uint8_t ** dn_ptrs = scr_p1_.data();
 
         for (int g = 0; g < ng; ++g) {
             const UnionGroup & G = groups[(size_t) g];
-            up_ptrs[(size_t) g] = L.weight_ptr(G.expert_id, 0);
-            dn_ptrs[(size_t) g] = L.weight_ptr(G.expert_id, 1);
-            if (!up_ptrs[(size_t) g] || !dn_ptrs[(size_t) g]) continue;
-            bytes_read += exp_bytes;
-            float * gx = grp_x.data() + (size_t) g * kMaxUnionCols * L.k_in;
+            bool any_slice = false;
+            for (int s = 0; s < n_slices; ++s) {
+                const int gs = g * n_slices + s;
+                up_ptrs[gs] = L.weight_ptr(G.expert_id, s * 2 + 0);
+                dn_ptrs[gs] = L.weight_ptr(G.expert_id, s * 2 + 1);
+                if (up_ptrs[gs] && dn_ptrs[gs]) {
+                    bytes_read += slice_exp_bytes;
+                    any_slice = true;
+                }
+            }
+            if (!any_slice) continue;
+            float * gx = grp_x + (size_t) g * kMaxUnionCols * L.k_in;
             for (int p = 0; p < G.n_picks; ++p) {
                 std::memcpy(gx + (size_t) p * L.k_in, x_src + (size_t) G.cols[p] * L.k_in, (size_t) L.k_in * sizeof(float));
             }
         }
 
-        const int total_up = ng * up_nrg;
-        const int total_dn = ng * dn_nrg;
+        const int total_up = ng_s * up_nrg;
+        const int total_dn = ng_s * dn_nrg;
 
         #pragma omp parallel num_threads(n_threads_)
         {
-            // Phase 1: Up projection + fused clamp_relu_sqr across all (unique_expert, row_group) tasks.
+            // Phase 1: Up projection + fused clamp_relu_sqr across all (unique_expert, slice, row_group) tasks.
             #pragma omp for schedule(static)
             for (int task = 0; task < total_up; ++task) {
-                const int g = task / up_nrg;
+                const int gs = task / up_nrg;
                 const int rg = task % up_nrg;
-                if (!up_ptrs[(size_t) g] || !dn_ptrs[(size_t) g]) continue;
+                if (!up_ptrs[gs] || !dn_ptrs[gs]) continue;
+                const int g = gs / n_slices;
                 const int nc = groups[(size_t) g].n_picks;
-                const float * gx = grp_x.data() + (size_t) g * kMaxUnionCols * L.k_in;
-                float * gh = grp_h.data() + (size_t) g * kMaxUnionCols * L.n_ff;
+                const float * gx = grp_x + (size_t) g * kMaxUnionCols * L.k_in;
+                float * gh = grp_h + (size_t) gs * kMaxUnionCols * L.n_ff;
                 float acc[64 * kMaxUnionCols];
-                mx4_rg_dispatch(up_ptrs[(size_t) g] + (size_t) rg * up_rg_bytes, up_nsb, gx, L.k_in, nc, acc, use_avx2);
+                mx4_rg_dispatch(up_ptrs[gs] + (size_t) rg * up_rg_bytes, up_nsb, gx, L.k_in, nc, acc, mx4_simd);
                 for (int p = 0; p < nc; ++p) {
                     float * dst = gh + (size_t) p * L.n_ff + rg * 64;
                     for (int lane = 0; lane < 64; ++lane) {
@@ -1136,17 +1350,18 @@ void CpuExpTier::execute_mailbox_request() {
                 }
             }
 
-            // Phase 2: Down projection across all (unique_expert, row_group) tasks.
+            // Phase 2: Down projection across all (unique_expert, slice, row_group) tasks.
             #pragma omp for schedule(static)
             for (int task = 0; task < total_dn; ++task) {
-                const int g = task / dn_nrg;
+                const int gs = task / dn_nrg;
                 const int rg = task % dn_nrg;
-                if (!up_ptrs[(size_t) g] || !dn_ptrs[(size_t) g]) continue;
+                if (!up_ptrs[gs] || !dn_ptrs[gs]) continue;
+                const int g = gs / n_slices;
                 const int nc = groups[(size_t) g].n_picks;
-                const float * gh = grp_h.data() + (size_t) g * kMaxUnionCols * L.n_ff;
-                float * go = grp_out.data() + (size_t) g * kMaxUnionCols * L.k_out;
+                const float * gh = grp_h + (size_t) gs * kMaxUnionCols * L.n_ff;
+                float * go = grp_out + (size_t) gs * kMaxUnionCols * L.k_out;
                 float acc[64 * kMaxUnionCols];
-                mx4_rg_dispatch(dn_ptrs[(size_t) g] + (size_t) rg * dn_rg_bytes, dn_nsb, gh, L.n_ff, nc, acc, use_avx2);
+                mx4_rg_dispatch(dn_ptrs[gs] + (size_t) rg * dn_rg_bytes, dn_nsb, gh, L.n_ff, nc, acc, mx4_simd);
                 for (int p = 0; p < nc; ++p) {
                     float * dst = go + (size_t) p * L.k_out + rg * 64;
                     for (int lane = 0; lane < 64; ++lane) dst[lane] = acc[lane * nc + p];
@@ -1154,16 +1369,19 @@ void CpuExpTier::execute_mailbox_request() {
             }
         }
 
-        // Deterministic weighted accumulation across unique groups into mailbox outputs.
+        // Deterministic weighted accumulation across unique groups & slices into mailbox outputs.
         for (int g = 0; g < ng; ++g) {
-            if (!up_ptrs[(size_t) g] || !dn_ptrs[(size_t) g]) continue;
             const UnionGroup & G = groups[(size_t) g];
-            const float * go = grp_out.data() + (size_t) g * kMaxUnionCols * L.k_out;
-            for (int p = 0; p < G.n_picks; ++p) {
-                const float w = G.wts[p];
-                const float * src = go + (size_t) p * L.k_out;
-                float * dst = mb_.outputs + (size_t) G.cols[p] * L.k_out;
-                for (int i = 0; i < L.k_out; ++i) dst[i] += w * src[i];
+            for (int s = 0; s < n_slices; ++s) {
+                const int gs = g * n_slices + s;
+                if (!up_ptrs[gs] || !dn_ptrs[gs]) continue;
+                const float * go = grp_out + (size_t) gs * kMaxUnionCols * L.k_out;
+                for (int p = 0; p < G.n_picks; ++p) {
+                    const float w = G.wts[p];
+                    const float * src = go + (size_t) p * L.k_out;
+                    float * dst = mb_.outputs + (size_t) G.cols[p] * L.k_out;
+                    for (int i = 0; i < L.k_out; ++i) dst[i] += w * src[i];
+                }
             }
         }
     } else {

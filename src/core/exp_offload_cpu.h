@@ -1,5 +1,5 @@
 // Host CPU MoE expert miss execution tier (G9_CPU_TIER=1).
-// Pure C++17 + OpenMP (AVX2/FMA runtime-dispatched with portable fallback respecting RUBY_PORTABLE).
+// Pure C++17 + OpenMP (AVX-512F/BW/VL + AVX2/FMA runtime-dispatched with portable fallback respecting RUBY_PORTABLE).
 //
 // Supports:
 //   - MXFP4 ("MX4" repacked layout from nemochonk.hip): up + clamp_relu_sqr + down, matching GPU pk_vperm parity
@@ -51,7 +51,9 @@ float    cpu_clamp_relu_sqr(float x, float clamp_c);
 bool cpu_tier_env_enabled();        // G9_CPU_TIER=1 (default false)
 int  cpu_tier_env_threads();        // G9_CPU_TIER_THREADS (0 = auto)
 bool cpu_tier_has_avx2();           // runtime CPUID check (safe under RUBY_PORTABLE=ON)
-bool cpu_tier_simd_active();        // cpu_tier_has_avx2() && G9_CPU_NO_SIMD != 1
+bool cpu_tier_has_avx512();         // runtime CPUID check for AVX-512F/BW/VL (safe under RUBY_PORTABLE=ON)
+bool cpu_tier_simd_active();        // (avx512 || avx2) && G9_CPU_NO_SIMD != 1
+const char * cpu_tier_simd_name();  // "AVX-512", "AVX2+FMA", or "portable"
 
 // ---- Low-level multi-column matvec & expert FFN kernels (1..8 columns, single weight pass) ----
 
@@ -96,6 +98,7 @@ struct CpuExpLayerView {
     CpuExpKind kind = CpuExpKind::MXFP4_RELU2;
     int layer_idx = 0;
     int n_experts = 0;
+    int n_slices = 1;               // tensor-split shards summed on host (MXFP4: mat_idx = slice * 2 + {0=up, 1=down})
     int k_in = 0;
     int n_ff = 0;
     int k_out = 0;
@@ -210,6 +213,14 @@ private:
     int n_threads_ = 1;
     mutable std::mutex stats_mu_;
     CpuExpTierStats stats_{};
+
+    // Reusable worker scratch buffers (zero steady-state heap allocations per MoE layer).
+    std::vector<float> scr_x_f16_;
+    std::vector<float> scr_grp_x_;
+    std::vector<float> scr_grp_h_;
+    std::vector<float> scr_grp_out_;
+    std::vector<const uint8_t *> scr_p0_;
+    std::vector<const uint8_t *> scr_p1_;
 };
 
 } // namespace g9
