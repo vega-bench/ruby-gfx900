@@ -39,14 +39,14 @@ __global__ void __launch_bounds__(256) k_q4_router_r5(const float * __restrict__
             const Q4G q4u4 * wp = (const Q4G q4u4 *) (Wb + (size_t) n * (Q4_E / 8));
 #pragma unroll
             for (int k = 0; k < Q4_E / 512; ++k) {
-                const q4u4 v = __builtin_nontemporal_load(wp + k * 64 + lane);
+                const q4u4 v = g9_nt_load(wp + k * 64 + lane);
                 u4[k] = make_uint4(v.x, v.y, v.z, v.w);
             }
         } else {
             const Q4G q4u4 * wp = (const Q4G q4u4 *) (rows ? W + (size_t) n * Q4_E : ws);
 #pragma unroll
             for (int k = 0; k < Q4_E / 256; ++k) {
-                const q4u4 v = __builtin_nontemporal_load(wp + k * 64 + lane);
+                const q4u4 v = g9_nt_load(wp + k * 64 + lane);
                 a4[k] = make_float4(__uint_as_float(v.x), __uint_as_float(v.y), __uint_as_float(v.z), __uint_as_float(v.w));
             }
         }

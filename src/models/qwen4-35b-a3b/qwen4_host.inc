@@ -261,7 +261,11 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
         if (hf && !card_shared && nt == 1 && m == 3 && (split_ == 0 || layer_hc) && (!comm_ || rs_) && Wd.L.n_rg * 12 >= Q4_E / 64 && Wd.L.n_rg * 12 <= 60 &&
             (r6_1_ok || hcw_1_ok || hcf_1_ok)) {
             if (r6_1_ok) {
-                q4_r6_hc(nt, Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, R, bo, io, inn, nw, hl, sc, c.eps, xo, qo, st_);
+                const bool fq8 = q4_fuse_q8_on();
+                q4_r6_hc(nt, Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, R, bo, io, inn, nw, hl, sc, c.eps, xo, fq8 ? qo : nullptr, st_);
+                if (inject) hinj_p_ ^= 1;
+                q8_src_ = fq8 ? xn_.as<float>() : nullptr;
+                return;
             } else if (hcw_1_ok) {
                 run_w(1, 0, HcCs{});
                 hinj_p_ ^= 1;
@@ -307,9 +311,10 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
             block_q8_1 * yqd = (block_q8_1 *) hgate_.p;   // [nt][hc][E / 32] q8_1 (hgate_ is the unfused path's; not used here)
             if (fnk) {
                 if (r6_n_ok) {
-                    q4_r6_hc(nt, Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, R, bo, io, inn, nw, hl, sc, c.eps, xo, qo, st_);
+                    const bool fq8 = q4_fuse_q8_on();
+                    q4_r6_hc(nt, Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, R, bo, io, inn, nw, hl, sc, c.eps, xo, fq8 ? qo : nullptr, st_);
                     hinj_p_ ^= 1;
-                    q8_src_ = xn_.as<float>();
+                    q8_src_ = fq8 ? xn_.as<float>() : nullptr;
                     return;
                 }
                 // row split, from cs columns: each card mixes half of the columns (card 0 the first ceil(nt / 2)), applies the

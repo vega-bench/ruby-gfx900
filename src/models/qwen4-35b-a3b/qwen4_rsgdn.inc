@@ -65,29 +65,30 @@ __global__ void __launch_bounds__(512) k_rsg_head(const block_q8_1 * __restrict_
         for (int i = 0; i < KCC - 1; ++i) win[i] = sin[ch * (KCC - 1) + i];
         win[KCC - 1] = qkv[ch];
 #pragma unroll
-        for (int i = 0; i < KCC; ++i) cwv[i] = cw[ch * KCC + i];
+        for (int i = 0; i < KCC; ++i) cwv[i] = g9_nt_load((const Q4G float *) (cw + ch * KCC + i));
     }
     const float zz = t < SV ? z[h * SV + t] : 0.0f, nwt = t < SV ? nw[t] : 0.0f;
     const float dth = dt[h], sah = sa[h];
-    // 1. alpha (threads 0..255), beta (threads 256..511): gdn_head_body's step 1
+    // 1. alpha (threads 0..255), beta (threads 256..511): gdn_head_body's step 1 (nontemporal weight loads; xf/xq stay cached)
     {
         const int i = t & 255;
         float p = 0.0f;
         if constexpr (BF == 2) {
+            typedef float rsg_f2 __attribute__((ext_vector_type(2)));
             const float * w = (const float *) ((t < 256 ? wa : wb) + (int64_t) h * rowb);
-            for (int j = 2 * i; j < 32 * nbE; j += 512) { const float2 u = *(const float2 *) (w + j); p += u.x * xf[j] + u.y * xf[j + 1]; }
+            for (int j = 2 * i; j < 32 * nbE; j += 512) { const rsg_f2 u = g9_nt_load((const Q4G rsg_f2 *) (w + j)); p += u.x * xf[j] + u.y * xf[j + 1]; }
         } else if constexpr (BF) {
             const uint8_t * w = (t < 256 ? wa : wb) + (int64_t) h * rowb;
             for (int j = 2 * i; j < 32 * nbE; j += 512) {
-                const uint32_t u = *(const uint32_t *) (w + 2 * j);
+                const uint32_t u = g9_nt_load((const Q4G uint32_t *) (w + 2 * j));
                 p += __uint_as_float(u << 16) * xf[j] + __uint_as_float(u & 0xFFFF0000u) * xf[j + 1];
             }
         } else if (i < nbE) {
             typedef uint32_t rsg_u4 __attribute__((ext_vector_type(4), aligned(4)));
             const uint8_t * w = (t < 256 ? wa : wb) + (int64_t) h * rowb + (int64_t) i * 34;
-            __half_raw hr; hr.x = *(const uint16_t *) w;
+            __half_raw hr; hr.x = g9_nt_load((const Q4G uint16_t *) w);
             const float d8_0 = __half2float(__half(hr));
-            const rsg_u4 w0 = *(const rsg_u4 *) (w + 2), w1 = *(const rsg_u4 *) (w + 18);
+            const g9_u4_a2 w0 = g9_nt_load_u4_a2(w + 2), w1 = g9_nt_load_u4_a2(w + 18);
             const rsg_u4 y0 = *(const rsg_u4 *) xq[i].qs, y1 = *(const rsg_u4 *) (xq[i].qs + 16);
             int sumi = 0;
 #pragma unroll
@@ -191,18 +192,20 @@ __global__ void __launch_bounds__(512) k_rsg_head(const block_q8_1 * __restrict_
             const float yi = (sc * v * nwt) * gdn_gate(zz);
             const int i = h * SV + t;
             y[i] = yi;
-            const float amax = g9_max32(fabsf(yi));
-            const float d = amax / 127.0f;
-            const int8_t q = amax == 0.0f ? 0 : roundf(yi / d);
-            const int sum = g9_sum32(q);
-            block_q8_1 * bq = yq + i / 32;
-            bq->qs[i % 32] = q;
-            const __half2 ds = make_half2(d, d * sum);
-            if (i % 32 == 0) bq->ds = ds;
-            if (yf) {
-                float * o = yf + (size_t) (i / 32) * lpb * 16;
-                o[(lpb & 1 ? 16 : 32) + t % 32] = (float) (int) q;   // mv9_v0(lpb), column 0
-                if (t % 32 == 0) o[0] = __half2float(ds.x);
+            if (yq) {
+                const float amax = g9_max32(fabsf(yi));
+                const float d = amax / 127.0f;
+                const int8_t q = amax == 0.0f ? 0 : roundf(yi / d);
+                const int sum = g9_sum32(q);
+                block_q8_1 * bq = yq + i / 32;
+                bq->qs[i % 32] = q;
+                const __half2 ds = make_half2(d, d * sum);
+                if (i % 32 == 0) bq->ds = ds;
+                if (yf) {
+                    float * o = yf + (size_t) (i / 32) * lpb * 16;
+                    o[(lpb & 1 ? 16 : 32) + t % 32] = (float) (int) q;   // mv9_v0(lpb), column 0
+                    if (t % 32 == 0) o[0] = __half2float(ds.x);
+                }
             }
         }
     }
@@ -232,10 +235,11 @@ bool Qwen35::rsg_head(int il, float * zp) {
     float * sog = (float *) ((char *) rsg_.p + (size_t) c.n_layer_all * RSG_CNT * 4);
     float * yf = nullptr;
     int lpb = 0;
+    const bool fq8 = q4_fuse_q8_on();
 #ifdef G9_GFX900
     // G9_OUT_YF: layer_gdn_n's condition at one column (mv9_q8_on wants 3 or more today, so this stays off: mv_q8 reads q8b_)
     const DevMat & Wo = M(L(il, "ssm_out.weight"));
-    if (out_yf_on() && Wo.L.K == H * SV && mv9_q8_on(Wo, 1)) { m9_.alloc(); yf = m9_.yf.as<float>(); lpb = mv9_lpb(1); m9_.pre = Mv9Buf::tag(q8b_.p, H * SV, 1); }
+    if (fq8 && out_yf_on() && Wo.L.K == H * SV && mv9_q8_on(Wo, 1)) { m9_.alloc(); yf = m9_.yf.as<float>(); lpb = mv9_lpb(1); m9_.pre = Mv9Buf::tag(q8b_.p, H * SV, 1); }
 #endif
     const size_t half = (size_t) c.conv_dim() * (c.ssm_conv - 1);
     float * cs = conv_[il].as<float>();
@@ -244,6 +248,6 @@ bool Qwen35::rsg_head(int il, float * zp) {
     kern<<<H * RSG_P, 512, 0, st_>>>((const block_q8_1 *) q8_.p, xn_.as<float>(), Wa.mat(0), Wb.mat(0), E / 32, (int64_t) Wa.L.row_bytes,
         Vv(L(il, "ssm_dt.bias")), Vv(L(il, "ssm_a")), qkv_.as<float>(), q4g_on() ? cs : cs + p * half, q4g_on() ? cs : cs + (p ^ 1) * half,
         Vv(L(il, "ssm_conv1d.weight")), c.key_dim(), ssm_[il].as<float>(), zp, Vv(L(il, "ssm_norm.weight")), gn_.as<float>(),
-        (block_q8_1 *) q8b_.p, Hk, c.eps, 1.0f / sqrtf((float) SV), sog, cnt, yf, lpb, q4g_v<&Q4Step::conv>(), q4g_on() ? (int64_t) half : 0);
+        fq8 ? (block_q8_1 *) q8b_.p : nullptr, Hk, c.eps, 1.0f / sqrtf((float) SV), sog, cnt, yf, lpb, q4g_v<&Q4Step::conv>(), q4g_on() ? (int64_t) half : 0);
     return true;
 }

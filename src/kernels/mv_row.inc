@@ -25,15 +25,17 @@ typedef unsigned int u4v __attribute__((ext_vector_type(4)));
 static __device__ __forceinline__ int dot4(int a, int b, int c) { return g9_sdot4(a, b, c, false); }   // g9_dot.h
 // a 16-byte load at a 4-byte aligned address (gfx9's unaligned mode)
 static __device__ __forceinline__ u4v ld16(const void * p) { return *(const u4v *) p; }
-// weight loads: streamed once, so nontemporal (slc) keeps them from evicting the activations; G906_NT=0 for plain loads
-#ifndef G906_NT
-#define G906_NT 0   // measured 5-20% slower: partial-line reads lose the L2 copy
-#endif
+// weight loads: streamed once, so nontemporal (slc/glc via g9_nt_load on gfx900) keeps them from evicting the hot activations;
+// G906_NT=0/1 overrides explicitly; G9_NO_NT_LOAD disables on gfx900.
 template <class T> static __device__ __forceinline__ T ldw(const void * p) {
-#if G906_NT
+#if defined(G906_NT)
+#  if G906_NT && defined(__HIP_DEVICE_COMPILE__)
     return __builtin_nontemporal_load((const T *) p);
-#else
+#  else
     return *(const T *) p;
+#  endif
+#else
+    return g9_nt_load((const T *) p);
 #endif
 }
 static __device__ __forceinline__ u4v ldw16(const void * p) { return ldw<u4v>(p); }

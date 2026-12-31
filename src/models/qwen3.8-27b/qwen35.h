@@ -19,6 +19,7 @@
 #include "exp_cache.h"
 #include "mv_gfx900.h"
 #include "dgraph.h"
+#include "kv_rotor.h"
 
 namespace g9 {
 
@@ -364,7 +365,8 @@ private:
     void set_img_pos(const void * host, size_t bytes);   // upload a chunk's positions (every stage's card on a layer split)
 
     // per layer state
-    std::vector<DevBuf> kv_k_, kv_v_;      // f16 [n_ctx][n_head_kv][head_dim], attention layers
+    std::vector<DevBuf> kv_k_, kv_v_;      // f16 / q8_0 / rotor4 [n_ctx][n_head_kv][kv_rb_], attention layers
+    std::vector<DevBuf> kv_kf_, kv_vf_;    // G9_KV=rotor4: fp16 sink + recent ring window per attention layer
     std::vector<DevBuf> ssm_, conv_;       // fp32 [v_heads][128][128], [conv_dim][kernel-1], recurrent layers
     // scratch
     DevBuf xres_[2];                       // residual stream, ping-pong (the fused add+norm writes the other one)
@@ -393,6 +395,9 @@ private:
     DevBuf attn_part_;                     // split-K attention partials (k_attn_split)
     bool attn_old_ = false;                // G9_ATTN_OLD=1: the one-block-a-head kernel
     bool kvq8_ = false;                    // q8_0 KV rows (QwenOptions::kv_q8)
+    bool kv_rotor_ = false;                // G9_KV=rotor4: rotated 4-bit KV rows + fp16 window (kv_rotor.h)
+    KvRotorParams kvr_p_{};
+    KvRotorCache kvr_cache(int il, int s = -1) const;
     int64_t kv_rb_ = 0;                    // bytes a (position, kv head) KV row
     DevBuf gpf_;   // GDN prefill scratch
     DevBuf hbuf_, gsv_, qkvs_, cl_, mtpe_, cat_, mtph_, mtplog_, hpend_, hcat_;   // forward_n / commit / MTP
@@ -415,7 +420,7 @@ private:
     bool moe_check_ = false;               // G9_MOE_CHECK=1 (debug): grouped expert matvecs vs one mv_q8 an expert, first decode step
     std::set<int> moe_checked_;            // the layers G9_MOE_CHECK has checked
     struct SlotState {                     // a parked slot's sequence state (the current slot's lives in the members)
-        std::vector<DevBuf> kv_k, kv_v, ssm, conv;
+        std::vector<DevBuf> kv_k, kv_v, kv_kf, kv_vf, ssm, conv;
         DevBuf hpend, cl;
         std::vector<DevBuf> stage_cl, stage_pool;   // layer split: the other stages' commit tables; every stage's pool_pos
         int n_past = 0, pos_off = 0;

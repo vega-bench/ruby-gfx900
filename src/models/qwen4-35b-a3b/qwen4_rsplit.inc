@@ -108,15 +108,18 @@ static_assert(RS_G * 2048 <= (1 << 17) && (MR * 64 + 2) / 3 * 4 <= 2048 && (MR *
 // picked run side by side, so the later reads of its words hit L2 instead of HBM)
 template <int W>
 static __device__ __forceinline__ void v4_words_tl(const uint8_t * __restrict__ sb, int lane, uint32_t (&w)[W], bool tl) {
-    if (!tl) { v4_words<W>(sb, lane, w); return; }
     constexpr int Q = W / 4;
 #pragma unroll
     for (int q = 0; q < Q; ++q) {
-        const q4u4 v = ((const Q4G q4u4 *) (sb + q * 1024))[lane];
+        const Q4G q4u4 * p = (const Q4G q4u4 *) (sb + q * 1024) + lane;
+        const q4u4 v = tl ? *p : g9_nt_load(p);
         w[4 * q] = v.x; w[4 * q + 1] = v.y; w[4 * q + 2] = v.z; w[4 * q + 3] = v.w;
     }
 #pragma unroll
-    for (int k = 4 * Q; k < W; ++k) w[k] = ((const Q4G uint32_t *) (sb + Q * 1024 + (k - 4 * Q) * 256))[lane];
+    for (int k = 4 * Q; k < W; ++k) {
+        const Q4G uint32_t * p = (const Q4G uint32_t *) (sb + Q * 1024 + (k - 4 * Q) * 256) + lane;
+        w[k] = tl ? *p : g9_nt_load(p);
+    }
 }
 
 // gfx900: a cold instruction cache line costs about 0.25 us, and straight-line code runs once a launch, so k_ffn was bound
@@ -177,70 +180,84 @@ static __device__ __forceinline__ void q8v4_dot_pk(const uint32_t (&w)[17], cons
         }
     }
 }
-// packed-16 kq_sb_r (Q4_K / Q5_K): streams 1 dword at a time (no e[8]/o[8] VGPR array) so VGPR count stays <= sdot4
+// packed-16 kq_sb_r (Q4_K / Q5_K): loads qs in two 16-word halves and rolls sub (0, 1) so peak VGPRs stay well under 64
 template <ggml_type T>
 static __device__ __forceinline__ void kq_sb_r_pk(const uint8_t * __restrict__ sb, int lane, const uint32_t * __restrict__ yr,
                                                   float & acc, bool tl = false) {
     constexpr bool q5 = T == GGML_TYPE_Q5_K;
-    constexpr int W = Q4K<T>::W, QS = q5 ? 12 : 4, SC = 4;
-    uint32_t w[W];
-    v4_words_tl<W>(sb, lane, w, tl);
-    const float d = q8_h2f(w[0] & 0xFFFFu), dmin = q8_h2f(w[0] >> 16);
+    constexpr int SC = 4;
+    auto ld4 = [&](int q) { const Q4G q4u4 * p = (const Q4G q4u4 *) (sb + (size_t) q * 1024) + lane; return tl ? *p : g9_nt_load(p); };
+    uint32_t hdr[4];
+    { const q4u4 v = ld4(0); hdr[0] = v.x; hdr[1] = v.y; hdr[2] = v.z; hdr[3] = v.w; }
+    uint32_t qh[q5 ? 8 : 1];
+    if constexpr (q5) {
+#pragma unroll
+        for (int q = 0; q < 2; ++q) { const q4u4 v = ld4(1 + q); qh[4 * q] = v.x; qh[4 * q + 1] = v.y; qh[4 * q + 2] = v.z; qh[4 * q + 3] = v.w; }
+    }
+    const float d = q8_h2f(hdr[0] & 0xFFFFu), dmin = q8_h2f(hdr[0] >> 16);
     uint32_t scp[2] = {0u, 0u}, mp[2] = {0u, 0u};
 #pragma unroll
     for (int ib = 0; ib < 8; ++ib) {
         uint32_t sc, m;
-        if (ib < 4) { sc = q4rd8(w, SC + ib) & 63; m = q4rd8(w, SC + ib + 4) & 63; }
+        if (ib < 4) { sc = q4rd8(hdr, SC + ib) & 63; m = q4rd8(hdr, SC + ib + 4) & 63; }
         else {
-            sc = (q4rd8(w, SC + ib + 4) & 0xF) | ((q4rd8(w, SC + ib - 4) >> 6) << 4);
-            m = (q4rd8(w, SC + ib + 4) >> 4) | ((q4rd8(w, SC + ib) >> 6) << 4);
+            sc = (q4rd8(hdr, SC + ib + 4) & 0xF) | ((q4rd8(hdr, SC + ib - 4) >> 6) << 4);
+            m = (q4rd8(hdr, SC + ib + 4) >> 4) | ((q4rd8(hdr, SC + ib) >> 6) << 4);
         }
         scp[ib / 4] |= sc << (8 * (ib % 4)); mp[ib / 4] |= m << (8 * (ib % 4));
     }
     float sd = 0.0f, sm = 0.0f;
 #pragma unroll 1
-    for (int j = 0; j < 4; ++j) {
-        const uint32_t scw = j < 2 ? scp[0] : scp[1], mw = j < 2 ? mp[0] : mp[1];
+    for (int nh = 0; nh < 2; ++nh) {
+        uint32_t qs[16];
+        const int q0 = (q5 ? 3 : 1) + 4 * nh;
 #pragma unroll
-        for (int sub = 0; sub < 2; ++sub) {
-            const int ib = 2 * j + sub, sh = 16 * (j & 1) + 8 * sub;
-            const int sc = (int) ((scw >> sh) & 0xFFu), m = (int) ((mw >> sh) & 0xFFu);
-            const uint32_t * y = yr + ib * YR;
-            uint32_t a = q5 ? y[18] : 0u;
+        for (int q = 0; q < 4; ++q) { const q4u4 v = ld4(q0 + q); qs[4 * q] = v.x; qs[4 * q + 1] = v.y; qs[4 * q + 2] = v.z; qs[4 * q + 3] = v.w; }
+        const uint32_t scw = nh ? scp[1] : scp[0], mw = nh ? mp[1] : mp[0];
+#pragma unroll 1
+        for (int j0 = 0; j0 < 2; ++j0) {
+            const int j = 2 * nh + j0;
+#pragma unroll 1
+            for (int sub = 0; sub < 2; ++sub) {
+                const int ib = 2 * j + sub, sh = 16 * j0 + 8 * sub;
+                const int sc = (int) ((scw >> sh) & 0xFFu), m = (int) ((mw >> sh) & 0xFFu);
+                const uint32_t * y = yr + ib * YR;
+                uint32_t a = q5 ? y[18] : 0u;
+                const int s4 = 4 * sub;
 #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                uint32_t e, o;
-                if constexpr (q5) {
-                    const uint32_t q = ((w[QS + k] >> (4 * sub)) & 0x0F0F0F0Fu) | (((w[4 + k] >> ib) & 0x01010101u) << 4);
-                    e = q & 0x00FF00FFu; o = g9_pklshr(q, 8);
-                } else {
-                    e = (w[QS + k] >> (4 * sub)) & 0x000F000Fu;
-                    o = sub ? g9_pklshr(w[QS + k], 12) : (w[QS + k] >> 8) & 0x000F000Fu;
+                for (int k = 0; k < 8; ++k) {
+                    uint32_t e, o;
+                    if constexpr (q5) {
+                        const uint32_t q = ((qs[k] >> s4) & 0x0F0F0F0Fu) | (((qh[k] >> ib) & 0x01010101u) << 4);
+                        e = q & 0x00FF00FFu; o = g9_pklshr(q, 8);
+                    } else {
+                        e = (qs[k] >> s4) & 0x000F000Fu;
+                        o = (qs[k] >> (s4 + 8)) & 0x000F000Fu;
+                    }
+                    a = (!q5 && k == 0) ? g9_pkmulv(e, y[2 * k]) : g9_pkmadv(e, y[2 * k], a);
+                    a = g9_pkmadv(o, y[2 * k + 1], a);
                 }
-                a = (!q5 && k == 0) ? g9_pkmulv(e, y[2 * k]) : g9_pkmadv(e, y[2 * k], a);
-                a = g9_pkmadv(o, y[2 * k + 1], a);
+                const int ys = (int) y[17], dot = g9_hadd16(a) + (q5 ? 16 * ys : 0);
+                const float d8 = __uint_as_float(y[16]);
+                sd += d8 * (float) __mul24(dot, sc);
+                sm += d8 * (float) __mul24(ys, m);
             }
-            const int ys = (int) y[17], dot = g9_hadd16(a) + (q5 ? 16 * ys : 0);
-            const float d8 = __uint_as_float(y[16]);
-            sd += d8 * (float) __mul24(dot, sc);
-            sm += d8 * (float) __mul24(ys, m);
-        }
 #pragma unroll
-        for (int k = 0; k < 24; ++k) w[QS + k] = w[QS + 8 + k];
+            for (int k = 0; k < 8; ++k) qs[k] = qs[8 + k];
+        }
     }
     acc += d * sd - dmin * sm;
 }
-// packed-16 q6k_blk_r: streams 1 dword at a time (no e[8]/o[8] VGPR array), y[18+h] holds -32 * sum(y) per 16-value half
-static __device__ __forceinline__ float q6k_blk_r_pk(uint32_t (&w)[53], const uint32_t * __restrict__ yr) {
-    const float d = q8_h2f(w[52] & 0xFFFFu);
-    float sf = 0.0f;
+// packed-16 Q6_K half (128 values: ql[16], qh[8], sc0, sc1), rolling s so peak VGPRs stay well below 128 (0 spills)
+static __device__ __forceinline__ void q6k_half_r_pk(const uint32_t (&ql)[16], const uint32_t (&qh)[8],
+                                                     uint32_t sc0, uint32_t sc1, const uint32_t * __restrict__ yr, float & sf) {
 #pragma unroll 1
-    for (int j = 0; j < 4; ++j) {
-        const int ns = 4 * (j & 1);
-        const uint32_t scw = w[48];
-#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int ns = 4 * j;
+        const uint32_t scw = j ? sc1 : sc0;
+#pragma unroll 1
         for (int s = 0; s < 2; ++s) {
-            const int ib = 2 * j + s;
+            const int ib = 2 * j + s, s8 = 16 * s;
             const uint32_t * y = yr + ib * YR;
             const float d8 = __uint_as_float(y[16]);
 #pragma unroll
@@ -248,82 +265,85 @@ static __device__ __forceinline__ float q6k_blk_r_pk(uint32_t (&w)[53], const ui
                 uint32_t a = y[18 + h];
 #pragma unroll
                 for (int k = 4 * h; k < 4 * h + 4; ++k) {
-                    const uint32_t q = ((w[8 * s + k] >> ns) & 0x0F0F0F0Fu) | (((w[32 + k] >> (ns + 2 * s)) & 0x03030303u) << 4);
+                    const uint32_t qlw = s ? ql[8 + k] : ql[k];
+                    const uint32_t q = ((qlw >> ns) & 0x0F0F0F0Fu) | (((qh[k] >> (ns + 2 * s)) & 0x03030303u) << 4);
                     a = g9_pkmadv(q & 0x00FF00FFu, y[2 * k], a);
                     a = g9_pkmadv(g9_pklshr(q, 8), y[2 * k + 1], a);
                 }
-                const int sc = (int) (int8_t) ((scw >> (8 * (2 * s + h))) & 0xFFu);
+                const int sc = (int) (int8_t) ((scw >> (s8 + 8 * h)) & 0xFFu);
                 sf += d8 * (float) __mul24(g9_hadd16(a), sc);
             }
         }
-        w[48] = w[49]; w[49] = w[50]; w[50] = w[51];
-        if (j & 1) {
-#pragma unroll
-            for (int k = 0; k < 16; ++k) w[k] = w[16 + k];
-#pragma unroll
-            for (int k = 0; k < 8; ++k) w[32 + k] = w[40 + k];
-        }
     }
-    return d * sf;
 }
 template <ggml_type T>
 static __device__ __forceinline__ void kq_sb_r(const uint8_t * __restrict__ sb, int lane, const int * __restrict__ yb, const int * __restrict__ ysum,
                                                float & acc, bool tl = false) {
     constexpr bool q5 = T == GGML_TYPE_Q5_K;
-    constexpr int W = Q4K<T>::W, QS = q5 ? 12 : 4, SC = 4;   // first qs word; scale bytes
-    uint32_t w[W];
-    v4_words_tl<W>(sb, lane, w, tl);
-    const float d = q8_h2f(w[0] & 0xFFFFu), dmin = q8_h2f(w[0] >> 16);
+    constexpr int SC = 4;
+    auto ld4 = [&](int q) { const Q4G q4u4 * p = (const Q4G q4u4 *) (sb + (size_t) q * 1024) + lane; return tl ? *p : g9_nt_load(p); };
+    uint32_t hdr[4];
+    { const q4u4 v = ld4(0); hdr[0] = v.x; hdr[1] = v.y; hdr[2] = v.z; hdr[3] = v.w; }
+    uint32_t qh[q5 ? 8 : 1];
+    if constexpr (q5) {
+#pragma unroll
+        for (int q = 0; q < 2; ++q) { const q4u4 v = ld4(1 + q); qh[4 * q] = v.x; qh[4 * q + 1] = v.y; qh[4 * q + 2] = v.z; qh[4 * q + 3] = v.w; }
+    }
+    const float d = q8_h2f(hdr[0] & 0xFFFFu), dmin = q8_h2f(hdr[0] >> 16);
     uint32_t scp[2] = {0u, 0u}, mp[2] = {0u, 0u};   // q4k_blk's (sc, m) of sub-block ib in byte ib % 4 of word ib / 4
 #pragma unroll
     for (int ib = 0; ib < 8; ++ib) {
         uint32_t sc, m;
-        if (ib < 4) { sc = q4rd8(w, SC + ib) & 63; m = q4rd8(w, SC + ib + 4) & 63; }
+        if (ib < 4) { sc = q4rd8(hdr, SC + ib) & 63; m = q4rd8(hdr, SC + ib + 4) & 63; }
         else {
-            sc = (q4rd8(w, SC + ib + 4) & 0xF) | ((q4rd8(w, SC + ib - 4) >> 6) << 4);
-            m = (q4rd8(w, SC + ib + 4) >> 4) | ((q4rd8(w, SC + ib) >> 6) << 4);
+            sc = (q4rd8(hdr, SC + ib + 4) & 0xF) | ((q4rd8(hdr, SC + ib - 4) >> 6) << 4);
+            m = (q4rd8(hdr, SC + ib + 4) >> 4) | ((q4rd8(hdr, SC + ib) >> 6) << 4);
         }
         scp[ib / 4] |= sc << (8 * (ib % 4)); mp[ib / 4] |= m << (8 * (ib % 4));
     }
     float sd = 0.0f, sm = 0.0f;
 #pragma unroll 1
-    for (int j = 0; j < 4; ++j) {
-        const uint32_t scw = j < 2 ? scp[0] : scp[1], mw = j < 2 ? mp[0] : mp[1];
+    for (int nh = 0; nh < 2; ++nh) {
+        uint32_t qs[16];
+        const int q0 = (q5 ? 3 : 1) + 4 * nh;
 #pragma unroll
-        for (int sub = 0; sub < 2; ++sub) {
-            const int ib = 2 * j + sub, sh = 16 * (j & 1) + 8 * sub;
-            const int sc = (int) ((scw >> sh) & 0xFFu), m = (int) ((mw >> sh) & 0xFFu);
-            const int * y = yb + ib * 9;
-            int dot = 0;
+        for (int q = 0; q < 4; ++q) { const q4u4 v = ld4(q0 + q); qs[4 * q] = v.x; qs[4 * q + 1] = v.y; qs[4 * q + 2] = v.z; qs[4 * q + 3] = v.w; }
+        const uint32_t scw = nh ? scp[1] : scp[0], mw = nh ? mp[1] : mp[0];
+#pragma unroll 1
+        for (int j0 = 0; j0 < 2; ++j0) {
+            const int j = 2 * nh + j0;
+#pragma unroll 1
+            for (int sub = 0; sub < 2; ++sub) {
+                const int ib = 2 * j + sub, sh = 16 * j0 + 8 * sub;
+                const int sc = (int) ((scw >> sh) & 0xFFu), m = (int) ((mw >> sh) & 0xFFu);
+                const int * y = yb + ib * 9;
+                int dot = 0;
 #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                uint32_t q = (w[QS + k] >> (4 * sub)) & 0x0F0F0F0Fu;
-                if constexpr (q5) q |= ((w[4 + k] >> ib) & 0x01010101u) << 4;
-                dot = g9_sdot4((int) q, y[1 + k], dot, false);
+                for (int k = 0; k < 8; ++k) {
+                    uint32_t q = (qs[k] >> (4 * sub)) & 0x0F0F0F0Fu;
+                    if constexpr (q5) q |= ((qh[k] >> ib) & 0x01010101u) << 4;
+                    dot = g9_sdot4((int) q, y[1 + k], dot, false);
+                }
+                const float d8 = q8_h2f((uint32_t) y[0] & 0xFFFFu);
+                sd += d8 * (float) (dot * sc);
+                sm += d8 * (float) (ysum[ib] * m);
             }
-            const float d8 = q8_h2f((uint32_t) y[0] & 0xFFFFu);
-            sd += d8 * (float) (dot * sc);
-            sm += d8 * (float) (ysum[ib] * m);
-        }
 #pragma unroll
-        for (int k = 0; k < 24; ++k) w[QS + k] = w[QS + 8 + k];
+            for (int k = 0; k < 8; ++k) qs[k] = qs[8 + k];
+        }
     }
     acc += d * sd - dmin * sm;
 }
-// q6k_blk<53, 0> rolled the same way: one Q6_K block in w (ql @0, qh @128, int8 scales @192, d @208), the same arithmetic in
-// the same order. Trip j runs sub-blocks 2j, 2j + 1: ql words 0..15 (low nibbles on even trips, high on odd), qh words
-// 32..39 (bits 4 (j & 1) + 2 s), scale word 48; the scale words move down one a trip, ql / qh by 16 / 8 after the odd ones.
-// Unrolled, the down of a Q6_K layer made k_ffn 47 KB (over the 32 KB instruction cache) and spilled.
-static __device__ __forceinline__ float q6k_blk_r(uint32_t (&w)[53], const int * __restrict__ yb, const int * __restrict__ ys16) {
-    const float d = q8_h2f(w[52] & 0xFFFFu);
-    float sf = 0.0f;
+// sdot4 Q6_K half (128 values: ql[16], qh[8], sc0, sc1) — mirrors q6k_half_r_pk with zero 53-VGPR array
+static __device__ __forceinline__ void q6k_half_r(const uint32_t (&ql)[16], const uint32_t (&qh)[8],
+                                                  uint32_t sc0, uint32_t sc1, const int * __restrict__ yb, const int * __restrict__ ys16, float & sf) {
 #pragma unroll 1
-    for (int j = 0; j < 4; ++j) {
-        const int ns = 4 * (j & 1);
-        const uint32_t scw = w[48];
-#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int ns = 4 * j;
+        const uint32_t scw = j ? sc1 : sc0;
+#pragma unroll 1
         for (int s = 0; s < 2; ++s) {
-            const int ib = 2 * j + s;
+            const int ib = 2 * j + s, s8 = 16 * s;
             const int * y = yb + ib * 9;
             const float d8 = q8_h2f((uint32_t) y[0] & 0xFFFFu);
 #pragma unroll
@@ -331,27 +351,81 @@ static __device__ __forceinline__ float q6k_blk_r(uint32_t (&w)[53], const int *
                 int dot = 0;
 #pragma unroll
                 for (int k = 4 * h; k < 4 * h + 4; ++k) {
-                    const uint32_t q = ((w[8 * s + k] >> ns) & 0x0F0F0F0Fu) | (((w[32 + k] >> (ns + 2 * s)) & 0x03030303u) << 4);
+                    const uint32_t qlw = s ? ql[8 + k] : ql[k];
+                    const uint32_t q = ((qlw >> ns) & 0x0F0F0F0Fu) | (((qh[k] >> (ns + 2 * s)) & 0x03030303u) << 4);
                     dot = g9_sdot4((int) q, y[1 + k], dot, false);
                 }
-                const int sc = (int) (int8_t) ((scw >> (8 * (2 * s + h))) & 0xFFu);
+                const int sc = (int) (int8_t) ((scw >> (s8 + 8 * h)) & 0xFFu);
                 sf += d8 * (float) ((dot - 32 * ys16[2 * ib + h]) * sc);
             }
         }
-        w[48] = w[49]; w[49] = w[50]; w[50] = w[51];
-        if (j & 1) {
+    }
+}
+// Q6_K v4 superblock (2 blocks of 210 B) streamed in two 128-value halves (27 VGPRs instead of 53)
+template <bool PK>
+static __device__ __forceinline__ float q6k_v4_blk(const uint8_t * __restrict__ rg, int bk, int lane,
+                                                   const uint32_t * __restrict__ yr, const int * __restrict__ yb, const int * __restrict__ ys16, bool tl) {
+    static_assert(Q4K<GGML_TYPE_Q6_K>::W == 105 && Q4K<GGML_TYPE_Q6_K>::G == 2, "a v4 Q6_K superblock is 2 blocks of 210 bytes");
+    const uint8_t * sb = rg + (size_t) (bk / 2) * 105 * 256;
+    const int odd = bk & 1;
+    const uint32_t sh = 2u * (uint32_t) odd;
+    const Q4G q4u4 * s = (const Q4G q4u4 *) (sb + (size_t) odd * 13 * 1024) + lane;
+    const Q4G uint32_t * e = (const Q4G uint32_t *) (sb + (odd ? 26 * 1024 + 4 * lane : 13 * 1024 + 16 * lane));
+    auto ld4 = [&](int q) { const Q4G q4u4 * p = s + q * 64; return tl ? *p : g9_nt_load(p); };
+    auto ld1 = [&](const Q4G uint32_t * p) { return tl ? *p : g9_nt_load(p); };
+    const q4u4 scq = ld4(12);
+    const uint32_t w48_raw = scq.x, w52_raw = ld1(e);
+    const uint32_t sc0 = __builtin_amdgcn_alignbyte(scq.y, scq.x, sh);
+    const uint32_t sc1 = __builtin_amdgcn_alignbyte(scq.z, scq.y, sh);
+    const uint32_t sc2 = __builtin_amdgcn_alignbyte(scq.w, scq.z, sh);
+    const uint32_t sc3 = __builtin_amdgcn_alignbyte(w52_raw, scq.w, sh);
+    const float d = q8_h2f(__builtin_amdgcn_alignbyte(0u, w52_raw, sh) & 0xFFFFu);
+    float sf = 0.0f;
+#pragma unroll 1
+    for (int nh = 0; nh < 2; ++nh) {
+        uint32_t ql[16], qh[8];
+        const int lq = 4 * nh, hq = 8 + 2 * nh;
 #pragma unroll
-            for (int k = 0; k < 16; ++k) w[k] = w[16 + k];
+        for (int q = 0; q < 4; ++q) { const q4u4 v = ld4(lq + q); ql[4 * q] = v.x; ql[4 * q + 1] = v.y; ql[4 * q + 2] = v.z; ql[4 * q + 3] = v.w; }
 #pragma unroll
-            for (int k = 0; k < 8; ++k) w[32 + k] = w[40 + k];
+        for (int q = 0; q < 2; ++q) { const q4u4 v = ld4(hq + q); qh[4 * q] = v.x; qh[4 * q + 1] = v.y; qh[4 * q + 2] = v.z; qh[4 * q + 3] = v.w; }
+        if (odd) {
+            const uint32_t lnxt = ld1((const Q4G uint32_t *) (s + (lq + 4) * 64));
+            const uint32_t hnxt = nh ? w48_raw : ld1((const Q4G uint32_t *) (s + 10 * 64));
+#pragma unroll
+            for (int k = 0; k < 15; ++k) ql[k] = __builtin_amdgcn_alignbyte(ql[k + 1], ql[k], 2u);
+            ql[15] = __builtin_amdgcn_alignbyte(lnxt, ql[15], 2u);
+#pragma unroll
+            for (int k = 0; k < 7; ++k) qh[k] = __builtin_amdgcn_alignbyte(qh[k + 1], qh[k], 2u);
+            qh[7] = __builtin_amdgcn_alignbyte(hnxt, qh[7], 2u);
         }
+        if constexpr (PK) q6k_half_r_pk(ql, qh, nh ? sc2 : sc0, nh ? sc3 : sc1, yr + nh * 4 * YR, sf);
+        else              q6k_half_r(ql, qh, nh ? sc2 : sc0, nh ? sc3 : sc1, yb + nh * 4 * 9, ys16 + nh * 8, sf);
     }
     return d * sf;
 }
-// Q6_K gate / up: the 2048 columns are 8 ggml blocks, 4 v4 superblocks of 2 blocks (105 words a lane). They are dealt out a
-// block a wave, as Q4_K / Q5_K's superblocks of 256 columns are: block bk is half bk % 2 of superblock bk / 2, held in quads
-// 13 (bk % 2) .. + 12 and one more word. The second half starts at byte 210, 2 bytes into its first word: q6k_half_shift moves
-// it down, apart from the load, so that the load stays in flight until the words are used
+// Q6_K v4 tail layout (dc: one 210-byte block a row, 53 strided dwords) streamed in two halves
+template <bool PK>
+static __device__ __forceinline__ float q6k_tail_blk(const uint8_t * __restrict__ base, int lane,
+                                                     const uint32_t * __restrict__ yr, const int * __restrict__ yb, const int * __restrict__ ys16, bool tl) {
+    auto ld1 = [&](int q) { const Q4G uint32_t * p = (const Q4G uint32_t *) (base + (size_t) q * 256) + lane; return tl ? *p : g9_nt_load(p); };
+    const float d = q8_h2f(ld1(52) & 0xFFFFu);
+    float sf = 0.0f;
+#pragma unroll 1
+    for (int nh = 0; nh < 2; ++nh) {
+        uint32_t ql[16], qh[8];
+        const int l0 = 16 * nh, h0 = 32 + 8 * nh, s0 = 48 + 2 * nh;
+#pragma unroll
+        for (int k = 0; k < 16; ++k) ql[k] = ld1(l0 + k);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) qh[k] = ld1(h0 + k);
+        const uint32_t sc0 = ld1(s0), sc1 = ld1(s0 + 1);
+        if constexpr (PK) q6k_half_r_pk(ql, qh, sc0, sc1, yr + nh * 4 * YR, sf);
+        else              q6k_half_r(ql, qh, sc0, sc1, yb + nh * 4 * 9, ys16 + nh * 8, sf);
+    }
+    return d * sf;
+}
+// Q6_K gate / up (k_ffm): the 2048 columns are 8 ggml blocks, 4 v4 superblocks of 2 blocks (105 words a lane).
 static __device__ __forceinline__ void q6k_half_words(const uint8_t * __restrict__ rg, int bk, int lane, uint32_t (&w)[53], bool tl) {
     static_assert(Q4K<GGML_TYPE_Q6_K>::W == 105 && Q4K<GGML_TYPE_Q6_K>::G == 2, "a v4 Q6_K superblock is 2 blocks of 210 bytes");
     const uint8_t * sb = rg + (size_t) (bk / 2) * 105 * 256;
@@ -360,10 +434,10 @@ static __device__ __forceinline__ void q6k_half_words(const uint8_t * __restrict
     const Q4G uint32_t * e = (const Q4G uint32_t *) (sb + (bk % 2 ? 26 * 1024 + 4 * lane : 13 * 1024 + 16 * lane));
 #pragma unroll
     for (int q = 0; q < 13; ++q) {
-        const q4u4 v = tl ? s[q * 64] : __builtin_nontemporal_load(s + q * 64);
+        const q4u4 v = tl ? s[q * 64] : g9_nt_load(s + q * 64);
         w[4 * q] = v.x; w[4 * q + 1] = v.y; w[4 * q + 2] = v.z; w[4 * q + 3] = v.w;
     }
-    w[52] = tl ? *e : __builtin_nontemporal_load(e);
+    w[52] = tl ? *e : g9_nt_load(e);
 }
 static __device__ __forceinline__ void q6k_half_shift(uint32_t (&w)[53], int bk) {
     const uint32_t sh = 2u * (uint32_t) (bk % 2);   // 0 leaves every word as it is
@@ -386,38 +460,47 @@ __global__ void __launch_bounds__(64) k_bf16_pack(const float * W, const float *
     }
     if (lo) atomicOr(bad, 1);
 }
-// k_ffn's first two phases, shared with k_ffm
+// k_ffn's first two phases, shared with k_ffm (nontemporal weight loads; B16 unpacks u4 on the fly and streams x without c4[8] to keep peak VGPRs <= 48)
 template <bool B16> static __device__ __forceinline__ void ffn_router_(const FfnArgs & A, int C) {
-    const int wave = threadIdx.x / 64, lane = threadIdx.x % 64, G = gridDim.x, b = blockIdx.x;
-    // ---- router logits: a wave a row, all columns (the weights read once)
+    const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x / 64), lane = threadIdx.x % 64, G = gridDim.x, b = blockIdx.x;
+    // ---- router logits: a wave a row, all columns (the weights read once, nontemporally)
     for (int n = b * 8 + wave; n < NE + 1; n += 8 * G) {
-        const float4 * w4 = (const float4 *) (n < NE ? A.Wr + (size_t) n * Q4_E : A.ws);
-        float4 a4[Q4_E / 256], b4[Q4_E / 256], c4[Q4_E / 256];
-        uint4 u4[Q4_E / 512];
-#pragma unroll
-        for (int k = 0; k < Q4_E / 256; ++k) {
-            if constexpr (!B16) a4[k] = w4[k * 64 + lane];
-            else if (k % 2 == 0) u4[k / 2] = A.Wb[(size_t) n * (Q4_E / 8) + k / 2 * 64 + lane];
-        }
-#pragma unroll
-        for (int k = 0; k < Q4_E / 256; ++k) b4[k] = ((const float4 *) A.x)[k * 64 + lane];
+        q4u4 u4[B16 ? Q4_E / 512 : 1];
+        float4 a4[B16 ? 1 : Q4_E / 256];
         if constexpr (B16) {
-            auto un = [](uint32_t p, uint32_t q) { return make_float4(__uint_as_float(p << 16), __uint_as_float(p & 0xFFFF0000u), __uint_as_float(q << 16), __uint_as_float(q & 0xFFFF0000u)); };
+            const Q4G q4u4 * wp = (const Q4G q4u4 *) (A.Wb + (size_t) n * (Q4_E / 8));
 #pragma unroll
-            for (int k = 0; k < Q4_E / 512; ++k) { a4[2 * k] = un(u4[k].x, u4[k].y); a4[2 * k + 1] = un(u4[k].z, u4[k].w); }
+            for (int k = 0; k < Q4_E / 512; ++k) u4[k] = g9_nt_load(wp + k * 64 + lane);
+        } else {
+            const Q4G q4u4 * wp = (const Q4G q4u4 *) (n < NE ? A.Wr + (size_t) n * Q4_E : A.ws);
+#pragma unroll
+            for (int k = 0; k < Q4_E / 256; ++k) {
+                const q4u4 v = g9_nt_load(wp + k * 64 + lane);
+                a4[k] = make_float4(__uint_as_float(v.x), __uint_as_float(v.y), __uint_as_float(v.z), __uint_as_float(v.w));
+            }
         }
         for (int t = 0; t < C; ++t) {
-            if (t + 1 < C) {   // the next column's x, in flight during this column's sum
-                const float4 * x4 = (const float4 *) (A.x + (size_t) (t + 1) * Q4_E);
-#pragma unroll
-                for (int k = 0; k < Q4_E / 256; ++k) c4[k] = x4[k * 64 + lane];
-            }
+            const float4 * x4 = (const float4 *) (A.x + (size_t) t * Q4_E);
             float a = 0.0f;
+            if constexpr (B16) {
 #pragma unroll
-            for (int k = 0; k < Q4_E / 256; ++k) { a += a4[k].x * b4[k].x; a += a4[k].y * b4[k].y; a += a4[k].z * b4[k].z; a += a4[k].w * b4[k].w; }
+                for (int k = 0; k < Q4_E / 512; ++k) {
+                    const float4 x0 = x4[(2 * k) * 64 + lane], x1 = x4[(2 * k + 1) * 64 + lane];
+                    const float4 w0 = make_float4(__uint_as_float(u4[k].x << 16), __uint_as_float(u4[k].x & 0xFFFF0000u),
+                                                  __uint_as_float(u4[k].y << 16), __uint_as_float(u4[k].y & 0xFFFF0000u));
+                    const float4 w1 = make_float4(__uint_as_float(u4[k].z << 16), __uint_as_float(u4[k].z & 0xFFFF0000u),
+                                                  __uint_as_float(u4[k].w << 16), __uint_as_float(u4[k].w & 0xFFFF0000u));
+                    a += w0.x * x0.x; a += w0.y * x0.y; a += w0.z * x0.z; a += w0.w * x0.w;
+                    a += w1.x * x1.x; a += w1.y * x1.y; a += w1.z * x1.z; a += w1.w * x1.w;
+                }
+            } else {
+#pragma unroll
+                for (int k = 0; k < Q4_E / 256; ++k) {
+                    const float4 xv = x4[k * 64 + lane];
+                    a += a4[k].x * xv.x; a += a4[k].y * xv.y; a += a4[k].z * xv.z; a += a4[k].w * xv.w;
+                }
+            }
             a = g9_sum64(a);
-#pragma unroll
-            for (int k = 0; k < Q4_E / 256; ++k) b4[k] = c4[k];
             if (lane == 0) { if (n < NE) A.lg[t * NE + n] = a; else A.sg[t] = 1.0f / (1.0f + expf(-a)); }
         }
     }
@@ -464,7 +547,7 @@ template <ggml_type TG, ggml_type TD>
 __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, QInt<&Q4Step::gen> gen_, QInt<&Q4Step::seq2> seq_) {
     unsigned gen = (unsigned) gen_.get();
     int seq = seq_.get();
-    const int tid = threadIdx.x, wave = tid / 64, lane = tid % 64, G = gridDim.x, b = blockIdx.x;
+    const int tid = threadIdx.x, wave = __builtin_amdgcn_readfirstlane(tid / 64), lane = tid % 64, G = gridDim.x, b = blockIdx.x;
     const uint32_t cpf = g9_code_pf<(G9_PK16_FFN && (TG != GGML_TYPE_Q8_0 || TD != GGML_TYPE_Q8_0)) ? 16 : 28>(b * 64 + tid);
     RS_TS0
     const unsigned tok = gen;   // this launch's flag value (gen grows by 3 a launch)
@@ -542,24 +625,20 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, QInt<&Q4Step::gen>
                             q8v4_dot(wv, yi + sb * 2 * 9, ag); q8v4_dot(wx, yi + sb * 2 * 9, au);
                         }
                     }
-                } else if constexpr (TG == GGML_TYPE_Q6_K) {   // a block of 256 columns a wave, summed over the waves as in k_ffm
+                } else if constexpr (TG == GGML_TYPE_Q6_K) {   // a block of 256 columns a wave, streamed in two halves (27 VGPRs)
                     static_assert(Q4_E / 256 == 8, "k_ffn: one Q6_K block a wave");
-                    const int eid = A.ids[z];
+                    const int eid = __builtin_amdgcn_readfirstlane(A.ids[z]);
                     const uint8_t * wg_b = A.Wg_p ? A.Wg_p[eid] + (size_t) (r - r0) * A.gr : A.Wg + (size_t) eid * A.gm + (size_t) r * A.gr;
                     const uint8_t * wu_b = A.Wu_p ? A.Wu_p[eid] + (size_t) (r - r0) * A.gr : A.Wu + (size_t) eid * A.gm + (size_t) r * A.gr;
 #pragma unroll 1   // gate then up through the same code, as below
                     for (int m2 = 0; m2 < 2; ++m2) {
-                        uint32_t w6[53];
-                        q6k_half_words(m2 ? wu_b : wg_b, wave, lane, w6, tl);
-                        q6k_half_shift(w6, wave);
-                        float a;
-                        if constexpr (pk_g) a = q6k_blk_r_pk(w6, yr + wave * 8 * YR);
-                        else                a = q6k_blk_r(w6, yi + wave * 8 * 9, ys16 + wave * 16);
+                        const float a = q6k_v4_blk<pk_g>(m2 ? wu_b : wg_b, wave, lane,
+                            yr + (pk_g ? wave * 8 * YR : 0), yi + (pk_g ? 0 : wave * 8 * 9), ys16 + (pk_g ? 0 : wave * 16), tl);
                         if (m2) au = a; else ag = a;
                     }
                 } else if constexpr (TG != GGML_TYPE_Q8_0) {
                     constexpr int W = Q4K<TG>::W, GG = Q4K<TG>::G;
-                    const int eid = A.ids[z];
+                    const int eid = __builtin_amdgcn_readfirstlane(A.ids[z]);
                     const uint8_t * wg_b = A.Wg_p ? A.Wg_p[eid] + (size_t) (r - r0) * A.gr : A.Wg + (size_t) eid * A.gm + (size_t) r * A.gr;
                     const uint8_t * wu_b = A.Wu_p ? A.Wu_p[eid] + (size_t) (r - r0) * A.gr : A.Wu + (size_t) eid * A.gm + (size_t) r * A.gr;
                     for (int sb = wave; sb < Q4_E / (256 * GG); sb += 8) {
@@ -628,7 +707,7 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, QInt<&Q4Step::gen>
 #pragma unroll 1
                 for (int sb = s0b; sb < s1b; sb += 2) {
                     uint32_t wv[17], wx[17];
-                    q8v4_load(base + (size_t) sb * 17 * 256, lane, wv); q8v4_load(base + (size_t) (sb + 1) * 17 * 256, lane, wx);
+                    v4_words_tl<17>(base + (size_t) sb * 17 * 256, lane, wv, false); v4_words_tl<17>(base + (size_t) (sb + 1) * 17 * 256, lane, wx, false);
                     if (dc) {   // a partial a superblock, added in their order, as the dcol path below does for several columns
                         float p = 0.0f, q = 0.0f;
                         q8v4_dot(wv, yb + sb * 2 * 9, p); q8v4_dot(wx, yb + (sb + 1) * 2 * 9, q);
@@ -673,7 +752,7 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, QInt<&Q4Step::gen>
             float a = 0.0f;
             const int * yb = yi + k * nbl * 9;
             if (TD == GGML_TYPE_Q8_0) {
-                const int eid = A.ids[t * KX + k];
+                const int eid = __builtin_amdgcn_readfirstlane(A.ids[t * KX + k]);
                 const uint8_t * base = A.Wd_p ? A.Wd_p[eid] + (size_t) (dc ? r : r - g0) * A.dr : A.Wd + (size_t) eid * A.dm + (size_t) r * A.dr;
 #pragma unroll 1
                 for (int sb = 0; sb < nbl / 2; sb += 2) {
@@ -682,44 +761,19 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, QInt<&Q4Step::gen>
                     q8v4_dot(wv, yb + sb * 2 * 9, a); q8v4_dot(wx, yb + (sb + 1) * 2 * 9, a);
                 }
             } else if constexpr (TD != GGML_TYPE_Q8_0) {
-                constexpr int W = Q4K<TD>::W, GG = Q4K<TD>::G;
-                const int eid = A.ids[t * KX + k];
+                constexpr int W = Q4K<TD>::W;
+                const int eid = __builtin_amdgcn_readfirstlane(A.ids[t * KX + k]);
                 const uint8_t * base = A.Wd_p ? A.Wd_p[eid] + (size_t) (dc ? r : r - g0) * A.dr : A.Wd + (size_t) eid * A.dm + (size_t) r * A.dr;
                 if constexpr (TD == GGML_TYPE_Q6_K) {
-                    // dc: one ggml block a row, v4's tail layout (a word every 256 bytes). Else the row's one v4 superblock
-                    // (FF = 512: 2 blocks, 105 words, the second from byte 210), a block a trip: quads 13 bk .. + 12 and
-                    // one more word, the second block moved 2 bytes down (q4rd32's alignbyte), so both blocks run
-                    // through one copy of q6k_blk_r and a gets block 0 then block 1, as kq_sb added them
+                    // dc: one ggml block a row (v4 tail layout). Else one v4 superblock (2 blocks, 105 words). Streamed in two 128-value halves (27 VGPRs, 0 spills).
                     static_assert(FF == 512 && W == 105, "one v4 Q6_K superblock a row");
-                    const int nbk = dc ? 1 : 2;
+                    if (dc) {
+                        a += q6k_tail_blk<pk_d>(base, lane, yr + (pk_d ? k * nbl * YR : 0), pk_d ? nullptr : yb, pk_d ? nullptr : ys16 + 2 * k * nbl, tld);
+                    } else {
 #pragma unroll 1
-                    for (int bk = 0; bk < nbk; ++bk) {
-                        uint32_t w6[53];
-                        if (dc) {
-                            if (tld) {
-#pragma unroll
-                                for (int q = 0; q < 53; ++q) w6[q] = ((const Q4G uint32_t *) (base + q * 256))[lane];
-                            } else {
-#pragma unroll
-                                for (int q = 0; q < 53; ++q) w6[q] = __builtin_nontemporal_load((const Q4G uint32_t *) (base + q * 256) + lane);
-                            }
-                        } else {
-                            const uint8_t * s6 = base + (size_t) bk * 13 * 1024;
-#pragma unroll
-                            for (int q = 0; q < 13; ++q) {
-                                const q4u4 v = __builtin_nontemporal_load((const Q4G q4u4 *) (s6 + q * 1024) + lane);
-                                w6[4 * q] = v.x; w6[4 * q + 1] = v.y; w6[4 * q + 2] = v.z; w6[4 * q + 3] = v.w;
-                            }
-                            // word 52 of block 0 is quad 13's first; word 104 (block 1's last) is v4's tail word
-                            w6[52] = __builtin_nontemporal_load(bk ? (const Q4G uint32_t *) (base + 26 * 1024) + lane
-                                                                   : (const Q4G uint32_t *) (base + 13 * 1024) + 4 * lane);
-                            if (bk) {
-#pragma unroll
-                                for (int q = 0; q < 53; ++q) w6[q] = __builtin_amdgcn_alignbyte(q < 52 ? w6[q + 1] : 0u, w6[q], 2);
-                            }
-                        }
-                        if constexpr (pk_d) a += q6k_blk_r_pk(w6, yr + (k * nbl + bk * 8) * YR);
-                        else                a += q6k_blk_r(w6, yb + bk * 8 * 9, ys16 + 2 * k * nbl + 16 * bk);
+                        for (int bk = 0; bk < 2; ++bk)
+                            a += q6k_v4_blk<pk_d>(base, bk, lane, yr + (pk_d ? (k * nbl + bk * 8) * YR : 0),
+                                                  pk_d ? nullptr : yb + bk * 8 * 9, pk_d ? nullptr : ys16 + 2 * k * nbl + 16 * bk, tld);
                     }
                 } else {
                     if constexpr (pk_d) {
@@ -784,7 +838,7 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, QInt<&Q4Step::gen>
 #pragma unroll 1
             for (int sb = s0b; sb < s1b; sb += 2) {
                 uint32_t wv[17], wx[17];
-                q8v4_load(base + (size_t) sb * 17 * 256, lane, wv); q8v4_load(base + (size_t) (sb + 1) * 17 * 256, lane, wx);
+                v4_words_tl<17>(base + (size_t) sb * 17 * 256, lane, wv, tld); v4_words_tl<17>(base + (size_t) (sb + 1) * 17 * 256, lane, wx, tld);
                 q8v4_dot(wv, yb + sb * 2 * 9, a); q8v4_dot(wx, yb + (sb + 1) * 2 * 9, a);
             }
             lo[j * 64 + lane] += a * A.sg[t];
@@ -1167,7 +1221,10 @@ __global__ void __launch_bounds__(BT) k_ffm(FfnArgs A, FfmBuf B, int C, QInt<&Q4
         const uint8_t * base = (A.Wd_p ? A.Wd_p[e] : A.Wd + (size_t) e * A.dm) + (size_t) rd * A.dr;
         if constexpr (TD == GGML_TYPE_Q6_K) {   // v4's tail layout
 #pragma unroll
-            for (int q = 0; q < 53; ++q) wd[q] = ((const Q4G uint32_t *) (base + q * 256))[lane];
+            for (int q = 0; q < 53; ++q) {
+                const Q4G uint32_t * p = (const Q4G uint32_t *) (base + q * 256) + lane;
+                wd[q] = tl ? *p : g9_nt_load(p);
+            }
         } else {
             uint32_t w[WD];
             v4_words_tl<WD>(base, lane, w, tl);

@@ -19,8 +19,34 @@ constexpr int QK8 = 32;            // q8_1 block: half2 (d, d * sum q) + 32 int8
 constexpr size_t Q8_BYTES = 36;
 inline size_t q8_bytes(int64_t K) { return (size_t) (K / QK8) * Q8_BYTES; }
 
+// L2-bypass nontemporal streaming load for read-only weight matrices (gfx900 4 MiB L2: prevents weights from evicting hot
+// activations, KV cache, and GDN recurrent states). Emits slc=1 / glc=1 on AMDGCN with 0 extra instructions or VGPRs.
+// Define G9_NO_NT_LOAD to fall back to regular cached loads.
+template <typename T>
+static __device__ __forceinline__ T g9_nt_load(const T * p) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(G9_GFX900) && !defined(G9_NO_NT_LOAD)
+    return __builtin_nontemporal_load(p);
+#else
+    return *p;
+#endif
+}
+#if defined(__HIPCC__) || defined(__clang__)
+template <typename T>
+static __device__ __forceinline__ T g9_nt_load(const __attribute__((address_space(1))) T * p) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(G9_GFX900) && !defined(G9_NO_NT_LOAD)
+    return __builtin_nontemporal_load(p);
+#else
+    return *p;
+#endif
+}
+#endif
+
 // x [nt][K] fp32 -> y [nt][K/32] q8_1 (ggml-cuda's quantize_q8_1 math). K % 32 == 0.
 void quantize_q8_1(const float * x, void * y, int64_t K, int nt, hipStream_t s);
+// Fused RMSNorm + q8_1 quantization (bit-exact with k_rmsnorm + k_quantize_q8_1). w and y_opt may be null. K % 32 == 0.
+void rmsnorm_q8_1(const float * x, const float * w, float eps, float * y_opt, void * q8_out, int64_t K, int nt, hipStream_t st);
+// Fused SiLU(gate) * up + q8_1 quantization (bit-exact with silu*mul + k_quantize_q8_1). K % 32 == 0.
+void silu_mul_q8_1(const float * gate, const float * up, void * q8_out, int64_t K, int nt, hipStream_t st);
 
 // out[t][n] = sum_k W[n][k] * x[t][k] for t < nt; mat = expert index.
 //   quant types: y = q8_1 of x (y_stride = blocks per token); float types: x fp32 (x_stride = floats per token)

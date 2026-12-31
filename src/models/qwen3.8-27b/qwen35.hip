@@ -104,10 +104,52 @@ static __device__ __forceinline__ float block_sum(float v, float * sh) {
 __constant__ int g9_gdn_sig;
 static __device__ __forceinline__ float gdn_gate(float z) { return g9_gdn_sig ? 1.0f / (1.0f + expf(-z)) : z / (1.0f + expf(-z)); }
 
-// y = x * rsqrt(mean(x^2) + eps) * w; one block per row
+// Nontemporal streaming global weight load (keeps L2 free for ssm_state, q8_ activations, and KV blocks on 4 MB Vega 10 L2).
+// Gated by !defined(G9_NO_NT_LOAD); activations, state, and LDS loads stay cached.
+template <typename T>
+static __device__ __forceinline__ T g9_nt_load(const __attribute__((address_space(1))) T * p) {
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(G9_NO_NT_LOAD)
+    return __builtin_nontemporal_load(p);
+#else
+    return *p;
+#endif
+}
+template <typename T>
+static __device__ __forceinline__ T g9_nt_load(const T * p) {
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(G9_NO_NT_LOAD)
+    return __builtin_nontemporal_load((const __attribute__((address_space(1))) T *) p);
+#else
+    return *p;
+#endif
+}
+// Unaligned (2-byte) 16-byte nontemporal load (e.g. Q8_0 34-byte row blocks at offset +2 / +18)
+typedef uint32_t g9_u4_a2 __attribute__((ext_vector_type(4), aligned(2)));
+static __device__ __forceinline__ g9_u4_a2 g9_nt_load_u4_a2(const uint8_t * p) {
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(G9_NO_NT_LOAD)
+    return __builtin_nontemporal_load((const __attribute__((address_space(1))) g9_u4_a2 *) p);
+#else
+    return *(const g9_u4_a2 *) p;
+#endif
+}
+
+// G9_Q4_FUSE_Q8 (default 1 on G9_GFX900): fuse q8_1 emission directly into mixer / GDN / attention combine / rmsnorm kernels
+// so the subsequent matvec skips unfused quantize_q8_1 launches + HBM2 R/W round-trips (0: A/B fallback).
+static bool q4_fuse_q8_on() {
+    static const bool on = [] {
+        if (const char * e = getenv("G9_Q4_FUSE_Q8")) return atoi(e) != 0;
+#ifdef G9_GFX900
+        return true;
+#else
+        return false;
+#endif
+    }();
+    return on;
+}
+
+// y = x * rsqrt(mean(x^2) + eps) * w (+ optional fused q8_1 emission when n % 32 == 0); one block per row
 template <int BS>
 __global__ void k_rmsnorm(const float * __restrict__ x, const float * __restrict__ w, float * __restrict__ y, int n, float eps,
-                          int64_t xs, int64_t ys) {
+                          int64_t xs, int64_t ys, block_q8_1 * __restrict__ yq = nullptr, int64_t yqs = 0) {
     __shared__ float sh[BS / 64];
     const float * xr = x + blockIdx.x * xs;
     float * yr = y + blockIdx.x * ys;
@@ -115,7 +157,19 @@ __global__ void k_rmsnorm(const float * __restrict__ x, const float * __restrict
     for (int i = threadIdx.x; i < n; i += BS) s += xr[i] * xr[i];
     s = block_sum<BS>(s, sh);
     const float scale = rsqrtf(s / n + eps);
-    for (int i = threadIdx.x; i < n; i += BS) yr[i] = w ? scale * xr[i] * w[i] : scale * xr[i];
+    for (int i = threadIdx.x; i < n; i += BS) {
+        const float yi = w ? scale * xr[i] * w[i] : scale * xr[i];
+        yr[i] = yi;
+        if (yq) {
+            const float amax = g9_max32(fabsf(yi));
+            const float d = amax / 127.0f;
+            const int8_t q = amax == 0.0f ? 0 : roundf(yi / d);
+            const int sum = g9_sum32(q);
+            block_q8_1 * bq = yq + blockIdx.x * yqs + i / 32;
+            bq->qs[i % 32] = q;
+            if (i % 32 == 0) bq->ds = make_half2(d, d * sum);
+        }
+    }
 }
 
 // xo = t + xi (t may be null: xo unused); y = xo * rsqrt(mean(xo^2) + eps) * w, written fp32 and as q8_1 (ggml-cuda
@@ -148,14 +202,10 @@ __global__ void __launch_bounds__(BS) k_add_norm_q8(const float * __restrict__ x
     if (t) xo[i] = v;
     const float yi = scale * v * w[i];
     y[i] = yi;
-    float amax = fabsf(yi);
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o, 32));
+    const float amax = g9_max32(fabsf(yi));
     const float d = amax / 127.0f;
     const int8_t q = amax == 0.0f ? 0 : roundf(yi / d);
-    int sum = q;
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor(sum, o, 32);
+    const int sum = g9_sum32(q);
     block_q8_1 * bq = yq + i / 32;
     bq->qs[i % 32] = q;
     if (i % 32 == 0) bq->ds = make_half2(d, d * sum);
@@ -407,14 +457,10 @@ static __device__ __forceinline__ void gdn_head_body(int h, const block_q8_1 * _
             const float yi = (sc * v * nw[t]) * gdn_gate(zz);
             const int i = h * SV + t;
             y[i] = yi;
-            float amax = fabsf(yi);
-#pragma unroll
-            for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o, 32));
+            const float amax = g9_max32(fabsf(yi));
             const float d = amax / 127.0f;
             const int8_t q = amax == 0.0f ? 0 : roundf(yi / d);
-            int sum = q;
-#pragma unroll
-            for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor(sum, o, 32);
+            const int sum = g9_sum32(q);
             block_q8_1 * bq = yq + i / 32;
             bq->qs[i % 32] = q;
             if (i % 32 == 0) bq->ds = make_half2(d, d * sum);
@@ -1425,7 +1471,7 @@ static __device__ __forceinline__ void attn_prep_body(const float * __restrict__
                             const float * __restrict__ qn, const float * __restrict__ kn, float * __restrict__ qout, float * __restrict__ gate,
                             uint8_t * __restrict__ kc, uint8_t * __restrict__ vc, int n_head, int n_head_kv, int hd, float eps,
                             RopeP rp, int p0, int p1, int p2, int p3, int q8, const int * __restrict__ pp = nullptr) {
-    const int64_t rb = q8 ? 16 + hd : 2 * hd;   // bytes a (position, kv head) cache row
+    const int64_t rb = q8 == 2 ? 4 * hd : q8 ? 16 + hd : 2 * hd;   // bytes a (position, kv head) cache row
     extern __shared__ float sh[];   // hd + 8
     const int b = blockIdx.x, t = threadIdx.x;
     {   // token blockIdx.y (forward_n): its rows, cache rows and positions
@@ -1468,6 +1514,8 @@ static __device__ __forceinline__ void attn_prep_body(const float * __restrict__
     if (isq) {
         qout[h * hd + t] = r;
         gate[h * hd + t] = qg[(int64_t) h * 2 * hd + hd + t];
+    } else if (q8 == 2) {
+        ((float *) (kc + h * rb))[t] = r;
     } else if (!q8) {
         ((__half *) (kc + h * rb))[t] = __float2half(r);
         ((__half *) (vc + h * rb))[t] = __float2half(vin[h * hd + t]);
@@ -1493,7 +1541,7 @@ __global__ void k_attn_prep(const float * __restrict__ qg, const float * __restr
                             QInt<&Q4Step::row> row = 0, QInt<&Q4Step::pos> pos = 0) {   // a decode graph: the cache row and the position to add to kc / vc and p0 .. p3
     const CodePf<80> cpf_(threadIdx.x, blockIdx.y == 0);
     {
-        const int64_t o = (int64_t) row.get() * n_head_kv * (q8 ? 16 + hd : 2 * hd);
+        const int64_t o = (int64_t) row.get() * n_head_kv * (q8 == 2 ? 4 * hd : q8 ? 16 + hd : 2 * hd);
         const int p = pos.get();
         kc += o; vc += o; p0 += p; p1 += p; p2 += p; p3 += p;
     }
@@ -2195,9 +2243,41 @@ static __device__ __forceinline__ float attn_combine_body(const float * __restri
 
 template <int QB, int GW>
 __global__ void __launch_bounds__(QB * GW * 64) k_attn_combine(const float * __restrict__ part, const float * __restrict__ gate,
-                               float * __restrict__ out, int nch, int n_head) {
+                               float * __restrict__ out, int nch, int n_head, block_q8_1 * __restrict__ qo = nullptr) {
     const CodePf<44> cpf_(threadIdx.x, blockIdx.y == 0);
-    attn_combine_body<QB, GW>(part, gate, out, nch, n_head, blockIdx.x, blockIdx.y);
+    const float v = attn_combine_body<QB, GW>(part, gate, out, nch, n_head, blockIdx.x, blockIdx.y);
+    if (qo) {
+        const int t = threadIdx.x, w = t / 64, qb = w / GW, gs = w % GW, lane = t % 64;
+        if (gs == 0) {
+            const int d = (QB == 1 ? blockIdx.y : qb) * 64 + lane;
+            const int i = blockIdx.x * 256 + d;
+            const float amax = g9_max32(fabsf(v));
+            const float sc = amax / 127.0f;
+            const int8_t q = amax == 0.0f ? 0 : roundf(v / sc);
+            const int sum = g9_sum32(q);
+            block_q8_1 * bq = qo + i / 32;
+            bq->qs[i % 32] = q;
+            if (i % 32 == 0) bq->ds = make_half2(sc, sc * sum);
+        }
+    }
+}
+
+// Qwen3.8 attention output gate + optional fused q8_1 emission for G9_KV=rotor4 (n % 32 == 0)
+__global__ void __launch_bounds__(256) k_attn_gate_q8(float * __restrict__ ao, const float * __restrict__ gate,
+                                                      block_q8_1 * __restrict__ qo, int n) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i >= n) return;
+    const float v = ao[i] * (1.0f / (1.0f + expf(-gate[i])));
+    ao[i] = v;
+    if (qo) {
+        const float amax = g9_max32(fabsf(v));
+        const float sc = amax / 127.0f;
+        const int8_t q = amax == 0.0f ? 0 : roundf(v / sc);
+        const int sum = g9_sum32(q);
+        block_q8_1 * bq = qo + i / 32;
+        bq->qs[i % 32] = q;
+        if (i % 32 == 0) bq->ds = make_half2(sc, sc * sum);
+    }
 }
 
 // rows = query tokens x heads. Few rows (decode, MTP 1 verify, a slot): a block a 64-dim quarter, 16 waves over the
@@ -2205,13 +2285,13 @@ __global__ void __launch_bounds__(QB * GW * 64) k_attn_combine(const float * __r
 // combine kernel time (rocprofv3): 4 waves 923 ms, a block a row 1045, 16 waves 1579; the old serial loop 967.
 // G9_ATTN_CW (tuning): the many-row shape, 16 / 4 / 1 waves a quarter block, 0 a block a row.
 static int g_ac_mul = 1;   // row split: 2 (half the rows a launch; the kernel choice, and so the order of the sums, is the one-card one)
-static void attn_combine(hipStream_t st, const float * part, const float * gate, float * out, int nch, int rows) {
+static void attn_combine(hipStream_t st, const float * part, const float * gate, float * out, int nch, int rows, block_q8_1 * qo = nullptr) {
     static const int cw = getenv("G9_ATTN_CW") ? atoi(getenv("G9_ATTN_CW")) : 4;
     const int w = rows * g_ac_mul <= 48 ? 16 : cw;
-    if (w >= 16) k_attn_combine<1, 16><<<dim3(rows, 4), 1024, 0, st>>>(part, gate, out, nch, rows);
-    else if (w >= 4) k_attn_combine<1, 4><<<dim3(rows, 4), 256, 0, st>>>(part, gate, out, nch, rows);
-    else if (w >= 1) k_attn_combine<1, 1><<<dim3(rows, 4), 64, 0, st>>>(part, gate, out, nch, rows);
-    else k_attn_combine<4, 1><<<dim3(rows, 1), 256, 0, st>>>(part, gate, out, nch, rows);
+    if (w >= 16) k_attn_combine<1, 16><<<dim3(rows, 4), 1024, 0, st>>>(part, gate, out, nch, rows, qo);
+    else if (w >= 4) k_attn_combine<1, 4><<<dim3(rows, 4), 256, 0, st>>>(part, gate, out, nch, rows, qo);
+    else if (w >= 1) k_attn_combine<1, 1><<<dim3(rows, 4), 64, 0, st>>>(part, gate, out, nch, rows, qo);
+    else k_attn_combine<4, 1><<<dim3(rows, 1), 256, 0, st>>>(part, gate, out, nch, rows, qo);
 }
 
 __global__ void k_silu_mul(const float * __restrict__ g, const float * __restrict__ u, float * __restrict__ y, int n) {
@@ -2842,20 +2922,30 @@ static void pk16_load(const GGUFFile & f, const Weights & w, const QwenOptions &
     G9_CK(hipStreamDestroy(s));
 }
 static bool pk16_use(const QwenConfig & c, const QwenOptions & o, bool rs, const DevMat & W) { return !rs && !c.moe && !c.qwen4 && pk16_on(o.load_mtp) && pk16_ok(W); }
+static void q35_pk16_mv(const Pk16Job * j, int n, const float * x, int64_t xs, int nt, hipStream_t s) { pk16_mv(j, n, x, xs, nt, s); }
+static void q35_pk16_drop(hipStream_t s) { pk16_drop(s); }
 #else
 static void pk16_load(const GGUFFile &, const Weights &, const QwenOptions &) {}
 static bool pk16_use(const QwenConfig &, const QwenOptions &, bool, const DevMat &) { return false; }
-struct Pk16Job { const DevMat * W; float * out; int64_t os; };
-static void pk16_mv(const Pk16Job *, int, const float *, int64_t, int, hipStream_t) {}
-static void pk16_drop(hipStream_t) {}
+static void q35_pk16_mv(const Pk16Job *, int, const float *, int64_t, int, hipStream_t) {}
+static void q35_pk16_drop(hipStream_t) {}
 #endif
 
 Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) : Qwen35(f, c, o, nullptr) {}
 
 Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o, const TsRankArg * peer_of) : f_(f), c_(qwen_slice(f, c0)), o_(o) {
-    if (const char * kv = getenv("G9_KV"); kv && !strcmp(kv, "rotor4") && !o.kv_q8)   // before anything is loaded; it ran as f16 without a word
-        throw std::runtime_error("G9_KV=rotor4 is not supported on Qwen4 / Qwen3.8 yet (only on NemoChonk, and on Muse Glimmer as G9_GL_KV=rotor4): "
-                                 "use G9_KV=q8_0, or unset it for f16");
+    const bool kv_rotor_req = !o.kv_q8 && getenv("G9_KV") && !strcmp(getenv("G9_KV"), "rotor4");
+    if (kv_rotor_req) {
+        if (c0.qwen4)
+            throw std::runtime_error("qwen35: G9_KV=rotor4 is not supported on Qwen4 (QSA block-pooled indexer / host-KV); "
+                                     "supported on Qwen3.8-27B (1-card and G9_TSPLIT). Use G9_KV=q8_0 or unset G9_KV for f16");
+        if (o.kv_host || qsa_kv_host_env())
+            throw std::runtime_error("qwen35: G9_KV=rotor4 cannot be combined with host KV (G9_KV_HOST=1)");
+        if (c0.head_dim != 128 && c0.head_dim != 256)
+            throw std::runtime_error("qwen35: G9_KV=rotor4 requires head_dim 128 or 256");
+        if (const char * rse_ = getenv("G9_RSPLIT"); rse_ && *rse_)
+            throw std::runtime_error("qwen35: G9_KV=rotor4 is not supported with G9_RSPLIT; use 1-card or G9_TSPLIT, or G9_KV=q8_0/f16");
+    }
     const char * tse = getenv("G9_TSPLIT"), * rse = getenv("G9_RSPLIT");
     if (rse && *rse) {
         if (tse && *tse) throw std::runtime_error("G9_RSPLIT and G9_TSPLIT exclude each other");
@@ -3088,12 +3178,18 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
     }
     const int hd = c.head_dim;
     kvq8_ = o.kv_q8 || (getenv("G9_KV") && !strcmp(getenv("G9_KV"), "q8_0"));
+    kv_rotor_ = kv_rotor_req;
     if (kvq8_ && (c.head_dim != 256 || c.n_head / c.n_head_kv > 8)) throw std::runtime_error("qwen35: q8_0 KV needs head_dim 256, gqa <= 8");
-    kv_rb_ = kvq8_ ? 16 + c.head_dim : 2 * c.head_dim;
+    if (kv_rotor_ && (!c.n_head_kv || c.n_head % c.n_head_kv != 0)) throw std::runtime_error("qwen35: G9_KV=rotor4 requires n_head divisible by n_head_kv");
+    kv_rb_ = kv_rotor_ ? (int64_t) kv_rotor_row_bytes(KvQuantType::ROTOR4, c.head_dim) : kvq8_ ? 16 + c.head_dim : 2 * c.head_dim;
+    const size_t kvr_win = kv_rotor_ ? (size_t) (kvr_p_.n_sink + kvr_p_.n_ring) * c.n_head_kv * hd * 2 : 0;
+    if (kv_rotor_ && !peer_of)
+        fprintf(stderr, "qwen35: G9_KV=rotor4 active (%lld B/row, %.2fx vs f16; fp16 window %d sink + %d recent / %d ring)\n",
+                (long long) kv_rb_, (2.0 * c.head_dim) / (double) kv_rb_, kvr_p_.n_sink, kvr_p_.n_recent, kvr_p_.n_ring);
     const int nl = std::max(c.n_layer_all, c.n_layer + (drafter ? 1 : 0));
     if (o.reader && (!o.share || split_ || comm_)) throw std::runtime_error("qwen35: a reader shares another instance's weights on one card");
     const size_t kvr = o.reader ? 1 : qsa_kv_rows(c, o);   // a reader works on lent slots
-    kv_k_.resize(nl); kv_v_.resize(nl); ssm_.resize(nl); conv_.resize(nl);
+    kv_k_.resize(nl); kv_v_.resize(nl); kv_kf_.resize(nl); kv_vf_.resize(nl); ssm_.resize(nl); conv_.resize(nl);
     if (drafter) {   // only blk.<n_layer> (the nextn block); embedding and LM head come from the trunk
         mf_ = std::make_unique<GGUFFile>();
         mf_->open(o.mtp_path);
@@ -3106,6 +3202,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
                  rs_ ? cut : std::function<TensorSlice(const TensorInfo &)>(), ts_rank_);
         kv_k_[c.n_layer].alloc(kvr * c.n_head_kv * kv_rb_);
         kv_v_[c.n_layer].alloc(kvr * c.n_head_kv * kv_rb_);
+        if (kv_rotor_) { kv_kf_[c.n_layer].alloc(kvr_win); kv_vf_[c.n_layer].alloc(kvr_win); }
     }
     for (int il = 0; il < c.n_layer_all; ++il) {
         DevScope ds(owner(il));
@@ -3113,6 +3210,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
             if (il >= c.n_layer && (!o.load_mtp || drafter)) continue;   // drafter: its KV is allocated with mw_
             kv_k_[il].alloc(kvr * c.n_head_kv * kv_rb_);
             kv_v_[il].alloc(kvr * c.n_head_kv * kv_rb_);
+            if (kv_rotor_) { kv_kf_[il].alloc(kvr_win); kv_vf_[il].alloc(kvr_win); }
         } else {
             ssm_[il].alloc((size_t) c.ssm_v_heads * c.ssm_state * c.ssm_state * 4);
             conv_[il].alloc((size_t) c.conv_dim() * (c.ssm_conv - 1) * 4 * 2);   // ping-pong halves (k_gdn_head; the old path uses half 0)
@@ -3154,7 +3252,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
     if (pm_ > 0) gemm_ = std::make_unique<Gemm>(st_, o.reader);
     const size_t NB = std::max<size_t>(std::max<size_t>(NM, BMAX), pm_);   // rows of the token-row buffers
     xres_[0].alloc(NB * E * 4); xres_[1].alloc(NB * E * 4); xn_.alloc(NB * E * 4); t_.alloc(NB * E * 4);
-    const int64_t QK = std::max<int64_t>({(int64_t) F, 2 * (int64_t) E, c.qwen4 ? (int64_t) c.hcw() : 0});   // qwen4: the mixers' K = hc E
+    const int64_t QK = std::max<int64_t>({(int64_t) F, 2 * (int64_t) E, (int64_t) c.n_head * hd, c.qwen4 ? (int64_t) c.hcw() : 0});   // qwen4: the mixers' K = hc E
     q8_.alloc(NB * q8_bytes(QK) + 64);
     q8b_.alloc(NB * q8_bytes(QK) + 64);
     qkv_.alloc(NB * c.conv_dim() * 4); co_.alloc(c.conv_dim() * 4);
@@ -3202,8 +3300,9 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
     G9_CK(hipHostMalloc((void **) &tk_host_, 1024 * 4, direct_tk ? (hipHostMallocMapped | hipHostMallocCoherent) : hipHostMallocDefault));
     if (direct_tk) G9_CK(hipHostGetDevicePointer((void **) &tk_mapped_, tk_host_, 0));
     scores_.alloc((size_t) c.n_head * o.n_ctx * 4);
-    attn_part_.alloc((size_t) attn_nch() * std::max<size_t>(NM, BMAX) * c.n_head * (c.head_dim + 2) * 4);   // k_attn_split(q): <= attn_nch() chunks, NMAX tokens or BMAX batched columns
-    attn_old_ = !kvq8_ && (getenv("G9_ATTN_OLD") != nullptr || c.head_dim != 256 || c.n_head / c.n_head_kv > 8);
+    const size_t ap_nch = kv_rotor_ ? std::max<size_t>((size_t) attn_nch(), (size_t) KV_ROTOR_MAX_CHUNKS) : (size_t) attn_nch();
+    attn_part_.alloc(ap_nch * std::max<size_t>(NM, BMAX) * c.n_head * (c.head_dim + 2) * 4);   // k_attn_split(q) / kv_rotor: <= ap_nch chunks
+    attn_old_ = !kvq8_ && !kv_rotor_ && (getenv("G9_ATTN_OLD") != nullptr || c.head_dim != 256 || c.n_head / c.n_head_kv > 8);
     hrow_.resize(NB * E);
     if (c.qwen4) {
         const size_t HC = c.hc, NL = (size_t) (c.hc_rank + c.hc + 63) / 64 * 64;   // down_inject rows (v4: padded to 64)
@@ -3268,7 +3367,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
             for (size_t i = 0; i < a.size(); ++i)
                 if (a[i].n) { DevScope ds(split_ ? owner((int) i) : -1); b[i].alloc(a[i].n); G9_CK(hipMemset(b[i].p, 0, b[i].n)); }
         };
-        same(kv_k_, S.kv_k); same(kv_v_, S.kv_v); same(ssm_, S.ssm); same(conv_, S.conv);
+        same(kv_k_, S.kv_k); same(kv_v_, S.kv_v); same(kv_kf_, S.kv_kf); same(kv_vf_, S.kv_vf); same(ssm_, S.ssm); same(conv_, S.conv);
         S.hpend.alloc(hpend_.n); G9_CK(hipMemset(S.hpend.p, 0, S.hpend.n));
         if (c.qwen4) {   // per-sequence PLE history and indexer cache (images: pool_pos is allocated on the slot's first image)
             if (pconv_.n) { DevScope ds(split_ ? owner(c.ple_layer) : -1); S.pconv.alloc(pconv_.n); G9_CK(hipMemset(S.pconv.p, 0, S.pconv.n)); }
@@ -3419,8 +3518,23 @@ void Qwen35::use_slot(int s) {
     slot_ = s;
 }
 
+KvRotorCache Qwen35::kvr_cache(int il, int s) const {
+    KvRotorCache k;
+    k.type = KvQuantType::ROTOR4;
+    k.D = c_.head_dim;
+    k.n_kvh = c_.n_head_kv;
+    const bool cur = s < 0 || s == slot_;
+    k.k = (uint8_t *) (cur ? kv_k_[il].p : park_[s].kv_k[il].p);
+    k.v = (uint8_t *) (cur ? kv_v_[il].p : park_[s].kv_v[il].p);
+    k.kf = (uint16_t *) (cur ? kv_kf_[il].p : park_[s].kv_kf[il].p);
+    k.vf = (uint16_t *) (cur ? kv_vf_[il].p : park_[s].kv_vf[il].p);
+    k.p = kvr_p_;
+    k.p.seed = il;
+    return k;
+}
+
 void Qwen35::swap_state(SlotState & S) {
-        std::swap(kv_k_, S.kv_k); std::swap(kv_v_, S.kv_v); std::swap(ssm_, S.ssm); std::swap(conv_, S.conv);
+        std::swap(kv_k_, S.kv_k); std::swap(kv_v_, S.kv_v); std::swap(kv_kf_, S.kv_kf); std::swap(kv_vf_, S.kv_vf); std::swap(ssm_, S.ssm); std::swap(conv_, S.conv);
         std::swap(hpend_, S.hpend); std::swap(cl_, S.cl); std::swap(n_past_, S.n_past); std::swap(pos_off_, S.pos_off);
         std::swap(stage_cl_, S.stage_cl);
         std::swap(pconv_, S.pconv); std::swap(pcp_, S.pcp); std::swap(ptok_, S.ptok); std::swap(ik_, S.ik); std::swap(ip_, S.ip);
@@ -3497,7 +3611,7 @@ Qwen35::~Qwen35() {
             {
                 DevScope ds(T.dev);
                 T.gemm.reset();
-                if (T.st) { pk16_drop(T.st); (void) hipStreamDestroy(T.st); }
+                if (T.st) { q35_pk16_drop(T.st); (void) hipStreamDestroy(T.st); }
                 if (T.ev_out) (void) hipEventDestroy(T.ev_out);
             }
             if (T.ev_in) (void) hipEventDestroy(T.ev_in);
@@ -3517,7 +3631,7 @@ Qwen35::~Qwen35() {
     if (pin_ev_) (void) hipEventDestroy(pin_ev_);
     qsa_free();
     for (auto & c : cu_st_) if (c.second != st_) (void) hipStreamDestroy(c.second);
-    if (st_) { pk16_drop(st_); (void) hipStreamDestroy(st_); }
+    if (st_) { q35_pk16_drop(st_); (void) hipStreamDestroy(st_); }
 }
 
 void Qwen35::reset() {
@@ -3651,7 +3765,7 @@ void Qwen35::mvm(std::initializer_list<std::pair<std::string, float *>> mo, cons
         Pk16Job pj[4]; int np = 0; bool pk[4] = {};
         if (nt <= mv_cols_)
             for (int i = 0; i < n; ++i) if (pk16_use(c_, o_, rs_, *W[i])) { pj[np++] = Pk16Job{W[i], out[i], W[i]->L.N}; pk[i] = true; }
-        if (np) pk16_mv(pj, np, x, K, nt, st_);
+        if (np) q35_pk16_mv(pj, np, x, K, nt, st_);
         int i = 0;
         for (auto & p : mo) { if (i >= 4 || !pk[i]) mv(p.first, x, K, p.second, nt); ++i; }
         return;
@@ -3672,7 +3786,7 @@ void Qwen35::mv(const std::string & name, const float * x, int64_t K, float * ou
         gemm_->run(W, x, K, out, W.L.N, nt);
         return;
     }
-    if (pk16_use(c_, o_, rs_, W)) { const Pk16Job j{&W, out, W.L.N}; pk16_mv(&j, 1, x, K, nt, st_); return; }
+    if (pk16_use(c_, o_, rs_, W)) { const Pk16Job j{&W, out, W.L.N}; q35_pk16_mv(&j, 1, x, K, nt, st_); return; }
 #ifdef G9_GFX900
     if ((mv9_mask() & 8) && nt >= 3 && nt != 4 && nt <= MV9_COLS && mv9_ok_bf(W)) { const Mv9Job j{&W, out, W.L.N, 0}; mv9(m9_, nullptr, 0, nullptr, 0, &j, 1, x, K, nt, st_); return; }
 #endif
@@ -3861,13 +3975,15 @@ void Qwen35::layer_gdn(int il) {
         static const bool gpf = !getenv("G9_GDN_PF") || atoi(getenv("G9_GDN_PF")) != 0;   // 0: state loaded in step 4 (A/B)
         auto * kern = gpf ? ((ff32 ? k_gdn_head<128, 2, true> : fbf ? k_gdn_head<128, 1, true> : k_gdn_head<128, 0, true>))
                           : ((ff32 ? k_gdn_head<128, 2, false> : fbf ? k_gdn_head<128, 1, false> : k_gdn_head<128, 0, false>));
-        if (!rsg_head(il, zp))   // qwen4_rsgdn.inc (G9_RS_GDN_P4): the same head over 64 blocks, the same bits
+        const bool rsg_used = rsg_head(il, zp);   // qwen4_rsgdn.inc (G9_RS_GDN_P4): the same head over 64 blocks, the same bits
+        if (!rsg_used)
         kern<<<H, 512, 0, st_>>>((const block_q8_1 *) q8_.p, xn_.as<float>(), Wa.mat(0), Wb.mat(0), E / 32, (int64_t) Wa.L.row_bytes,
             Vv(L(il, "ssm_dt.bias")), Vv(L(il, "ssm_a")), qkv_.as<float>(), q4g_on() ? cs : cs + p * half, q4g_on() ? cs : cs + (p ^ 1) * half,
             Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, c.key_dim(), ssm_[il].as<float>(), zp,
             Vv(L(il, "ssm_norm.weight")), gn_.as<float>(), (block_q8_1 *) q8b_.p, Hk, c.eps, 1.0f / sqrtf((float) SV),
             q4g_v<&Q4Step::conv>(), q4g_on() ? (int64_t) half : 0);
-        out_gdn(il, 1);
+        if (rsg_used && !q4_fuse_q8_on()) out_gdn_f(il, 1);
+        else out_gdn(il, 1);
         return;
     }
     const int kb = mv_split(L(il, "ssm_beta.weight"), xn_.as<float>(), E, beta_.as<float>());     // tiny N: split K over blocks
@@ -3915,9 +4031,47 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
     }
     if (pbase + nt > o_.n_ctx) throw std::runtime_error("qwen35: context full");
     if (c.qwen4 && !r8 && q4_attn(il, pos4, nt, pbase, false)) return;   // QSA past the dense-exact range (qwen4_qsa.inc)
+    const bool can_q8 = [&]() -> bool {
+        if (!q4_fuse_q8_on() || nt > mv_cols_) return false;
+        const DevMat & Wo = M(L(il, "attn_output.weight"));
+        if (!Wo.quant() || pk16_use(c_, o_, rs_, Wo)) return false;
+        const int64_t K = (int64_t) c.n_head * hd;
+        if (rs_ && !rs_kcut(Wo, K)) return false;
+#ifdef G9_GFX900
+        if (rs_ && out_yf_on() && mv9_q8_on(Wo, nt)) return false;
+#endif
+        return true;
+    }();
+    RopeP rp{powf(c.rope_base, -2.0f / c.rope_dims), c.rope_dims, {c.rope_sections[0], c.rope_sections[1], c.rope_sections[2], c.rope_sections[3]}};
+    if (kv_rotor_) {
+        k_attn_prep<<<dim3(c.n_head + c.n_head_kv, nt), hd, (hd + 8) * 4, st_>>>(qg_.as<float>(), kk_.as<float>(), vv_.as<float>(),
+            Vv(L(il, "attn_q_norm.weight")), Vv(L(il, "attn_k_norm.weight")), q_.as<float>(), gate_.as<float>(),
+            (uint8_t *) kk_.as<float>(), nullptr, c.n_head, c.n_head_kv, hd, c.eps, rp,
+            pos4[0], pos4[1], pos4[2], pos4[3], 2, img_pos_);
+        const KvRotorCache kvr = kvr_cache(il);
+        const int G = c.n_head / c.n_head_kv;
+        const int step = std::max(1, kvr_p_.n_ring - kvr_p_.n_recent);
+        for (int t0 = 0; t0 < nt; t0 += step) {
+            const int n = std::min(step, nt - t0);
+            kv_rotor_store_f32(st_, kvr, kk_.as<float>() + (size_t) t0 * c.n_head_kv * hd,
+                               vv_.as<float>() + (size_t) t0 * c.n_head_kv * hd, n, pbase + t0);
+            for (int tk = t0; tk < t0 + n; ++tk) {
+                const size_t qo = (size_t) tk * c.n_head * hd;
+                kv_rotor_rotate_q(st_, kvr, q_.as<float>() + qo, q_.as<float>() + qo, G);
+                const int nch = kv_rotor_chunks(kvr, G, pbase + tk + 1);
+                kv_rotor_attn_decode(st_, kvr, q_.as<float>() + qo, G, c.attn_scale, pbase + tk, nullptr,
+                                     nullptr, 0, nch, attn_part_.as<float>(), ao_.as<float>() + qo);
+            }
+        }
+        const int n_ao = nt * c.n_head * hd;
+        k_attn_gate_q8<<<(n_ao + 255) / 256, 256, 0, st_>>>(ao_.as<float>(), gate_.as<float>(),
+                                                             can_q8 ? (block_q8_1 *) q8_.p : nullptr, n_ao);
+        if (can_q8) q8_src_ = ao_.as<float>();
+        out_attn(il, nt);
+        return;
+    }
     uint8_t * kc = (uint8_t *) kv_k_[il].p + (dg ? 0 : (size_t) pbase * c.n_head_kv * kv_rb_);
     uint8_t * vc = (uint8_t *) kv_v_[il].p + (dg ? 0 : (size_t) pbase * c.n_head_kv * kv_rb_);
-    RopeP rp{powf(c.rope_base, -2.0f / c.rope_dims), c.rope_dims, {c.rope_sections[0], c.rope_sections[1], c.rope_sections[2], c.rope_sections[3]}};
     if (r8 && idx_on_) {
         const Q4R8Index ix{kidx_.as<float>(), ik_[il].as<__half>(), Vv(L(il, "indexer.k_norm.weight")),
                            ip_[il].as<__half>(), q4_pool_pos_.as<int>(), pbase, pos_off_};
@@ -3934,7 +4088,8 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
     if (dg && nt == 1 && c.qwen4) {   // decode()'s launch below with a fixed grid: chunks past the last key are empty (m = -inf: the combine skips them)
         k_attn_split<8><<<dim3(c.n_head_kv, q4g_nch()), 256, 0, st_>>>(q_.as<float>(), kv_k_[il].as<__half>(), kv_v_[il].as<__half>(), attn_part_.as<float>(),
             q4g_v<&Q4Step::past>(1), c.n_head_kv, 32, c.attn_scale, c.n_head);
-        attn_combine(st_, attn_part_.as<float>(), gate_.as<float>(), ao_.as<float>(), q4g_nch(), c.n_head);
+        attn_combine(st_, attn_part_.as<float>(), gate_.as<float>(), ao_.as<float>(), q4g_nch(), c.n_head, can_q8 ? (block_q8_1 *) q8_.p : nullptr);
+        if (can_q8) q8_src_ = ao_.as<float>();
         out_attn(il, nt);
         return;
     }
@@ -3952,7 +4107,8 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
             case 5: G9_AG(5); break; case 6: G9_AG(6); break; case 7: G9_AG(7); break; default: G9_AG(8); break;
         }
 #undef G9_AG
-        attn_combine(st_, attn_part_.as<float>(), gate_.as<float>(), ao_.as<float>(), q4g_nch(), c.n_head);
+        attn_combine(st_, attn_part_.as<float>(), gate_.as<float>(), ao_.as<float>(), q4g_nch(), c.n_head, can_q8 ? (block_q8_1 *) q8_.p : nullptr);
+        if (can_q8) q8_src_ = ao_.as<float>();
         out_attn(il, nt);
         return;
     }
@@ -3965,8 +4121,10 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
             auto * kern = nq == 1 ? k_attn_split2<6, false, 1, 1> : nq == 2 ? k_attn_split2<6, false, 1, 2> : nq == 3 ? k_attn_split2<6, false, 1, 3>
                         : nq == 4 ? k_attn_split2<6, false, 1, 4> : k_attn_split2<6, false, 1, 5>;
             kern<<<gr, 256, 0, st_>>>(q_.as<float>() + qo, Kp, Vp, attn_part_.as<float>(), q4g_v<&Q4Step::past>(g0 + 1), c.n_head_kv, CH, c.attn_scale, c.n_head);
-            attn_combine(st_, attn_part_.as<float>(), gate_.as<float>() + qo, ao_.as<float>() + qo, nch, nq * c.n_head);
+            attn_combine(st_, attn_part_.as<float>(), gate_.as<float>() + qo, ao_.as<float>() + qo, nch, nq * c.n_head,
+                         can_q8 ? (block_q8_1 *) q8_.p + qo / 32 : nullptr);
         }
+        if (can_q8) q8_src_ = ao_.as<float>();
         out_attn(il, nt);
         return;
     }
@@ -3982,7 +4140,8 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
                   else k_attn_splitq<6, NQ><<<gr, 256, 0, st_>>>(q_.as<float>(), kv_k_[il].as<__half>(), kv_v_[il].as<__half>(), attn_part_.as<float>(), n0, c.n_head_kv, CH, c.attn_scale, c.n_head)
         switch (nt) { case 2: G9_AQ(2); break; case 3: G9_AQ(3); break; case 4: G9_AQ(4); break; default: G9_AQ(5); break; }
 #undef G9_AQ
-        attn_combine(st_, attn_part_.as<float>(), gate_.as<float>(), ao_.as<float>(), nch, nt * c.n_head);
+        attn_combine(st_, attn_part_.as<float>(), gate_.as<float>(), ao_.as<float>(), nch, nt * c.n_head, can_q8 ? (block_q8_1 *) q8_.p : nullptr);
+        if (can_q8) q8_src_ = ao_.as<float>();
         out_attn(il, nt);
         return;
     }
@@ -4008,8 +4167,10 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
             switch (nq) { case 1: G9_AP(1); break; case 2: G9_AP(2); break; case 3: G9_AP(3); break; case 4: G9_AP(4); break; default: G9_AP(5); break; }
 #undef G9_AP
             const size_t qo = (size_t) g0 * c.n_head * hd;
-            attn_combine(st_, attn_part_.as<float>(), gate_.as<float>() + qo, ao_.as<float>() + qo, nch, nq * c.n_head);
+            attn_combine(st_, attn_part_.as<float>(), gate_.as<float>() + qo, ao_.as<float>() + qo, nch, nq * c.n_head,
+                         can_q8 ? (block_q8_1 *) q8_.p + qo / 32 : nullptr);
         }
+        if (can_q8) q8_src_ = ao_.as<float>();
         out_attn(il, nt);
         return;
     }
@@ -4038,9 +4199,11 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
         if (r8 && nt == 1) {
             q4_r8_combine(st_, attn_part_.as<float>(), gate_.as<float>(), ao_.as<float>(), q8_.p, c.n_head, Q4R8Chunks{{nch}});
             q8_src_ = ao_.as<float>();
-        } else attn_combine(st_, attn_part_.as<float>(), gate_.as<float>() + qo, ao_.as<float>() + qo, nch, c.n_head);
+        } else attn_combine(st_, attn_part_.as<float>(), gate_.as<float>() + qo, ao_.as<float>() + qo, nch, c.n_head,
+                            can_q8 ? (block_q8_1 *) q8_.p + qo / 32 : nullptr);
     }
     }
+    if (!attn_old_ && can_q8 && !(r8 && nt == 1)) q8_src_ = ao_.as<float>();
     out_attn(il, nt);
 }
 
@@ -4080,16 +4243,17 @@ void Qwen35::ffn_dense(int il, int nt, const char * gate, const char * up, const
     mvm({{gn, fg_.as<float>()}, {un, fu_.as<float>()}}, xn_.as<float>(), E, nt);
     const int n = nt * F;
     static const bool pack = !getenv("G9_DENSE_PACK") || atoi(getenv("G9_DENSE_PACK"));
-    if (pack && !c_.moe && nt > 1 && nt <= mv_cols_ && F % 32 == 0) {
+    if (pack && !c_.moe && nt >= 1 && nt <= mv_cols_ && F % 32 == 0) {
         const DevMat & Wd = M(dn);
         if (Wd.quant() && Wd.L.K == F && !pk16_use(c_, o_, rs_, Wd)) {
             const float4 *g = fg_.as<float4>(), *u = fu_.as<float4>();
             const int groups = n / 8, blocks = (groups + 127) / 128;
-            if (mv_q8_glu_ok(Wu, Wg))
+            if (nt > 1 && mv_q8_glu_ok(Wu, Wg))
                 k_ffn_pack8<true><<<blocks,128,0,st_>>>(g,u,(block_q8_1 *)q8_.p,groups);
             else k_ffn_pack8<false><<<blocks,128,0,st_>>>(g,u,(block_q8_1 *)q8_.p,groups);
             q8_src_ = nullptr;
-            mv_q8(Wd, 0, q8_.p, F / QK8, out, Wd.L.N, nt, st_);
+            if (nt == 1) mvq(Wd, out);
+            else mvq8n(Wd, q8_.p, F / QK8, out, Wd.L.N, nt);
             return;
         }
     }
@@ -4960,7 +5124,7 @@ const float * Qwen35::decode(int token, const float * embd, const int * pos4in) 
     go_far();
     // G9_27B_GRAPH (graph27.inc): the layers as a decode graph; its input row from pinned memory (a pageable copy is not ordered before a replay)
     struct End { Qwen35 & m; ~End() { m.q4g_end(); } } end{*this};
-    const bool g27 = !pos4in && g27_begin(0, 1, n_past_);
+    const bool g27 = !pos4in && !kv_rotor_ && g27_begin(0, 1, n_past_);
     const int cur0 = cur_;
     if (float * pin = g27 ? q4_stage(0, 1) : nullptr) {
         memcpy(pin, embd, (size_t) E * 4);
@@ -5066,6 +5230,31 @@ void Qwen35::layer_attn_b(int il, const int * slots, int B) {
     mvm({{L(il, "attn_q.weight"), qg_.as<float>()}, {L(il, "attn_k.weight"), kk_.as<float>()}, {L(il, "attn_v.weight"), vv_.as<float>()}},
         xn_.as<float>(), E, B);
     RopeP rp{powf(c.rope_base, -2.0f / c.rope_dims), c.rope_dims, {c.rope_sections[0], c.rope_sections[1], c.rope_sections[2], c.rope_sections[3]}};
+    const bool can_q8 = q4_fuse_q8_on() && B <= mv_cols_ && M(L(il, "attn_output.weight")).quant() &&
+                        !pk16_use(c_, o_, rs_, M(L(il, "attn_output.weight"))) && !rs_;
+    if (kv_rotor_) {
+        const int G = nh / nkv;
+        for (int b = 0; b < B; ++b) {
+            const int s = slots[b], pb = st_np(s), n_kv = pb + 1;
+            const size_t qo = (size_t) b * nh * hd, ko = (size_t) b * nkv * hd;
+            k_attn_prep<<<dim3(nh + nkv, 1), hd, (hd + 8) * 4, st_>>>(qg_.as<float>() + (size_t) b * 2 * nh * hd, kk_.as<float>() + ko,
+                vv_.as<float>() + ko, Vv(L(il, "attn_q_norm.weight")), Vv(L(il, "attn_k_norm.weight")), q_.as<float>() + qo,
+                gate_.as<float>() + qo, (uint8_t *) (kk_.as<float>() + ko), nullptr, nh, nkv, hd, c.eps, rp,
+                pb + st_po(s), pb + st_po(s), pb + st_po(s), pb + st_po(s), 2);
+            const KvRotorCache kvr = kvr_cache(il, s);
+            kv_rotor_store_f32(st_, kvr, kk_.as<float>() + ko, vv_.as<float>() + ko, 1, pb);
+            kv_rotor_rotate_q(st_, kvr, q_.as<float>() + qo, q_.as<float>() + qo, G);
+            const int nch = kv_rotor_chunks(kvr, G, n_kv);
+            kv_rotor_attn_decode(st_, kvr, q_.as<float>() + qo, G, c.attn_scale, pb, nullptr, nullptr, 0, nch,
+                                 attn_part_.as<float>(), ao_.as<float>() + qo);
+        }
+        const int n_ao = B * nh * hd;
+        k_attn_gate_q8<<<(n_ao + 255) / 256, 256, 0, st_>>>(ao_.as<float>(), gate_.as<float>(),
+                                                             can_q8 ? (block_q8_1 *) q8_.p : nullptr, n_ao);
+        if (can_q8) q8_src_ = ao_.as<float>();
+        out_attn(il, B);
+        return;
+    }
     if (attn_old_ || nh / nkv > 8) throw std::runtime_error("qwen35: decode_batch needs the split attention kernels");
     for (int b = 0; b < B; ++b) {   // decode()'s attention for column b on its slot's cache
         const int s = slots[b], pb = st_np(s), n_kv = pb + 1;
@@ -5088,8 +5277,10 @@ void Qwen35::layer_attn_b(int il, const int * slots, int B) {
             case 5: G9_AS(5); break; case 6: G9_AS(6); break; case 7: G9_AS(7); break; default: G9_AS(8); break;
         }
 #undef G9_AS
-        attn_combine(st_, attn_part_.as<float>(), gate_.as<float>() + qo, ao_.as<float>() + qo, nch, nh);
+        attn_combine(st_, attn_part_.as<float>(), gate_.as<float>() + qo, ao_.as<float>() + qo, nch, nh,
+                     can_q8 ? (block_q8_1 *) q8_.p + qo / 32 : nullptr);
     }
+    if (can_q8) q8_src_ = ao_.as<float>();
     out_attn(il, B);
 }
 
@@ -5103,7 +5294,7 @@ void Qwen35::forward_n(const int32_t * toks, int n) {
     for (int i = 0; i < n; ++i) embed_row(f_, *emb_, toks[i], hrow_.data() + (size_t) i * E);
     go_far();
     struct End { Qwen35 & m; ~End() { m.q4g_end(); } } end{*this};   // G9_27B_GRAPH: as decode()'s
-    const bool g27 = g27_begin(1, n, n_past_);
+    const bool g27 = !kv_rotor_ && g27_begin(1, n, n_past_);
     const int cur0 = cur_;
     if (float * pin = g27 ? q4_stage(0, n) : nullptr) {
         memcpy(pin, hrow_.data(), (size_t) n * E * 4);
@@ -5142,6 +5333,7 @@ void Qwen35::bench_depth(int n) {
     if (n >= o_.n_ctx) throw std::runtime_error("qwen35: depth >= ctx");
     zero_state(kv_k_);
     zero_state(kv_v_);
+    if (kv_rotor_) { zero_state(kv_kf_); zero_state(kv_vf_); }
     if (idx_on_) { qsa_bench_depth(n); mid_kvh_reset(); }
     G9_CK(hipStreamSynchronize(st_));
     n_past_ = n;
@@ -5164,7 +5356,7 @@ std::vector<StateRegion> Qwen35::state_regions() {
 
 std::vector<StateRegion> Qwen35::seq_regions(int n) {
     std::vector<StateRegion> r;
-    if (kvh_ || split_ || ts_ || n < 0 || n > o_.n_ctx) return r;
+    if (kvh_ || kv_rotor_ || split_ || ts_ || n < 0 || n > o_.n_ctx) return r;
     const size_t kb = (size_t) n * c_.n_head_kv * kv_rb_;
     for (size_t il = 0; il < kv_k_.size(); ++il)
         if (kv_k_[il].p) { r.push_back({kv_k_[il].p, kb}); r.push_back({kv_v_[il].p, kb}); }
@@ -5254,10 +5446,14 @@ const float * Qwen35::mtp(const float * h, const int32_t * toks, int n, int pos0
     if (!embd) { for (int i = 0; i < n; ++i) embed_row(f_, *emb_, toks[i], hrow_.data() + (size_t) i * E); embd = hrow_.data(); }
     mtp_upload(embd, n);
     const std::string nx = L(il, "nextn.");
-    // concat [rms(e) * enorm, rms(h) * hnorm] (llama.cpp graph_mtp order)
-    k_rmsnorm<256><<<n, 256, 0, st_>>>(mtpe_.as<float>(), Vv(nx + "enorm.weight"), cat_.as<float>(), E, c.eps, E, 2 * E);
+    // concat [rms(e) * enorm, rms(h) * hnorm] (llama.cpp graph_mtp order), fusing q8_1 emission for eh_proj when quantized
+    const bool fq_mtp = q4_fuse_q8_on() && n <= mv_cols_ && E % 32 == 0 && M(nx + "eh_proj.weight").quant() &&
+                        !pk16_use(c_, o_, rs_, M(nx + "eh_proj.weight"));
+    block_q8_1 * q8_cat = fq_mtp ? (block_q8_1 *) q8_.p : nullptr;
+    k_rmsnorm<256><<<n, 256, 0, st_>>>(mtpe_.as<float>(), Vv(nx + "enorm.weight"), cat_.as<float>(), E, c.eps, E, 2 * E, q8_cat, 2 * E / 32);
     h = ts_h(h, (size_t) n * E);
-    k_rmsnorm<256><<<n, 256, 0, st_>>>(h, Vv(nx + "hnorm.weight"), cat_.as<float>() + E, E, c.eps, E, 2 * E);
+    k_rmsnorm<256><<<n, 256, 0, st_>>>(h, Vv(nx + "hnorm.weight"), cat_.as<float>() + E, E, c.eps, E, 2 * E, q8_cat ? q8_cat + E / 32 : nullptr, 2 * E / 32);
+    if (fq_mtp) q8_src_ = cat_.as<float>();
     mv(nx + "eh_proj.weight", cat_.as<float>(), 2 * E, xres_[cur_].as<float>(), n);
     int pos4[4] = {pos0 + pos_off_, pos0 + pos_off_, pos0 + pos_off_, pos0 + pos_off_};
     norm_q8(nullptr, Vv(L(il, "attn_norm.weight")), n);

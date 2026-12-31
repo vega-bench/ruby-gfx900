@@ -846,11 +846,24 @@ static __device__ __forceinline__ void load_words(const uint8_t * sb, int lane, 
     constexpr int Q = W / 4;
 #pragma unroll
     for (int q = LO / 4; q <= (HI - 1) / 4 && q < Q; ++q) {
+#ifdef G9_GFX900
+        const u32x4 v = g9_nt_load((const GAS u32x4 *) (sb + q * 1024) + lane);
+#elif defined(__HIP_DEVICE_COMPILE__)
         const u32x4 v = __builtin_nontemporal_load((const GAS u32x4 *) (sb + q * 1024) + lane);
+#else
+        const u32x4 v = *((const GAS u32x4 *) (sb + q * 1024) + lane);
+#endif
         wv[4 * q + 0] = v.x; wv[4 * q + 1] = v.y; wv[4 * q + 2] = v.z; wv[4 * q + 3] = v.w;
     }
 #pragma unroll
-    for (int w = 4 * Q > LO ? 4 * Q : LO; w < HI; ++w) wv[w] = __builtin_nontemporal_load((const GAS uint32_t *) (sb + Q * 1024 + (w - 4 * Q) * 256) + lane);
+    for (int w = 4 * Q > LO ? 4 * Q : LO; w < HI; ++w)
+#ifdef G9_GFX900
+        wv[w] = g9_nt_load((const GAS uint32_t *) (sb + Q * 1024 + (w - 4 * Q) * 256) + lane);
+#elif defined(__HIP_DEVICE_COMPILE__)
+        wv[w] = __builtin_nontemporal_load((const GAS uint32_t *) (sb + Q * 1024 + (w - 4 * Q) * 256) + lane);
+#else
+        wv[w] = *((const GAS uint32_t *) (sb + Q * 1024 + (w - 4 * Q) * 256) + lane);
+#endif
 }
 
 // one block's products for NT columns (variant V); yb: column 0's q8_1 ints for the block
@@ -907,7 +920,7 @@ static __device__ __forceinline__ void fast_blocks_tailn(const uint8_t * sb, int
             uint32_t wv[W];
             constexpr int LO = B * BS / 4, HI = ((B + 1) * BS + 3) / 4;
 #pragma unroll
-            for (int w = LO; w < HI; ++w) wv[w] = w < W_tail ? ((const GAS uint32_t *) (sb + w * 256))[lane] : 0u;
+            for (int w = LO; w < HI; ++w) wv[w] = w < W_tail ? g9_nt_load((const GAS uint32_t *) (sb + w * 256) + lane) : 0u;
             fast_blk<T, NT, V, B * BS>(wv, y0 + (yoff + B * BPQ) * 9, ystride, lds, acc);
         }
         fast_blocks_tailn<T, NT, V, B + 1, G, BS, BPQ, W>(sb, lane, y0, ystride, yoff, acc, lds, rem, W_tail);
@@ -981,7 +994,7 @@ static __device__ __forceinline__ void mv_fast_body(const uint8_t * __restrict__
         } else {
             uint32_t wv[W];
 #pragma unroll
-            for (int w = 0; w < W; ++w) wv[w] = w < W_tail ? ((const GAS uint32_t *) (sb + w * 256))[lane] : 0u;
+            for (int w = 0; w < W; ++w) wv[w] = w < W_tail ? g9_nt_load((const GAS uint32_t *) (sb + w * 256) + lane) : 0u;
 #pragma unroll
             for (int t = 0; t < NT; ++t) fast_blocks_tail<T, 0, G, BS, BPQ>(wv, y0 + (t * ystride + (int64_t) j * G * BPQ) * 9, acc[t], lds, rem);
         }
@@ -1047,7 +1060,7 @@ __device__ __forceinline__ void quad_f32(const F32Jobs & f, int z) {
         for (int k0 = t; k0 < n; k0 += 9 * 256) {
             float va[9], vb[9];
 #pragma unroll
-            for (int u = 0; u < 9; ++u) { const int k = k0 + u * 256; va[u] = k < n ? w[k] : 0.0f; vb[u] = k < n ? x[k] : 0.0f; }
+            for (int u = 0; u < 9; ++u) { const int k = k0 + u * 256; va[u] = k < n ? g9_nt_load(w + k) : 0.0f; vb[u] = k < n ? x[k] : 0.0f; }
 #pragma unroll
             for (int u = 0; u < 9; ++u) if (k0 + u * 256 < n) s = fmaf(va[u], vb[u], s);   // mv.hip is built without contraction: the FMA of inkling.hip's strided_dot by hand
         }

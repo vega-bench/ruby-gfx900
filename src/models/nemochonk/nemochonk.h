@@ -43,6 +43,8 @@ constexpr int NEMO_SPEC_COLS = 16;
 
 struct NemoCard;
 class CommN;
+class CpuExpTier;
+struct MoeBufs;
 
 // The indexer's top-K kernels alone, on the current card (tests). Row r of scores [rows][stride] has n_kv0 + r keys; out [rows][topk], -1
 // where nothing was written. rows 1: decode()'s kernel, else the batched one. radix: G9_NEMO_TOPK_RADIX's
@@ -148,6 +150,10 @@ private:
     // Dynamic LFU ExpCache host state (shared across symmetric cards)
     struct ExpState;
     std::unique_ptr<ExpState> exp_;
+    // Host CPU cold-expert execution tier (G9_CPU_TIER=1, opt-in default 0)
+    std::unique_ptr<CpuExpTier> cpu_tier_;
+    int * h_cpu_ids_ = nullptr;                   // pinned [VX * n_expert_used] router ids for CPU tier
+    const float * d_cpu_lat_out_ = nullptr;       // mapped device alias of cpu_tier_->mailbox().outputs (rank 0)
     struct PfScratch;                             // reusable host buffers of forward_chunk
     std::unique_ptr<PfScratch> pf_;
     int vmax_ = 0;                                // widest verify_n
@@ -163,6 +169,9 @@ private:
     void top2_rows(int row0, int n, int32_t * ids, float * lead) const;
     // one step of all cards: rec's kernels, captured once a key and replayed (DGraphs), d_pos = pos
     void launch_step(uint64_t key, int pos, const std::function<void(NemoCard &)> & rec);
+    void run_moe_cpu_tier(int il, int T, const std::function<MoeBufs(const NemoCard &)> & get_bufs);
+    void decode_cpu_tier(int pos, int var);
+    void verify_cpu_tier(int K, int pos0, int var, int n_plain);
     void mtp_settle();
     void finish_async_swaps(bool wait);
     void maybe_promote(int n_tok, bool force_stats = false, bool force_promo = false);
