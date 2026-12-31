@@ -106,6 +106,58 @@ static int gl_most_drafts(GlDflCtl & ctl, int n) {
     return ctl.pick(one, std::min(n, dfl2::P));
 }
 
+// Token-tree speculative verification knobs (G9_GL_TREE=1, opt-in default 0; G9_GL_HYBRID_TREE=1 injects lookup Branch B)
+struct GlTreeCfg {
+    bool on = false;
+    bool hybrid = false;
+    int fixed_w = 0;         // G9_GL_TREE_W (0: adaptive over {8, 12, 16}; else clamped 2..16)
+    int top_k = 3;           // G9_GL_TREE_K (1..4)
+    int lk_max = 6;          // G9_GL_HYBRID_LK_N (1..14)
+    GlTreeCfg() {
+        on = getenv("G9_GL_TREE") && atoi(getenv("G9_GL_TREE")) != 0;
+        const char * hy = getenv("G9_GL_HYBRID_TREE");
+        hybrid = on && (!hy || atoi(hy) != 0);
+        if (const char * w = getenv("G9_GL_TREE_W"); w && *w) fixed_w = std::max(2, std::min(GlTreeSpec::MAX_NODES, atoi(w)));
+        if (const char * k = getenv("G9_GL_TREE_K"); k && *k) top_k = std::max(1, std::min(dfl2::TreeCand::MAX_K, atoi(k)));
+        if (const char * l = getenv("G9_GL_HYBRID_LK_N"); l && *l) lk_max = std::max(1, std::min(GlTreeSpec::MAX_NODES - 2, atoi(l)));
+    }
+};
+
+// Build an expected-acceptance optimal sparse DFlash-2 (+ optional hybrid lookup) token tree from an already-finished lattice.
+static dfl2::TreeBuildResult gl_build_draft_tree(const GlTreeCfg & cfg, const GlDflCtl & ctl, const DFlash2Drafter & dft,
+        int32_t root_tok, int room, const int32_t * lk_toks, int lk_n, GlTreeSpec & best_tree) {
+    const int cap_w = std::min(GlTreeSpec::MAX_NODES, room + 1);
+    auto make_for = [&](int w, GlTreeSpec & t) {
+        dfl2::TreeBuildOpts bo;
+        bo.max_nodes = std::min(w, cap_w);
+        bo.max_depth = std::min(room, dft.lattice_rows());
+        bo.top_k = cfg.top_k;
+        bo.cal = ctl.cal;
+        if (cfg.hybrid && lk_toks && lk_n > 0) {
+            bo.lk_toks = lk_toks;
+            bo.lk_n = lk_n;
+            bo.lk_max_nodes = cfg.lk_max;
+        }
+        return dfl2::build_lattice_tree(dft.lattice(), dft.lattice_rows(), root_tok, bo, t);
+    };
+    if (cfg.fixed_w > 0 || cap_w <= 8) return make_for(cfg.fixed_w > 0 ? cfg.fixed_w : cap_w, best_tree);
+    static constexpr int CAND_W[3] = {8, 12, 16};
+    static constexpr int CTL_IX[3] = {2, 3, 4};   // GlDflCtl::W = {3, 5, 7, 11, 15} -> verify widths {4, 6, 8, 12, 16}
+    dfl2::TreeBuildResult best_res{};
+    float best_rate = -1.0f;
+    for (int i = 0; i < 3; ++i) {
+        const int w = std::min(CAND_W[i], cap_w);
+        if (i > 0 && w == std::min(CAND_W[i - 1], cap_w)) continue;
+        GlTreeSpec cand;
+        const dfl2::TreeBuildResult r = make_for(w, cand);
+        const float ms = ctl.td + ctl.tv(CTL_IX[i]);
+        const float exp_tok = 1.0f + r.expected_acc + (r.lk_added > 0 ? 0.35f : 0.0f);
+        const float rate = ms > 0.0f ? exp_tok / ms : exp_tok;
+        if (rate > best_rate) { best_rate = rate; best_tree = cand; best_res = r; }
+    }
+    return best_res;
+}
+
 // the target's half of DFlash-2: its embeddings and lm head, and the two cards' hooks under the tensor split
 static DFlash2Target gl_dflash_target(Glimmer * g, const GGUFFile & f) {
     DFlash2Target tg;
@@ -204,9 +256,10 @@ public:
                 m_->set_on_tap_rank([this](int r, const float * rows, int n, int pos0) { if (!defer_tap_) dft_->ingest_rank(r, dctx_, rows, n, pos0); });
             else
                 m_->on_tap = [this](const float * rows, int n, int pos0) { if (!defer_tap_) dft_->ingest(dctx_, rows, n, pos0); };
-            fprintf(stderr, "g9-server: Muse Glimmer: DFlash-2 drafter %s (%.2f GB on home card, up to %d drafts a cycle%s, taps %d/%d/%d/%d/%d%s)\n",
+            fprintf(stderr, "g9-server: Muse Glimmer: DFlash-2 drafter %s (%.2f GB on home card, up to %d drafts a cycle%s, taps %d/%d/%d/%d/%d%s%s)\n",
                     dflash.c_str(), dft_->weight_bytes() / 1e9, op.n_max, ctl_.on ? " (adaptive)" : "", dft_->taps()[0], dft_->taps()[1], dft_->taps()[2], dft_->taps()[3], dft_->taps()[4],
-                    dft_->tsplit() ? ", tensor-split" : "");
+                    dft_->tsplit() ? ", tensor-split" : "",
+                    tree_cfg_.on ? (tree_cfg_.hybrid ? ", token-tree+hybrid" : ", token-tree") : "");
         }
         init_ckpt();
         live_.n_ctx.store(n_ctx_, std::memory_order_relaxed);
@@ -429,7 +482,7 @@ public:
             std::vector<float> kv(tkK > 1 ? (size_t) Glimmer::NMAX * tkK : 0);
             std::vector<int32_t> in(Glimmer::NMAX), ids(Glimmer::NMAX);
             int32_t d[Glimmer::NMAX], lkd[Glimmer::NMAX];
-            float conf[dfl2::P];
+            float conf[dfl2::P] = {};
             const int lk_n = gl_lookup_n();
             namespace gl = g9::glimmer;
             gl::ThinkBudget tb;   // counts by the tokens drawn, so ahead of take() inside a pass
@@ -498,6 +551,7 @@ public:
             };
             long n_lk = 0, n_dfl = 0, n_plain = 0, acc_lk = 0, acc_dfl = 0, dr_lk = 0, dr_dfl = 0;
             long n_pool = 0, acc_pool = 0, dr_pool = 0;   // of the lookup's: the n-gram tables'
+            long n_tree = 0, tree_nodes_sum = 0, tree_acc_sum = 0, tree_branch_hits = 0, tree_hyb_inj = 0;
             double dfl_ms = 0;
             bool warned = false;
             auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
@@ -545,6 +599,8 @@ public:
                     if (use_dworth && !dworth.draft()) return;
                     const int most = gl_most_drafts(ctl_, cy.room);
                     cy.ask = use_dlen ? std::min(most, dlen.next()) : most;
+                    if (tree_cfg_.on && tree_cfg_.fixed_w > 1)
+                        cy.ask = std::min({cy.room, dfl2::P, std::max(cy.ask, tree_cfg_.fixed_w - 1)});
                     cy.tq = clk::now();
                     dft_->draft_queue(dctx_, pend, m.n_past(), cy.ask);
                     cy.queued = true;
@@ -582,36 +638,68 @@ public:
                 const bool sent = flush();
                 int nd = cy.nd, src = cy.src;
                 double t_draft = 0;
+                GlTreeSpec tree;
+                dfl2::TreeBuildResult tres{};
+                bool use_tree = false;
                 if (cy.queued) {   // also when the client has left: nothing of this reply stays on the stream
                     nd = dft_->draft_finish(d, conf);
                     t_draft = ms(cy.tq, clk::now());
-                    nd = ctl_.pick(conf, std::min(nd, cy.room));
+                    if (tree_cfg_.on) {
+                        tres = gl_build_draft_tree(tree_cfg_, ctl_, *dft_, pend, cy.room, cy.lk_c > 0 ? lkd : nullptr, cy.lk_c, tree);
+                        if (tree.n_nodes > 1 && !tree.is_linear()) {
+                            use_tree = true;
+                            nd = tree.n_nodes - 1;
+                        } else if (tree.n_nodes > 1) {
+                            nd = tree.n_nodes - 1;
+                            for (int k = 0; k < nd; ++k) d[k] = tree.tok[1 + k];
+                        } else {
+                            nd = 0;
+                        }
+                    } else {
+                        nd = ctl_.pick(conf, std::min(nd, cy.room));
+                    }
                     src = 2;
                 }
                 if (!sent) { out.finish = "cancelled"; break; }
-                if (nd == 0 && cy.lk_c > 0) { nd = cy.lk_c; src = 1; std::copy(lkd, lkd + nd, d); }
-                for (int k = 0; k < nd; ++k) if (d[k] < 0) { nd = k; break; }   // never an image row's placeholder
-                if (nd == 0) src = 0;
-                in[0] = pend;
-                for (int k = 0; k < nd; ++k) in[1 + k] = d[k];
+                if (!use_tree) {
+                    if (nd == 0 && cy.lk_c > 0) { nd = cy.lk_c; src = 1; std::copy(lkd, lkd + nd, d); }
+                    for (int k = 0; k < nd; ++k) if (d[k] < 0) { nd = k; break; }   // never an image row's placeholder
+                    if (nd == 0) src = 0;
+                    in[0] = pend;
+                    for (int k = 0; k < nd; ++k) in[1 + k] = d[k];
+                }
                 const auto tv = clk::now();
-                if (nd == 0) {
-                    defer_tap_ = !use_dfl;
-                    m.decode(pend);
-                } else {
-                    defer_tap_ = true;   // ingest only the 1 + a accepted rows after verify
-                    m.forward_n(in.data(), 1 + nd);
-                }
-                // verify: drafts 0 .. a - 1 equal the tokens drawn from the rows before them. A stop token is never one of them: it
-                // is `next`, which ends the reply outside the state, as in a plain decode; so is the token that reaches the budget
-                rows_in(1 + nd);
                 int32_t next;
-                const int a = gl::verify_drafts(in.data() + 1, nd, draw, [&](int32_t y) { return ends(y) || tb.due(); }, next);
-                const auto te = clk::now();
-                if (nd > 0) {
-                    m.commit(1 + a);
+                int a = 0;
+                if (use_tree) {
+                    defer_tap_ = true;
+                    m.verify_tree(tree, m.n_past());
+                    rows_in(tree.n_nodes);
+                    int acc_nodes[GlTreeSpec::MAX_NODES];
+                    a = gl_tree_verify(tree, draw, [&](int32_t y) { return ends(y) || tb.due(); }, acc_nodes, in.data(), next);
+                    m.commit_tree(tree, acc_nodes, 1 + a, m.n_past());
                     if (use_dfl) dft_->ingest(dctx_, m.tap_buffer(), 1 + a, m.tap_pos0());
+                    ++n_tree; tree_nodes_sum += tree.n_nodes; tree_acc_sum += a;
+                    if (tres.lk_added > 0) ++tree_hyb_inj;
+                    for (int j = 1; j <= a; ++j) if (acc_nodes[j] != j) { ++tree_branch_hits; break; }
+                } else {
+                    if (nd == 0) {
+                        defer_tap_ = !use_dfl;
+                        m.decode(pend);
+                    } else {
+                        defer_tap_ = true;   // ingest only the 1 + a accepted rows after verify
+                        m.forward_n(in.data(), 1 + nd);
+                    }
+                    // verify: drafts 0 .. a - 1 equal the tokens drawn from the rows before them. A stop token is never one of them: it
+                    // is `next`, which ends the reply outside the state, as in a plain decode; so is the token that reaches the budget
+                    rows_in(1 + nd);
+                    a = gl::verify_drafts(in.data() + 1, nd, draw, [&](int32_t y) { return ends(y) || tb.due(); }, next);
+                    if (nd > 0) {
+                        m.commit(1 + a);
+                        if (use_dfl) dft_->ingest(dctx_, m.tap_buffer(), 1 + a, m.tap_pos0());
+                    }
                 }
+                const auto te = clk::now();
                 cur_.insert(cur_.end(), in.begin(), in.begin() + 1 + a);
                 ix_.extend(cur_);
                 if (learn) stack_.observe_tokens(in.data(), 1 + a);
@@ -640,6 +728,9 @@ public:
                         out.cycles ? (double) (out.cycles + out.accepted) / out.cycles : 0.0, gate_.n_short, gate_.n_cool, gate_.n_rate);
             if (n_pool > 0)
                 fprintf(stderr, "g9-server: Muse Glimmer drafts: %ld of the lookup's cycles from the n-gram tables, %ld/%ld kept\n", n_pool, acc_pool, dr_pool);
+            if (n_tree > 0)
+                fprintf(stderr, "g9-server: Muse Glimmer token-tree: %ld cycles, avg %.1f nodes, avg %.2f accepted drafts, %ld off-spine branch hits, %ld hybrid lookup injections\n",
+                        n_tree, (double) tree_nodes_sum / n_tree, (double) tree_acc_sum / n_tree, tree_branch_hits, tree_hyb_inj);
             if (n_dfl > 0 && ctl_.on)
                 fprintf(stderr, "g9-server: Muse Glimmer DFlash-2 passes by drafts verified: 3: %ld, 5: %ld, 7: %ld, 11: %ld, 15: %ld; verify %.1f / %.1f / %.1f / %.1f / %.1f ms, "
                                 "draft %.1f ms, confidence x %.2f\n", ctl_.picked[0], ctl_.picked[1], ctl_.picked[2], ctl_.picked[3], ctl_.picked[4],
@@ -780,6 +871,7 @@ private:
     NgramStack stack_{pools_};
     GlLookGate gate_;               // lookup vs DFlash-2
     GlDflCtl ctl_;                  // how many of DFlash-2's drafts to verify (its times hold for the process)
+    GlTreeCfg tree_cfg_;            // G9_GL_TREE / G9_GL_HYBRID_TREE
     std::vector<StateRegion> part_[2];   // a checkpoint's regions, by card
     size_t part_bytes_ = 0;              // ... of card 0
     DevBuf bounds_;                      // DFlash2Ctx::Bounds, as a region
@@ -1555,7 +1647,7 @@ private:
         GenOut & out = S.job->out;
         const auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
         int32_t d[Glimmer::NMAX], lkd[Glimmer::NMAX], in[Glimmer::NMAX];
-        float conf[dfl2::P];
+        float conf[dfl2::P] = {};
         const auto tc = clk::now();
         const int room = std::min({Glimmer::NMAX - 1, S.max_new - out.n_gen, n_ctx_ - m.n_past() - 2});
         const bool dfl_ok = S.use_dfl && room > 0 && S.dctx.hi == m.n_past();   // not after shared steps: the next pass's taps start it again
@@ -1571,37 +1663,67 @@ private:
         const bool use_dlen = ctl_.on && GlDraftLen::enabled();
         const bool use_dworth = ctl_.on && GlDraftWorth::enabled();
         int ask = 0;
+        GlTreeSpec tree;
+        bool use_tree = false;
         if (nd == 0 && dfl_ok && (!use_dworth || S.dworth.draft())) {
             const int most = gl_most_drafts(ctl_, room);
             ask = use_dlen ? std::min(most, S.dlen.next()) : most;
+            if (tree_cfg_.on && tree_cfg_.fixed_w > 1)
+                ask = std::min({room, dfl2::P, std::max(ask, tree_cfg_.fixed_w - 1)});
             const auto tq = clk::now();
             dft_->draft_queue(S.dctx, S.pend, m.n_past(), ask);
             nd = dft_->draft_finish(d, conf);
             t_draft = ms(tq, clk::now());
-            nd = ctl_.pick(conf, std::min(nd, room));
+            if (tree_cfg_.on) {
+                (void) gl_build_draft_tree(tree_cfg_, ctl_, *dft_, S.pend, room, lk_c > 0 ? lkd : nullptr, lk_c, tree);
+                if (tree.n_nodes > 1 && !tree.is_linear()) {
+                    use_tree = true;
+                    nd = tree.n_nodes - 1;
+                } else if (tree.n_nodes > 1) {
+                    nd = tree.n_nodes - 1;
+                    for (int k = 0; k < nd; ++k) d[k] = tree.tok[1 + k];
+                } else {
+                    nd = 0;
+                }
+            } else {
+                nd = ctl_.pick(conf, std::min(nd, room));
+            }
             src = 2;
         }
-        if (nd == 0 && lk_c > 0) { nd = lk_c; src = 1; std::copy(lkd, lkd + nd, d); }
-        for (int k = 0; k < nd; ++k) if (d[k] < 0) { nd = k; break; }   // never an image row's placeholder
-        if (nd == 0) src = 0;
-        in[0] = S.pend;
-        std::copy(d, d + nd, in + 1);
+        if (!use_tree) {
+            if (nd == 0 && lk_c > 0) { nd = lk_c; src = 1; std::copy(lkd, lkd + nd, d); }
+            for (int k = 0; k < nd; ++k) if (d[k] < 0) { nd = k; break; }   // never an image row's placeholder
+            if (nd == 0) src = 0;
+            in[0] = S.pend;
+            std::copy(d, d + nd, in + 1);
+        }
         const auto tv = clk::now();
-        if (nd == 0) {
-            defer_tap_ = !S.use_dfl;
-            m.decode(S.pend);
-        } else {
-            defer_tap_ = true;   // only the 1 + a accepted rows are ingested, after the verify
-            m.forward_n(in, 1 + nd);
-        }
-        rows_in(1 + nd, S.tkK, S.tkK == 1);
         int32_t next;
-        const int a = g9::glimmer::verify_drafts(in + 1, nd, [&](int i) { return draw(S, i); }, [&](int32_t y) { return ends(S, y) || S.tb.due(); }, next);
-        const auto te = clk::now();
-        if (nd > 0) {
-            m.commit(1 + a);
+        int a = 0;
+        if (use_tree) {
+            defer_tap_ = true;
+            m.verify_tree(tree, m.n_past());
+            rows_in(tree.n_nodes, S.tkK, S.tkK == 1);
+            int acc_nodes[GlTreeSpec::MAX_NODES];
+            a = gl_tree_verify(tree, [&](int i) { return draw(S, i); }, [&](int32_t y) { return ends(S, y) || S.tb.due(); }, acc_nodes, in, next);
+            m.commit_tree(tree, acc_nodes, 1 + a, m.n_past());
             if (S.use_dfl) dft_->ingest(S.dctx, m.tap_buffer(), 1 + a, m.tap_pos0());
+        } else {
+            if (nd == 0) {
+                defer_tap_ = !S.use_dfl;
+                m.decode(S.pend);
+            } else {
+                defer_tap_ = true;   // only the 1 + a accepted rows are ingested, after the verify
+                m.forward_n(in, 1 + nd);
+            }
+            rows_in(1 + nd, S.tkK, S.tkK == 1);
+            a = g9::glimmer::verify_drafts(in + 1, nd, [&](int i) { return draw(S, i); }, [&](int32_t y) { return ends(S, y) || S.tb.due(); }, next);
+            if (nd > 0) {
+                m.commit(1 + a);
+                if (S.use_dfl) dft_->ingest(S.dctx, m.tap_buffer(), 1 + a, m.tap_pos0());
+            }
         }
+        const auto te = clk::now();
         S.cur.insert(S.cur.end(), in, in + 1 + a);
         S.ix.extend(S.cur);
         if (learn_) S.stack.observe_tokens(in, 1 + a);
@@ -1816,6 +1938,7 @@ private:
     clk::time_point mark_;
     GlLookGate gate_;                        // cycle()'s: lookup vs DFlash-2 (its back-off is the slot's: Slot::cool, streak)
     GlDflCtl ctl_;                           // how many of DFlash-2's drafts to verify
+    GlTreeCfg tree_cfg_;                     // G9_GL_TREE / G9_GL_HYBRID_TREE
     const bool batch_spec_ = !getenv("G9_GL_BATCH_SPEC") || atoi(getenv("G9_GL_BATCH_SPEC")) != 0;   // drafts in shared passes
     const bool slot_spec_ = !getenv("G9_GL_SLOT_SPEC") || atoi(getenv("G9_GL_SLOT_SPEC")) != 0;      // DFlash-2 for two replies at once
     const int batch_cols_ = std::max(1, std::min(Glimmer::BMAX, getenv("G9_GL_BATCH_COLS") ? atoi(getenv("G9_GL_BATCH_COLS")) : 12));

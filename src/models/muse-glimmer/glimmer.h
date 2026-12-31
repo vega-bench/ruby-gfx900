@@ -55,10 +55,230 @@
 //                             Either way forward_n == decode() bit for bit; the two kernels' logits differ in the last bits.
 //   G9_RS_P2P (2)             tensor split all-reduce buffers in the reading card's VRAM, written over P2P (tsplit.inc; four cards: comm_n.h).
 #pragma once
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
 #include <functional>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
+
+namespace g9 {
+
+// ---- Token-tree speculative verification (G9_GL_TREE=1; max 16 nodes) ----
+// Node 0 is the root (the current pending token at pos0). Every node i > 0 satisfies 0 <= parent[i] < i,
+// depth[0] = 0, depth[i] = depth[parent[i]] + 1, and mask[i] has bit j set iff node j is an ancestor of
+// or equal to node i within the tree (so bit 0 and bit i are set, and no bit > i is set).
+struct GlTreeSpec {
+    static constexpr int MAX_NODES = 16;
+    int n_nodes = 0;                 // 1 .. MAX_NODES
+    int32_t tok[MAX_NODES] = {};
+    int8_t parent[MAX_NODES] = {};   // parent[0] = -1, 0 <= parent[i] < i
+    int8_t depth[MAX_NODES] = {};    // depth[0] = 0, depth[i] = depth[parent[i]] + 1
+    uint16_t mask[MAX_NODES] = {};   // bit j set iff node j is ancestor of or equal to node i
+
+    void init_root(int32_t root_tok) {
+        n_nodes = 1;
+        tok[0] = root_tok;
+        parent[0] = -1;
+        depth[0] = 0;
+        mask[0] = 1u;
+    }
+
+    int find_child(int parent_idx, int32_t token) const {
+        if (parent_idx < 0 || parent_idx >= n_nodes) return -1;
+        for (int i = parent_idx + 1; i < n_nodes; ++i)
+            if (parent[i] == parent_idx && tok[i] == token) return i;
+        return -1;
+    }
+
+    // Add a child node under parent_idx. Returns the new node index, or -1 if full/invalid/duplicate sibling.
+    int add_node(int32_t token, int parent_idx) {
+        if (n_nodes <= 0 || n_nodes >= MAX_NODES) return -1;
+        if (parent_idx < 0 || parent_idx >= n_nodes) return -1;
+        if (find_child(parent_idx, token) >= 0) return -1;
+        const int idx = n_nodes++;
+        tok[idx] = token;
+        parent[idx] = (int8_t) parent_idx;
+        depth[idx] = (int8_t) (depth[parent_idx] + 1);
+        mask[idx] = (uint16_t) (mask[parent_idx] | (1u << idx));
+        return idx;
+    }
+
+    // Recompute depth[] and mask[] from n_nodes and parent[], and verify all structural invariants.
+    bool finalize() {
+        if (n_nodes < 1 || n_nodes > MAX_NODES) return false;
+        if (parent[0] != -1) return false;
+        depth[0] = 0;
+        mask[0] = 1u;
+        for (int i = 1; i < n_nodes; ++i) {
+            const int p = parent[i];
+            if (p < 0 || p >= i) return false;
+            depth[i] = (int8_t) (depth[p] + 1);
+            mask[i] = (uint16_t) (mask[p] | (1u << i));
+        }
+        return valid();
+    }
+
+    bool valid() const {
+        if (n_nodes < 1 || n_nodes > MAX_NODES) return false;
+        if (parent[0] != -1 || depth[0] != 0 || mask[0] != 1u) return false;
+        for (int i = 1; i < n_nodes; ++i) {
+            const int p = parent[i];
+            if (p < 0 || p >= i) return false;
+            if (depth[i] != depth[p] + 1) return false;
+            if (mask[i] != (uint16_t) (mask[p] | (1u << i))) return false;
+            for (int j = p + 1; j < i; ++j)
+                if (parent[j] == p && tok[j] == tok[i]) return false;
+        }
+        return true;
+    }
+
+    bool is_linear() const {
+        if (n_nodes < 1 || n_nodes > MAX_NODES) return false;
+        for (int i = 1; i < n_nodes; ++i) if (parent[i] != i - 1) return false;
+        return true;
+    }
+
+    int max_depth() const {
+        int md = 0;
+        for (int i = 0; i < n_nodes; ++i) if (depth[i] > md) md = depth[i];
+        return md;
+    }
+
+    static GlTreeSpec linear(const int32_t * toks, int n) {
+        GlTreeSpec t;
+        if (n < 1 || n > MAX_NODES) return t;
+        t.init_root(toks[0]);
+        for (int i = 1; i < n; ++i) t.add_node(toks[i], i - 1);
+        return t;
+    }
+};
+
+// Compact POD tree metadata passed to GPU kernels by value (or written to device global g_gl_tree for HIP graphs).
+struct GlTreeMeta {
+    static constexpr int MAX = GlTreeSpec::MAX_NODES;
+    int n = 0;
+    int8_t depth[MAX] = {};
+    uint16_t mask[MAX] = {};
+    static GlTreeMeta from(const GlTreeSpec & t) {
+        GlTreeMeta m{};
+        m.n = t.n_nodes;
+        for (int i = 0; i < t.n_nodes && i < MAX; ++i) {
+            m.depth[i] = t.depth[i];
+            m.mask[i] = t.mask[i];
+        }
+        return m;
+    }
+};
+
+// Ordered ascending row-copy plan for commit_tree KV/tap compaction (src != dst only; safe in-place).
+struct GlCompactPlan {
+    static constexpr int MAX_MOVES = GlTreeSpec::MAX_NODES;
+    int n_moves = 0;
+    int src[MAX_MOVES] = {};
+    int dst[MAX_MOVES] = {};
+};
+
+inline bool gl_tree_path_valid(const GlTreeSpec & tree, const int * accepted_nodes, int n_acc) {
+    if (!tree.valid()) return false;
+    if (n_acc == 0) return true;
+    if (n_acc < 0 || n_acc > tree.n_nodes || !accepted_nodes) return false;
+    if (accepted_nodes[0] != 0) return false;
+    for (int d = 1; d < n_acc; ++d) {
+        const int u = accepted_nodes[d];
+        if (u <= accepted_nodes[d - 1] || u >= tree.n_nodes) return false;
+        if (tree.parent[u] != accepted_nodes[d - 1]) return false;
+    }
+    return true;
+}
+
+inline GlCompactPlan gl_compact_plan_global(const int * accepted_nodes, int n_acc, int pos0) {
+    GlCompactPlan p{};
+    for (int d = 0; d < n_acc; ++d) {
+        const int s = pos0 + accepted_nodes[d], t = pos0 + d;
+        if (s != t) { p.src[p.n_moves] = s; p.dst[p.n_moves] = t; ++p.n_moves; }
+    }
+    return p;
+}
+
+inline GlCompactPlan gl_compact_plan_swa(const int * accepted_nodes, int n_acc, int pos0, int W) {
+    GlCompactPlan p{};
+    if (W <= 0) return p;
+    for (int d = 0; d < n_acc; ++d) {
+        const int s = (pos0 + accepted_nodes[d]) % W, t = (pos0 + d) % W;
+        if (s != t) { p.src[p.n_moves] = s; p.dst[p.n_moves] = t; ++p.n_moves; }
+    }
+    return p;
+}
+
+inline GlCompactPlan gl_compact_plan_lbwin(const int * accepted_nodes, int n_acc, int pos0, int n_sink, int n_ring) {
+    GlCompactPlan p{};
+    auto wrow = [&](int pos) { return pos < n_sink ? pos : n_sink + pos % n_ring; };
+    for (int d = 0; d < n_acc; ++d) {
+        const int s = wrow(pos0 + accepted_nodes[d]), t = wrow(pos0 + d);
+        if (s != t) { p.src[p.n_moves] = s; p.dst[p.n_moves] = t; ++p.n_moves; }
+    }
+    return p;
+}
+
+inline GlCompactPlan gl_compact_plan_taps(const int * accepted_nodes, int n_acc) {
+    GlCompactPlan p{};
+    for (int d = 0; d < n_acc; ++d) {
+        const int s = accepted_nodes[d], t = d;
+        if (s != t) { p.src[p.n_moves] = s; p.dst[p.n_moves] = t; ++p.n_moves; }
+    }
+    return p;
+}
+
+// Walk a verified token tree from root node 0. draw(node_idx) draws the target token from that node's logits
+// (updating sampler/grammar/budget ONCE per accepted step). ends(tok) marks a stop/budget-ending token.
+// Writes accepted node indices into acc_nodes[0..a] (acc_nodes[0] = 0) and their tokens into acc_toks[0..a],
+// sets next to the final drawn bonus token, and returns a = number of accepted draft tokens (total committed = 1 + a).
+template <class Draw, class Ends>
+int gl_tree_verify(const GlTreeSpec & tree, Draw && draw, Ends && ends, int * acc_nodes, int32_t * acc_toks, int32_t & next) {
+    int u = 0, a = 0;
+    acc_nodes[0] = 0;
+    acc_toks[0] = tree.tok[0];
+    for (;;) {
+        next = draw(u);
+        if (ends(next)) return a;
+        const int child = tree.find_child(u, next);
+        if (child < 0) return a;
+        ++a;
+        acc_nodes[a] = child;
+        acc_toks[a] = next;
+        u = child;
+    }
+}
+
+// Inject a secondary linear draft branch (e.g., LookupIndex / NgramStack) into an existing GlTreeSpec starting at root 0.
+// Shares any matching prefix nodes with the existing tree, deduplicates siblings, stops at negative tokens or budget.
+// Returns the number of new nodes added to tree (0 if fully shared or no room).
+inline int gl_tree_merge_branch(GlTreeSpec & tree, const int32_t * branch, int n_branch, int max_nodes, int max_add = GlTreeSpec::MAX_NODES) {
+    if (!branch || n_branch <= 0 || tree.n_nodes <= 0) return 0;
+    max_nodes = std::min(max_nodes, GlTreeSpec::MAX_NODES);
+    int cur = 0, added = 0;
+    for (int j = 0; j < n_branch; ++j) {
+        if (branch[j] < 0) break;
+        const int ex = tree.find_child(cur, branch[j]);
+        if (ex >= 0) {
+            cur = ex;
+            continue;
+        }
+        if (tree.n_nodes >= max_nodes || added >= max_add) break;
+        const int idx = tree.add_node(branch[j], cur);
+        if (idx < 0) break;
+        cur = idx;
+        ++added;
+    }
+    return added;
+}
+
+} // namespace g9
+
+#ifndef G9_GL_TREE_HEADER_ONLY
 #include "ckpt.h"
 #include "config.h"
 #include "dgraph.h"
@@ -201,6 +421,13 @@ public:
     void commit(int a);
     const float * logits_n(int i) const;
 
+    // ---- token-tree speculative verify (G9_GL_TREE=1; 1 .. 16 nodes, node 0 = root pending token at pos0):
+    // RoPE uses pos0 + depth[col], intra-block attention masks (col_q, col_k) with (tree.mask[col_q] >> col_k) & 1.
+    // commit_tree compacts global KV, SWA rings, low-bit fp16 windows, and taps across all G9_TSPLIT ranks
+    // from accepted_nodes[0..n_acc-1] into contiguous slots [pos0 .. pos0 + n_acc - 1] and advances n_past_.
+    void verify_tree(const GlTreeSpec & tree, int pos0 = -1);
+    void commit_tree(const GlTreeSpec & tree, const int * accepted_nodes, int n_acc, int pos0 = -1);
+
     // ---- prefill: n tokens at n_past .., committed, in chunks of pchunk() (fewer than G9_PF_MIN (25) tokens: forward_n's
     // matvecs). all_logits (host, n x n_vocab floats, optional): every token's logits. Returns the last token's device logits.
     const float * prefill(const int32_t * toks, int n, float * all_logits = nullptr);
@@ -265,6 +492,7 @@ private:
     void batch_check(const char * what, const int * slots, const int * n, int ns) const;          // n null: a column each
     int bat_nch(const GlBatchMeta & m, int swa) const;   // key chunks of its blocks' grid
     int dec_nch(int nt, int p0, int swa) const;   // key chunks of k_gl_attn / k_gl_attn_v2 for these columns
+    int dec_nch_tree(int nt, int p0, int swa) const;   // key chunks of a token-tree verify pass
     // glimmer_graph.inc
     bool graph_begin(int nt, int lm, const float * host, bool gemm, bool w4y_direct);
     void graph_run(const std::function<void()> & body);
@@ -325,6 +553,7 @@ private:
     std::vector<SlotState> ss_;               // the slots' (the active one's are n_past_, sbase_, win_)
     int slot_ = 0;
     GlBatchMeta bat_ = {}, bat_lb_ = {};      // n > 0: a pass of several slots is being launched; its low-bit layers' (other blocks)
+    GlTreeMeta tree_ = {};                    // n > 0: a token-tree verify_tree pass is being launched (n <= 16)
     bool bat_tap_ = false;                    // ... with taps
     int vb_ns_ = 0, vb_slot_[MAX_SLOTS] = {}, vb_n_[MAX_SLOTS] = {};   // the verify_batch that waits for its commit (0: none)
     int W_ = 0, sbase_ = 0;                   // sbase_: the oldest position the rings hold
@@ -377,3 +606,4 @@ private:
 };
 
 } // namespace g9
+#endif // !G9_GL_TREE_HEADER_ONLY

@@ -53,6 +53,17 @@ struct GlStep { int p0, sb, seq, pad; };   // first position; the ring's wrap (g
 __device__ GlStep g_gl_step;
 __global__ void k_gl_step(GlStep v) { g_gl_step = v; }
 
+// Token-tree metadata for HIP-graph-safe verify_tree: written before graph replay when graph_on(), else passed inline by value
+// (avoiding any race on g_gl_tree when two ranks share one card under G9_TSPLIT=a,a).
+__device__ GlTreeMeta g_gl_tree;
+__global__ void k_gl_tree_step(GlTreeMeta v) { g_gl_tree = v; }
+struct GlTreeArg {
+    GlTreeMeta meta;
+    int use_dev;
+    __device__ __forceinline__ int depth_of(int col) const { return use_dev ? (int) g_gl_tree.depth[col] : (int) meta.depth[col]; }
+    __device__ __forceinline__ uint16_t mask_of(int col) const { return use_dev ? g_gl_tree.mask[col] : meta.mask[col]; }
+};
+
 // the sliding-window layers' KV is a ring of W rows: position k is in row k % W. A pass touches fewer than W consecutive
 // positions, so with base = the last multiple of W at or below its last position one compare gives the row (base 0: row = k)
 __host__ __device__ __forceinline__ int gl_row(int k, int base, int W) { const int r = k - base; return r < 0 ? r + W : r; }
@@ -367,10 +378,10 @@ static void launch_mix(int nt, int E, const float * xi, const void * tv, const f
 
 // per (head, token): q / k head rms norm * attn_q_norm / attn_k_norm; RoPE NORM (consecutive pairs via __shfl_xor,
 // precomputed inv_freq, zero powf / LDS) on sliding-window layers; K and V rows to the f16 cache at row gl_row(p, base, W).
-// p: the column's position, base: its ring's wrap (k_gl_qk: columns of one sequence, k_gl_qk_batch: of a slot each)
+// p_rope: position for RoPE; p_kv: physical KV slot position (equal except in verify_tree, where p_rope = p0 + depth[col], p_kv = p0 + col).
 static __device__ __forceinline__ void gl_qk_body(float * __restrict__ q, const float * __restrict__ k, const float * __restrict__ v,
         const float * __restrict__ qn, const float * __restrict__ kn, __half * __restrict__ kc, __half * __restrict__ vc,
-        const float * __restrict__ inv_freq, int Hq, int Hkv, float eps, int p, int base, int W, int rope, int64_t kvrow) {
+        const float * __restrict__ inv_freq, int Hq, int Hkv, float eps, int p_rope, int p_kv, int base, int W, int rope, int64_t kvrow) {
     __shared__ float sh[HD / 64 > 0 ? HD / 64 : 1];
     const int h = blockIdx.x, tk = blockIdx.y, d = threadIdx.x;
     const bool isq = h < Hq;
@@ -380,14 +391,14 @@ static __device__ __forceinline__ void gl_qk_body(float * __restrict__ q, const 
     const float r = rsqrtf(s / HD + eps);
     float y = (x * r) * (isq ? qn[d] : kn[d]);
     if (rope) {
-        const float th = (float) p * inv_freq[d >> 1];
+        const float th = (float) p_rope * inv_freq[d >> 1];
         float sn, c;
         sincosf(th, &sn, &c);
         const float yp = g9_dppf<0xB1>(y);
         y = (d & 1) ? (yp * sn + y * c) : (y * c - yp * sn);
     }
     if (isq) { q[((int64_t) tk * Hq + h) * HD + d] = y; return; }
-    const int64_t o = (int64_t) gl_row(p, base, W) * kvrow + (int64_t) hk * HD + d;
+    const int64_t o = (int64_t) gl_row(p_kv, base, W) * kvrow + (int64_t) hk * HD + d;
     kc[o] = __float2half(y);
     vc[o] = __float2half(v[((int64_t) tk * Hkv + hk) * HD + d]);
 }
@@ -395,7 +406,16 @@ __global__ void __launch_bounds__(HD) k_gl_qk(float * __restrict__ q, const floa
         const float * __restrict__ qn, const float * __restrict__ kn, __half * __restrict__ kc, __half * __restrict__ vc,
         const float * __restrict__ inv_freq, int Hq, int Hkv, float eps, DInt p0_, DInt base_, int W, int rope, int64_t kvrow) {
     const int p0 = p0_.get(dint_base(g_gl_step.p0)), base = base_.get(dint_base(g_gl_step.sb));
-    gl_qk_body(q, k, v, qn, kn, kc, vc, inv_freq, Hq, Hkv, eps, p0 + (int) blockIdx.y, base, W, rope, kvrow);
+    const int p = p0 + (int) blockIdx.y;
+    gl_qk_body(q, k, v, qn, kn, kc, vc, inv_freq, Hq, Hkv, eps, p, p, base, W, rope, kvrow);
+}
+// token-tree verify: RoPE uses p0 + depth[col], KV cache writes temporary tree slot p0 + col
+__global__ void __launch_bounds__(HD) k_gl_qk_tree(float * __restrict__ q, const float * __restrict__ k, const float * __restrict__ v,
+        const float * __restrict__ qn, const float * __restrict__ kn, __half * __restrict__ kc, __half * __restrict__ vc,
+        const float * __restrict__ inv_freq, int Hq, int Hkv, float eps, DInt p0_, DInt base_, int W, int rope, int64_t kvrow, GlTreeArg tr) {
+    const int p0 = p0_.get(dint_base(g_gl_step.p0)), base = base_.get(dint_base(g_gl_step.sb));
+    const int tk = (int) blockIdx.y;
+    gl_qk_body(q, k, v, qn, kn, kc, vc, inv_freq, Hq, Hkv, eps, p0 + tr.depth_of(tk), p0 + tk, base, W, rope, kvrow);
 }
 // a pass of several slots: column b at its own slot's position, into that slot's K and V (kvslot halves apart in kc / vc)
 __global__ void __launch_bounds__(HD) k_gl_qk_batch(float * __restrict__ q, const float * __restrict__ k, const float * __restrict__ v,
@@ -403,7 +423,7 @@ __global__ void __launch_bounds__(HD) k_gl_qk_batch(float * __restrict__ q, cons
         const float * __restrict__ inv_freq, int Hq, int Hkv, float eps, GlBatchMeta m, int64_t kvslot, int W, int rope, int64_t kvrow) {
     const int b = blockIdx.y;
     const int64_t so = (int64_t) m.slot[b] * kvslot;
-    gl_qk_body(q, k, v, qn, kn, kc + so, vc + so, inv_freq, Hq, Hkv, eps, m.pos[b], rope ? m.ring[b] : 0, W, rope, kvrow);
+    gl_qk_body(q, k, v, qn, kn, kc + so, vc + so, inv_freq, Hq, Hkv, eps, m.pos[b], m.pos[b], rope ? m.ring[b] : 0, W, rope, kvrow);
 }
 
 // fused prefill fp16 variant: 1 block of HD threads per token tk; computes RoPE sincosf ONCE per (tk, pair) into LDS
@@ -470,10 +490,10 @@ __host__ __device__ __forceinline__ int gl_ch(int R, int nchmax) {
 // share every K / V load. F16Q: QK^T in packed fp16 (v_pk_fma_f16) blocked in 4-head tiles (zero register spills,
 // FUSED_W4Y: 0 = write part_, 1 = direct q8 w4y, 2 = direct fp16 w4y (when nch == 1 & w4y_direct).
 // p: the token's position, base: its ring's wrap, K / V its sequence's (k_gl_attn: tokens of one sequence, k_gl_attn_batch1: of a slot each).
-template <int G, bool F16Q, int FUSED_W4Y>
+template <int G, bool F16Q, int FUSED_W4Y, bool TREE = false>
 static __device__ __forceinline__ void gl_attn_body(const float * __restrict__ q, const __half * __restrict__ K, const __half * __restrict__ V,
         float * __restrict__ part, const float * __restrict__ gate, uint32_t * __restrict__ ylg,
-        int p, int base, int W, int swa, int64_t kvrow, int Hq, int nt, int ntl, int nchmax, float scale) {
+        int p, int base, int W, int swa, int64_t kvrow, int Hq, int nt, int ntl, int nchmax, float scale, GlTreeArg tr = {}) {
     static_assert(G % 2 == 0 && G <= 16, "G");
     constexpr int GH = G / 2;
     constexpr bool USE_G4 = (G >= 4);
@@ -484,9 +504,12 @@ static __device__ __forceinline__ void gl_attn_body(const float * __restrict__ q
     __shared__ float sc[G][32], cr[G], ml[G][2];
     const int kvh = blockIdx.z, ch = blockIdx.y, nch = gridDim.y, tk = blockIdx.x;
     const int t = threadIdx.x, key = t >> 3, part8 = t & 7;
-    const int lo = swa > 0 ? max(0, p - swa + 1) : 0, R = p + 1 - lo;
+    const int p_eff = TREE ? p + tr.depth_of(tk) : p;
+    const int p_hi  = TREE ? p + tk : p;
+    const uint16_t tmask = TREE ? tr.mask_of(tk) : 0u;
+    const int lo = swa > 0 ? max(0, p_eff - swa + 1) : 0, R = p_hi + 1 - lo;
     const int CH = gl_ch(R, nchmax);
-    const int k0 = lo + ch * CH, k1 = min(p + 1, k0 + CH);
+    const int k0 = lo + ch * CH, k1 = min(p_hi + 1, k0 + CH);
     if (k0 >= k1) {   // no keys (another column needs more chunks, or a graph's grid is made for its largest position)
         float * pm = part + (int64_t) gridDim.x * Hq * nch * HD;
         const int64_t row0 = (int64_t) tk * Hq + kvh * G;
@@ -546,7 +569,8 @@ static __device__ __forceinline__ void gl_attn_body(const float * __restrict__ q
                     const float2 sf = __half22float2(s2[h]);
                     float sh = sf.x + sf.y;
                     sh += __shfl_xor(sh, 1, 64); sh += __shfl_xor(sh, 2, 64); sh += __shfl_xor(sh, 4, 64);
-                    if (part8 == 0) sc[h0 + h][key] = pk < k1 ? sh : -INFINITY;
+                    const bool vis = pk < k1 && (!TREE || pk < p || (((tmask >> (pk - p)) & 1u) != 0));
+                    if (part8 == 0) sc[h0 + h][key] = vis ? sh : -INFINITY;
                 }
             }
         } else {
@@ -569,9 +593,10 @@ static __device__ __forceinline__ void gl_attn_body(const float * __restrict__ q
             for (int h = 0; h < G; ++h) {
                 s[h] += __shfl_xor(s[h], 1, 64); s[h] += __shfl_xor(s[h], 2, 64); s[h] += __shfl_xor(s[h], 4, 64);
             }
+            const bool vis = pk < k1 && (!TREE || pk < p || (((tmask >> (pk - p)) & 1u) != 0));
             if (part8 == 0)
 #pragma unroll
-                for (int h = 0; h < G; ++h) sc[h][key] = pk < k1 ? s[h] * scale : -INFINITY;
+                for (int h = 0; h < G; ++h) sc[h][key] = vis ? s[h] * scale : -INFINITY;
         }
         // cooperatively load 32 keys of V (2 scalar uint4s/thread -> 0 scratch spills) while waiting for sc sync
         const int kk0 = (t >> 4), kk1 = kk0 + 16, c4 = t & 15;
@@ -654,7 +679,14 @@ __global__ void __launch_bounds__(256) k_gl_attn(const float * __restrict__ q, c
         float * __restrict__ part, const float * __restrict__ gate, uint32_t * __restrict__ ylg,
         DInt p0_, DInt base_, int W, int swa, int64_t kvrow, int Hq, int nt, int ntl, int nchmax, float scale) {
     const int p0 = p0_.get(dint_base(g_gl_step.p0)), base = base_.get(dint_base(g_gl_step.sb));
-    gl_attn_body<G, F16Q, FUSED_W4Y>(q, K, V, part, gate, ylg, p0 + (int) blockIdx.x, base, W, swa, kvrow, Hq, nt, ntl, nchmax, scale);
+    gl_attn_body<G, F16Q, FUSED_W4Y, false>(q, K, V, part, gate, ylg, p0 + (int) blockIdx.x, base, W, swa, kvrow, Hq, nt, ntl, nchmax, scale);
+}
+template <int G, bool F16Q, int FUSED_W4Y = 0>
+__global__ void __launch_bounds__(256) k_gl_attn_tree(const float * __restrict__ q, const __half * __restrict__ K, const __half * __restrict__ V,
+        float * __restrict__ part, const float * __restrict__ gate, uint32_t * __restrict__ ylg,
+        DInt p0_, DInt base_, int W, int swa, int64_t kvrow, int Hq, int nt, int ntl, int nchmax, float scale, GlTreeArg tr) {
+    const int p0 = p0_.get(dint_base(g_gl_step.p0)), base = base_.get(dint_base(g_gl_step.sb));
+    gl_attn_body<G, F16Q, FUSED_W4Y, true>(q, K, V, part, gate, ylg, p0, base, W, swa, kvrow, Hq, nt, ntl, nchmax, scale, tr);
 }
 // a pass of several slots with G9_GL_ATTN_V2=0: token b attends to its own slot's K and V (kvslot halves apart) from its own position
 template <int G, bool F16Q, int FUSED_W4Y = 0>
@@ -1067,9 +1099,9 @@ static __device__ __forceinline__ float gl_mix_hi(uint32_t h, float w, float acc
 // tokens, h >= 8 the next MR (none when TB = 1: they load K and V for the others). A row's arithmetic does not depend on where it sits.
 // The block's tokens are the pass's columns t0 .. t1 (at most TB, of one sequence); column t is at position p0 + t. lo0: the first key grid
 // row 0 counts its chunks from, base: the ring's wrap, nt: the pass's columns.
-template <int G, int TB>
+template <int G, int TB, bool TREE = false>
 static __device__ __forceinline__ void gl_attn_v2_body(const float * __restrict__ q, const __half * __restrict__ K, const __half * __restrict__ V,
-        float * __restrict__ part, int t0, int t1, int p0, int lo0, int base, int W, int swa, int64_t kvrow, int Hq, int nt, int nch, int cap, float scale) {
+        float * __restrict__ part, int t0, int t1, int p0, int lo0, int base, int W, int swa, int64_t kvrow, int Hq, int nt, int nch, int cap, float scale, GlTreeArg tr = {}) {
     constexpr int BK = 64, MR = gl_v2_rows(G, TB);
     static_assert(G == 16 || G == 8, "G");
     static_assert(G == 16 || TB == 1 || (TB & 1) == 0, "G=8 requires TB == 1 or even TB");
@@ -1079,9 +1111,32 @@ static __device__ __forceinline__ void gl_attn_v2_body(const float * __restrict_
     __shared__ uint4 kv[256];                            // K [32 dims][64 keys], then V [16 keys][128 dims]
     const int tid = threadIdx.x, a = tid & 15, h = tid >> 4;
     const int c = blockIdx.y, kvh = blockIdx.z;
-    const int kb = gl_lo(p0 + t0, swa), ke = p0 + t1 + 1;   // the keys of all its tokens
-    const auto ch_of = [&](int tk) { return gl_ch2(p0 + tk + 1 - gl_lo(p0 + tk, swa), cap); };
-    const int chs[2] = {ch_of(t0), ch_of(t1)};
+    int min_d = t0, max_d = t1;
+    if constexpr (TREE) {
+        min_d = max_d = tr.depth_of(t0);
+        for (int tk = t0 + 1; tk <= t1; ++tk) {
+            const int dd = tr.depth_of(tk);
+            min_d = min(min_d, dd);
+            max_d = max(max_d, dd);
+        }
+    }
+    const int kb = gl_lo(p0 + min_d, swa), ke = p0 + t1 + 1;   // the keys of all its tokens
+    const auto ch_of = [&](int tk) {
+        const int d_eff = TREE ? tr.depth_of(tk) : tk;
+        return gl_ch2(p0 + tk + 1 - gl_lo(p0 + d_eff, swa), cap);
+    };
+    int chs[2];
+    if constexpr (!TREE) {
+        chs[0] = ch_of(t0); chs[1] = ch_of(t1);
+    } else {
+        int c0 = ch_of(t0), c1 = c0;
+        for (int tk = t0 + 1; tk <= t1; ++tk) {
+            const int cc = ch_of(tk);
+            c0 = min(c0, cc);
+            c1 = max(c1, cc);
+        }
+        chs[0] = c0; chs[1] = c1;
+    }
     const int nsw = chs[0] == chs[1] ? 1 : 2;
     int sa[2], sb[2];                                    // the sweeps' keys, from a tile's start
 #pragma unroll
@@ -1175,15 +1230,29 @@ static __device__ __forceinline__ void gl_attn_v2_body(const float * __restrict_
             }
             // ---- online softmax. The tile's exps are relative to its own maximum: fp16 keeps their 11 bits however far the tile is
             // below the chunk's maximum (a long context's tail)
-            const bool all = nsw == 1 && t1 - t0 == TB - 1 && k0 >= gl_lo(p0 + t1, swa) && k0 + BK <= p0 + t0 + 1;   // nothing to mask
+            const bool all = nsw == 1 && t1 - t0 == TB - 1 && k0 >= gl_lo(p0 + max_d, swa) && k0 + BK <= (TREE ? p0 : p0 + t0 + 1);   // nothing to mask
             float wt[MR];
 #pragma unroll
             for (int m = 0; m < MR; ++m) {
                 if (!all) {
-                    const int p = p0 + tl + m, lo = gl_lo(p, swa);
-                    const bool on = tl + m <= t1 && ch_of(tl + m) == ch;
+                    if constexpr (!TREE) {
+                        const int p = p0 + tl + m, lo = gl_lo(p, swa);
+                        const bool on = tl + m <= t1 && ch_of(tl + m) == ch;
 #pragma unroll
-                    for (int i = 0; i < 4; ++i) { const int k = k0 + 4 * a + i; if (!on || k < lo || k > p) s[m][i] = NONE; }
+                        for (int i = 0; i < 4; ++i) { const int k = k0 + 4 * a + i; if (!on || k < lo || k > p) s[m][i] = NONE; }
+                    } else {
+                        const int col = tl + m;
+                        const bool on = col <= t1 && ch_of(col) == ch;
+                        const int p_eff = on ? p0 + tr.depth_of(col) : 0;
+                        const int lo = gl_lo(p_eff, swa);
+                        const uint16_t msk = on ? tr.mask_of(col) : 0u;
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            const int k = k0 + 4 * a + i;
+                            const bool vis = k >= lo && (k < p0 || (k <= p0 + col && ((msk >> (k - p0)) & 1u) != 0));
+                            if (!on || !vis) s[m][i] = NONE;
+                        }
+                    }
                 }
                 const float mt = gl_max16(fmaxf(fmaxf(s[m][0], s[m][1]), fmaxf(s[m][2], s[m][3])));
                 const bool none = mt < ISNONE;
@@ -1254,7 +1323,18 @@ k_gl_attn_v2(const float * __restrict__ q, const __half * __restrict__ K, const 
     const int p0 = p0_.get(dint_base(g_gl_step.p0)), base = base_.get(dint_base(g_gl_step.sb));
     // grid row 0 has the first chunk of the pass's first token
     const int t0 = blockIdx.x * TB;
-    gl_attn_v2_body<G, TB>(q, K, V, part, t0, min(nt, t0 + TB) - 1, p0, gl_lo(p0, swa), base, W, swa, kvrow, Hq, nt, nch, cap, scale);
+    gl_attn_v2_body<G, TB, false>(q, K, V, part, t0, min(nt, t0 + TB) - 1, p0, gl_lo(p0, swa), base, W, swa, kvrow, Hq, nt, nch, cap, scale);
+}
+template <int G, int TB>
+__global__ void __launch_bounds__(256)
+#ifdef __HIP_DEVICE_COMPILE__
+__attribute__((amdgpu_waves_per_eu(2)))
+#endif
+k_gl_attn_v2_tree(const float * __restrict__ q, const __half * __restrict__ K, const __half * __restrict__ V, float * __restrict__ part,
+        DInt p0_, DInt base_, int W, int swa, int64_t kvrow, int Hq, int nt, int nch, int cap, float scale, GlTreeArg tr) {
+    const int p0 = p0_.get(dint_base(g_gl_step.p0)), base = base_.get(dint_base(g_gl_step.sb));
+    const int t0 = blockIdx.x * TB;
+    gl_attn_v2_body<G, TB, true>(q, K, V, part, t0, min(nt, t0 + TB) - 1, p0, gl_lo(p0, swa), base, W, swa, kvrow, Hq, nt, nch, cap, scale, tr);
 }
 // a pass of several slots: block m.blk[x] has up to TB columns of one slot, which attend to that slot's K and V (kvslot halves apart) from
 // their own positions, over the chunks and in the arithmetic of a decode() there; its grid rows count from its first column's first chunk
@@ -1376,9 +1456,9 @@ __global__ void __launch_bounds__(HD) k_gl_qk_h_lb(const __half * __restrict__ q
 // up to three runs of tiles, the same order for every token: tile 0 of the window (the sinks), the low-bit rows, the window's ring. A tile
 // that holds window keys of some of a token's keys and low-bit ones of others is thus read once from each side, masked by the token's own
 // position, so what a token computes still does not depend on the block's other tokens (a run without keys of its own changes nothing).
-template <KvQuantType TY, int G, int TB>
+template <KvQuantType TY, int G, int TB, bool TREE = false>
 static __device__ __forceinline__ void gl_attn_lb_body(const float * __restrict__ q, const GlLbKv kvp, float * __restrict__ part, int t0, int t1, int p0,
-        int Hq, int Hkv, int nt, int nch, int cap, float scale) {
+        int Hq, int Hkv, int nt, int nch, int cap, float scale, GlTreeArg tr = {}) {
     constexpr int BK = 64, MR = gl_v2_rows(G, TB);
     static_assert(G == 16 || G == 8, "G");
     static_assert(G == 16 || TB == 1 || (TB & 1) == 0, "G=8 requires TB == 1 or even TB");
@@ -1417,8 +1497,20 @@ static __device__ __forceinline__ void gl_attn_lb_body(const float * __restrict_
 
     constexpr float LOG2E = 1.4426950408889634f, NONE = -3e30f, ISNONE = -1e29f;
     // token tk's low-bit keys are LB_SINK .. recent(tk) - 1; those of the block's tokens: up to r1, their ring rows: from r0
-    const auto recent = [&](int tk) { return max(LB_SINK, p0 + tk + 1 - LB_RECENT); };
-    const int r0 = recent(t0), r1 = recent(t1), rb = (ke - 1) / LB_RING * LB_RING;
+    const auto recent = [&](int tk) {
+        const int d_eff = TREE ? tr.depth_of(tk) : tk;
+        return max(LB_SINK, p0 + d_eff + 1 - LB_RECENT);
+    };
+    int r0 = recent(t0), r1 = recent(t1);
+    if constexpr (TREE) {
+        r1 = r0;
+        for (int tk = t0 + 1; tk <= t1; ++tk) {
+            const int rr = recent(tk);
+            r0 = min(r0, rr);
+            r1 = max(r1, rr);
+        }
+    }
+    const int rb = (ke - 1) / LB_RING * LB_RING;
     const int rsk = Hkv * RBK, rsv = Hkv * RBV, ws = Hkv * HD;
     const uint8_t * Kl = kvp.k + kvh * RBK, * Vl = kvp.v + kvh * RBV;        // the kv head's, low-bit (or f16 K)
     const __half * Kw = kvp.kf + kvh * HD, * Vw = kvp.vf + kvh * HD;         // and of the window
@@ -1507,13 +1599,27 @@ static __device__ __forceinline__ void gl_attn_lb_body(const float * __restrict_
 #pragma unroll
             for (int m = 0; m < MR; ++m) {
                 if (!all) {
-                    const int p = p0 + tl + m, rc = recent(tl + m);
-                    const bool on = tl + m <= t1 && ch_of(tl + m) == ch;
+                    if constexpr (!TREE) {
+                        const int p = p0 + tl + m, rc = recent(tl + m);
+                        const bool on = tl + m <= t1 && ch_of(tl + m) == ch;
 #pragma unroll
-                    for (int i = 0; i < 4; ++i) {
-                        const int k = t.k0 + 4 * a + i;
-                        const bool lowk = k >= LB_SINK && k < rc;
-                        if (!on || k > p || lowk != low(t)) s[m][i] = NONE;
+                        for (int i = 0; i < 4; ++i) {
+                            const int k = t.k0 + 4 * a + i;
+                            const bool lowk = k >= LB_SINK && k < rc;
+                            if (!on || k > p || lowk != low(t)) s[m][i] = NONE;
+                        }
+                    } else {
+                        const int col = tl + m;
+                        const bool on = col <= t1 && ch_of(col) == ch;
+                        const int rc = on ? recent(col) : LB_SINK;
+                        const uint16_t msk = on ? tr.mask_of(col) : 0u;
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            const int k = t.k0 + 4 * a + i;
+                            const bool lowk = k >= LB_SINK && k < rc;
+                            const bool vis = k < p0 || (k <= p0 + col && ((msk >> (k - p0)) & 1u) != 0);
+                            if (!on || !vis || lowk != low(t)) s[m][i] = NONE;
+                        }
                     }
                 }
                 const float mt = gl_max16(fmaxf(fmaxf(s[m][0], s[m][1]), fmaxf(s[m][2], s[m][3])));
@@ -1586,7 +1692,16 @@ __attribute__((amdgpu_waves_per_eu(2)))
 #endif
 k_gl_attn_lb(const float * __restrict__ q, GlLbKv kv, float * __restrict__ part, DInt p0_, int Hq, int Hkv, int nt, int nch, int cap, float scale) {
     const int p0 = p0_.get(dint_base(g_gl_step.p0)), t0 = blockIdx.x * TB;
-    gl_attn_lb_body<TY, G, TB>(q, kv, part, t0, min(nt, t0 + TB) - 1, p0, Hq, Hkv, nt, nch, cap, scale);
+    gl_attn_lb_body<TY, G, TB, false>(q, kv, part, t0, min(nt, t0 + TB) - 1, p0, Hq, Hkv, nt, nch, cap, scale);
+}
+template <KvQuantType TY, int G, int TB>
+__global__ void __launch_bounds__(256)
+#ifdef __HIP_DEVICE_COMPILE__
+__attribute__((amdgpu_waves_per_eu(2)))
+#endif
+k_gl_attn_lb_tree(const float * __restrict__ q, GlLbKv kv, float * __restrict__ part, DInt p0_, int Hq, int Hkv, int nt, int nch, int cap, float scale, GlTreeArg tr) {
+    const int p0 = p0_.get(dint_base(g_gl_step.p0)), t0 = blockIdx.x * TB;
+    gl_attn_lb_body<TY, G, TB, true>(q, kv, part, t0, min(nt, t0 + TB) - 1, p0, Hq, Hkv, nt, nch, cap, scale, tr);
 }
 // a pass of several slots: k_gl_attn_batch's blocks, each with its own slot's rows (a slot's: kvslot_k/v bytes, its window's: wslot halves further)
 template <KvQuantType TY, int G, int TB>
@@ -2122,6 +2237,39 @@ __global__ void __launch_bounds__(256) k_gl_tap(const float4 * __restrict__ x, f
     for (int i = blockIdx.x * 256 + threadIdx.x; i < E4; i += gridDim.x * 256) d[(int64_t) tk * nj * E4 + i] = x[(int64_t) tk * E4 + i];
 }
 
+// KV cache / low-bit fp16 window compaction for commit_tree: executes ascending row moves across up to MAX_L layers
+// in one launch (blockIdx.x = layer, blockIdx.y = 0 K / 1 V). Row sizes are multiples of 8 bytes (f16, q8_0, rotor4).
+struct GlCompactPtrs {
+    static constexpr int MAX_L = 80;
+    uint8_t * ptr[MAX_L];
+};
+__global__ void __launch_bounds__(256) k_gl_compact_kv(GlCompactPtrs kp, GlCompactPtrs vp,
+        size_t k_rb, size_t v_rb, GlCompactPlan plan) {
+    const int l = blockIdx.x, is_v = blockIdx.y;
+    uint8_t * base = is_v ? vp.ptr[l] : kp.ptr[l];
+    const size_t rb = is_v ? v_rb : k_rb;
+    const size_t n8 = rb >> 3;
+    for (int m = 0; m < plan.n_moves; ++m) {
+        const uint64_t * src = (const uint64_t *) (base + (size_t) plan.src[m] * rb);
+        uint64_t * dst = (uint64_t *) (base + (size_t) plan.dst[m] * rb);
+        for (size_t i = threadIdx.x; i < n8; i += 256) dst[i] = src[i];
+        if (m + 1 < plan.n_moves) __syncthreads();
+    }
+}
+// Single-buffer row compaction (tapb_): disjoint column slices across gridDim.x blocks, ascending moves per block.
+__global__ void __launch_bounds__(256) k_gl_compact_rows(uint8_t * base, size_t row_bytes, GlCompactPlan plan) {
+    const size_t n8 = row_bytes >> 3;
+    const size_t ch = (n8 + gridDim.x - 1) / gridDim.x;
+    const size_t lo = (size_t) blockIdx.x * ch;
+    const size_t hi = lo + ch < n8 ? lo + ch : n8;
+    for (int m = 0; m < plan.n_moves; ++m) {
+        const uint64_t * src = (const uint64_t *) (base + (size_t) plan.src[m] * row_bytes);
+        uint64_t * dst = (uint64_t *) (base + (size_t) plan.dst[m] * row_bytes);
+        for (size_t i = lo + threadIdx.x; i < hi; i += 256) dst[i] = src[i];
+        if (m + 1 < plan.n_moves) __syncthreads();
+    }
+}
+
 // k_gl_w4 (Q4_K matvecs of 1 .. 16 columns, the weights read once) is in gl_w4.{h,hip}, shared with dflash2.hip
 
 int env_int(const char * n, int d) { const char * v = getenv(n); return v && *v ? atoi(v) : d; }
@@ -2197,6 +2345,7 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
             // DFlash-2's own split is for two ranks (it exchanges with one peer and knows two halves of the head): whole on the home card,
             // with this object's lm_head_raw. It reads the setting when it is made, after the target
             setenv("G9_DFL_TS", "0", 1);
+            setenv("G9_DFL_TSPLIT", "0", 1);
         }
         if (const char * e = getenv("G9_GL_W4"); e || getenv("G9_GL_VERIFY_GEMM"))
             fprintf(stderr, "g9: glimmer: G9_GL_W4=%d G9_GL_VERIFY_GEMM=%d\n", env_int("G9_GL_W4", 2), env_int("G9_GL_VERIFY_GEMM", 0));
@@ -2734,6 +2883,35 @@ int Glimmer::dec_nch(int nt, int p0, int swa) const {
     return nch;
 }
 
+int Glimmer::dec_nch_tree(int nt, int p0, int swa) const {
+    int nch = 1;
+    if (attn_v2_ || (!swa && lowbit())) {
+        const int cap = gl_cap2(nch2_, swa);
+        const int lo0 = gl_lo(p0, swa);
+        for (int t = 0; t < nt; ++t) {
+            const int p_hi = p0 + t;
+            const int d_eff = (tree_.n > t) ? (int) tree_.depth[t] : t;
+            const int lo = swa ? gl_lo(p0 + d_eff, swa) : 0;
+            const int CH = gl_ch2(p_hi + 1 - lo, cap);
+            nch = std::max(nch, p_hi / CH - lo0 / CH + 1);
+            // Topology-independent bound for graph_begin (depth[t] >= 0 => lo >= lo0)
+            const int CH0 = gl_ch2(p_hi + 1 - lo0, cap);
+            nch = std::max(nch, p_hi / CH0 - lo0 / CH0 + 1);
+        }
+        return std::min(nch, nchmax_);
+    }
+    for (int t = 0; t < nt; ++t) {
+        const int p_hi = p0 + t;
+        const int d_eff = (tree_.n > t) ? (int) tree_.depth[t] : 0;
+        const int lo = swa ? gl_lo(p0 + d_eff, swa) : 0;
+        const int R = p_hi + 1 - lo;
+        nch = std::max(nch, (R + gl_ch(R, nchmax_) - 1) / gl_ch(R, nchmax_));
+        const int R0 = p_hi + 1 - (swa ? gl_lo(p0, swa) : 0);
+        nch = std::max(nch, (R0 + gl_ch(R0, nchmax_) - 1) / gl_ch(R0, nchmax_));
+    }
+    return std::min(nch, nchmax_);
+}
+
 // q heads a kv head and tokens a block of the v2 kernels, as constants for nt columns; any block size gives the same bits
 template <class F> static void gl_with_g(int G, F f) {
     if (G == 8) f(std::integral_constant<int, 8>{}); else f(std::integral_constant<int, 16>{});
@@ -2782,7 +2960,9 @@ void Glimmer::attn_dec(int il, int nt, int p0, bool w4y_direct) {
     const GlimmerConfig & c = c_;
     const int swa = c.is_swa[il] ? c.n_swa : 0, G = c.n_head / c.n_head_kv;
     const bool bat = bat_.n > 0;   // columns of several slots (nt = bat_.n, p0 unused)
-    const int nch = graph_on() ? gg_->nch[swa ? 1 : 0] : bat ? bat_nch(bat_, swa) : dec_nch(nt, p0, swa);
+    const bool tr = tree_.n > 0;
+    const GlTreeArg targ{tree_, graph_on() ? 1 : 0};
+    const int nch = graph_on() ? gg_->nch[swa ? 1 : 0] : bat ? bat_nch(bat_, swa) : tr ? dec_nch_tree(nt, p0, swa) : dec_nch(nt, p0, swa);
     const int64_t kvs = kv_slot(il);
     const DInt dp0 = gd_p0(p0), base = swa ? gd_sb() : DInt(0);
     const dim3 grid(nt, nch, c.n_head_kv);
@@ -2801,6 +2981,12 @@ void Glimmer::attn_dec(int il, int nt, int p0, bool w4y_direct) {
             case 8:  k_gl_attn_batch1<8,  F16, FW><<<grid, 256, 0, st_>>>(q_.as<float>(), K, Vv, part, gate, ylg, bat_, kvs, W_, swa, kvrow_, c.n_head, nt, ntl, nchmax_, c.attn_scale); return;
             case 4:  k_gl_attn_batch1<4,  F16, FW><<<grid, 256, 0, st_>>>(q_.as<float>(), K, Vv, part, gate, ylg, bat_, kvs, W_, swa, kvrow_, c.n_head, nt, ntl, nchmax_, c.attn_scale); return;
             case 2:  k_gl_attn_batch1<2,  F16, 0><<<grid, 256, 0, st_>>>(q_.as<float>(), K, Vv, part, gate, ylg, bat_, kvs, W_, swa, kvrow_, c.n_head, nt, ntl, nchmax_, c.attn_scale); return;
+        }
+        if (tr) switch (G) {
+            case 16: k_gl_attn_tree<16, F16, FW><<<grid, 256, 0, st_>>>(q_.as<float>(), K, Vv, part, gate, ylg, dp0, base, W_, swa, kvrow_, c.n_head, nt, ntl, nchmax_, c.attn_scale, targ); return;
+            case 8:  k_gl_attn_tree<8,  F16, FW><<<grid, 256, 0, st_>>>(q_.as<float>(), K, Vv, part, gate, ylg, dp0, base, W_, swa, kvrow_, c.n_head, nt, ntl, nchmax_, c.attn_scale, targ); return;
+            case 4:  k_gl_attn_tree<4,  F16, FW><<<grid, 256, 0, st_>>>(q_.as<float>(), K, Vv, part, gate, ylg, dp0, base, W_, swa, kvrow_, c.n_head, nt, ntl, nchmax_, c.attn_scale, targ); return;
+            case 2:  k_gl_attn_tree<2,  F16, 0><<<grid, 256, 0, st_>>>(q_.as<float>(), K, Vv, part, gate, ylg, dp0, base, W_, swa, kvrow_, c.n_head, nt, ntl, nchmax_, c.attn_scale, targ); return;
         }
         switch (G) {
             case 16: k_gl_attn<16, F16, FW><<<grid, 256, 0, st_>>>(q_.as<float>(), K, Vv, part, gate, ylg, dp0, base, W_, swa, kvrow_, c.n_head, nt, ntl, nchmax_, c.attn_scale); break;
@@ -2825,6 +3011,11 @@ void Glimmer::attn_dec(int il, int nt, int p0, bool w4y_direct) {
         if (bat) gl_with_block<4, BAT_BLK>(G, gl_batch_tb(bat_), [&](auto g, auto tb) {
             const dim3 g2(bat_.nblk, nch, c.n_head_kv);
             k_gl_attn_batch<decltype(g)::value, decltype(tb)::value><<<g2, 256, 0, st_>>>(q_.as<float>(), K, Vv, part, bat_, kvs, W_, swa, kvrow_, c.n_head, nt, nch, cap, c.attn_scale);
+        });
+        else if (tr) gl_with_block(G, nt, [&](auto g, auto tb) {
+            constexpr int TB = decltype(tb)::value;
+            const dim3 g2((nt + TB - 1) / TB, nch, c.n_head_kv);
+            k_gl_attn_v2_tree<decltype(g)::value, TB><<<g2, 256, 0, st_>>>(q_.as<float>(), K, Vv, part, dp0, base, W_, swa, kvrow_, c.n_head, nt, nch, cap, c.attn_scale, targ);
         });
         else gl_with_block(G, nt, [&](auto g, auto tb) {
             constexpr int TB = decltype(tb)::value;
@@ -2863,12 +3054,13 @@ static GlLbKv gl_lb_rows(const KvRotorCache & k) { return {k.k, k.v, (const __ha
 void Glimmer::attn_lb(int il, int nt, int p0, bool w4y_direct) {
     const GlimmerConfig & c = c_;
     const int Hq = c.n_head, Hkv = c.n_head_kv, cap = nch2_;
-    const bool bat = bat_.n > 0, gr = graph_on();
+    const bool bat = bat_.n > 0, gr = graph_on(), tr = tree_.n > 0;
+    const GlTreeArg targ{tree_, gr ? 1 : 0};
     for (int r = 0; r < nt; r += NMAX) {
         const int n = std::min(NMAX, nt - r);
         const float * k = k_.as<float>() + r * kvrow_, * v = v_.as<float>() + r * kvrow_, * q = q_.as<float>() + (int64_t) r * Hq * HD;
         float * part = part_.as<float>();
-        const int nch = gr ? gg_->nch[0] : bat ? bat_nch(bat_lb_, 0) : dec_nch(n, p0 + r, 0);
+        const int nch = gr ? gg_->nch[0] : bat ? bat_nch(bat_lb_, 0) : tr ? dec_nch_tree(n, p0 + r, 0) : dec_nch(n, p0 + r, 0);
         if (bat) for (int b = 0, e; b < n; b = e) {   // a slot's columns together, as a forward_n's
             for (e = b + 1; e < n && bat_.slot[e] == bat_.slot[b]; ++e) {}
             kv_rotor_store_f32(st_, lb_cache(il, bat_.slot[b]), k + b * kvrow_, v + b * kvrow_, e - b, bat_.pos[b]);
@@ -2879,6 +3071,10 @@ void Glimmer::attn_lb(int il, int nt, int p0, bool w4y_direct) {
             constexpr KvQuantType TY = decltype(ty)::value;
             if (bat) gl_with_block<gl_lb_blk(8), gl_lb_blk(16)>(Hq / Hkv, gl_batch_tb(bat_lb_), [&](auto g, auto tb) {
                 k_gl_attn_lb_batch<TY, decltype(g)::value, decltype(tb)::value><<<dim3(bat_lb_.nblk, nch, Hkv), 256, 0, st_>>>(q, kv, part, bat_lb_, (int64_t) k_bytes(il), (int64_t) v_bytes(il), (int64_t) (lbw_slot_ / 2), Hq, Hkv, n, nch, cap, c.attn_scale);
+            });
+            else if (tr) gl_with_block<4>(Hq / Hkv, n, [&](auto g, auto tb) {
+                constexpr int TB = decltype(tb)::value;
+                k_gl_attn_lb_tree<TY, decltype(g)::value, TB><<<dim3((n + TB - 1) / TB, nch, Hkv), 256, 0, st_>>>(q, kv, part, dp0, Hq, Hkv, n, nch, cap, c.attn_scale, targ);
             });
             else gl_with_block<4>(Hq / Hkv, n, [&](auto g, auto tb) {   // as k_gl_attn_v2 (8 heads: blocks of 8 tokens would spill)
                 constexpr int TB = decltype(tb)::value;
@@ -3125,6 +3321,10 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16, bool w4y_dir
     else if (bat_.n)
         k_gl_qk_batch<<<dim3(Hq + Hkv, nt), HD, 0, st_>>>(q_.as<float>(), k_.as<float>(), v_.as<float>(), V(il, "attn_q_norm.weight"),
             V(il, "attn_k_norm.weight"), kc_[il].as<__half>(), vc_[il].as<__half>(), inv_freq, Hq, Hkv, c.eps, bat_, kv_slot(il), W_, swa ? 1 : 0, kvrow_);
+    else if (tree_.n)
+        k_gl_qk_tree<<<dim3(Hq + Hkv, nt), HD, 0, st_>>>(q_.as<float>(), k_.as<float>(), v_.as<float>(), V(il, "attn_q_norm.weight"),
+            V(il, "attn_k_norm.weight"), (__half *) Kc(il), (__half *) Vc(il), inv_freq, Hq, Hkv, c.eps, gd_p0(p0), swa ? gd_sb() : DInt(0), W_, swa ? 1 : 0, kvrow_,
+            GlTreeArg{tree_, graph_on() ? 1 : 0});
     else k_gl_qk<<<dim3(Hq + Hkv, nt), HD, 0, st_>>>(q_.as<float>(), k_.as<float>(), v_.as<float>(), V(il, "attn_q_norm.weight"),
         V(il, "attn_k_norm.weight"), (__half *) Kc(il), (__half *) Vc(il), inv_freq, Hq, Hkv, c.eps, gd_p0(p0), swa ? gd_sb() : DInt(0), W_, swa ? 1 : 0, kvrow_);
     const bool pf = nt > NMAX;
@@ -3512,6 +3712,101 @@ void Glimmer::commit(int a) {
     if (ts_fan()) { ts_run([=](Glimmer & r) { r.commit(a); }); return; }
     if (a < 0 || a > last_n_) throw std::runtime_error("glimmer: commit " + std::to_string(a) + " of a forward_n of " + std::to_string(last_n_));
     n_past_ += a; last_n_ = 0;
+}
+
+void Glimmer::verify_tree(const GlTreeSpec & tree, int pos0) {
+    if (ts_fan()) { ts_run([=](Glimmer & r) { r.verify_tree(tree, pos0); }); return; }
+    if (!tree.valid()) throw std::runtime_error("glimmer: verify_tree: invalid GlTreeSpec");
+    if (pos0 >= 0 && pos0 != n_past_)
+        throw std::runtime_error("glimmer: verify_tree pos0 " + std::to_string(pos0) + " != n_past " + std::to_string(n_past_));
+    static const bool force_kern = env_int("G9_GL_TREE_FORCE_KERNEL", 0) != 0;
+    if (!force_kern && tree.is_linear()) {
+        forward_n(tree.tok, tree.n_nodes);
+        return;
+    }
+    struct End { Glimmer & m; ~End() { m.tree_.n = 0; } } end{*this};
+    tree_ = GlTreeMeta::from(tree);
+    G9_CK(hipEventSynchronize(pin_ev_));
+    embed_host(tree.tok, tree.n_nodes, pin_);
+    pass(pin_, tree.n_nodes, 2, nullptr);
+    last_n_ = tree.n_nodes;
+}
+
+void Glimmer::commit_tree(const GlTreeSpec & tree, const int * accepted_nodes, int n_acc, int pos0) {
+    if (ts_fan()) { ts_run([=](Glimmer & r) { r.commit_tree(tree, accepted_nodes, n_acc, pos0); }); return; }
+    if (pos0 < 0) pos0 = n_past_;
+    if (pos0 != n_past_)
+        throw std::runtime_error("glimmer: commit_tree pos0 " + std::to_string(pos0) + " != n_past " + std::to_string(n_past_));
+    if (tree.n_nodes != last_n_)
+        throw std::runtime_error("glimmer: commit_tree tree.n_nodes " + std::to_string(tree.n_nodes) + " != last verify " + std::to_string(last_n_));
+    if (!gl_tree_path_valid(tree, accepted_nodes, n_acc))
+        throw std::runtime_error("glimmer: commit_tree: invalid accepted_nodes path");
+    if (n_acc > 0) {
+        const GlCompactPlan pg = gl_compact_plan_global(accepted_nodes, n_acc, pos0);
+        const GlCompactPlan ps = gl_compact_plan_swa(accepted_nodes, n_acc, pos0, W_);
+        if (pg.n_moves > 0) {
+            GlCompactPtrs kp{}, vp{};
+            int ng = 0;
+            size_t krb = 0, vrb = 0;
+            auto flush_g = [&] {
+                if (ng > 0) k_gl_compact_kv<<<dim3((unsigned) ng, 2), 256, 0, st_>>>(kp, vp, krb, vrb, pg);
+                ng = 0;
+            };
+            for (int il = 0; il < c_.n_layer; ++il) {
+                if (c_.is_swa[il]) continue;
+                krb = k_row_bytes(il); vrb = v_row_bytes(il);
+                kp.ptr[ng] = (uint8_t *) Kc(il);
+                vp.ptr[ng] = (uint8_t *) Vc(il);
+                if (++ng == GlCompactPtrs::MAX_L) flush_g();
+            }
+            flush_g();
+            if (lowbit()) {
+                const GlCompactPlan pl = gl_compact_plan_lbwin(accepted_nodes, n_acc, pos0, LB_SINK, LB_RING);
+                if (pl.n_moves > 0) {
+                    const size_t wrb = (size_t) kvrow_ * 2;
+                    ng = 0;
+                    auto flush_l = [&] {
+                        if (ng > 0) k_gl_compact_kv<<<dim3((unsigned) ng, 2), 256, 0, st_>>>(kp, vp, wrb, wrb, pl);
+                        ng = 0;
+                    };
+                    for (int il = 0; il < c_.n_layer; ++il) {
+                        if (!lowbit(il)) continue;
+                        const KvRotorCache lc = lb_cache(il, slot_);
+                        kp.ptr[ng] = (uint8_t *) lc.kf;
+                        vp.ptr[ng] = (uint8_t *) lc.vf;
+                        if (++ng == GlCompactPtrs::MAX_L) flush_l();
+                    }
+                    flush_l();
+                }
+            }
+        }
+        if (ps.n_moves > 0) {
+            GlCompactPtrs kp{}, vp{};
+            int ns = 0;
+            const size_t srb = (size_t) kvrow_ * 2;
+            auto flush_s = [&] {
+                if (ns > 0) k_gl_compact_kv<<<dim3((unsigned) ns, 2), 256, 0, st_>>>(kp, vp, srb, srb, ps);
+                ns = 0;
+            };
+            for (int il = 0; il < c_.n_layer; ++il) {
+                if (!c_.is_swa[il]) continue;
+                kp.ptr[ns] = (uint8_t *) Kc(il);
+                vp.ptr[ns] = (uint8_t *) Vc(il);
+                if (++ns == GlCompactPtrs::MAX_L) flush_s();
+            }
+            flush_s();
+        }
+        if (tap_n_ > 0 && !taps_.empty() && (rank_ == 0 || tap_both_)) {
+            const GlCompactPlan pt = gl_compact_plan_taps(accepted_nodes, n_acc);
+            if (pt.n_moves > 0) {
+                const size_t trb = taps_.size() * (size_t) c_.n_embd * 4;
+                k_gl_compact_rows<<<16, 256, 0, st_>>>(tapb_.as<uint8_t>(), trb, pt);
+            }
+            tap_n_ = n_acc;
+        }
+    }
+    n_past_ += n_acc;
+    last_n_ = 0;
 }
 
 const float * Glimmer::logits_n(int i) const { return logits_.as<float>() + (size_t) i * v_loc_; }

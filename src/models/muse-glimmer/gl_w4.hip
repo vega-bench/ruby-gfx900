@@ -3,6 +3,7 @@
 #include "gl_w4.h"
 #include "g9_dot.h"
 #include <hip/hip_fp16.h>
+#include <algorithm>
 #include <atomic>
 #include <climits>
 #include <cmath>
@@ -466,11 +467,11 @@ static __device__ __forceinline__ void gl_subblock_f16(const uint32_t (&wq)[16],
 }
 
 // k_gl_w4_f16: packed v_pk_fma_f16 Q4_K matvec for v4 layout only (1 .. 16 columns, 16-dword half2 activation records, 0 spills).
-// Dequantizes 32 nibbles per sub-block to 16 half2s in 32 packed fp16 ops, accumulates 1 superblock (256 weights) in
-// half2 hacc[ACT] (1 VGPR/col -> <= 64 VGPRs, 0 spills, 4 waves/SIMD at NT=16), and flushes to fp32 LDS once per superblock
-// (zero fp16 drift across K, bit-identical across NT=1..16, single g9_lsync() epilogue).
+// Dequantizes 32 nibbles per sub-block to 16 half2s in 32 packed fp16 ops, accumulates FLUSH_SB superblocks (default 1 = 256 weights;
+// 2 under G9_GL_W4_FAST16=1 at NT=12..16, halving LDS RMWs with 0 extra VGPRs) in half2 hacc[ACT] (1 VGPR/col -> <= 64 VGPRs, 0 spills,
+// 4 waves/SIMD at NT=16), and flushes to fp32 LDS.
 // CF: columns' records in flight (gl_cols_f16), 2 with G9_GL_W4_DB (default) at NT >= 4; ODD: true when A.nt == NT - 1.
-template <int NT, int S, bool TOP_PREF, int PARTS, int CF, bool ODD = false, bool NT_LOAD = true>
+template <int NT, int S, bool TOP_PREF, int PARTS, int CF, bool ODD = false, bool NT_LOAD = true, int FLUSH_SB = 1>
 __global__ void __launch_bounds__(S * 64)
 #ifdef __HIP_DEVICE_COMPILE__
 __attribute__((amdgpu_waves_per_eu(TOP_PREF ? 2 : 4)))
@@ -523,21 +524,29 @@ k_gl_w4_f16(GlW4A A, const uint32_t * __restrict__ ylg, int * __restrict__ flag,
 #pragma unroll
             for (int qq = 0; qq < 9; ++qq) wn[qq] = gl_w4_ld_w<NT_LOAD>(sb_p + qq * QST + loff);
             if constexpr (NT >= 4) g9_code_pf_done(cpf);
+            if constexpr (FLUSH_SB > 1) {
+#pragma unroll
+                for (int t = 0; t < ACT; ++t) hacc[t] = 0u;
+            }
+            int fl_cnt = 0;
 #pragma clang loop unroll(disable)
             for (int j = wave; j < nsb; j += W_TOT) {
-                const uint8_t * const next_p = j + W_TOT < nsb ? sb_p + STEP : sb_p;
+                const bool has_next = (j + W_TOT < nsb);
+                const uint8_t * const next_p = has_next ? sb_p + STEP : sb_p;
                 gl_u32x4 cur[9];
 #pragma unroll
                 for (int qq = 0; qq < 9; ++qq) cur[qq] = wn[qq];
-                if (j + W_TOT < nsb) {
+                if (has_next) {
 #pragma unroll
                     for (int qq = 0; qq < 9; ++qq) wn[qq] = gl_w4_ld_w<NT_LOAD>(next_p + qq * QST + loff);
                 }
                 const float dx = __half2float(__ushort_as_half((unsigned short) (cur[0].x & 0xFFFFu)));
                 const float dy = __half2float(__ushort_as_half((unsigned short) (cur[0].x >> 16)));
                 const uint32_t hr[4] = {cur[0].x, cur[0].y, cur[0].z, cur[0].w};
+                if constexpr (FLUSH_SB == 1) {
 #pragma unroll
-                for (int t = 0; t < ACT; ++t) hacc[t] = 0u;
+                    for (int t = 0; t < ACT; ++t) hacc[t] = 0u;
+                }
 #pragma unroll
                 for (int p = 0; p < 4; ++p) {
                     const uint32_t qs[8] = {cur[1 + 2 * p].x, cur[1 + 2 * p].y, cur[1 + 2 * p].z, cur[1 + 2 * p].w,
@@ -550,11 +559,22 @@ k_gl_w4_f16(GlW4A A, const uint32_t * __restrict__ ylg, int * __restrict__ flag,
                         gl_subblock_f16<NT, W_TOT, SBR, CF, ODD>(wq, q, n, sb, hacc);
                     }
                 }
+                if constexpr (FLUSH_SB == 1) {
 #pragma unroll
-                for (int t = 0; t < ACT; ++t) {
-                    const float2 f = __half22float2(__builtin_bit_cast(__half2, hacc[t]));
-                    if constexpr (REG_ACC) facc[t] += f.x + f.y;
-                    else red[t][wv * 64 + lane] += f.x + f.y;
+                    for (int t = 0; t < ACT; ++t) {
+                        const float2 f = __half22float2(__builtin_bit_cast(__half2, hacc[t]));
+                        if constexpr (REG_ACC) facc[t] += f.x + f.y;
+                        else red[t][wv * 64 + lane] += f.x + f.y;
+                    }
+                } else if (++fl_cnt == FLUSH_SB || !has_next) {
+#pragma unroll
+                    for (int t = 0; t < ACT; ++t) {
+                        const float2 f = __half22float2(__builtin_bit_cast(__half2, hacc[t]));
+                        if constexpr (REG_ACC) facc[t] += f.x + f.y;
+                        else red[t][wv * 64 + lane] += f.x + f.y;
+                        hacc[t] = 0u;
+                    }
+                    fl_cnt = 0;
                 }
                 sb_p = next_p;
                 q += (int64_t) W_TOT * SBR;
@@ -564,6 +584,11 @@ k_gl_w4_f16(GlW4A A, const uint32_t * __restrict__ ylg, int * __restrict__ flag,
             gl_u32x4 q0  = gl_w4_ld_w<NT_LOAD>(sb_p + 1 * QST + loff);
             gl_u32x4 q1  = gl_w4_ld_w<NT_LOAD>(sb_p + 2 * QST + loff);
             if constexpr (NT >= 4) g9_code_pf_done(cpf);
+            if constexpr (FLUSH_SB > 1) {
+#pragma unroll
+                for (int t = 0; t < ACT; ++t) hacc[t] = 0u;
+            }
+            int fl_cnt = 0;
 #pragma clang loop unroll(disable)
             for (int j = wave; j < nsb; j += W_TOT) {
                 const float dx = __half2float(__ushort_as_half((unsigned short) (hdr.x & 0xFFFFu)));
@@ -571,8 +596,10 @@ k_gl_w4_f16(GlW4A A, const uint32_t * __restrict__ ylg, int * __restrict__ flag,
                 const uint32_t h1 = hdr.y, h2 = hdr.z, h3 = hdr.w;
                 const bool has_next = (j + W_TOT < nsb);
                 const uint8_t * const next_p = has_next ? sb_p + STEP : sb_p;
+                if constexpr (FLUSH_SB == 1) {
 #pragma unroll
-                for (int t = 0; t < ACT; ++t) hacc[t] = 0u;
+                    for (int t = 0; t < ACT; ++t) hacc[t] = 0u;
+                }
 #pragma unroll
                 for (int p = 0; p < 4; ++p) {
                     const uint32_t qs[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
@@ -592,11 +619,22 @@ k_gl_w4_f16(GlW4A A, const uint32_t * __restrict__ ylg, int * __restrict__ flag,
                         __builtin_amdgcn_sched_barrier(0);
                     }
                 }
+                if constexpr (FLUSH_SB == 1) {
 #pragma unroll
-                for (int t = 0; t < ACT; ++t) {
-                    const float2 f = __half22float2(__builtin_bit_cast(__half2, hacc[t]));
-                    if constexpr (REG_ACC) facc[t] += f.x + f.y;
-                    else red[t][wv * 64 + lane] += f.x + f.y;
+                    for (int t = 0; t < ACT; ++t) {
+                        const float2 f = __half22float2(__builtin_bit_cast(__half2, hacc[t]));
+                        if constexpr (REG_ACC) facc[t] += f.x + f.y;
+                        else red[t][wv * 64 + lane] += f.x + f.y;
+                    }
+                } else if (++fl_cnt == FLUSH_SB || !has_next) {
+#pragma unroll
+                    for (int t = 0; t < ACT; ++t) {
+                        const float2 f = __half22float2(__builtin_bit_cast(__half2, hacc[t]));
+                        if constexpr (REG_ACC) facc[t] += f.x + f.y;
+                        else red[t][wv * 64 + lane] += f.x + f.y;
+                        hacc[t] = 0u;
+                    }
+                    fl_cnt = 0;
                 }
                 sb_p = next_p;
                 q += (int64_t) W_TOT * SBR;
@@ -665,7 +703,7 @@ k_gl_w4_f16(GlW4A A, const uint32_t * __restrict__ ylg, int * __restrict__ flag,
 // - ACT = 9..16: two K-passes with a single copy of the inner loop, reducing Wg into a 2.25..4 KB LDS gate_out slice before Wu
 //   (<= 64 VGPRs, 0 spills, 4 waves/SIMD up to NT=14, 2 waves/SIMD at NT=15..16, L2 hit on ylg_in thanks to NT weight loads).
 // Bit-for-bit identical to separate k_gl_w4_f16(Wg, Wu) + (g / (1 + expf(-g))) * u + store_f4_h under -ffp-contract=off.
-template <int NT, int S, bool TOP_PREF, int CF, bool ODD, bool NT_LOAD>
+template <int NT, int S, bool TOP_PREF, int CF, bool ODD, bool NT_LOAD, int FLUSH_SB = 1>
 __global__ void __launch_bounds__(S * 64)
 #ifdef __HIP_DEVICE_COMPILE__
 __attribute__((amdgpu_waves_per_eu((TOP_PREF || ((NT - (ODD ? 1 : 0) > 8) && ((NT - (ODD ? 1 : 0)) * (S + 1) * 64 * 4 > 32768))) ? 2 : 4)))
@@ -867,6 +905,11 @@ k_gl_w4_f16_glu(GlW4GluA A, const uint32_t * __restrict__ ylg_in, uint32_t * __r
                 gl_u32x4 q0  = gl_w4_ld_w<NT_LOAD>(sb_p + 1 * QST + loff);
                 gl_u32x4 q1  = gl_w4_ld_w<NT_LOAD>(sb_p + 2 * QST + loff);
                 if (gu == 0 && NT >= 4) g9_code_pf_done(cpf);
+                if constexpr (FLUSH_SB > 1) {
+#pragma unroll
+                    for (int t = 0; t < ACT; ++t) hacc[t] = 0u;
+                }
+                int fl_cnt = 0;
 #pragma clang loop unroll(disable)
                 for (int j = wv; j < nsb; j += W_TOT) {
                     const float dx = __half2float(__ushort_as_half((unsigned short) (hdr.x & 0xFFFFu)));
@@ -874,8 +917,10 @@ k_gl_w4_f16_glu(GlW4GluA A, const uint32_t * __restrict__ ylg_in, uint32_t * __r
                     const uint32_t h1 = hdr.y, h2 = hdr.z, h3 = hdr.w;
                     const bool has_next = (j + W_TOT < nsb);
                     const uint8_t * const next_p = has_next ? sb_p + STEP : sb_p;
+                    if constexpr (FLUSH_SB == 1) {
 #pragma unroll
-                    for (int t = 0; t < ACT; ++t) hacc[t] = 0u;
+                        for (int t = 0; t < ACT; ++t) hacc[t] = 0u;
+                    }
 #pragma unroll
                     for (int p = 0; p < 4; ++p) {
                         const uint32_t qs[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
@@ -895,10 +940,20 @@ k_gl_w4_f16_glu(GlW4GluA A, const uint32_t * __restrict__ ylg_in, uint32_t * __r
                             __builtin_amdgcn_sched_barrier(0);
                         }
                     }
+                    if constexpr (FLUSH_SB == 1) {
 #pragma unroll
-                    for (int t = 0; t < ACT; ++t) {
-                        const float2 f = __half22float2(__builtin_bit_cast(__half2, hacc[t]));
-                        sh[t * RED_STRIDE + wv * 64 + lane] += f.x + f.y;
+                        for (int t = 0; t < ACT; ++t) {
+                            const float2 f = __half22float2(__builtin_bit_cast(__half2, hacc[t]));
+                            sh[t * RED_STRIDE + wv * 64 + lane] += f.x + f.y;
+                        }
+                    } else if (++fl_cnt == FLUSH_SB || !has_next) {
+#pragma unroll
+                        for (int t = 0; t < ACT; ++t) {
+                            const float2 f = __half22float2(__builtin_bit_cast(__half2, hacc[t]));
+                            sh[t * RED_STRIDE + wv * 64 + lane] += f.x + f.y;
+                            hacc[t] = 0u;
+                        }
+                        fl_cnt = 0;
                     }
                     sb_p = next_p;
                     q += (int64_t) W_TOT * SBR;
@@ -982,18 +1037,18 @@ static bool gl_w4_use_nt() {
     return on;
 }
 
-template <int NT, int S, bool TOP_PREF, int PARTS, bool NT_LOAD>
+template <int NT, int S, bool TOP_PREF, int PARTS, bool NT_LOAD, int FLUSH_SB = 1>
 static void launch_w4_f16_nt(dim3 g, const GlW4A & a, const uint32_t * y, int * fl, float * pb, hipStream_t st) {
     if constexpr (NT >= 4) {
         // G9_GL_W4_DB (default 1): two columns' activation records in flight; 0: one (A/B, the same bits)
         static const bool db = !getenv("G9_GL_W4_DB") || atoi(getenv("G9_GL_W4_DB")) != 0;
         if (db) {
-            if (a.nt < NT) { k_gl_w4_f16<NT, S, TOP_PREF, PARTS, 2, true, NT_LOAD><<<g, S * 64, 0, st>>>(a, y, fl, pb); return; }
-            k_gl_w4_f16<NT, S, TOP_PREF, PARTS, 2, false, NT_LOAD><<<g, S * 64, 0, st>>>(a, y, fl, pb);
+            if (a.nt < NT) { k_gl_w4_f16<NT, S, TOP_PREF, PARTS, 2, true, NT_LOAD, FLUSH_SB><<<g, S * 64, 0, st>>>(a, y, fl, pb); return; }
+            k_gl_w4_f16<NT, S, TOP_PREF, PARTS, 2, false, NT_LOAD, FLUSH_SB><<<g, S * 64, 0, st>>>(a, y, fl, pb);
             return;
         }
     }
-    k_gl_w4_f16<NT, S, TOP_PREF, PARTS, 1, false, NT_LOAD><<<g, S * 64, 0, st>>>(a, y, fl, pb);
+    k_gl_w4_f16<NT, S, TOP_PREF, PARTS, 1, false, NT_LOAD, FLUSH_SB><<<g, S * 64, 0, st>>>(a, y, fl, pb);
 }
 
 template <int S, bool TOP_PREF_SMALL, int PARTS, bool NT_LOAD>
@@ -1011,17 +1066,27 @@ static void launch_w4_f16_impl(int ntl, dim3 g, const GlW4A & a, const uint32_t 
     }
 }
 
-template <int NT, int S, bool TOP_PREF, bool NT_LOAD>
+// G9_GL_W4_FAST16=1 wide-verify dispatcher (ntl in {12, 14, 16}): FLUSH_SB = 2 (halves LDS RMWs), S=4/PARTS=2 up to 256 rg
+template <int S, int PARTS, bool NT_LOAD>
+static void launch_w4_f16_fast16(int ntl, dim3 g, const GlW4A & a, const uint32_t * y, int * fl, float * pb, hipStream_t st) {
+    switch (ntl) {
+        case 12: launch_w4_f16_nt<12, S, false, PARTS, NT_LOAD, 2>(g, a, y, fl, pb, st); break;
+        case 14: launch_w4_f16_nt<14, S, false, PARTS, NT_LOAD, 2>(g, a, y, fl, pb, st); break;
+        default: launch_w4_f16_nt<16, S, false, PARTS, NT_LOAD, 2>(g, a, y, fl, pb, st); break;
+    }
+}
+
+template <int NT, int S, bool TOP_PREF, bool NT_LOAD, int FLUSH_SB = 1>
 static void launch_w4_glu_nt(dim3 g, const GlW4GluA & a, const uint32_t * yin, uint32_t * yout, hipStream_t st) {
     if constexpr (NT >= 4) {
         static const bool db = !getenv("G9_GL_W4_DB") || atoi(getenv("G9_GL_W4_DB")) != 0;
         if (db) {
-            if (a.nt < NT) { k_gl_w4_f16_glu<NT, S, TOP_PREF, 2, true, NT_LOAD><<<g, S * 64, 0, st>>>(a, yin, yout); return; }
-            k_gl_w4_f16_glu<NT, S, TOP_PREF, 2, false, NT_LOAD><<<g, S * 64, 0, st>>>(a, yin, yout);
+            if (a.nt < NT) { k_gl_w4_f16_glu<NT, S, TOP_PREF, 2, true, NT_LOAD, FLUSH_SB><<<g, S * 64, 0, st>>>(a, yin, yout); return; }
+            k_gl_w4_f16_glu<NT, S, TOP_PREF, 2, false, NT_LOAD, FLUSH_SB><<<g, S * 64, 0, st>>>(a, yin, yout);
             return;
         }
     }
-    k_gl_w4_f16_glu<NT, S, TOP_PREF, 1, false, NT_LOAD><<<g, S * 64, 0, st>>>(a, yin, yout);
+    k_gl_w4_f16_glu<NT, S, TOP_PREF, 1, false, NT_LOAD, FLUSH_SB><<<g, S * 64, 0, st>>>(a, yin, yout);
 }
 
 template <int S, bool TOP_PREF_SMALL, bool NT_LOAD>
@@ -1036,6 +1101,16 @@ static void launch_w4_glu_impl(int ntl, dim3 g, const GlW4GluA & a, const uint32
         case 12: launch_w4_glu_nt<12, S, false, NT_LOAD>(g, a, yin, yout, st); break;
         case 14: launch_w4_glu_nt<14, S, false, NT_LOAD>(g, a, yin, yout, st); break;
         default: launch_w4_glu_nt<16, S, false, NT_LOAD>(g, a, yin, yout, st); break;
+    }
+}
+
+// G9_GL_W4_FAST16=1 wide-verify GLU dispatcher (ntl in {12, 14, 16}): S=4 cuts LDS from 36 KiB -> 20 KiB (3-4 waves/EU vs 2) + FLUSH_SB=2
+template <bool NT_LOAD>
+static void launch_w4_glu_fast16(int ntl, dim3 g, const GlW4GluA & a, const uint32_t * yin, uint32_t * yout, hipStream_t st) {
+    switch (ntl) {
+        case 12: launch_w4_glu_nt<12, 4, false, NT_LOAD, 2>(g, a, yin, yout, st); break;
+        case 14: launch_w4_glu_nt<14, 4, false, NT_LOAD, 2>(g, a, yin, yout, st); break;
+        default: launch_w4_glu_nt<16, 4, false, NT_LOAD, 2>(g, a, yin, yout, st); break;
     }
 }
 
@@ -1061,12 +1136,20 @@ template <bool NT_LOAD>
 static void dispatch_w4_f16_nt(int S, int ntl, const GlW4A & a, const uint32_t * y, hipStream_t st) {
     const int nrg = a.rg0[GW_JOBS];
     static const int p2_max = getenv("G9_GL_W4_P2") ? atoi(getenv("G9_GL_W4_P2")) : 96;
-    if (S == 8 && nrg <= p2_max && nrg <= W4PartPool::MAX_RG && a.nsb >= 12) {
+    const bool fast16 = gl_w4_use_fast16() && ntl >= 12;
+    const int p2_lim = fast16 ? (p2_max > W4PartPool::MAX_RG ? p2_max : W4PartPool::MAX_RG) : p2_max;
+    if (S == 8 && nrg <= p2_lim && nrg <= W4PartPool::MAX_RG && a.nsb >= 12) {
         const W4PartPool::Buf b = g_w4_parts.get(st);
-        launch_w4_f16_impl<4, false, 2, NT_LOAD>(ntl, dim3((unsigned) nrg, 2), a, y, b.fl, b.pb, st);
+        if (fast16) launch_w4_f16_fast16<4, 2, NT_LOAD>(ntl, dim3((unsigned) nrg, 2), a, y, b.fl, b.pb, st);
+        else        launch_w4_f16_impl<4, false, 2, NT_LOAD>(ntl, dim3((unsigned) nrg, 2), a, y, b.fl, b.pb, st);
         return;
     }
     const dim3 g((unsigned) nrg);
+    if (fast16) {
+        if (S == 4) launch_w4_f16_fast16<4, 1, NT_LOAD>(ntl, g, a, y, nullptr, nullptr, st);
+        else        launch_w4_f16_fast16<8, 1, NT_LOAD>(ntl, g, a, y, nullptr, nullptr, st);
+        return;
+    }
     if (S == 4) {
         launch_w4_f16_impl<4, true, 1, NT_LOAD>(ntl, g, a, y, nullptr, nullptr, st);
     } else if (nrg <= 128) {
@@ -1100,6 +1183,11 @@ static bool glu_args_ok(const DevMat & Wg, const DevMat & Wu, int nt, GlW4GluA &
 
 static void dispatch_w4_glu(int nrg, int ntl, const GlW4GluA & a, const uint32_t * yin, uint32_t * yout, hipStream_t st) {
     const dim3 g((unsigned) nrg);
+    if (gl_w4_use_fast16() && ntl >= 12) {
+        if (gl_w4_use_nt()) launch_w4_glu_fast16<true>(ntl, g, a, yin, yout, st);
+        else                launch_w4_glu_fast16<false>(ntl, g, a, yin, yout, st);
+        return;
+    }
     if (gl_w4_use_nt()) {
         if (nrg <= 128) launch_w4_glu_impl<8, false, true>(ntl, g, a, yin, yout, st);
         else            launch_w4_glu_impl<8, true,  true>(ntl, g, a, yin, yout, st);
@@ -1156,6 +1244,11 @@ bool gl_w4_use_glu() {
 #else
     static const bool on = getenv("G9_GL_W4_GLU") && atoi(getenv("G9_GL_W4_GLU")) != 0;
 #endif
+    return on && gl_w4_use_f16();
+}
+
+bool gl_w4_use_fast16() {
+    static const bool on = getenv("G9_GL_W4_FAST16") && atoi(getenv("G9_GL_W4_FAST16")) != 0;
     return on && gl_w4_use_f16();
 }
 

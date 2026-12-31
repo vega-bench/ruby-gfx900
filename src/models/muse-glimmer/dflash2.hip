@@ -1410,7 +1410,7 @@ void DFlash2Drafter::init_rank(const GGUFFile & f, const DFlash2Host & h) {
     qa_.alloc((size_t) T * (E / 32) * 36); qb_.alloc((size_t) T * (std::max(f_, E) / 32) * 36); dyn_.alloc((size_t) T * NPROJ * 4);
     q_.alloc((size_t) T * nh_ * HD * 4); k_.alloc((size_t) T * nkv_ * HD * 4); v_.alloc((size_t) T * nkv_ * HD * 4);
     part_.alloc((size_t) NSPL * nh_ * T * PW * 4);
-    g_.alloc((size_t) T * f_ * 4); u_.alloc((size_t) T * f_ * 4); mrow_.alloc((size_t) E * 4);
+    g_.alloc(std::max((size_t) T * f_ * 4, gl_w4_rec_bytes(f_, GLW4_NT))); u_.alloc((size_t) T * f_ * 4); mrow_.alloc((size_t) E * 4);
     fq_.alloc((size_t) ING * (TW / 32) * 36); fo_.alloc((size_t) ING * E * 4); fx_.alloc((size_t) ING * E * 4);
     fk_.alloc((size_t) NL * ING * nkv_ * HD * 4); fv_.alloc((size_t) NL * ING * nkv_ * HD * 4);
     logits_.alloc((size_t) P * v_loc_ * 4);
@@ -1974,20 +1974,31 @@ void DFlash2Drafter::draft_queue(DFlash2Ctx & c, int32_t id_last, int pos, int n
             }
             dr.pmark(Prof::MISC);
             {
-                const std::string nm[2] = {B(l, "ffn_gate.weight"), B(l, "ffn_up.weight")};
-                float * const out[2] = {dr.g_.as<float>(), dr.u_.as<float>()};
-                if (w4d) dr.mvq_n_y(nm, 2, E, out, tb);
-                else     dr.mvq_n(nm, 2, qb, E, out, tb);
+                const DevMat & Wfg = dr.M(B(l, "ffn_gate.weight"));
+                const DevMat & Wfu = dr.M(B(l, "ffn_up.weight"));
+                const DevMat & Wfd = dr.M(B(l, "ffn_down.weight"));
+                // Fused gate + up + SwiGLU straight into dr.g_ (non-aliasing half2 w4y_out, zero g_/u_ HBM traffic, graph-safe)
+                if (w4d && w4f16 && gl_w4_mv_glu_f16(Wfg, Wfu, ylg, dr.g_.as<uint32_t>(), tb, dr.st_)) {
+                    dr.pmark(Prof::MM);
+                    const DevMat * w1 = &Wfd;
+                    const int64_t os1 = Wfd.L.N;
+                    gl_w4_mv_y(&w1, 1, dr.g_.as<uint32_t>(), &o, &os1, tb, dr.st_);
+                } else {
+                    const std::string nm[2] = {B(l, "ffn_gate.weight"), B(l, "ffn_up.weight")};
+                    float * const out[2] = {dr.g_.as<float>(), dr.u_.as<float>()};
+                    if (w4d) dr.mvq_n_y(nm, 2, E, out, tb);
+                    else     dr.mvq_n(nm, 2, qb, E, out, tb);
+                    dr.pmark(Prof::MM);
+                    const dim3 gg((unsigned) ((dr.f_ / 4 + 255) / 256), (unsigned) tb);
+                    if (w4d) {
+                        if (w4f16) k_glu_f4<2><<<gg, 256, 0, dr.st_>>>(dr.g_.as<float>(), dr.u_.as<float>(), nullptr, ylg, dr.f_, tb, ntl);
+                        else       k_glu_f4<1><<<gg, 256, 0, dr.st_>>>(dr.g_.as<float>(), dr.u_.as<float>(), nullptr, ylg, dr.f_, tb, ntl);
+                    } else         k_glu_f4<0><<<gg, 256, 0, dr.st_>>>(dr.g_.as<float>(), dr.u_.as<float>(), qb, nullptr, dr.f_, tb, ntl);
+                    dr.pmark(Prof::MISC);
+                    if (w4d) dr.mvq_y(B(l, "ffn_down.weight"), o, tb);
+                    else     dr.mvq(B(l, "ffn_down.weight"), qb, dr.f_, o, tb);
+                }
             }
-            dr.pmark(Prof::MM);
-            const dim3 gg((unsigned) ((dr.f_ / 4 + 255) / 256), (unsigned) tb);
-            if (w4d) {
-                if (w4f16) k_glu_f4<2><<<gg, 256, 0, dr.st_>>>(dr.g_.as<float>(), dr.u_.as<float>(), nullptr, ylg, dr.f_, tb, ntl);
-                else       k_glu_f4<1><<<gg, 256, 0, dr.st_>>>(dr.g_.as<float>(), dr.u_.as<float>(), nullptr, ylg, dr.f_, tb, ntl);
-            } else         k_glu_f4<0><<<gg, 256, 0, dr.st_>>>(dr.g_.as<float>(), dr.u_.as<float>(), qb, nullptr, dr.f_, tb, ntl);
-            dr.pmark(Prof::MISC);
-            if (w4d) dr.mvq_y(B(l, "ffn_down.weight"), o, tb);
-            else     dr.mvq(B(l, "ffn_down.weight"), qb, dr.f_, o, tb);
             const float * wn = dr.V(l + 1 < NL ? B(l + 1, "attn_norm.weight") : "output_norm.weight");
             if (fuse_ts) {
                 dr.pmark(Prof::MM);
@@ -2013,7 +2024,9 @@ void DFlash2Drafter::draft_queue(DFlash2Ctx & c, int32_t id_last, int pos, int n
             dr.pmark(Prof::MISC);
         }
         const int64_t nv = dr.v_loc_;
-        if (dr.rank_ == 0) {
+        // On dual-card split, launch lm_head_local_y immediately in lockstep with rank 1 and run selector_hidden after
+        // k_topk2 on rank 0 so selector_hidden overlaps rank 1's P2P top-K candidate copy (still inside the draft graph).
+        if (dr.rank_ == 0 && !dr.ts_) {
             dr.smv("selector_hidden.weight", xn + E, dr.gate_.as<float>(), nh);
             dr.pmark(Prof::SELH);
         }
@@ -2025,6 +2038,11 @@ void DFlash2Drafter::draft_queue(DFlash2Ctx & c, int32_t id_last, int pos, int n
         int * pid = dr.cand_.as<int>() + (size_t) P * TOP;
         k_topk1<<<dim3(NSEG, nh), 256, 0, dr.st_>>>(dr.logits_.as<float>(), nv, (int) nv, (int) dr.v_off_, dr.lscale_, dr.cap_pre_, pv, pid);
         k_topk2<<<nh, NSEG * TOP, 0, dr.st_>>>(pv, pid, dr.cand_.as<int>(), dr.cval_.as<float>());
+        if (dr.rank_ == 0 && dr.ts_) {
+            dr.pmark(Prof::TOPK);
+            dr.smv("selector_hidden.weight", xn + E, dr.gate_.as<float>(), nh);
+            dr.pmark(Prof::SELH);
+        }
         };
         if (!gr) body();
         else {   // plain the first time (buffers of a first use), plain and captured behind it the second, then replayed
@@ -2061,8 +2079,10 @@ void DFlash2Drafter::draft_queue(DFlash2Ctx & c, int32_t id_last, int pos, int n
                 G9_CK(hipMemcpyAsync(cval_h_, dr.cval_.p, nbytes, hipMemcpyDeviceToHost, dr.st_));
             }
             G9_CK(hipEventRecord(dr.ev_r1_, dr.st_));
+            dr.pmark(Prof::TOPK);
+        } else if (!dr.ts_) {
+            dr.pmark(Prof::TOPK);
         }
-        dr.pmark(Prof::TOPK);
     };
 
     if (ts_) {
@@ -2101,6 +2121,38 @@ int DFlash2Drafter::draft_finish(int32_t * out, float * conf, int n_max, float p
     }
     const int n = std::max(0, std::min(n_max < 0 ? opt_.n_max : n_max, n_head_));
     return walk(lat_h_, n, p_min < 0 ? opt_.p_min : p_min, out, conf);
+}
+
+int DFlash2Drafter::draft_tree_candidates(dfl2::TreeCand * out, int n_max, int K) {
+    if (!pending_) return 0;
+    G9_CK(hipStreamSynchronize(st_));
+    pending_ = 0;
+    if (prof_) {
+        prof_->wall += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - prof_->tq).count();
+        ++prof_->drafts;
+        prof_->resolve();
+        if (prof_->drafts >= prof_->every) prof_->print();
+    }
+    const int n = std::max(0, std::min(n_max < 0 ? opt_.n_max : n_max, n_head_));
+    return extract_tree_candidates(lat_h_, n, out, K);
+}
+
+dfl2::TreeBuildResult DFlash2Drafter::draft_tree_finish(int32_t root_tok, const dfl2::TreeBuildOpts & opt, GlTreeSpec & tree) {
+    if (!pending_) {
+        tree.init_root(root_tok);
+        dfl2::TreeBuildResult r{};
+        r.n_nodes = 1; r.node_prob[0] = 1.0f;
+        return r;
+    }
+    G9_CK(hipStreamSynchronize(st_));
+    pending_ = 0;
+    if (prof_) {
+        prof_->wall += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - prof_->tq).count();
+        ++prof_->drafts;
+        prof_->resolve();
+        if (prof_->drafts >= prof_->every) prof_->print();
+    }
+    return build_lattice_tree(lat_h_, n_head_, root_tok, opt, tree);
 }
 
 } // namespace g9
