@@ -8,7 +8,7 @@
 
 <br/>
 
-[![Latest Release](https://img.shields.io/badge/release-v0.17-10b981.svg)](https://github.com/vega-bench/ruby-gfx900/releases/latest)
+[![Latest Release](https://img.shields.io/badge/release-v0.19-10b981.svg)](https://github.com/vega-bench/ruby-gfx900/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![GPU: gfx900](https://img.shields.io/badge/GPU-MI25%20%2F%20WX%209100%20%2F%20Vega%2010-e11d48.svg)](#hardware-tested)
 [![ROCm 6.3.4](https://img.shields.io/badge/ROCm-6.3.4%20GHCR%20Docker-6366f1.svg)](#quickstart-prebuilt-docker--rocm-634)
@@ -39,7 +39,7 @@
 
 | Qwen4-35B-A3B (MoE + MTP) | Muse Glimmer 1.5 30B (Dense + DFlash-2) | NemoChonk-Nano-95B (95B MXFP4 MoE) | Qwen3.8-27B (Dense + MTP) | Total GPU Cost & Memory |
 | :---: | :---: | :---: | :---: | :---: |
-| **179–230 tok/s** cold code (`Q4_K_XL`)<br/>**161.6 tok/s** `UD-Q5_K_XL` (`Q6_K` rsplit)<br/>**453–485 tok/s** Claude Code edits<br/>**1,689–1,961 tok/s** prefill | **104.7 tok/s** cold code · **70.1 tok/s** chat<br/>**111.8–276 tok/s** Claude Code edits<br/>**125.0–132.8 tok/s** 4-slot · **560 tok/s** prefill<br/>*(970K f16 / 4.15M `rotor4` max ctx)* | **98.8–148.1 tok/s** MTP-3 + lookup (`3.61×`)<br/>**58.3 tok/s** warm-profile plain (`45.1` 5K radix)<br/>**284–353 tok/s** prefill · **5.6 ms** `--chat-resume`<br/>*(53.4 GB GGUF · HBM2+GTT ExpCache · `rotor4` KV)* | **41–42 tok/s** MTP decode<br/>**324 tok/s** `pp2048` prefill<br/>**178.4 tok/s** Inkling `IQ3_S` prefill (`2.13×`)<br/>*(also runs single-card 16 GiB)* | **~$240–$300** for 2× MI25<br/>*(32 GiB HBM2 · 968 GB/s)*<br/>**Prebuilt ROCm 6.3.4 Docker** |
+| **179–230 tok/s** cold code (`Q4_K_XL`)<br/>**161.6 tok/s** `UD-Q5_K_XL` (`Q6_K` rsplit)<br/>**453–485 tok/s** Claude Code edits<br/>**1,689–1,961 tok/s** prefill · **1.86×** 4-slot `verify_batch` | **104.7 tok/s** cold code · **70.1 tok/s** chat<br/>**111.8–276 tok/s** Claude Code edits<br/>**125.0–132.8 tok/s** 4-slot · **560 tok/s** prefill<br/>*(970K f16 / 4.15M `rotor4` · `TB=3` & fork ckpt)* | **98.8–148.1 tok/s** MTP-3 + lookup (`3.61×`)<br/>**58.3 tok/s** warm-profile plain (`45.1` 5K radix)<br/>**2.16–2.18× faster** FP16 prefill (`529 tok/s` @ 75 W)<br/>*(53.4 GB · async HBM2/GTT `ExpCache` · `rotor4` KV)* | **41–42 tok/s** MTP decode (**+4.5–6.5%** `graph27`)<br/>**324 tok/s** `pp2048` prefill (`FA2` default on)<br/>**178.4 tok/s** Inkling `IQ3_S` prefill (`2.13×`)<br/>*(also runs single-card 16 GiB)* | **~$240–$300** for 2× MI25<br/>*(32 GiB HBM2 · 968 GB/s)*<br/>**Prebuilt ROCm 6.3.4 Docker** |
 
 ---
 
@@ -74,7 +74,7 @@ All benchmarks below were measured on **2× AMD Instinct MI25** (flashed WX 9100
 | `ruby-gfx900` (`--mtp auto` + `G9_LOOKUP_STRIP=1`) | Claude Code `Read → Write` / plain / 28K edit | 196K | **468.1 / 471.9 / 484.8** | Official Anthropic SDK client clock: **452.9 ± 8.4 tok/s** |
 | `ruby-gfx900` (`--mtp auto`, `UD-Q5_K_XL` `Q6_K` rsplit) | Cold greedy code (`g9-gen`) | 196K | **161.6** | Zero-spill rolled `Q6_K` gate/up (`0/15` diffs, `15.5 GiB`/card) |
 | `ruby-gfx900` (`--mtp auto`, `G9_PEN_MTP=1`) | Penalized (`repeat`/`presence`/`frequency`) | 196K | **145.6–152.7** | **+60–67%** vs plain (`90.9–94.0 tok/s`), `0` diffs via row-split `gather_rows` |
-| `ruby-gfx900` (`--slots 4`, host-KV / `q8_0`+MTP) | 4 concurrent chats (aggregate) | 4 slots | **238–239 / 220–228** | Bit-identical to solo replies (`15.6 GiB` VRAM/card) |
+| `ruby-gfx900` (`--slots 4`, host-KV / `q8_0`+MTP) | 4 concurrent chats (aggregate) | 4 slots | **238–239 / 220–228** | Bit-identical to solo replies (`15.6 GiB` VRAM/card); **`v0.19`** adds HIP-graphed `decode_batch` (`G9_Q4_BATCH_GRAPH=1`, `0/231,346` arg diffs) & batched multi-slot speculative `verify_batch` (`G9_Q4_BATCH_SPEC=1`, **1.86×** vs 4× solo `fwd4` @ 75 W cap, `0/16` diffs) |
 | `ruby-gfx900` Prefill (`pp512` / `pp2048` / `pp8192`) | Prompt processing | 196K | **1,505 / 1,961 / 1,689** | FP16 rocBLAS GEMM + symmetric P2P (`~22 s` model load) |
 
 * **VRAM usage @ 196K host-KV (1 slot):** `14.2–15.1 GiB` / card.
@@ -103,15 +103,15 @@ Dense 52-layer QAT INT4 `Q4_K` with tensor-split, adaptive DFlash-2 speculation,
 | Warm-start `G9_EXP_PROFILE` (64K ctx) | Plain decode (no MTP) | **58.3 tok/s** | **+81.6%** vs `32.1` cold (`100%` HBM2 hits, `0` swaps, bit-identical) |
 | Native `blk.40` MTP-3 (`--mtp auto`) | Code (`<2K`) / cold 5.1K radix (`G9_NEMO_TOPK_RADIX=1`) | **97.8–99.8 / 45.1–46.7 tok/s** | **2.38–2.46×** (`d0` 100%, `d1` 100%, `d2` 96.9%); **+6.6%** at 5K via 6-pass radix top-K; `0/256` diffs |
 | MTP-3 + Stacked Lookup (`G9_NEMO_STAGE_GTT=1`) | Code / edit (`g9-nemo-spec-test`) | **146.4–148.1 tok/s** | **3.61×** (`0/256` diffs, `12,492` PCIe reads/card saved via cold GTT verify staging); live `g9-server` `--chat-resume` restores `1,505` tok in **`5.6 ms`** (**44×** faster divergent prefill) |
-| Prefill (`pp512` / `pp2048` / `pp3418`) | Prompt processing | **284.3 / 304.2 / 353.1 tok/s** | `--check-pf` PASS (`mean KLD 0.005082`, `94.1%` top-1) |
+| Prefill (`pp512` / `pp2048` / `pp3418`) | Prompt processing (v0.17 @ 250 W / **v0.19 @ 75 W**) | **284–353 → 510–529 tok/s** | **`v0.19` zero-sync FP16 prefill pipeline** (`ub=512`, device MoE grouping + GTT staging, lock-free GPU cross-card exchange, 192-block V-tiled GDP, `v_pk_fma_f16` FA2 MQA): **2.16–2.18×** paired A/B (`234→510` `pp512`, `245→529` `pp2048` @ 75 W cap; KLD `0.0062`, `0/16` verify diffs) |
 
 ### 4. Qwen3.8-27B Dense (`UD-Q6_K`, `G9_TSPLIT=0,1`)
 
 | Workload (`G9_TSPLIT=0,1`, dual MI25) | Speed | Notes |
 | :--- | ---: | :--- |
-| **MTP decode (`--mtp auto`, packed FP16)** | **41.0–42.0 tok/s** | Auto-on with MTP (`--check-n` 0/61 diffs) |
-| **Prefill (`pp2048` / `pp512`)** | **323.8 / 300.6 tok/s** | Grouped FP16 GEMM (`--check-pf` KLD `0.000587`, 99.1% top-1) |
-| **Long-context prefill (`pp1024 @ 7K`)** | **305.3 tok/s** | Opt-in FlashAttention-2 (`G9_PF_FA2=1`) |
+| **MTP decode (`--mtp auto`, packed FP16 + `G9_27B_GRAPH=1`)** | **41.0–42.0 tok/s** (+**4.5–6.5%**) | Auto-on with MTP (`--check-n` `0/16` diffs); **`v0.19`** defaults `G9_27B_GRAPH=1` with power-of-2 `nch` buckets (**+4.5%** `dec1`, **+6.5%** `fwd4`, `0/291,577` `dgraph_check` diffs @ 75 W cap) |
+| **Prefill (`pp2048` / `pp512`)** | **323.8 / 300.6 tok/s** (+**4.4%**) | Grouped FP16 GEMM + default-on `G9_PF_FA2=1` & `G9_GEMM_SKINNY=1` (`kl=0.000126`, `same_top=1`) |
+| **Long-context prefill (`pp1024 @ 4K–7K`)** | **305.3 tok/s** (+**4.1%**) | Default-on FlashAttention-2 (`G9_PF_FA2=1`, `g9_lsync()` LDS barriers) |
 
 <details>
 <summary><b>View Real-World Workload Profile &amp; ~$600 Dual-MI25 Reference Build Card</b></summary>
@@ -254,22 +254,23 @@ Read the full methodology, thermal/power breakdown, and `llama-benchy` `e2e_ttft
 ### Key Additions Over Upstream `ruby-gfx906`
 
 1. **`gfx900` (Vega 10) Compute Backend:**
-   * Inline GCN assembly `sdot4` emulation (`--fp-contract=off` exactness) + rolled K-quant loops staying under Vega 10's 32 KiB I-cache with 0 VGPR spills
-   * Multi-column `Q8_0`/`BF16`/`Q6_K` matvecs, double-buffered packed FP16 (`v_pk_fma_f16`) kernels, exact packed 16-bit MoE decode/prefill (`v_pk_mad_u16`/`v_sad_u16`), grouped FP16 rocBLAS prefill GEMMs, opt-in FlashAttention-2 prefill, and per-card HIP decode & draft graphs ([`docs/dev/decode-graphs.md`](docs/dev/decode-graphs.md))
+   * Inline GCN assembly `sdot4` emulation (`--fp-contract=off` exactness), **packed 16-bit (`v_pk_mad_u16`/`v_sad_u16`) `mv_row.inc`, `mv_fast.inc`, and Qwen4 `k_ffn` kernels** (**1.94×–3.38×** vs generic on `Q5_K`/`Q6_K`/`Q8_0`), and rolled K-quant loops staying under Vega 10's 32 KiB I-cache with 0 VGPR spills
+   * Multi-column `Q8_0`/`BF16`/`Q6_K` matvecs, double-buffered packed FP16 (`v_pk_fma_f16`) kernels, **default-on packed FP16 `G9_GEMM_SKINNY=1`** + opt-in fused dequant-in-register `G9_GEMM_FUSED` (`gemm_f16_fused.inc`), grouped FP16 rocBLAS prefill GEMMs, **default-on FlashAttention-2 (`G9_PF_FA2=1`)**, and per-card HIP decode/batch/draft graphs (`G9_27B_GRAPH=1`, `G9_Q4_BATCH_GRAPH=1`; [`docs/dev/decode-graphs.md`](docs/dev/decode-graphs.md))
 2. **Multi-GPU (2×–8× MI25), Long-Context & Elastic Memory Scaling:**
    * **HIP-graph-safe `CommN` collective engine (2–8 GPUs):** 18 zero-spill `gfx900` butterfly (`N=2,4,8`) & canonical-gather (`N=3,5,6,7`) all-reduce + pipeline send/recv kernels (`src/core/comm_n.{h,hip}`), powering **4×/8× NemoChonk** (`100%` HBM2 zero-GTT up to 1M ctx), **4× Muse Glimmer 1.5** (`19/19/20/20` block-aligned FFN + KV-head replication), **3×–8× `G9_SPLIT` pipelines** (auto-balanced across even or mixed-VRAM cards), **4× Qwen3.8-27B `G9_TSPLIT`**, and **multi-card replica groups** (`--cards '0,1;2,3'`)
    * Dual-GPU row-split (`G9_RSPLIT`) and tensor-split (`G9_TSPLIT`) with symmetric P2P all-reduce (`G9_RS_P2P=2`), multi-slot serving (`--slots 2..8`), and pinned host-RAM KV cache (`G9_KV_HOST=1`) scaling to 196K+ context on 2×16 GiB cards
    * **RotorQuant `SO(4)` 4-bit & `Q8_0` KV cache kernels** (`G9_KV=q8_0|rotor4`, `G9_GL_KV=q8_0|rotor4`): 52 zero-spill `gfx900` kernels with FP16 attention-sink + recent-window retention (**3.56× smaller KV**, **2.09–2.14× faster** 128K decode attention at `807–860 GB/s` f16-eq, saving **3.5 GiB/card, 7.0 GiB total** at 4×196K on Glimmer)
-   * **Multi-peer Elastic HBM2/GTT `ExpCache` + warm-start profiles** (`G9_EXP_ELASTIC=1`, `G9_EXP_PROFILE`, 2–8 symmetric cards): graph-safe dynamic HBM2↔GTT expert sizing (bit-identical `G9_LOGIT_HASH`) and checksummed per-layer hot-expert warm starts (**+81.6%** cold-to-warm NemoChonk decode)
+   * **Multi-peer Async & Elastic HBM2/GTT `ExpCache` + warm-start profiles + CPU miss tier** (`G9_EXP_ASYNC=1`, `G9_EXP_ELASTIC=1`, `G9_EXP_PROFILE`, `G9_EXP_LOOKAHEAD`, `G9_CPU_TIER`, 2–8 symmetric cards): two-phase non-blocking DMA swap stream overlapping PCIe H2D/D2H with decode/verify (**4.86×** lower swap stall on NemoChonk parity), online Markov cross-layer lookahead, runtime-dispatched AVX2/FMA OpenMP CPU miss tier, graph-safe dynamic HBM2↔GTT expert sizing (bit-identical `G9_LOGIT_HASH`), and checksummed per-layer hot-expert warm starts (**+81.6%** cold-to-warm NemoChonk decode)
    * Multi-card `g9-info MODEL.gguf --fit gpu` sizing for every 1–8 card split mode before launch ([`docs/multi-gpu.md`](docs/multi-gpu.md))
 3. **NemoChonk-Nano-95B & Muse Glimmer 1.5:**
-   * Full 95.2B MXFP4 MoE engine (`arch "nemochonk"`) with zero-scratch `pk_vperm` kernels, 6-pass radix Sparse-MQA top-K (`G9_NEMO_TOPK_RADIX=1`), graph-safe device cold-GTT verify staging (`k_nemo_stage_cold`), P2P-auto `CommN`, HIP-graphed `verify_n` + exact GDP state rollback, native `blk.40` MTP-3 auto-pickup (**148.1 tok/s** MTP+lookup), prompt checkpoints & `--chat-resume` (`5.6 ms` restore), Mistral v15 chat/thinking/grammars, and `rotor4` KV
-   * Full dense 30B Muse Glimmer 1.5 engine with adaptive DFlash-2 verify widths (`G9_GL_DFL_ADAPT=1`), compact 8-row DFlash-2 `lm_head` (`G9_DFL_COMPACT_HEAD=1`), multi-slot speculative `verify_batch` (`G9_GL_BATCH_SPEC=1`, **+27.1%** 4-slot throughput), spill-free long-context attention (`k_gl_attn_v2`), mixed-precision global `rotor4` KV + FP16 SWA rings, native ATEM tool/JSON grammars, `thinking.budget_tokens`, and dual-card window-split GPU ViT-G/14 vision (`G9_VISION_GPU=1`, `G9_VISION_DUAL=1`)
+   * Full 95.2B MXFP4 MoE engine (`arch "nemochonk"`) with zero-scratch `pk_vperm` kernels, **2.16–2.18× zero-sync FP16 prefill pipeline** (`ub=512`, on-device MoE grouping + cold GTT staging, lock-free GPU cross-card exchanges, 192-block V-tiled GDP, `v_pk_fma_f16` FA2 MQA), two-phase async DMA `ExpCache` swaps (`G9_EXP_ASYNC=1`), 6-pass radix Sparse-MQA top-K (`G9_NEMO_TOPK_RADIX=1`), graph-safe device cold-GTT verify staging (`k_nemo_stage_cold`), P2P-auto `CommN`, HIP-graphed `verify_n` + exact GDP state rollback, native `blk.40` MTP-3 auto-pickup (**148.1 tok/s** MTP+lookup), prompt checkpoints & `--chat-resume` (`5.6 ms` restore), Mistral v15 chat/thinking/grammars, and `rotor4` KV
+   * Full dense 30B Muse Glimmer 1.5 engine with adaptive DFlash-2 verify widths (`G9_GL_DFL_ADAPT=1`), compact 8-row DFlash-2 `lm_head` (`G9_DFL_COMPACT_HEAD=1`), multi-slot speculative `verify_batch` (`G9_GL_BATCH_SPEC=1`, **+27.1%** 4-slot throughput), spill-free long-context attention (`k_gl_attn_v2` with `TB=3` 3-column dispatch & `ODD` `k_gl_w4_f16`), shared-LDS `k_gl_comb`, automatic shared-prefix fork checkpoints (`G9_GL_CKPT_FORK=1`), mixed-precision global `rotor4`/`f16-q8_0` KV + FP16 SWA rings, native ATEM tool/JSON grammars, `thinking.budget_tokens`, and dual-card window-split GPU ViT-G/14 vision (`G9_VISION_GPU=1`, `G9_VISION_DUAL=1`)
+   * **Qwen4-35B-A3B multi-slot serving & split responsiveness:** HIP-graphed `decode_batch` (`G9_Q4_BATCH_GRAPH=1`, `0/231,346` `dgraph_check` diffs), multi-slot batched speculative `verify_batch` (`G9_Q4_BATCH_SPEC=1`, **1.86×** vs 4× solo `fwd4`), BF16-packed router (`G9_R5_ROUTER=1`, `G9_R5_BF16=1`), DPP/`g9_lsync()` `k_rsg_head`, and coordinated multi-card `pf_yield` (mid-chunk decode interleaving + hang-free prefill cancellation across `G9_RSPLIT`/`G9_TSPLIT`)
 4. **Coding-Agent Acceleration, OpenAI Responses API & Claude Code `/v1/messages`:**
    * `G9_LOOKUP_STRIP=1` + **stacked zero-VRAM `NgramModPool` / `NgramMapK4v`** (`G9_NGRAM_STACK=1`) across Qwen4, Qwen3.8-27B, Muse Glimmer, and NemoChonk, plus **`G9_PEN_MTP=1`** keeping MTP active under repeat/presence/frequency penalties (**+60–67%**, `0` diffs)
    * **OpenAI Responses API** (`POST /v1/responses` + `/v1/responses/input_tokens`) for Codex CLI & OpenAI Agents SDK, **external Jinja templates** (`--chat-template-file` / `--chat-template-kwargs`), and drop-in `/v1/messages` support (`seed`, `defer_loading` / `ToolSearch` prefix preservation, `tool_reference`, `output_config.effort`, `thinking.budget_tokens`, `system`/`developer` roles, and lock-free `GET /slots` telemetry)
-5. **Fast Builds, Auto-Tuner & Hardware Tooling:**
-   * 51-unit `src/kernels/mv/*.hip` split (~8 min cold kernel build on 4 cores), ABBA thermal-guarded auto-tuner ([`tune/autotune.py`](tune/autotune.py)), prebuilt GHCR Docker images + Linux `x86_64` tarballs, and [`mi25-kit/`](mi25-kit/) (`vega10_avfs_keep` DKMS module, 16 GiB ReBAR guide, thermal watchdog, and power-cap sweep scripts)
+5. **Fast Multi-Core Builds, Auto-Tuner & Hardware Tooling:**
+   * 51-unit `src/kernels/mv/*.hip` + **13-unit `src/kernels/gemm*.hip` parallel split** (drops cold `gemm` compilation from `295 s` single-core to **`68 s`** on 8 cores, **4.34×** faster), ABBA thermal-guarded auto-tuner ([`tune/autotune.py`](tune/autotune.py)), prebuilt GHCR Docker images + Linux `x86_64` tarballs, and [`mi25-kit/`](mi25-kit/) (`vega10_avfs_keep` DKMS module, 16 GiB ReBAR guide, thermal watchdog, and power-cap sweep scripts)
 
 ---
 
@@ -393,9 +394,9 @@ claude --model qwen4-35b-a3b
 ```
 
 <details>
-<summary><b>3. Optional: Build From Source (~8 min Cold Kernel Build on 4 Cores · ROCm 6.3.4 Container)</b></summary>
+<summary><b>3. Optional: Build From Source (Parallel Multi-Core <code>mv</code> + <code>gemm</code> Split · ROCm 6.3.4 Container)</b></summary>
 
-With the 51-unit `src/kernels/mv/*.hip` split, a cold `g9core` compile takes **~8 min** on a 4-core/8-thread CPU (`ninja -j8`, `ccache` incremental rebuilds in seconds):
+With the 51-unit `src/kernels/mv/*.hip` and 13-unit `src/kernels/gemm*.hip` parallel splits (`gemm` cold compile dropped from `295 s` single-core to **`68 s`** on 8 cores), a cold `g9core` compile scales cleanly across all CPU cores (`ninja -j`, `ccache` incremental rebuilds in seconds):
 
 ```bash
 docker build -t ruby-gfx900 .
