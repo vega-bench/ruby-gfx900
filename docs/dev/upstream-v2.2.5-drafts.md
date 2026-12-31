@@ -4,6 +4,7 @@ Coordination comments and PR descriptions for `G0ldd1/ruby-gfx906` following `v2
 - **Posted 2026-12-29:** PR `#128` (`pr/glimmer-ts-lm-head`), Draft PR `#129` (`pr/glimmer-dflash-ts`, stacked on `#128`), Discussion `#59` reply (`discussioncomment-20871220`), Issue `#124` check-in (`issuecomment-8185689808`) & 16 GB validation sweep.
 - **Outcome (`pull/128#issuecomment-8194806128`, 2026-12-29):** `@G0ldd1` pulled both `#128` and `#129` (off by default, verified identical replies on 2×MI50) plus planner fixes #1–#4 into his `2.2.5` branch, caught & fixed an asymmetric-P2P segfault and a >2,048-token `#129` `set_tap_enabled` hang, and green-lit two-card NemoChonk right after `2.2.5` ships.
 - **Posted 2026-12-30:** Issue `#124` coordination replies (`issuecomment-8219120130` yielding Glimmer long-context prompt attention to `@zk35-de`, `issuecomment-8223239487` clearing `k_gl_attn_v2` 3/5/6/9-col block-of-3 decode PR for `@zk35-de`), PR `#121` thank-you to `@randomdreft` (`issuecomment-8219120138`), PR `#129` thank-you & `tg.peer` log note to `@urani-dev` (`issuecomment-8219120182`).
+- **Posted 2026-12-31:** Issue `#124` reply to `@randomdreft` (`issuecomment-8253283988`) detailing the Dec 25 tree (`c7d39de`) vs `v2.2.4` two-card Glimmer diffs explaining the 56K prefill, verify-pass, and DFlash-2 gaps.
 
 ---
 
@@ -268,3 +269,31 @@ Good catch on the missing fallback log when `G9_DFL_TS=1` is set without `G9_GL_
 <!-- BEGIN 11 -->
 @zk35-de Go right ahead — `k_gl_attn_v2` is completely free, I'm not modifying it right now. Looking forward to the 3/5/6/9-column block-of-3 PR!
 <!-- END 11 -->
+
+---
+
+## 12. Issue `#124` reply to `@randomdreft` on Dec 25 tree vs `v2.2.4` two-card Glimmer diffs (posted 2026-12-31)
+
+**Target:** `https://github.com/G0ldd1/ruby-gfx906/issues/124#issuecomment-8253283988`
+
+<!-- BEGIN 12 -->
+@randomdreft Diffed our Dec 25 tree (`c7d39de`) against `2.2.4` — here is what didn't make it into `#60` / `#61` (or `#128` / `#129`) that matches the three gaps you measured:
+
+### 1. The 6 s on 56K prefill (`117.6 s` vs `123.6 s`)
+- **`prefill_chunk = 1024` vs `512`** (`glimmer.h`, overridable via `G9_PCHUNK`) and **`GTS_FLOATS = 1 << 22` (16 MiB vs 8 MiB in `2.2.4` `tsplit.inc`)**.
+  - At 56,385 tokens, `512` runs 111 chunks instead of 56. Every global layer's `attn_pf_h` re-reads all earlier K/V rows per chunk, so halving `prefill_chunk` nearly doubles global-layer KV read traffic over a 56K prompt and doubles launch/all-reduce count.
+  - Also `512 × 6656 = 3.41M` floats exceeds `2.2.4`'s `2.10M`-float `GTS_FLOATS`, splitting every fp32 `ts_sum` into 2 launches.
+- Quick test: try **`G9_PCHUNK=1024`** (and turning on `#131`'s `G9_GL_PF_TS16=1`, which halves no-P2P prefill all-reduce bytes in fp16).
+
+### 2. The remaining verify-pass gap (`13.0 + 1.56/col` vs `13.7 + 1.68/col`)
+- **HIP graphs + `G9_GL_ATTN_V2=1` together:** Stock `2.2.4` disables `G9_GL_GRAPH` whenever `G9_GL_ATTN_V2=1`, whereas our Dec 25 `glimmer_graph.inc` keeps `k_gl_attn_v2`, `k_gl_tap`, and `pass_head` inside the graph via `g_gl_step` (`DInt`). (With `G9_GL_ATTN_V2=0` on short chats where `nch == 1`, our tree also fuses `k_gl_comb` + gate + direct `w4y` into 4-head-tiled `k_gl_attn<16, true, 1>`, dropping 40 `k_gl_comb` launches/pass.)
+- **Pipelined `k_gl_comb`** (8-chunk unrolled loads + scalar `(max, sum)` loads + direct `w4y` output) — looks very close to what @zk35-de just put in `#151`.
+- *(Opt-in, off by default in both trees)*: `G9_GL_TS_F16=1` (`k_gl_ts_mix_row4<OUT_MODE, true>`) exchanges decode/verify partial rows in fp16, halving PCIe bytes on no-P2P pairs.
+
+### 3. DFlash-2 (`5.2 ms` vs `8.5 ms`)
+- `#129` (`G9_DFL_TS=1`) was kept minimal for `2.2.4` (K-split `fc.weight`, split 5 layers, split `lm_head`, without our fork-only kernels). On top of `#129`, our Dec 25 `dflash2.hip` also had:
+  - **DFlash-2 HIP graphs (`G9_DFL_GRAPH=1`)** on both ranks
+  - **Fused fp16 P2P + norm/conv kernels** (`k_dfl_ts_norm_f4`, `k_dfl_ts_conv0_h`, `k_dfl_ts_conv1_h`) instead of separate fp32 `ts_sum` + norm/conv launches
+  - **Direct `w4y` + `lm_head_local_y`** inside the drafter, plus overlapped `draft_queue`
+- Note that @zk35-de's `#139` (now in `2.2.5`) independently cut draft latency by **16–34%** on top of `#129` on our 2×MI25 pair, so `#129` + `#139` should already close a large part of that gap without needing all of those right away.
+<!-- END 12 -->
