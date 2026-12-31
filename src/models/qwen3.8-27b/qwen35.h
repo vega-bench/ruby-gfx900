@@ -397,6 +397,7 @@ private:
     bool kvq8_ = false;                    // q8_0 KV rows (QwenOptions::kv_q8)
     bool kv_rotor_ = false;                // G9_KV=rotor4: rotated 4-bit KV rows + fp16 window (kv_rotor.h)
     KvRotorParams kvr_p_{};
+    int kvr_seed(int il) const { return il + (comm_ ? ts_rank_ * c_.n_head_kv : 0); }
     KvRotorCache kvr_cache(int il, int s = -1) const;
     int64_t kv_rb_ = 0;                    // bytes a (position, kv head) KV row
     DevBuf gpf_;   // GDN prefill scratch
@@ -577,6 +578,7 @@ private:
     void kvh_flush();
     void kvh_rewind(int n);
     static bool qsa_kv_host_env();
+    static bool qsa_ip_q8_env();
     static int qsa_half(const QwenOptions & o);
     static int qsa_slots();
     static int qsa_group();
@@ -584,9 +586,12 @@ private:
 public:
     static size_t qsa_kv_rows(const QwenConfig & c, const QwenOptions & o);   // rows of an attention layer's K / V buffers
     bool kv_host() const { return kvh_; }
+    bool kv_rotor() const { return kv_rotor_; }
+    bool qsa_ip_q8() const { return qsa_ip_q8_; }
 private:
     bool qsa_on_ = false;                                        // selection past the dense-exact range (n_ctx > top_k + P - 1; G9_QSA=0: off)
     bool kvh_ = false;                                           // host KV (G9_KV_HOST=1, QwenOptions::kv_host)
+    bool qsa_ip_q8_ = false;                                     // G9_QSA_IP_Q8=1: symmetric int8 pooled indexer keys (136 B/block)
     int qsa_kb_ = 0, qsa_H_ = 0, qsa_W_ = 0, qsa_S_ = 0;         // blocks picked; host KV ring half / ring rows (n_ctx without host KV) / cache slots
     int64_t qsa_ldsc_ = 0;
     int qsa_ldsel_ = 0;

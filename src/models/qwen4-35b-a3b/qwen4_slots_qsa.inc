@@ -305,3 +305,193 @@ __global__ void __launch_bounds__(128) k_idx_pool_b(IdxBTab it, const float * __
     }
     ip[q4_ipo(j, t)] = __float2half(r);
 }
+
+// Batched QSA kernels for G9_KV=rotor4 (144 B/head) and G9_QSA_IP_Q8=1 (136 B/block).
+template <int NH>
+__global__ void __launch_bounds__(256) k_qsa_score_ip_q8_b(QsaBTab qt, const float * __restrict__ qi0, float * __restrict__ sc0,
+                                                           int64_t ldsc, int P, float scale) {
+    const int cb = blockIdx.y, nq = 1, t0 = qt.pb[cb];
+    const float * __restrict__ qi = qi0 + (int64_t) cb * NH * 128;
+    const uint8_t * __restrict__ ip = (const uint8_t *) qt.ip[cb];
+    float * __restrict__ sc = sc0 + (int64_t) cb * ldsc;
+    constexpr int DI = 128;
+    __shared__ float qs[QSA_QT][NH * DI];
+    const int qb = 0, j = blockIdx.x * 256 + threadIdx.x;
+    const int nqt = min(QSA_QT, nq - qb);
+    for (int i = threadIdx.x; i < nqt * NH * DI; i += 256) qs[i / (NH * DI)][i % (NH * DI)] = qi[(int64_t) qb * NH * DI + i];
+    __syncthreads();
+    if (j >= (t0 + qb + nqt) / P) return;
+    const uint4 * kp = (const uint4 *) ip;
+    uint4 kw[8];
+#pragma unroll
+    for (int u = 0; u < 8; ++u) kw[u] = kp[q4_ipq8_u16_off(j, u)];
+    const __half * ks = (const __half *) (ip + q4_ipq8_scale_off(j));
+    const float kscale[4] = {__half2float(ks[0]), __half2float(ks[1]), __half2float(ks[2]), __half2float(ks[3])};
+    for (int q = 0; q < nqt; ++q) {
+        if (j >= (t0 + qb + q + 1) / P) continue;
+        float s = 0.0f;
+#pragma unroll
+        for (int h = 0; h < NH; ++h) {
+            float dot = 0.0f;
+            const float * qh = qs[q] + h * DI;
+#pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                float d0 = 0.0f, d1 = 0.0f;
+#pragma unroll
+                for (int p = 0; p < 2; ++p) {
+                    const int u = 2 * g + p;
+                    const int8_t * kv = (const int8_t *) &kw[u];
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        d0 += qh[16 * u + 2 * e]     * (float) kv[2 * e];
+                        d1 += qh[16 * u + 2 * e + 1] * (float) kv[2 * e + 1];
+                    }
+                }
+                dot += (d0 + d1) * kscale[g];
+            }
+            s += fmaxf(dot, 0.0f);
+        }
+        sc[(int64_t) (qb + q) * ldsc + j] = s * scale;
+    }
+}
+
+template <int G>
+__global__ void __launch_bounds__(256) k_attn_sel_rotor4_b(const float * __restrict__ q, QsaBTab qt,
+        const int * __restrict__ sel, int ldsel, int KB, int Wb,
+        float * __restrict__ part, int n_head_kv, int rows, float scale, int n_head) {
+    const uint8_t * __restrict__ K = qt.K[blockIdx.z], * __restrict__ V = qt.V[blockIdx.z];
+    const int * __restrict__ map = qt.map[blockIdx.z];
+    const int hcb = qt.hcb[blockIdx.z];
+    constexpr int HD = 256, RB = 144;
+    __shared__ float qs[G][HD], sc[G][32], ml[G][2];
+    __shared__ int prow[32];
+    const int kvh = blockIdx.x, ch = blockIdx.y, qq = blockIdx.z, t = threadIdx.x, key = t >> 3, part8 = t & 7;
+    const float * qp = q + (int64_t) qq * n_head * HD;
+    for (int i = t; i < G * HD; i += 256) qs[i / HD][i % HD] = qp[kvh * G * HD + i];
+    if (t < 32) {
+        const int * ls = sel + (int64_t) qq * ldsel;
+        const int nf = ls[KB], c = ch * 32 + t, e = c >> 2, r = c & 3;
+        int id = -1;
+        if (e < nf) id = ls[e];
+        else if (e == nf && r < ls[KB + 2]) id = ls[KB + 1];
+        int pr = -1;
+        if (id >= 0) pr = (!map ? id : id >= hcb ? id % Wb : Wb + map[id]) * 4 + r;
+        prow[t] = pr;
+    }
+    __syncthreads();
+    const int64_t rs = (int64_t) n_head_kv * RB;
+    const int pr = prow[key];
+    float s[G];
+#pragma unroll
+    for (int h = 0; h < G; ++h) s[h] = 0.0f;
+    const uint8_t * kr = K + (int64_t) max(pr, 0) * rs + kvh * RB;
+    const uint4 kw = ((const uint4 *) kr)[part8];
+    const uint32_t khdr = ((const uint32_t *) (kr + 128))[part8 >> 1];
+    const float ks = kvr_h2f((uint16_t) khdr), kz = kvr_h2f((uint16_t) (khdr >> 16));
+    const uint32_t words[4] = {kw.x, kw.y, kw.z, kw.w};
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+        const uint32_t w = words[u];
+        const int d0 = 32 * part8 + 8 * u;
+        float kf[8];
+#pragma unroll
+        for (int e = 0; e < 8; ++e) kf[e] = fmaf(ks, (float) ((w >> (4 * e)) & 15u), kz);
+#pragma unroll
+        for (int h = 0; h < G; ++h) {
+#pragma unroll
+            for (int e = 0; e < 8; ++e) s[h] += qs[h][d0 + e] * kf[e];
+        }
+    }
+#pragma unroll
+    for (int h = 0; h < G; ++h) {
+        s[h] += __shfl_xor(s[h], 1, 64); s[h] += __shfl_xor(s[h], 2, 64); s[h] += __shfl_xor(s[h], 4, 64);
+    }
+    if (part8 == 0)
+#pragma unroll
+        for (int h = 0; h < G; ++h) sc[h][key] = pr >= 0 ? s[h] * scale : -INFINITY;
+    __syncthreads();
+    if (t < 32 * G) {
+        const int h = t >> 5, k = t & 31;
+        const float x = sc[h][k];
+        float mx = x;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor(mx, o, 64));
+        const float e = x == -INFINITY ? 0.0f : expf(x - mx);
+        float sum = e;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor(sum, o, 64);
+        sc[h][k] = e;
+        if (k == 0) { ml[h][0] = mx; ml[h][1] = sum; }
+    }
+    __syncthreads();
+    float acc[G];
+#pragma unroll
+    for (int h = 0; h < G; ++h) acc[h] = 0.0f;
+    const int vbyte = t >> 1, vsh = 4 * (t & 1), vgrp = t >> 6;
+    for (int k0 = 0; k0 < 32; k0 += 8) {
+        uint8_t vc[8]; uint32_t vhdr[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const uint8_t * vr = V + (int64_t) max(prow[k0 + j], 0) * rs + kvh * RB;
+            vc[j] = vr[vbyte];
+            vhdr[j] = ((const uint32_t *) (vr + 128))[vgrp];
+        }
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float v = fmaf(kvr_h2f((uint16_t) vhdr[j]), (float) ((vc[j] >> vsh) & 15u), kvr_h2f((uint16_t) (vhdr[j] >> 16)));
+#pragma unroll
+            for (int h = 0; h < G; ++h) acc[h] += sc[h][k0 + j] * v;
+        }
+    }
+    const int nch = gridDim.y;
+    float * pa = part + (int64_t) ch * rows * HD;
+    float * pm = part + (int64_t) nch * rows * HD + (int64_t) ch * rows * 2;
+    const int r0 = qq * n_head + kvh * G;
+#pragma unroll
+    for (int h = 0; h < G; ++h) pa[(int64_t) (r0 + h) * HD + t] = acc[h];
+    if (t < G) { pm[(r0 + t) * 2] = ml[t][0]; pm[(r0 + t) * 2 + 1] = ml[t][1]; }
+}
+
+__global__ void __launch_bounds__(128) k_qsa_pool_ip_q8_b(IdxBTab it, const float * __restrict__ kn,
+                                                          int P, int DI, float eps, RopeP rp, int R) {
+    const int cb = blockIdx.y;
+    if (it.j0[cb] < 0) return;
+    const __half * __restrict__ ik = it.ik[cb];
+    uint8_t * __restrict__ ip = (uint8_t *) it.ip[cb];
+    const int j0 = it.j0[cb], pos_off = it.pos_off[cb];
+    const int * pool_pos = it.pp[cb];
+    __shared__ float sh[128 + 8];
+    const int j = j0 + blockIdx.x, t = threadIdx.x;
+    float m = 0.0f;
+    for (int r = 0; r < P; ++r) m += __half2float(ik[(((int64_t) j * P + r) % R) * DI + t]);
+    m *= 1.0f / (float) P;
+    float s = m * m;
+#pragma unroll
+    for (int o = 32; o > 0; o >>= 1) s += __shfl_xor(s, o, 64);
+    if (t % 64 == 0) sh[DI + t / 64] = s;
+    __syncthreads();
+    s = 0.0f;
+    for (int i = 0; i < DI / 64; ++i) s += sh[DI + i];
+    const float xn = rsqrtf(s / DI + eps) * m * kn[t];
+    sh[t] = xn;
+    __syncthreads();
+    float r = xn;
+    const int half = rp.n_dims / 2, p0 = j * P + pos_off;
+    if (t < rp.n_dims) {
+        const int i = t < half ? t : t - half;
+        const int p = q4_index_position(pool_pos ? pool_pos + 4 * j : nullptr, p0, i, rp);
+        const float theta = p * powf(rp.theta_scale, (float) i);
+        const float cs = cosf(theta), sn = sinf(theta);
+        const float x0 = sh[i], x1 = sh[i + half];
+        r = t < half ? x0 * cs - x1 * sn : x0 * sn + x1 * cs;
+    }
+    float amax = fabsf(r);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o, 64));
+    const __half hscale = __float2half(amax / 127.0f);
+    const float fscale = __half2float(hscale);
+    const float inv = fscale > 0.0f ? 1.0f / fscale : 0.0f;
+    const int8_t qv = (int8_t) fminf(fmaxf(rintf(r * inv), -127.0f), 127.0f);
+    ip[q4_ipq8_byte(j, t)] = (uint8_t) qv;
+    if ((t & 31) == 0) ((__half *) (ip + q4_ipq8_scale_off(j)))[t >> 5] = hscale;
+}

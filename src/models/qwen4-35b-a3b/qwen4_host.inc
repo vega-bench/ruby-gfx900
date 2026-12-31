@@ -701,7 +701,13 @@ void Qwen35::qsa_index(int il, int nt, int pbase, bool defer) {
     const int j0 = pbase / P, j1 = (pbase + nt) / P;
     if (j1 > j0) {   // a decode graph's pass: the same test is in its key
         RopeP rp{powf(c.rope_base, -2.0f / c.rope_dims), c.rope_dims, {c.rope_sections[0], c.rope_sections[1], c.rope_sections[2], c.rope_sections[3]}};
-        if (q4g_on())   // the most blocks that can end among nt rows
+        if (qsa_ip_q8_) {
+            if (q4g_on())   // the most blocks that can end among nt rows
+                k_qsa_pool_ip_q8<<<(nt + P - 1) / P, 128, 0, st_>>>(ik_[il].as<__half>(), Vv(L(il, "indexer.k_norm.weight")), (uint8_t *) ip_[il].p, 0, P, DI,
+                                                                     c.eps, rp, q4g_v<&Q4Step::poff>(), qsa_W_, nullptr, q4g_v<&Q4Step::past>(), nt);
+            else k_qsa_pool_ip_q8<<<j1 - j0, 128, 0, st_>>>(ik_[il].as<__half>(), Vv(L(il, "indexer.k_norm.weight")), (uint8_t *) ip_[il].p, j0, P, DI,
+                                                             c.eps, rp, pos_off_, qsa_W_, q4_pool_pos_.as<int>());
+        } else if (q4g_on())   // the most blocks that can end among nt rows
             k_idx_pool<<<(nt + P - 1) / P, 128, 0, st_>>>(ik_[il].as<__half>(), Vv(L(il, "indexer.k_norm.weight")), ip_[il].as<__half>(), 0, P, DI,
                                                           c.eps, rp, q4g_v<&Q4Step::poff>(), qsa_W_, nullptr, q4g_v<&Q4Step::past>(), nt);
         else k_idx_pool<<<j1 - j0, 128, 0, st_>>>(ik_[il].as<__half>(), Vv(L(il, "indexer.k_norm.weight")), ip_[il].as<__half>(), j0, P, DI,

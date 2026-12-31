@@ -101,6 +101,53 @@ __global__ void __launch_bounds__(256) k_qsa_score(const float * __restrict__ qi
     }
 }
 
+// G9_QSA_IP_Q8=1: symmetric int8 pooled indexer scoring (136 B/block, piece-major 64-block groups).
+// Identical visibility and tie-break semantics as k_qsa_score; scores sum_h relu(q_h . k_j) * scale.
+template <int NH>
+__global__ void __launch_bounds__(256) k_qsa_score_ip_q8(const float * __restrict__ qi, const uint8_t * __restrict__ ip, float * __restrict__ sc,
+                                                         int64_t ldsc, int nq, QInt<&Q4Step::past> t0_, int P, float scale) {
+    const int t0 = t0_.get();
+    constexpr int DI = 128;
+    __shared__ float qs[QSA_QT][NH * DI];
+    const int qb = blockIdx.y * QSA_QT, j = blockIdx.x * 256 + threadIdx.x;
+    const int nqt = min(QSA_QT, nq - qb);
+    for (int i = threadIdx.x; i < nqt * NH * DI; i += 256) qs[i / (NH * DI)][i % (NH * DI)] = qi[(int64_t) qb * NH * DI + i];
+    __syncthreads();
+    if (j >= (t0 + qb + nqt) / P) return;   // not visible to the tile's last query
+    const uint4 * kp = (const uint4 *) ip;
+    uint4 kw[8];
+#pragma unroll
+    for (int u = 0; u < 8; ++u) kw[u] = kp[q4_ipq8_u16_off(j, u)];
+    const __half * ks = (const __half *) (ip + q4_ipq8_scale_off(j));
+    const float kscale[4] = {__half2float(ks[0]), __half2float(ks[1]), __half2float(ks[2]), __half2float(ks[3])};
+    for (int q = 0; q < nqt; ++q) {
+        if (j >= (t0 + qb + q + 1) / P) continue;
+        float s = 0.0f;
+#pragma unroll
+        for (int h = 0; h < NH; ++h) {
+            float dot = 0.0f;
+            const float * qh = qs[q] + h * DI;
+#pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                float d0 = 0.0f, d1 = 0.0f;
+#pragma unroll
+                for (int p = 0; p < 2; ++p) {
+                    const int u = 2 * g + p;
+                    const int8_t * kv = (const int8_t *) &kw[u];
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        d0 += qh[16 * u + 2 * e]     * (float) kv[2 * e];
+                        d1 += qh[16 * u + 2 * e + 1] * (float) kv[2 * e + 1];
+                    }
+                }
+                dot += (d0 + d1) * kscale[g];
+            }
+            s += fmaxf(dot, 0.0f);
+        }
+        sc[(int64_t) (qb + q) * ldsc + j] = s * scale;
+    }
+}
+
 // exclusive prefix count of f over the block (1024 threads, 16 waves); *tot: the block's count. wsum: 16 ints of LDS.
 __device__ __forceinline__ int qsa_scan(bool f, int * wsum, int * tot) {
     const int t = threadIdx.x, lane = t & 63, w = t >> 6;
@@ -569,6 +616,140 @@ __global__ void __launch_bounds__(256) k_attn_sel_h(const float * __restrict__ q
     if (t < GS) { pm[(r0 + t) * 2] = ml[t][0]; pm[(r0 + t) * 2 + 1] = ml[t][1]; }
 }
 
+// QSA selected-block attention over ROTOR4 K/V rows (D = 256, 144 B/head: 128 B u4 codes + 16 B hdr[4]),
+// with optional fp16 sink rows (logical token < n_sink) in kf_sink / vf_sink.
+// Reads rotated Q and 144-byte ROTOR4 rows from VRAM KV or G9_KV_HOST ring/cache slots; writes k_attn_combine partials.
+template <int G>
+__global__ void __launch_bounds__(256) k_attn_sel_rotor4(const float * __restrict__ q, const uint8_t * __restrict__ K, const uint8_t * __restrict__ V,
+        const uint16_t * __restrict__ kf_sink, const uint16_t * __restrict__ vf_sink, int n_sink,
+        const int * __restrict__ sel, int ldsel, int KB, const int * __restrict__ map, QInt<&Q4Step::hcb> hcb_, int Wb,
+        float * __restrict__ part, int n_head_kv, int rows, float scale, int n_head) {
+    const int hcb = hcb_.get();
+    constexpr int HD = 256, RB = 144;
+    __shared__ float qs[G][HD], sc[G][32], ml[G][2];
+    __shared__ int prow[32], ptok[32];
+    const int kvh = blockIdx.x, ch = blockIdx.y, qq = blockIdx.z, t = threadIdx.x, key = t >> 3, part8 = t & 7;
+    const float * qp = q + (int64_t) qq * n_head * HD;
+    for (int i = t; i < G * HD; i += 256) qs[i / HD][i % HD] = qp[kvh * G * HD + i];
+    if (t < 32) {
+        const int * ls = sel + (int64_t) qq * ldsel;
+        const int nf = ls[KB], c = ch * 32 + t, e = c >> 2, r = c & 3;
+        int id = -1;
+        if (e < nf) id = ls[e];
+        else if (e == nf && r < ls[KB + 2]) id = ls[KB + 1];
+        int pr = -1, tk = -1;
+        if (id >= 0) { pr = (!map ? id : id >= hcb ? id % Wb : Wb + map[id]) * 4 + r; tk = id * 4 + r; }
+        prow[t] = pr;
+        ptok[t] = tk;
+    }
+    __syncthreads();
+    const int64_t rs = (int64_t) n_head_kv * RB;   // bytes a cache row
+    const int pr = prow[key], tk = ptok[key];
+    float s[G];
+#pragma unroll
+    for (int h = 0; h < G; ++h) s[h] = 0.0f;
+    if (kf_sink && tk >= 0 && tk < n_sink) {
+        const uint4 * k4 = (const uint4 *) (kf_sink + ((int64_t) tk * n_head_kv + kvh) * HD);
+        uint4 kw[4];
+#pragma unroll
+        for (int u = 0; u < 4; ++u) kw[u] = k4[part8 + 8 * u];
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const __half2 * h2 = (const __half2 *) &kw[u];
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const float2 f = __half22float2(h2[e]);
+                const int i = 8 * (part8 + 8 * u) + 2 * e;
+#pragma unroll
+                for (int h = 0; h < G; ++h) s[h] += qs[h][i] * f.x + qs[h][i + 1] * f.y;
+            }
+        }
+    } else {
+        const uint8_t * kr = K + (int64_t) max(pr, 0) * rs + kvh * RB;   // masked keys: row 0, a valid row
+        const uint4 kw = ((const uint4 *) kr)[part8];
+        const uint32_t khdr = ((const uint32_t *) (kr + 128))[part8 >> 1];
+        const float ks = kvr_h2f((uint16_t) khdr), kz = kvr_h2f((uint16_t) (khdr >> 16));
+        const uint32_t words[4] = {kw.x, kw.y, kw.z, kw.w};
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const uint32_t w = words[u];
+            const int d0 = 32 * part8 + 8 * u;
+            float kf[8];
+#pragma unroll
+            for (int e = 0; e < 8; ++e) kf[e] = fmaf(ks, (float) ((w >> (4 * e)) & 15u), kz);
+#pragma unroll
+            for (int h = 0; h < G; ++h) {
+#pragma unroll
+                for (int e = 0; e < 8; ++e) s[h] += qs[h][d0 + e] * kf[e];
+            }
+        }
+    }
+#pragma unroll
+    for (int h = 0; h < G; ++h) {
+        s[h] += __shfl_xor(s[h], 1, 64); s[h] += __shfl_xor(s[h], 2, 64); s[h] += __shfl_xor(s[h], 4, 64);
+    }
+    if (part8 == 0)
+#pragma unroll
+        for (int h = 0; h < G; ++h) sc[h][key] = pr >= 0 ? s[h] * scale : -INFINITY;
+    __syncthreads();
+    if (t < 32 * G) {   // the chunk's softmax statistics: half a wave a head
+        const int h = t >> 5, k = t & 31;
+        const float x = sc[h][k];
+        float mx = x;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor(mx, o, 64));
+        const float e = x == -INFINITY ? 0.0f : expf(x - mx);
+        float sum = e;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor(sum, o, 64);
+        sc[h][k] = e;
+        if (k == 0) { ml[h][0] = mx; ml[h][1] = sum; }
+    }
+    __syncthreads();
+    float acc[G];
+#pragma unroll
+    for (int h = 0; h < G; ++h) acc[h] = 0.0f;
+    const int vbyte = t >> 1, vsh = 4 * (t & 1), vgrp = t >> 6;
+    if (vf_sink && ch == 0 && ptok[0] >= 0 && ptok[0] < n_sink) {
+        for (int k = 0; k < 32; ++k) {
+            const int ltk = ptok[k];
+            float v;
+            if (ltk >= 0 && ltk < n_sink) {
+                v = kvr_h2f(vf_sink[((int64_t) ltk * n_head_kv + kvh) * HD + t]);
+            } else {
+                const uint8_t * vr = V + (int64_t) max(prow[k], 0) * rs + kvh * RB;
+                const uint32_t vh = ((const uint32_t *) (vr + 128))[vgrp];
+                v = fmaf(kvr_h2f((uint16_t) vh), (float) ((vr[vbyte] >> vsh) & 15u), kvr_h2f((uint16_t) (vh >> 16)));
+            }
+#pragma unroll
+            for (int h = 0; h < G; ++h) acc[h] += sc[h][k] * v;
+        }
+    } else {
+        for (int k0 = 0; k0 < 32; k0 += 8) {
+            uint8_t vc[8]; uint32_t vhdr[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const uint8_t * vr = V + (int64_t) max(prow[k0 + j], 0) * rs + kvh * RB;
+                vc[j] = vr[vbyte];
+                vhdr[j] = ((const uint32_t *) (vr + 128))[vgrp];
+            }
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float v = fmaf(kvr_h2f((uint16_t) vhdr[j]), (float) ((vc[j] >> vsh) & 15u), kvr_h2f((uint16_t) (vhdr[j] >> 16)));
+#pragma unroll
+                for (int h = 0; h < G; ++h) acc[h] += sc[h][k0 + j] * v;
+            }
+        }
+    }
+    const int nch = gridDim.y;
+    float * pa = part + (int64_t) ch * rows * HD;
+    float * pm = part + (int64_t) nch * rows * HD + (int64_t) ch * rows * 2;
+    const int r0 = qq * n_head + kvh * G;
+#pragma unroll
+    for (int h = 0; h < G; ++h) pa[(int64_t) (r0 + h) * HD + t] = acc[h];
+    if (t < G) { pm[(r0 + t) * 2] = ml[t][0]; pm[(r0 + t) * 2 + 1] = ml[t][1]; }
+}
+
 #include "qwen4_qsread.inc"
 
 // k_qsa_topk with the row in registers (G9_QSA_FAST, below): the same picks in the same order.
@@ -834,6 +1015,7 @@ static bool kvh_id(const std::vector<DevBuf> & m) {
 static void kvh_id_set(const std::vector<DevBuf> & m, bool v) { std::lock_guard<std::mutex> l(kvh_id_mu_); kvh_id_[kvh_id_key(m)] = v; }
 
 bool Qwen35::qsa_kv_host_env() { const char * e = getenv("G9_KV_HOST"); return e && atoi(e) != 0; }
+bool Qwen35::qsa_ip_q8_env() { const char * e = getenv("G9_QSA_IP_Q8"); return e && atoi(e) != 0; }
 
 // ring rows a layer under host KV (H = half the ring: >= the longest token run of one pass + the copy lag)
 int Qwen35::qsa_half(const QwenOptions & o) {
@@ -841,14 +1023,33 @@ int Qwen35::qsa_half(const QwenOptions & o) {
     const int run = std::max({pc, (int) NMAX, (int) BMAX}) + QSA_LAG;
     return std::max(2048, (run + 3) / 4 * 4);
 }
-int Qwen35::qsa_slots() { static const int s = getenv("G9_KV_SLOTS") ? std::max(4096, atoi(getenv("G9_KV_SLOTS"))) : std::max(8192, NMAX * 512); return s; }   // a block a (query, selection): no pass of NMAX columns needs a look at the flags (kvh_get)
+int Qwen35::qsa_slots() {
+    static const int s = [] {
+        const int def = std::max(8192, (int) NMAX * 512);   // 12288: a block a (query, selection): no pass of NMAX columns needs a look at the flags (kvh_get)
+        const char * e = getenv("G9_KV_SLOTS");
+        if (!e || !*e) return def;
+        if (!strcmp(e, "auto")) {
+            size_t free_b = 0, tot_b = 0;
+            if (hipMemGetInfo(&free_b, &tot_b) == hipSuccess && free_b < (size_t) 2 * (1ULL << 30)) {
+                fprintf(stderr, "qwen4: G9_KV_SLOTS=auto: %.2f GiB VRAM free (< 2.00 GiB), sizing host-KV cache to 4096 blocks\n",
+                        free_b / (double) (1ULL << 30));
+                return 4096;
+            }
+            fprintf(stderr, "qwen4: G9_KV_SLOTS=auto: %.2f GiB VRAM free (>= 2.00 GiB), sizing host-KV cache to %d blocks\n",
+                    free_b / (double) (1ULL << 30), def);
+            return def;
+        }
+        return std::max(2048, atoi(e));
+    }();
+    return s;
+}
 int Qwen35::qsa_group() { static const int g = getenv("G9_QSA_QG") ? std::max((int) NMAX, atoi(getenv("G9_QSA_QG"))) : 64; return g; }
 
 // G9_QSA_RD: queries a launch of the prompt attention without partials (qwen4_qsread.inc); 0: k_attn_sel + k_attn_combine.
-// 0 with a q8_0 KV; host KV keeps groups of QG (its cache slots are planned a group)
+// 0 with a q8_0 or rotor4 KV; host KV keeps groups of QG (its cache slots are planned a group)
 int Qwen35::qsa_read_group() const {
     static const int g = getenv("G9_QSA_RD") ? std::max(0, atoi(getenv("G9_QSA_RD"))) : 512;
-    return kvq8_ || g == 0 ? 0 : kvh_ ? qsa_group() : std::max(g, qsa_group());
+    return kvq8_ || kv_rotor_ || g == 0 ? 0 : kvh_ ? qsa_group() : std::max(g, qsa_group());
 }
 
 // rows of an attention layer's K / V buffers: n_ctx, or (host KV) the ring and the cache slots
@@ -868,17 +1069,23 @@ void Qwen35::qsa_init(const QwenOptions & o, size_t NB) {
         fprintf(stderr, "qwen4: host KV off (context %d fits the dense-exact range, or G9_QSA=0)\n", o.n_ctx);
     if (qsa_on_) idx_on_ = true;
     if (!idx_on_) return;
+    qsa_ip_q8_ = qsa_ip_q8_env();
+    if (qsa_ip_q8_ && DI != 128) throw std::runtime_error("qwen4: G9_QSA_IP_Q8=1 requires idx_dim 128");
     qsa_kb_ = c.idx_topk / P;
     qsa_H_ = kvh_ ? qsa_half(o) : 0;
     qsa_W_ = kvh_ ? 2 * qsa_H_ : o.n_ctx;
     qsa_S_ = kvh_ ? qsa_slots() : 0;
     const size_t nblk = (size_t) o.n_ctx / P + 1;
+    const size_t ip_rb = qsa_ip_q8_ ? Q4_IP_Q8_BYTES : (size_t) DI * 2;
     for (int il = 0; il < nl; ++il)
         if (kv_k_[il].n) {
             DevScope ds(owner(il));
             ik_[il].alloc((size_t) (o.reader ? 1 : qsa_W_) * DI * 2);    // raw keys: a ring of qsa_W_ rows (n_ctx without host KV)
-            ip_[il].alloc((o.reader ? 64 : q4_ip_rows(nblk)) * DI * 2);
+            ip_[il].alloc((o.reader ? 64 : q4_ip_rows(nblk)) * ip_rb);
         }
+    if (qsa_ip_q8_ && !o.reader && !ts_rank_)
+        fprintf(stderr, "qwen4: G9_QSA_IP_Q8=1 active (%zu B/block pooled indexer keys, %.2fx vs f16)\n",
+                ip_rb, (double) (DI * 2) / (double) ip_rb);
     if (!qsa_on_) return;
     if (c.idx_heads != 4 || DI != 128 || c.n_head / c.n_head_kv != 8 || c.head_dim != 256 || P != 4)
         throw std::runtime_error("qwen4: QSA kernels built for 4 indexer heads x 128, gqa 8, head dim 256, blocks of 4");
@@ -1183,6 +1390,14 @@ void Qwen35::qsa_attn_q(int il, int qt0, int a, int n, bool r8) {
     }
     const dim3 gr(c.n_head_kv, QSA_NCH, n);
     const uint8_t * Kp = (const uint8_t *) kv_k_[il].p, * Vp = (const uint8_t *) kv_v_[il].p;
+    if (kv_rotor_) {
+        k_attn_sel_rotor4<8><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, Kp, Vp, kv_kf_[il].as<uint16_t>(), kv_vf_[il].as<uint16_t>(),
+                                                  kvr_p_.n_sink, sel, qsa_ldsel_, qsa_kb_, map, hcb, Wb,
+                                                  qpart_.as<float>(), c.n_head_kv, rows, c.attn_scale, nh);
+        attn_combine_nogate(st_, qpart_.as<float>(), ao_.as<float>() + qo, QSA_NCH, rows);
+        q4_rotor4_unrot_gate(st_, ao_.as<float>() + qo, gate_.as<float>() + qo, nullptr, rows, 8, c.n_head_kv, kvr_seed(il), kvr_p_.n_stage);
+        return;
+    }
     if (kvq8_) {
         if (attn_h() > 0 && n <= 8) k_attn_sel_h<8, true, 4><<<dim3(c.n_head_kv * 2, n, QSA_NCH), 256, 0, st_>>>(q_.as<float>() + qo, Kp, Vp, sel, qsa_ldsel_, qsa_kb_, map, hcb, Wb,
                                                        qpart_.as<float>(), c.n_head_kv, rows, c.attn_scale, nh);
@@ -1221,7 +1436,16 @@ bool Qwen35::q4_attn(int il, const int pos4[4], int nt, int pbase, bool r8) {
             q4g_v<&Q4Step::row>(), q4g_v<&Q4Step::pos>());
     };
     const int n1 = std::min(nt, R - pbase % R);
-    if (!r8) {   // R8 has already prepared the full, non-wrapping span in layer_attn
+    if (kv_rotor_) {
+        k_attn_prep<<<dim3(nh + nkv, nt), hd, (hd + 8) * 4, st_>>>(qg_.as<float>(), kk_.as<float>(), vv_.as<float>(),
+            qn, kn, q_.as<float>(), gate_.as<float>(), (uint8_t *) kk_.as<float>(), nullptr, nh, nkv, hd, c.eps, rp,
+            dg ? 0 : pos4[0], dg ? 0 : pos4[1], dg ? 0 : pos4[2], dg ? 0 : pos4[3], 2, img_pos_,
+            QInt<&Q4Step::row>(0), q4g_v<&Q4Step::pos>());
+        q4_rotor4_store(st_, kk_.as<float>(), vv_.as<float>(), (uint8_t *) kv_k_[il].p, (uint8_t *) kv_v_[il].p,
+                        kv_kf_[il].as<uint16_t>(), kv_vf_[il].as<uint16_t>(), kvr_p_.n_sink,
+                        nt, nkv, kvr_seed(il), kvr_p_.n_stage, q4g_v<&Q4Step::past>(0, pbase), R);
+        q4_rotor4_rot_q(st_, q_.as<float>(), nt * nh, nh / nkv, nkv, kvr_seed(il), kvr_p_.n_stage);
+    } else if (!r8) {   // R8 has already prepared the full, non-wrapping span in layer_attn
         prep(0, n1);
         if (n1 < nt) prep(n1, nt - n1);
     }
@@ -1231,11 +1455,21 @@ bool Qwen35::q4_attn(int il, const int pos4[4], int nt, int pbase, bool r8) {
         const size_t qo = (size_t) tk * nh * hd;
         const int CH = 32 * (((n_kv + 31) / 32 + attn_nch() - 1) / attn_nch()), nch = (n_kv + CH - 1) / CH;
         const dim3 gr(nkv, nch);
-        if (kvq8_) k_attn_split_q8<8><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, (const uint8_t *) kv_k_[il].p, (const uint8_t *) kv_v_[il].p,
-                                                          attn_part_.as<float>(), n_kv, nkv, CH, c.attn_scale, nh);
-        else k_attn_split<8><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, kv_k_[il].as<__half>(), kv_v_[il].as<__half>(), attn_part_.as<float>(),
+        if (kv_rotor_) {
+            k_attn_split_rotor4<8><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, (const uint8_t *) kv_k_[il].p, (const uint8_t *) kv_v_[il].p,
+                                                        kv_kf_[il].as<uint16_t>(), kv_vf_[il].as<uint16_t>(), kvr_p_.n_sink,
+                                                        attn_part_.as<float>(), QInt<&Q4Step::past>(n_kv), nkv, CH, c.attn_scale, nh);
+            attn_combine_nogate(st_, attn_part_.as<float>(), ao_.as<float>() + qo, nch, nh);
+            q4_rotor4_unrot_gate(st_, ao_.as<float>() + qo, gate_.as<float>() + qo, nullptr, nh, 8, nkv, kvr_seed(il), kvr_p_.n_stage);
+        } else if (kvq8_) {
+            k_attn_split_q8<8><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, (const uint8_t *) kv_k_[il].p, (const uint8_t *) kv_v_[il].p,
+                                                    attn_part_.as<float>(), n_kv, nkv, CH, c.attn_scale, nh);
+            attn_combine(st_, attn_part_.as<float>(), gate_.as<float>() + qo, ao_.as<float>() + qo, nch, nh);
+        } else {
+            k_attn_split<8><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, kv_k_[il].as<__half>(), kv_v_[il].as<__half>(), attn_part_.as<float>(),
                                                  n_kv, nkv, CH, c.attn_scale, nh);
-        attn_combine(st_, attn_part_.as<float>(), gate_.as<float>() + qo, ao_.as<float>() + qo, nch, nh);
+            attn_combine(st_, attn_part_.as<float>(), gate_.as<float>() + qo, ao_.as<float>() + qo, nch, nh);
+        }
     }
     const int nq = nt - s0, NHI = c.idx_heads, DI = c.idx_dim;
     if (!(m9_att_ & 2)) mv(L(il, "indexer.q_proj.weight"), xn_.as<float>() + (size_t) s0 * E, E, qir_.as<float>(), nq);   // BF16: mv_f32
@@ -1248,7 +1482,14 @@ bool Qwen35::q4_attn(int il, const int pos4[4], int nt, int pbase, bool r8) {
         const int ng = std::min(QG, a0 + na - g0), t0h = pbase + s0 + g0, nbm = dg ? q4g_nblk() : (t0h + ng) / P;
         const auto t0 = q4g_v<&Q4Step::past>(g0, t0h);
         static const bool sg = !getenv("G9_QSA_SC") || atoi(getenv("G9_QSA_SC")) != 0;   // 0: k_qsa_score for prompts too
-        if (sg && ng >= 8)
+        if (qsa_ip_q8_) {
+            if (sg && ng >= 8)
+                k_qs_score_ip_q8<4, 4, 1><<<dim3((nbm + 63) / 64, (ng + 3) / 4), 64, 0, st_>>>(qiq_.as<float>() + (size_t) g0 * NHI * DI,
+                    (const uint8_t *) ip_[il].p, qsc_.as<float>(), qsa_ldsc_, ng, t0, P, scale);
+            else
+                k_qsa_score_ip_q8<4><<<dim3((nbm + 255) / 256, (ng + QSA_QT - 1) / QSA_QT), 256, 0, st_>>>(qiq_.as<float>() + (size_t) g0 * NHI * DI,
+                    (const uint8_t *) ip_[il].p, qsc_.as<float>(), qsa_ldsc_, ng, t0, P, scale);
+        } else if (sg && ng >= 8)
             k_qs_score<4, 4, 1><<<dim3((nbm + 63) / 64, (ng + 3) / 4), 64, 0, st_>>>(qiq_.as<float>() + (size_t) g0 * NHI * DI,
                 ip_[il].as<__half>(), qsc_.as<float>(), qsa_ldsc_, ng, t0, P, scale);
         else if (sg && qsa_fast() > 0)
@@ -1257,7 +1498,7 @@ bool Qwen35::q4_attn(int il, const int pos4[4], int nt, int pbase, bool r8) {
             k_qsa_score<4><<<dim3((nbm + 255) / 256, (ng + QSA_QT - 1) / QSA_QT), 256, 0, st_>>>(qiq_.as<float>() + (size_t) g0 * NHI * DI,
             ip_[il].as<__half>(), qsc_.as<float>(), qsa_ldsc_, ng, t0, P, scale);
         qsa_topk_sel(st_, ng, qsc_.as<float>(), qsa_ldsc_, t0, nbm, P, qsa_kb_, qsel_.as<int>() + (size_t) (g0 - a0) * qsa_ldsel_, qsa_ldsel_);
-        if (qsa_audit() && qsa_fast() > 0 && !dg && (int64_t) ng * qsa_ldsc_ <= (int64_t) 64 * 70000 && ng * qsa_ldsel_ <= 64 * 4096) {
+        if (qsa_audit() && !qsa_ip_q8_ && qsa_fast() > 0 && !dg && (int64_t) ng * qsa_ldsc_ <= (int64_t) 64 * 70000 && ng * qsa_ldsel_ <= 64 * 4096) {
             int dev = 0; G9_CK(hipGetDevice(&dev));
             QsaAudit & A = qsa_audit_dev(dev); A.init();
             k_qsa_score<4><<<dim3((nbm + 255) / 256, (ng + QSA_QT - 1) / QSA_QT), 256, 0, st_>>>(qiq_.as<float>() + (size_t) g0 * NHI * DI,
