@@ -37,6 +37,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <initializer_list>
 #include <map>
 #include <mutex>
 #include <set>
@@ -424,6 +425,97 @@ k_nemo_idx_proj(const float * __restrict__ proj, const float * __restrict__ x,
     for (int i = threadIdx.x; i < D; i += 256) s = fmaf(pr[i], x[i], s);
     const float tot = block_sum256(s, sh);
     if (threadIdx.x == 0) iw[blockIdx.x] = tot * inv_scale;
+}
+
+// Compressed symmetric int8 indexer key row (G9_NEMO_IK_Q8=1): 128 int8s + 4 per-32-dim fp16 scales = 136 B (8-byte aligned, 1.88x smaller than fp16).
+struct alignas(8) NemoIkQ8Row {
+    int8_t q[128];
+    __half scale[4];
+};
+static_assert(sizeof(NemoIkQ8Row) == 136, "NemoIkQ8Row must be 136 bytes");
+static_assert(alignof(NemoIkQ8Row) == 8, "NemoIkQ8Row must be 8-byte aligned");
+
+// Shared device body: LayerNorm(128) + per-32-dim symmetric int8 quantization into NemoIkQ8Row (128 threads = 2 waves, pure coalesced stores).
+static __device__ __forceinline__ void nemo_ln_ik_q8_body(
+    float xi, const float * __restrict__ w, const float * __restrict__ b,
+    float eps, NemoIkQ8Row * __restrict__ dst) {
+    __shared__ float sh[2];
+    alignas(4) __shared__ int8_t sh_q[128];
+    __shared__ __half sh_sc[4];
+    const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
+
+    const float s = wave_sum64(xi);
+    if (lane == 0) sh[wave] = s;
+    __syncthreads();
+    const float mean = (sh[0] + sh[1]) * (1.0f / 128.0f);
+
+    const float diff = xi - mean;
+    const float vv = wave_sum64(diff * diff);
+    if (lane == 0) sh[wave] = vv;
+    __syncthreads();
+    const float inv = rsqrtf((sh[0] + sh[1]) * (1.0f / 128.0f) + eps);
+
+    const float y = diff * inv * w[tid] + b[tid];
+    float amax = fabsf(y);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o, 32));
+
+    const __half h_scale = __float2half(fminf(amax * (1.0f / 127.0f), 65504.0f));
+    const float f_scale = __half2float(h_scale);
+    const float inv_s = (f_scale > 0.0f) ? (1.0f / f_scale) : 0.0f;
+    const int qi = (f_scale > 0.0f) ? (int) fminf(fmaxf(rintf(y * inv_s), -127.0f), 127.0f) : 0;
+    sh_q[tid] = (int8_t) qi;
+    if ((tid & 31) == 0) sh_sc[tid >> 5] = h_scale;
+    __syncthreads();
+
+    if (tid < 32) {
+        ((uint32_t *) dst->q)[tid] = ((const uint32_t *) sh_q)[tid];
+    } else if (tid == 32) {
+        dst->scale[0] = sh_sc[0];
+        dst->scale[1] = sh_sc[1];
+        dst->scale[2] = sh_sc[2];
+        dst->scale[3] = sh_sc[3];
+    }
+}
+
+// Graph-safe LayerNorm + symmetric int8 quantization into ik_cache / mt_ikc (Grid=1, Block=128)
+__global__ void __launch_bounds__(128)
+k_nemo_layernorm_ik_q8(const float * __restrict__ x, const float * __restrict__ w,
+                       const float * __restrict__ b, NemoIkQ8Row * __restrict__ out_q8_base,
+                       const int * __restrict__ d_pos, float eps) {
+    nemo_ln_ik_q8_body(x[threadIdx.x], w, b, eps, out_q8_base + (size_t) (*d_pos));
+}
+
+// Graph-safe Indexer score kernel (int8 keys): 0 LDS, 0 VGPR spills, 128-byte coalesced wave loads.
+__global__ void __launch_bounds__(256)
+k_nemo_idx_score_q8(const float * __restrict__ iq, const float * __restrict__ iw,
+                    const NemoIkQ8Row * __restrict__ ik_cache, float * __restrict__ scores,
+                    const int * __restrict__ d_pos) {
+    const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
+    float q0[4], q1[4], w[4];
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        q0[h] = iq[h * 128 + 2 * lane];
+        q1[h] = iq[h * 128 + 2 * lane + 1];
+        w[h]  = iw[h];
+    }
+
+    const int n_kv = *d_pos + 1;
+    const int stride = gridDim.x * 4;
+    for (int t = blockIdx.x * 4 + wave; t < n_kv; t += stride) {
+        const NemoIkQ8Row * row = ik_cache + (size_t) t;
+        const uint16_t packed = ((const uint16_t *) row->q)[lane];
+        const float sc = __half2float(row->scale[lane >> 4]);
+        const float k0 = (float) (int8_t) (packed & 0xFFu) * sc;
+        const float k1 = (float) (int8_t) (packed >> 8) * sc;
+        float tot = 0.0f;
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            const float d = wave_sum64(fmaf(q0[h], k0, q1[h] * k1));
+            if (d > 0.0f) tot = fmaf(w[h], d, tot);
+        }
+        if (lane == 0) scores[t] = tot;
+    }
 }
 
 // Graph-safe Indexer score kernel: fixed grid (256 blocks x 4 waves = 1024 waves) striding over 0 .. *d_pos
@@ -1243,14 +1335,15 @@ static std::vector<int> choose_devs() {
     return {0};
 }
 
-constexpr size_t EXP_MARGIN = (size_t) 640 << 20;   // headroom for rocBLAS Gemm + runtime
+constexpr size_t EXP_MARGIN = (size_t) 640 << 20;        // headroom for rocBLAS Gemm + runtime
+constexpr size_t EXP_MARGIN_SLIM = (size_t) 384 << 20;   // G9_NEMO_PF_SLIM=1 headroom
 
 static bool env_on(const char * name, bool def) {
     const char * e = getenv(name);
     return e && *e ? atoi(e) != 0 : def;
 }
 
-static size_t env_bytes_pct(size_t free_b, size_t total_exp_b) {
+static size_t env_bytes_pct(size_t free_b, size_t total_exp_b, size_t margin = EXP_MARGIN) {
     if (const char * p = getenv("G9_EXP_CACHE_PCT"); p && *p) {
         const double pct = std::max(0.0, std::min(100.0, atof(p)));
         return (size_t) ((double) total_exp_b * (pct / 100.0));
@@ -1258,7 +1351,20 @@ static size_t env_bytes_pct(size_t free_b, size_t total_exp_b) {
     if (const char * g = getenv("G9_EXP_CACHE_GB"); g && *g) {
         return (size_t) (std::max(0.0, atof(g)) * (double) (1ULL << 30));
     }
-    return free_b > EXP_MARGIN ? (free_b - EXP_MARGIN) : 0;
+    return free_b > margin ? (free_b - margin) : 0;
+}
+
+static constexpr size_t nemo_align256(size_t n) { return (n + 255u) & ~(size_t) 255u; }
+
+static void alloc_shared_host(void ** ptr, size_t bytes, const char * what) {
+    if (bytes == 0) { *ptr = nullptr; return; }
+    const hipError_t e = hipHostMalloc(ptr, bytes, hipHostMallocMapped | hipHostMallocPortable);
+    if (e == hipErrorOutOfMemory) {
+        (void) hipGetLastError();
+        throw std::runtime_error(std::string("nemochonk: hipHostMalloc failed for ") + what + " (" +
+                                 std::to_string(bytes >> 20) + " MiB pinned host RAM)");
+    }
+    G9_CK(e);
 }
 
 // ---- Batched Kernels (T tokens at once): the prefill, and verify_n's captured steps ----
@@ -2018,6 +2124,58 @@ k_nemo_idx_proj_n(const float * __restrict__ proj, const float * __restrict__ x,
     for (int i = threadIdx.x; i < D; i += 256) s = fmaf(pr[i], xt[i], s);
     const float tot = block_sum256(s, sh);
     if (threadIdx.x == 0) iw[(size_t) t * 4 + h] = tot * inv_scale;
+}
+
+// Batched LayerNorm + symmetric int8 quantization reading fp16 slice src[t][in_stride] + in_off -> ikc[pos + t]: Grid=T, Block=128
+__global__ void __launch_bounds__(128)
+k_nemo_layernorm_ik_q8_h_n(const __half * __restrict__ x, int in_stride, int in_off,
+                           const float * __restrict__ w, const float * __restrict__ b,
+                           NemoIkQ8Row * __restrict__ out_q8_base, RowPos pos, float eps) {
+    const int t = blockIdx.x;
+    const float xi = __half2float(x[(size_t) t * in_stride + in_off + threadIdx.x]);
+    nemo_ln_ik_q8_body(xi, w, b, eps, out_q8_base + (size_t) (pos.get() + t));
+}
+
+// Batched LayerNorm + symmetric int8 quantization: Grid=T, Block=128
+__global__ void __launch_bounds__(128)
+k_nemo_layernorm_ik_q8_n(const float * __restrict__ x, const float * __restrict__ w, const float * __restrict__ b,
+                         NemoIkQ8Row * __restrict__ out_q8_base, RowPos pos, float eps) {
+    const int t = blockIdx.x;
+    nemo_ln_ik_q8_body(x[(size_t) t * 128 + threadIdx.x], w, b, eps, out_q8_base + (size_t) (pos.get() + t));
+}
+
+// Batched Indexer scores (int8 keys): Grid=(up to 256, rows), Block=256. Bit-identical to k_nemo_idx_score_q8.
+__global__ void __launch_bounds__(256)
+k_nemo_idx_score_n_q8(const float * __restrict__ iq_all, const float * __restrict__ iw_all,
+                      const NemoIkQ8Row * __restrict__ ik_cache, float * __restrict__ scores_all,
+                      RowPos pos, int t0, int row_stride) {
+    const int row = blockIdx.y, tq = t0 + row, n_kv = pos.get() + tq + 1;
+    const float * iq = iq_all + (size_t) tq * 512;
+    const float * iw = iw_all + (size_t) tq * 4;
+    float * scores = scores_all + (size_t) row * row_stride;
+    const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
+    float q0[4], q1[4], w[4];
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        q0[h] = iq[h * 128 + 2 * lane];
+        q1[h] = iq[h * 128 + 2 * lane + 1];
+        w[h]  = iw[h];
+    }
+    const int stride = gridDim.x * 4;
+    for (int t = blockIdx.x * 4 + wave; t < n_kv; t += stride) {
+        const NemoIkQ8Row * ik = ik_cache + (size_t) t;
+        const uint16_t packed = ((const uint16_t *) ik->q)[lane];
+        const float sc = __half2float(ik->scale[lane >> 4]);
+        const float k0 = (float) (int8_t) (packed & 0xFFu) * sc;
+        const float k1 = (float) (int8_t) (packed >> 8) * sc;
+        float tot = 0.0f;
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            const float d = wave_sum64(fmaf(q0[h], k0, q1[h] * k1));
+            if (d > 0.0f) tot = fmaf(w[h], d, tot);
+        }
+        if (lane == 0) scores[t] = tot;
+    }
 }
 
 // Batched Indexer scores: Grid=(up to 256, rows), Block=256. Row r is token t0 + r of the chunk: its keys 0 .. pos + t0 + r,
@@ -3119,6 +3277,31 @@ static KvQuantType kv_type_env(KvQuantType opt) {
     throw std::runtime_error(std::string("nemochonk: G9_KV=") + e + ": want f16, q8_0 or rotor4");
 }
 
+// Drop-in DevBuf wrapper supporting either an owned hipMalloc allocation or a non-owning alias into pf_phase_arena (G9_NEMO_PF_SLIM=1).
+struct NemoScratchBuf {
+    void * p = nullptr;
+    size_t n = 0;
+    bool owned = true;
+    NemoScratchBuf() = default;
+    ~NemoScratchBuf() { release(); }
+    NemoScratchBuf(const NemoScratchBuf &) = delete;
+    NemoScratchBuf & operator=(const NemoScratchBuf &) = delete;
+    void alloc(size_t bytes) {
+        release();
+        owned = true;
+        if (bytes) { hipError_t e = hipMalloc(&p, bytes); if (e == hipErrorOutOfMemory) out_of_vram(bytes); G9_CK(e); }
+        n = bytes;
+    }
+    void alias(uint8_t * base, size_t off, size_t bytes) {
+        release();
+        owned = false;
+        p = bytes ? (void *) (base + off) : nullptr;
+        n = bytes;
+    }
+    void release() { if (p && owned) (void) hipFree(p); p = nullptr; n = 0; owned = true; }
+    template <class T> T * as() const { return (T *) p; }
+};
+
 // ---- Per-card state ----
 struct NemoCard {
     int dev = 0;
@@ -3205,6 +3388,23 @@ struct NemoCard {
     DevBuf k_cache;
     DevBuf v_cache;
     DevBuf ik_cache;
+    // Device-accessible base pointers for KV and indexer caches (either HBM2 DevBuf above or shared mapped pinned host RAM)
+    uint8_t * k_cache_d = nullptr;
+    uint8_t * v_cache_d = nullptr;
+    uint8_t * ik_cache_d = nullptr;
+    uint8_t * mt_kc_d = nullptr;
+    uint8_t * mt_vc_d = nullptr;
+    uint8_t * mt_ikc_d = nullptr;
+    size_t kv_layer_bytes = 0;                   // n_ctx * kv_rotor_row_bytes(kv_type, head_dim)
+    size_t ik_row_bytes = 0;                     // 256 (f16) or 136 (G9_NEMO_IK_Q8=1)
+    size_t ik_layer_bytes = 0;                   // n_ctx * ik_row_bytes
+    bool ik_q8 = false;                          // G9_NEMO_IK_Q8=1
+    __half * k_layer_f16(size_t a) const { return (__half *) (k_cache_d + a * kv_layer_bytes); }
+    __half * v_layer_f16(size_t a) const { return (__half *) (v_cache_d + a * kv_layer_bytes); }
+    void * ik_layer_ptr(size_t a) const { return (void *) (ik_cache_d + a * ik_layer_bytes); }
+    __half * mt_k_f16() const { return (__half *) mt_kc_d; }
+    __half * mt_v_f16() const { return (__half *) mt_vc_d; }
+    void * mt_ik_ptr() const { return (void *) mt_ikc_d; }
     // Low-bit KV: k_cache, v_cache (mt_kc, mt_vc) hold its rows; the fp16 windows of all layers, and each layer's view: the trunk's by
     // LayerRef::sub_idx, then the MTP block's. Empty: fp16 rows
     DevBuf k_win, v_win, kv_part;
@@ -3225,16 +3425,18 @@ struct NemoCard {
     DevBuf logits;
     DevBuf argmax_v, argmax_i;
 
-    // Batched prefill scratch (sized for o_.n_ubatch tokens)
-    DevBuf pf_emb, pf_streams, pf_cur, pf_shortcut, pf_tmp;
-    DevBuf pf_q, pf_k, pf_v, pf_mixed, pf_gate, pf_alpha, pf_beta, pf_gdp_out;
-    DevBuf pf_aq, pf_ak, pf_av, pf_aout;
-    DevBuf pf_ik, pf_qn, pf_iq, pf_iw, pf_topk_all;
-    DevBuf pf_dense_h, pf_rlogits, pf_ids, pf_wts, pf_grps, pf_ngrp, pf_exp_cnt;
-    DevBuf pf_lat_in, pf_moe_h, pf_moe_part, pf_lat_sum, pf_lat_norm, pf_sh_h, pf_sh_out, pf_lat_up;
+    // Batched prefill scratch (sized for o_.n_ubatch tokens; phase-exclusive buffers alias pf_phase_arena when G9_NEMO_PF_SLIM=1)
+    DevBuf pf_phase_arena;
+    size_t pf_phase_unaliased_bytes = 0;
+    NemoScratchBuf pf_emb, pf_streams, pf_cur, pf_shortcut, pf_tmp;
+    NemoScratchBuf pf_q, pf_k, pf_v, pf_mixed, pf_gate, pf_alpha, pf_beta, pf_gdp_out;
+    NemoScratchBuf pf_aq, pf_ak, pf_av, pf_aout;
+    NemoScratchBuf pf_ik, pf_qn, pf_iq, pf_iw, pf_topk_all;
+    NemoScratchBuf pf_dense_h, pf_rlogits, pf_ids, pf_wts, pf_grps, pf_ngrp, pf_exp_cnt;
+    NemoScratchBuf pf_lat_in, pf_moe_h, pf_moe_part, pf_lat_sum, pf_lat_norm, pf_sh_h, pf_sh_out, pf_lat_up;
     // End-to-end FP16 prefill scratch (G9_NEMO_PF_F16 / G9_NEMO_PF_X16)
-    DevBuf pf_cur_h, pf_sc_h, pf_out_h, pf_ab_h, pf_gdp_out_h, pf_aout_h, pf_tmp_h;
-    DevBuf pf_rlogits_h, pf_lat_in_h, pf_lat_sum_h, pf_lat_norm_h, pf_sh_out_h, pf_lat_up_h;
+    NemoScratchBuf pf_cur_h, pf_sc_h, pf_out_h, pf_ab_h, pf_gdp_out_h, pf_aout_h, pf_tmp_h;
+    NemoScratchBuf pf_rlogits_h, pf_lat_in_h, pf_lat_sum_h, pf_lat_norm_h, pf_sh_out_h, pf_lat_up_h;
     void * d_pf_mine = nullptr;                  // [PF_SLOTS][n_ubatch * n_embd], this card's mapped mailbox
     const float * d_pf_other = nullptr;          // [PF_SLOTS][n_ubatch * n_embd], the other card's halves
     int * d_pf_fm = nullptr, * d_pf_fo = nullptr;// [2][PF_XCHG_NB * 16], mapped flags for GPU-side lock-free prefill exchange
@@ -3423,8 +3625,8 @@ static void rec_kv_rotor(NemoCard & C, const NemoChonkConfig & c, const KvRotorC
 }
 
 // Sparse-MQA of one column, C.cur -> this card's part of C.tmp_embd. variant 1: more than top-K keys, so the indexer picks them.
-// kr: the layer's low-bit cache, or null: fp16 rows kc, vc. cur_q8_ready: C.q8_buf already holds q8_1 of C.cur.
-static void rec_mqa(NemoCard & C, const NemoChonkConfig & c, const NemoCard::LayerRef & lr, __half * kc, __half * vc, __half * ikc,
+// kr: the layer's low-bit cache, or null: fp16 rows kc, vc. ikc: __half* (f16) or NemoIkQ8Row* (C.ik_q8). cur_q8_ready: C.q8_buf holds q8_1(cur).
+static void rec_mqa(NemoCard & C, const NemoChonkConfig & c, const NemoCard::LayerRef & lr, __half * kc, __half * vc, void * ikc,
                     const KvRotorCache * kr, int variant, bool cur_q8_ready = false) {
     hipStream_t st = C.st;
     const int D = c.n_embd;
@@ -3440,8 +3642,13 @@ static void rec_mqa(NemoCard & C, const NemoChonkConfig & c, const NemoCard::Lay
     nemo_mv_q8_multi(C, am, ao, as, 4, C.q8_buf.p, D / QK8, 1, false);
 
     if (!kr) k_nemo_store_kv_f16<<<1, 256, 0, st>>>(C.attn_k.as<float>(), C.attn_v.as<float>(), kc, vc, d_pos, c.head_dim);
-    k_nemo_layernorm<<<1, 256, 0, st>>>(C.idx_ik.as<float>(), lr.idx_k_norm, lr.idx_k_norm_b,
-                                         nullptr, ikc, d_pos, c.idx_dim, c.eps_ln);
+    if (C.ik_q8) {
+        k_nemo_layernorm_ik_q8<<<1, 128, 0, st>>>(C.idx_ik.as<float>(), lr.idx_k_norm, lr.idx_k_norm_b,
+                                                  (NemoIkQ8Row *) ikc, d_pos, c.eps_ln);
+    } else {
+        k_nemo_layernorm<<<1, 256, 0, st>>>(C.idx_ik.as<float>(), lr.idx_k_norm, lr.idx_k_norm_b,
+                                             nullptr, (__half *) ikc, d_pos, c.idx_dim, c.eps_ln);
+    }
 
     if (variant == 0) {
         if (!kr) k_nemo_mqa<<<C.attn_h_loc, 256, 0, st>>>(C.attn_q.as<float>(), kc, vc, nullptr, d_pos, 0, mqa_scale, C.attn_out.as<float>());
@@ -3451,7 +3658,11 @@ static void rec_mqa(NemoCard & C, const NemoChonkConfig & c, const NemoCard::Lay
         quantize_q8_1(C.idx_qn.as<float>(), C.q8_buf.p, D, 1, st);
         nemo_mv_q8_one(C, *lr.idx_q_b, C.q8_buf.p, D / QK8, C.idx_iq.as<float>(), c.idx_heads * c.idx_dim, 1);
         k_nemo_idx_proj<<<c.idx_heads, 256, 0, st>>>(lr.idx_proj, C.cur.as<float>(), C.idx_iw.as<float>(), D, idx_scale);
-        k_nemo_idx_score<<<256, 256, 0, st>>>(C.idx_iq.as<float>(), C.idx_iw.as<float>(), ikc, C.idx_scores.as<float>(), d_pos);
+        if (C.ik_q8) {
+            k_nemo_idx_score_q8<<<256, 256, 0, st>>>(C.idx_iq.as<float>(), C.idx_iw.as<float>(), (const NemoIkQ8Row *) ikc, C.idx_scores.as<float>(), d_pos);
+        } else {
+            k_nemo_idx_score<<<256, 256, 0, st>>>(C.idx_iq.as<float>(), C.idx_iw.as<float>(), (const __half *) ikc, C.idx_scores.as<float>(), d_pos);
+        }
         launch_idx_topk(st, C.topk_radix, C.idx_scores.as<float>(), d_pos, c.idx_topk, C.idx_topk.as<int>());
         if (!kr) k_nemo_mqa<<<C.attn_h_loc, 256, 0, st>>>(C.attn_q.as<float>(), kc, vc, C.idx_topk.as<int>(), d_pos, c.idx_topk, mqa_scale, C.attn_out.as<float>());
     }
@@ -3796,6 +4007,10 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
     pf_stage_gtt_ = env_on("G9_NEMO_PF_STAGE_GTT", true);
     pf_gdp_       = env_on("G9_NEMO_GDP_PF", true);
     mqa_v2_       = env_on("G9_NEMO_MQA_V2", gfx900_def);
+    kv_host_      = env_on("G9_NEMO_KV_HOST", false);
+    ik_q8_        = env_on("G9_NEMO_IK_Q8", false);
+    ik_host_      = env_on("G9_NEMO_IK_HOST", false);
+    pf_slim_      = env_on("G9_NEMO_PF_SLIM", false);
     hbm_draft_cfg_ = nemo_hbm_draft_cfg_from(getenv);
     const bool kv_low = o_.kv_type != KvQuantType::F16;
     emb_ = &f_.at("token_embd.weight");
@@ -3922,6 +4137,35 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
     }
 
     const bool use_mv9_env = !(getenv("G9_NEMO_MV9") && atoi(getenv("G9_NEMO_MV9")) == 0);
+
+    // Pre-compute KV / indexer layer sizes and allocate shared host-RAM caches once on rank 0 when enabled.
+    const int n_attn_all = c_.n_attn_layers();
+    const size_t kv_layer = (size_t) o_.n_ctx * kv_rotor_row_bytes(o_.kv_type, c_.head_dim);   // K or V of a layer
+    // kv_rotor_attn_decode indexes selected rows with a 32-bit byte offset (per layer < 4 GiB).
+    // For rotor4 (144 B/row), 1M ctx is 144 MiB/layer (safe up to 29.8M ctx); for f16, k_nemo_mqa* uses 64-bit size_t offsets.
+    if (kv_low && kv_layer >= (1ULL << 32)) {
+        throw std::runtime_error("nemochonk: per-layer low-bit KV cache (" +
+                                 std::to_string(kv_layer >> 20) + " MiB) exceeds kv_rotor_attn_decode 4 GiB 32-bit offset limit");
+    }
+    const size_t ik_row_b = ik_q8_ ? sizeof(NemoIkQ8Row) : ((size_t) c_.idx_dim * sizeof(__half));
+    const size_t ik_layer = (size_t) o_.n_ctx * ik_row_b;
+    if (kv_host_ || ik_host_) {
+        ScopedDev sd(devs_[0]);
+        if (kv_host_) {
+            alloc_shared_host((void **) &h_k_cache_, (size_t) n_attn_all * kv_layer, "G9_NEMO_KV_HOST k_cache");
+            alloc_shared_host((void **) &h_v_cache_, (size_t) n_attn_all * kv_layer, "G9_NEMO_KV_HOST v_cache");
+            if (mtp_) {
+                alloc_shared_host((void **) &h_mt_kc_, kv_layer, "G9_NEMO_KV_HOST mt_kc");
+                alloc_shared_host((void **) &h_mt_vc_, kv_layer, "G9_NEMO_KV_HOST mt_vc");
+            }
+        }
+        if (ik_host_) {
+            alloc_shared_host((void **) &h_ik_cache_, (size_t) n_attn_all * ik_layer, "G9_NEMO_IK_HOST ik_cache");
+            if (mtp_) {
+                alloc_shared_host((void **) &h_mt_ikc_, ik_layer, "G9_NEMO_IK_HOST mt_ikc");
+            }
+        }
+    }
 
     for (int r = 0; r < n_cards_; ++r) {
         ScopedDev sd(devs_[r]);
@@ -4152,10 +4396,25 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
         // Allocate state & scratch buffers
         C.conv_state.alloc((size_t) C.n_gdp * 3 * C.conv_dim_loc * sizeof(float));
         C.ssm_state.alloc((size_t) C.n_gdp * C.gdp_h_loc * c_.ssm_v_dim() * c_.ssm_state * sizeof(float));
-        const size_t kv_layer = (size_t) o_.n_ctx * kv_rotor_row_bytes(o_.kv_type, c_.head_dim);   // K or V of a layer
-        C.k_cache.alloc(C.n_attn * kv_layer);
-        C.v_cache.alloc(C.n_attn * kv_layer);
-        C.ik_cache.alloc((size_t) C.n_attn * o_.n_ctx * c_.idx_dim * sizeof(__half));
+        C.kv_layer_bytes = kv_layer;
+        C.ik_row_bytes = ik_row_b;
+        C.ik_layer_bytes = ik_layer;
+        C.ik_q8 = ik_q8_;
+        if (kv_host_) {
+            if (h_k_cache_) G9_CK(hipHostGetDevicePointer((void **) &C.k_cache_d, h_k_cache_, 0));
+            if (h_v_cache_) G9_CK(hipHostGetDevicePointer((void **) &C.v_cache_d, h_v_cache_, 0));
+        } else {
+            C.k_cache.alloc((size_t) C.n_attn * kv_layer);
+            C.v_cache.alloc((size_t) C.n_attn * kv_layer);
+            C.k_cache_d = C.k_cache.as<uint8_t>();
+            C.v_cache_d = C.v_cache.as<uint8_t>();
+        }
+        if (ik_host_) {
+            if (h_ik_cache_) G9_CK(hipHostGetDevicePointer((void **) &C.ik_cache_d, h_ik_cache_, 0));
+        } else {
+            C.ik_cache.alloc((size_t) C.n_attn * ik_layer);
+            C.ik_cache_d = C.ik_cache.as<uint8_t>();
+        }
 
         C.streams.alloc((size_t) 3 * c_.n_embd * sizeof(float));
         C.cur.alloc((size_t) c_.n_embd * sizeof(float));
@@ -4211,70 +4470,206 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
         const int dq_l = C.gdp_h_loc * c_.ssm_state;
         const int dk_l = dq_l * c_.ssm_householder;
         const int dv_l = C.gdp_inner_loc * c_.ssm_householder;
+        // Persistent cross-phase buffers (never aliased):
         C.pf_emb.alloc((size_t) U * c_.n_embd * sizeof(float));
         C.pf_streams.alloc((size_t) U * 3 * c_.n_embd * sizeof(float));
         C.pf_cur.alloc((size_t) U * c_.n_embd * sizeof(float));
         C.pf_shortcut.alloc((size_t) U * c_.n_embd * sizeof(float));
         C.pf_tmp.alloc((size_t) U * c_.n_embd * sizeof(float));
-        C.pf_q.alloc((size_t) U_gdp * dq_l * sizeof(float));
-        C.pf_k.alloc((size_t) U_gdp * dk_l * sizeof(float));
-        C.pf_v.alloc((size_t) U_gdp * dv_l * sizeof(float));
-        C.pf_mixed.alloc((size_t) U * C.conv_dim_loc * sizeof(float));
-        C.pf_gate.alloc((size_t) U_gdp * C.gdp_inner_loc * sizeof(float));
-        C.pf_alpha.alloc((size_t) U * C.gdp_h_loc * sizeof(float));
-        C.pf_beta.alloc((size_t) U * C.gdp_h_loc * c_.ssm_householder * sizeof(float));
-        C.pf_gdp_out.alloc((size_t) U * C.gdp_inner_loc * sizeof(float));
-        C.pf_aq.alloc((size_t) U_mqa * C.attn_h_loc * c_.head_dim * sizeof(float));
-        C.pf_ak.alloc((size_t) U_mqa * c_.head_dim * sizeof(float));
-        C.pf_av.alloc((size_t) U_mqa * c_.head_dim * sizeof(float));
-        C.pf_aout.alloc((size_t) U_mqa * C.attn_h_loc * c_.head_dim * sizeof(float));
-        C.pf_ik.alloc((size_t) U * c_.idx_dim * sizeof(float));
-        C.pf_qn.alloc((size_t) U * c_.n_embd * sizeof(float));
-        C.pf_iq.alloc((size_t) U * c_.idx_heads * c_.idx_dim * sizeof(float));
-        C.pf_iw.alloc((size_t) U * c_.idx_heads * sizeof(float));
-        C.pf_topk_all.alloc((size_t) U * c_.idx_topk * sizeof(int));
         if (o_.n_ctx > c_.idx_topk) {   // up to 16 tokens' scores at once, within 4 MiB (always one row)
             C.pf_score_rows = std::max(1, (int) std::min<size_t>(std::min(16, U), ((size_t) 4 << 20) / ((size_t) o_.n_ctx * sizeof(float))));
             C.pf_scores.alloc((size_t) C.pf_score_rows * o_.n_ctx * sizeof(float));
         }
-        C.pf_dense_h.alloc((size_t) U_f32 * max_k * sizeof(float));
-        C.pf_rlogits.alloc((size_t) U_f32 * c_.n_expert * sizeof(float));
         C.pf_ids.alloc((size_t) U * c_.n_expert_used * sizeof(int));
         C.pf_wts.alloc((size_t) U * c_.n_expert_used * sizeof(float));
         C.pf_grps.alloc((size_t) (U * c_.n_expert_used + c_.n_expert) * sizeof(NemoExpGrp));
         C.pf_ngrp.alloc(16);
         C.pf_exp_cnt.alloc((size_t) c_.n_expert * sizeof(int));
-        C.pf_lat_in.alloc((size_t) U_f32 * c_.moe_latent * sizeof(float));
-        C.pf_moe_h.alloc(pf_f16_
-            ? std::max((size_t) U * c_.n_expert_used * C.ff_loc * sizeof(__half),
-                       (size_t) VX * c_.n_expert_used * C.ff_loc * sizeof(float))
-            : (size_t) U * c_.n_expert_used * C.ff_loc * sizeof(float));
-        C.pf_moe_part.alloc((size_t) U * c_.n_expert_used * c_.moe_latent * sizeof(float));
-        C.pf_lat_sum.alloc((size_t) U * c_.moe_latent * sizeof(float));
-        C.pf_lat_norm.alloc((size_t) U_f32 * c_.moe_latent * sizeof(float));
-        C.pf_sh_h.alloc((size_t) U_f32 * C.ff_loc * sizeof(float));
-        C.pf_sh_out.alloc((size_t) U_f32 * c_.n_embd * sizeof(float));
-        C.pf_lat_up.alloc((size_t) U_f32 * c_.n_embd * sizeof(float));
-
-        if (pf_f16_ || pf_x16_) {
-            const int pf_out_w = std::max({
-                C.conv_dim_loc + C.gdp_inner_loc,
-                C.attn_h_loc * c_.head_dim + 2 * c_.head_dim + c_.idx_dim,
-                max_k, c_.n_embd
-            });
+        const bool need_pf_h = pf_f16_ || pf_x16_;
+        const int pf_out_w = std::max({
+            C.conv_dim_loc + C.gdp_inner_loc,
+            C.attn_h_loc * c_.head_dim + 2 * c_.head_dim + c_.idx_dim,
+            max_k, c_.n_embd
+        });
+        if (need_pf_h) {
             C.pf_cur_h.alloc((size_t) U * c_.n_embd * sizeof(__half));
             C.pf_sc_h.alloc((size_t) U * c_.n_embd * sizeof(__half));
-            C.pf_out_h.alloc((size_t) U * pf_out_w * sizeof(__half));
-            C.pf_ab_h.alloc((size_t) U * 4 * C.gdp_h_loc * sizeof(__half));
-            C.pf_gdp_out_h.alloc((size_t) U * C.gdp_inner_loc * sizeof(__half));
-            C.pf_aout_h.alloc((size_t) U * C.attn_h_loc * c_.head_dim * sizeof(__half));
             C.pf_tmp_h.alloc((size_t) U * c_.n_embd * sizeof(__half));
-            C.pf_rlogits_h.alloc((size_t) U * c_.n_expert * sizeof(__half));
-            C.pf_lat_in_h.alloc((size_t) U * c_.moe_latent * sizeof(__half));
-            C.pf_lat_sum_h.alloc((size_t) U * c_.moe_latent * sizeof(__half));
-            C.pf_lat_norm_h.alloc((size_t) U * c_.moe_latent * sizeof(__half));
-            C.pf_sh_out_h.alloc((size_t) U * c_.n_embd * sizeof(__half));
-            C.pf_lat_up_h.alloc((size_t) U * c_.n_embd * sizeof(__half));
+        }
+
+        // Phase-exclusive buffer sizes (GDP mixer vs Sparse-MQA mixer vs MoE FFN vs Dense FFN):
+        const size_t sz_pf_q          = (size_t) U_gdp * dq_l * sizeof(float);
+        const size_t sz_pf_k          = (size_t) U_gdp * dk_l * sizeof(float);
+        const size_t sz_pf_v          = (size_t) U_gdp * dv_l * sizeof(float);
+        const size_t sz_pf_mixed      = (size_t) U * C.conv_dim_loc * sizeof(float);
+        const size_t sz_pf_gate       = (size_t) U_gdp * C.gdp_inner_loc * sizeof(float);
+        const size_t sz_pf_alpha      = (size_t) U * C.gdp_h_loc * sizeof(float);
+        const size_t sz_pf_beta       = (size_t) U * C.gdp_h_loc * c_.ssm_householder * sizeof(float);
+        const size_t sz_pf_gdp_out    = (size_t) U * C.gdp_inner_loc * sizeof(float);
+        const size_t sz_pf_ab_h       = need_pf_h ? (size_t) U * 4 * C.gdp_h_loc * sizeof(__half) : 0;
+        const size_t sz_pf_gdp_out_h  = need_pf_h ? (size_t) U * C.gdp_inner_loc * sizeof(__half) : 0;
+        const size_t sz_pf_out_h_gdp  = need_pf_h ? (size_t) U * (C.conv_dim_loc + C.gdp_inner_loc) * sizeof(__half) : 0;
+
+        const size_t sz_pf_aq         = (size_t) U_mqa * C.attn_h_loc * c_.head_dim * sizeof(float);
+        const size_t sz_pf_ak         = (size_t) U_mqa * c_.head_dim * sizeof(float);
+        const size_t sz_pf_av         = (size_t) U_mqa * c_.head_dim * sizeof(float);
+        const size_t sz_pf_aout       = (size_t) U_mqa * C.attn_h_loc * c_.head_dim * sizeof(float);
+        const size_t sz_pf_ik         = (size_t) U * c_.idx_dim * sizeof(float);
+        const size_t sz_pf_qn         = (size_t) U * c_.n_embd * sizeof(float);
+        const size_t sz_pf_iq         = (size_t) U * c_.idx_heads * c_.idx_dim * sizeof(float);
+        const size_t sz_pf_iw         = (size_t) U * c_.idx_heads * sizeof(float);
+        const size_t sz_pf_topk_all   = (size_t) U * c_.idx_topk * sizeof(int);
+        const size_t sz_pf_aout_h     = need_pf_h ? (size_t) U * C.attn_h_loc * c_.head_dim * sizeof(__half) : 0;
+        const size_t sz_pf_out_h_mqa  = need_pf_h ? (size_t) U * (C.attn_h_loc * c_.head_dim + 2 * c_.head_dim + c_.idx_dim) * sizeof(__half) : 0;
+
+        const size_t sz_pf_rlogits    = (size_t) U_f32 * c_.n_expert * sizeof(float);
+        const size_t sz_pf_lat_in     = (size_t) U_f32 * c_.moe_latent * sizeof(float);
+        const size_t sz_pf_moe_h      = pf_f16_
+            ? std::max((size_t) U * c_.n_expert_used * C.ff_loc * sizeof(__half),
+                       (size_t) VX * c_.n_expert_used * C.ff_loc * sizeof(float))
+            : (size_t) U * c_.n_expert_used * C.ff_loc * sizeof(float);
+        const size_t sz_pf_moe_part   = (size_t) U * c_.n_expert_used * c_.moe_latent * sizeof(float);
+        const size_t sz_pf_lat_sum    = (size_t) U * c_.moe_latent * sizeof(float);
+        const size_t sz_pf_lat_norm   = (size_t) U_f32 * c_.moe_latent * sizeof(float);
+        const size_t sz_pf_sh_h       = (size_t) U_f32 * C.ff_loc * sizeof(float);
+        const size_t sz_pf_sh_out     = (size_t) U_f32 * c_.n_embd * sizeof(float);
+        const size_t sz_pf_lat_up     = (size_t) U_f32 * c_.n_embd * sizeof(float);
+        const size_t sz_pf_rlogits_h  = need_pf_h ? (size_t) U * c_.n_expert * sizeof(__half) : 0;
+        const size_t sz_pf_lat_in_h   = need_pf_h ? (size_t) U * c_.moe_latent * sizeof(__half) : 0;
+        const size_t sz_pf_lat_sum_h  = need_pf_h ? (size_t) U * c_.moe_latent * sizeof(__half) : 0;
+        const size_t sz_pf_lat_norm_h = need_pf_h ? (size_t) U * c_.moe_latent * sizeof(__half) : 0;
+        const size_t sz_pf_sh_out_h   = need_pf_h ? (size_t) U * c_.n_embd * sizeof(__half) : 0;
+        const size_t sz_pf_lat_up_h   = need_pf_h ? (size_t) U * c_.n_embd * sizeof(__half) : 0;
+        const size_t sz_pf_out_h_moe  = need_pf_h ? (size_t) U * C.ff_loc * sizeof(__half) : 0;
+
+        const size_t sz_pf_dense_h    = (size_t) U_f32 * max_k * sizeof(float);
+        const size_t sz_pf_out_h_dns  = need_pf_h ? (size_t) U * max_k * sizeof(__half) : 0;
+        const size_t sz_pf_out_h_max  = need_pf_h ? (size_t) U * pf_out_w * sizeof(__half) : 0;
+
+        if (!pf_slim_) {
+            // Default (G9_NEMO_PF_SLIM=0): 100% untouched individual allocations.
+            C.pf_q.alloc(sz_pf_q);
+            C.pf_k.alloc(sz_pf_k);
+            C.pf_v.alloc(sz_pf_v);
+            C.pf_mixed.alloc(sz_pf_mixed);
+            C.pf_gate.alloc(sz_pf_gate);
+            C.pf_alpha.alloc(sz_pf_alpha);
+            C.pf_beta.alloc(sz_pf_beta);
+            C.pf_gdp_out.alloc(sz_pf_gdp_out);
+            C.pf_aq.alloc(sz_pf_aq);
+            C.pf_ak.alloc(sz_pf_ak);
+            C.pf_av.alloc(sz_pf_av);
+            C.pf_aout.alloc(sz_pf_aout);
+            C.pf_ik.alloc(sz_pf_ik);
+            C.pf_qn.alloc(sz_pf_qn);
+            C.pf_iq.alloc(sz_pf_iq);
+            C.pf_iw.alloc(sz_pf_iw);
+            C.pf_topk_all.alloc(sz_pf_topk_all);
+            C.pf_dense_h.alloc(sz_pf_dense_h);
+            C.pf_rlogits.alloc(sz_pf_rlogits);
+            C.pf_lat_in.alloc(sz_pf_lat_in);
+            C.pf_moe_h.alloc(sz_pf_moe_h);
+            C.pf_moe_part.alloc(sz_pf_moe_part);
+            C.pf_lat_sum.alloc(sz_pf_lat_sum);
+            C.pf_lat_norm.alloc(sz_pf_lat_norm);
+            C.pf_sh_h.alloc(sz_pf_sh_h);
+            C.pf_sh_out.alloc(sz_pf_sh_out);
+            C.pf_lat_up.alloc(sz_pf_lat_up);
+            if (need_pf_h) {
+                C.pf_out_h.alloc(sz_pf_out_h_max);
+                C.pf_ab_h.alloc(sz_pf_ab_h);
+                C.pf_gdp_out_h.alloc(sz_pf_gdp_out_h);
+                C.pf_aout_h.alloc(sz_pf_aout_h);
+                C.pf_rlogits_h.alloc(sz_pf_rlogits_h);
+                C.pf_lat_in_h.alloc(sz_pf_lat_in_h);
+                C.pf_lat_sum_h.alloc(sz_pf_lat_sum_h);
+                C.pf_lat_norm_h.alloc(sz_pf_lat_norm_h);
+                C.pf_sh_out_h.alloc(sz_pf_sh_out_h);
+                C.pf_lat_up_h.alloc(sz_pf_lat_up_h);
+            }
+        } else {
+            // G9_NEMO_PF_SLIM=1: single 256-byte-aligned phase arena sized to max(gdp, mqa, moe, dense).
+            // Each phase starts pf_out_h at offset 0 (bounded by that phase's width) followed by its exclusive scratch.
+            auto phase_sum = [](std::initializer_list<size_t> xs) {
+                size_t tot = 0;
+                for (size_t x : xs) tot += nemo_align256(x);
+                return tot;
+            };
+            const size_t gdp_bytes = phase_sum({sz_pf_out_h_gdp, sz_pf_q, sz_pf_k, sz_pf_v, sz_pf_mixed, sz_pf_gate,
+                                                sz_pf_alpha, sz_pf_beta, sz_pf_gdp_out, sz_pf_ab_h, sz_pf_gdp_out_h});
+            const size_t mqa_bytes = phase_sum({sz_pf_out_h_mqa, sz_pf_aq, sz_pf_ak, sz_pf_av, sz_pf_aout, sz_pf_ik,
+                                                sz_pf_qn, sz_pf_iq, sz_pf_iw, sz_pf_topk_all, sz_pf_aout_h});
+            const size_t moe_bytes = phase_sum({sz_pf_out_h_moe, sz_pf_rlogits, sz_pf_lat_in, sz_pf_moe_h, sz_pf_moe_part,
+                                                sz_pf_lat_sum, sz_pf_lat_norm, sz_pf_sh_h, sz_pf_sh_out, sz_pf_lat_up,
+                                                sz_pf_rlogits_h, sz_pf_lat_in_h, sz_pf_lat_sum_h, sz_pf_lat_norm_h,
+                                                sz_pf_sh_out_h, sz_pf_lat_up_h});
+            const size_t dns_bytes = phase_sum({sz_pf_out_h_dns, sz_pf_dense_h});
+            const size_t arena_bytes = std::max({gdp_bytes, mqa_bytes, moe_bytes, dns_bytes, nemo_align256(sz_pf_out_h_max)});
+            C.pf_phase_unaliased_bytes = sz_pf_out_h_max +
+                sz_pf_q + sz_pf_k + sz_pf_v + sz_pf_mixed + sz_pf_gate + sz_pf_alpha + sz_pf_beta + sz_pf_gdp_out + sz_pf_ab_h + sz_pf_gdp_out_h +
+                sz_pf_aq + sz_pf_ak + sz_pf_av + sz_pf_aout + sz_pf_ik + sz_pf_qn + sz_pf_iq + sz_pf_iw + sz_pf_topk_all + sz_pf_aout_h +
+                sz_pf_rlogits + sz_pf_lat_in + sz_pf_moe_h + sz_pf_moe_part + sz_pf_lat_sum + sz_pf_lat_norm + sz_pf_sh_h + sz_pf_sh_out + sz_pf_lat_up +
+                sz_pf_rlogits_h + sz_pf_lat_in_h + sz_pf_lat_sum_h + sz_pf_lat_norm_h + sz_pf_sh_out_h + sz_pf_lat_up_h +
+                sz_pf_dense_h;
+            C.pf_phase_arena.alloc(arena_bytes);
+            uint8_t * const base = C.pf_phase_arena.as<uint8_t>();
+            auto place = [&](size_t & off, NemoScratchBuf & b, size_t sz) {
+                if (sz) b.alias(base, off, sz);
+                off += nemo_align256(sz);
+            };
+            if (need_pf_h) C.pf_out_h.alias(base, 0, sz_pf_out_h_max);
+            // GDP phase layout
+            {
+                size_t off = nemo_align256(sz_pf_out_h_gdp);
+                place(off, C.pf_q, sz_pf_q);
+                place(off, C.pf_k, sz_pf_k);
+                place(off, C.pf_v, sz_pf_v);
+                place(off, C.pf_mixed, sz_pf_mixed);
+                place(off, C.pf_gate, sz_pf_gate);
+                place(off, C.pf_alpha, sz_pf_alpha);
+                place(off, C.pf_beta, sz_pf_beta);
+                place(off, C.pf_gdp_out, sz_pf_gdp_out);
+                place(off, C.pf_ab_h, sz_pf_ab_h);
+                place(off, C.pf_gdp_out_h, sz_pf_gdp_out_h);
+            }
+            // Sparse-MQA phase layout
+            {
+                size_t off = nemo_align256(sz_pf_out_h_mqa);
+                place(off, C.pf_aq, sz_pf_aq);
+                place(off, C.pf_ak, sz_pf_ak);
+                place(off, C.pf_av, sz_pf_av);
+                place(off, C.pf_aout, sz_pf_aout);
+                place(off, C.pf_ik, sz_pf_ik);
+                place(off, C.pf_qn, sz_pf_qn);
+                place(off, C.pf_iq, sz_pf_iq);
+                place(off, C.pf_iw, sz_pf_iw);
+                place(off, C.pf_topk_all, sz_pf_topk_all);
+                place(off, C.pf_aout_h, sz_pf_aout_h);
+            }
+            // MoE FFN phase layout
+            {
+                size_t off = nemo_align256(sz_pf_out_h_moe);
+                place(off, C.pf_rlogits, sz_pf_rlogits);
+                place(off, C.pf_lat_in, sz_pf_lat_in);
+                place(off, C.pf_moe_h, sz_pf_moe_h);
+                place(off, C.pf_moe_part, sz_pf_moe_part);
+                place(off, C.pf_lat_sum, sz_pf_lat_sum);
+                place(off, C.pf_lat_norm, sz_pf_lat_norm);
+                place(off, C.pf_sh_h, sz_pf_sh_h);
+                place(off, C.pf_sh_out, sz_pf_sh_out);
+                place(off, C.pf_lat_up, sz_pf_lat_up);
+                place(off, C.pf_rlogits_h, sz_pf_rlogits_h);
+                place(off, C.pf_lat_in_h, sz_pf_lat_in_h);
+                place(off, C.pf_lat_sum_h, sz_pf_lat_sum_h);
+                place(off, C.pf_lat_norm_h, sz_pf_lat_norm_h);
+                place(off, C.pf_sh_out_h, sz_pf_sh_out_h);
+                place(off, C.pf_lat_up_h, sz_pf_lat_up_h);
+            }
+            // Dense FFN phase layout
+            {
+                size_t off = nemo_align256(sz_pf_out_h_dns);
+                place(off, C.pf_dense_h, sz_pf_dense_h);
+            }
         }
 
         if (vmax_) {
@@ -4295,9 +4690,21 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
             G9_CK(hipHostGetDevicePointer((void **) &C.d_top, h_top_[r], 0));
         }
         if (mtp_) {
-            C.mt_kc.alloc(kv_layer);
-            C.mt_vc.alloc(kv_layer);
-            C.mt_ikc.alloc((size_t) o_.n_ctx * c_.idx_dim * sizeof(__half));
+            if (kv_host_) {
+                if (h_mt_kc_) G9_CK(hipHostGetDevicePointer((void **) &C.mt_kc_d, h_mt_kc_, 0));
+                if (h_mt_vc_) G9_CK(hipHostGetDevicePointer((void **) &C.mt_vc_d, h_mt_vc_, 0));
+            } else {
+                C.mt_kc.alloc(kv_layer);
+                C.mt_vc.alloc(kv_layer);
+                C.mt_kc_d = C.mt_kc.as<uint8_t>();
+                C.mt_vc_d = C.mt_vc.as<uint8_t>();
+            }
+            if (ik_host_) {
+                if (h_mt_ikc_) G9_CK(hipHostGetDevicePointer((void **) &C.mt_ikc_d, h_mt_ikc_, 0));
+            } else {
+                C.mt_ikc.alloc(ik_layer);
+                C.mt_ikc_d = C.mt_ikc.as<uint8_t>();
+            }
             C.mt_h.alloc((size_t) mtp_->cap * c_.n_embd * sizeof(float));
             C.mt_hin.alloc((size_t) c_.n_embd * sizeof(float));
             C.mt_eh.alloc((size_t) MTP_COLS * 2 * c_.n_embd * sizeof(float));
@@ -4317,8 +4724,8 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
             for (int a = 0; a < n_kv; ++a) {
                 const bool mt = a == C.n_attn;
                 k.p.seed = a;
-                k.k = mt ? C.mt_kc.as<uint8_t>() : C.k_cache.as<uint8_t>() + a * kv_layer;
-                k.v = mt ? C.mt_vc.as<uint8_t>() : C.v_cache.as<uint8_t>() + a * kv_layer;
+                k.k = mt ? C.mt_kc_d : C.k_cache_d + a * kv_layer;
+                k.v = mt ? C.mt_vc_d : C.v_cache_d + a * kv_layer;
                 k.kf = (uint16_t *) (C.k_win.as<uint8_t>() + a * win);
                 k.vf = (uint16_t *) (C.v_win.as<uint8_t>() + a * win);
                 C.kvr.push_back(k);
@@ -4375,8 +4782,9 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
     const bool staged = env_on("G9_NEMO_HOST_STAGE", false);
     if (staged && (!comm_ || !comm_->host_sync()))
         throw std::runtime_error("Nemo host staging requires a host-synchronized split, e.g. G9_RSPLIT=0,1 G9_COMM_HOST_SYNC=1");
-    size_t hbm_budget = env_bytes_pct(min_free, total_exp_b);
-    const size_t room = min_free > EXP_MARGIN ? min_free - EXP_MARGIN : 0;
+    const size_t exp_margin = pf_slim_ ? EXP_MARGIN_SLIM : EXP_MARGIN;
+    size_t hbm_budget = env_bytes_pct(min_free, total_exp_b, exp_margin);
+    const size_t room = min_free > exp_margin ? min_free - exp_margin : 0;
     if (comm_ && !(n_cards_ == 2 && comm_->graph_safe())) {   // G9_EXP_CACHE_PCT / _GB may ask for more than the cards have (two cards or one: as asked)
         if (std::min(hbm_budget, total_exp_b) > room)
             fprintf(stderr, "nemochonk: G9_EXP_CACHE_PCT / _GB asks for %.2f GiB of experts a rank, the card with the least memory has room for %.2f\n",
@@ -4669,25 +5077,52 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
         const NemoCard & C = *card_[0];
         const double M = 1.0 / (1 << 20);
         {
-            const size_t rows = C.k_cache.n + C.v_cache.n + C.mt_kc.n + C.mt_vc.n, win = C.k_win.n + C.v_win.n;
-            const size_t f16 = (size_t) (C.n_attn + (mtp_ ? 1 : 0)) * 2 * o_.n_ctx * c_.head_dim * sizeof(__half);
-            fprintf(stderr, "nemochonk: KV cache %s, %d layers%s x %d tokens, %zu B a row: %.1f MiB a card", kv_name(o_.kv_type), C.n_attn,
-                    mtp_ ? " + MTP" : "", o_.n_ctx, kv_rotor_row_bytes(o_.kv_type, c_.head_dim), (double) (rows + win) * M);
+            const size_t n_kv_l = (size_t) C.n_attn + (mtp_ ? 1 : 0);
+            const size_t kv_rows_tot = n_kv_l * 2 * C.kv_layer_bytes;
+            const size_t kv_hbm_rows = kv_host_ ? 0 : kv_rows_tot;
+            const size_t win = C.k_win.n + C.v_win.n;
+            const size_t f16 = n_kv_l * 2 * (size_t) o_.n_ctx * c_.head_dim * sizeof(__half);
+            const size_t ik_f16 = n_kv_l * (size_t) o_.n_ctx * c_.idx_dim * sizeof(__half);
+            const size_t ik_tot = n_kv_l * C.ik_layer_bytes;
+            const size_t ik_hbm = ik_host_ ? 0 : ik_tot;
+            const size_t ik_saved_hbm = ik_f16 - ik_hbm;
+            fprintf(stderr, "nemochonk: KV cache %s [%s], %d layers%s x %d tokens, %zu B a row: %.1f MiB HBM2/card",
+                    kv_name(o_.kv_type), kv_host_ ? "host" : "HBM2", C.n_attn, mtp_ ? " + MTP" : "", o_.n_ctx,
+                    kv_rotor_row_bytes(o_.kv_type, c_.head_dim), (double) (kv_hbm_rows + win) * M);
+            if (kv_host_)
+                fprintf(stderr, " + %.1f MiB shared host (saved %.1f MiB HBM2/card)",
+                        (double) kv_rows_tot * M, (double) kv_rows_tot * M);
             if (kv_low)
-                fprintf(stderr, " (%.1f of it the fp16 window: the first %d and the last %d tokens), fp16 rows would take %.1f",
+                fprintf(stderr, " (%.1f MiB fp16 window in HBM2: first %d + last %d tokens; fp16 rows would take %.1f MiB)",
                         (double) win * M, NEMO_KV_SINK, NEMO_KV_RECENT, (double) f16 * M);
-            fprintf(stderr, "; indexer keys %.1f MiB\n", (double) (C.ik_cache.n + C.mt_ikc.n) * M);
+            fprintf(stderr, "; indexer keys %s [%s] (%zu B/row): %.1f MiB HBM2/card",
+                    ik_q8_ ? "q8_0" : "f16", ik_host_ ? "host" : "HBM2", C.ik_row_bytes, (double) ik_hbm * M);
+            if (ik_host_)
+                fprintf(stderr, " + %.1f MiB shared host", (double) ik_tot * M);
+            if (ik_saved_hbm > 0)
+                fprintf(stderr, " (saved %.1f MiB HBM2/card vs f16 HBM2)", (double) ik_saved_hbm * M);
+            fprintf(stderr, "\n");
         }
         if (vmax_)
             fprintf(stderr, "nemochonk: verify up to %d columns: GDP states %.1f MiB + a pass's inputs %.1f MiB + logits %.1f MiB a card (%d GDP layers)\n", vmax_,
                     (double) (C.v_bak_conv.n + C.v_bak_ssm.n) * M, (double) (C.v_hist.n + C.v_alpha.n + C.v_beta.n) * M, (double) C.v_logits.n * M, C.n_gdp);
-        if (mtp_)
+        if (mtp_) {
+            const size_t mt_hbm_kv = (kv_host_ ? 0 : 2 * C.kv_layer_bytes) + (ik_host_ ? 0 : C.ik_layer_bytes);
             fprintf(stderr, "nemochonk: MTP block %s: %.1f MiB dense + %.1f MiB KV / indexer in HBM2 a card, experts %.1f MiB a card (%d of %d in HBM2 at the start)\n",
-                    mp.c_str(), (double) C.MW.bytes() * M, (double) (C.mt_kc.n + C.mt_vc.n + C.mt_ikc.n) * M, (double) ((size_t) c_.n_expert * slab_b) * M,
+                    mp.c_str(), (double) C.MW.bytes() * M, (double) mt_hbm_kv * M, (double) ((size_t) c_.n_expert * slab_b) * M,
                     X.n_hbm[n_trunk], c_.n_expert);
-        fprintf(stderr, "nemochonk: prefill chunk %d (f16=%d, x16=%d, dev_xchg=%d, moe_dev=%d, pf_stage=%d, gdp_pf=%d, mqa_v2=%d)\n",
+        }
+        fprintf(stderr, "nemochonk: prefill chunk %d (f16=%d, x16=%d, dev_xchg=%d, moe_dev=%d, pf_stage=%d, gdp_pf=%d, mqa_v2=%d, pf_slim=%d)\n",
                 o_.n_ubatch, pf_f16_ ? 1 : 0, pf_x16_ ? 1 : 0, pf_dev_xchg_ ? 1 : 0, pf_moe_dev_ ? 1 : 0,
-                (pf_stage_gtt_ && C.stage_slots > 0) ? 1 : 0, pf_gdp_ ? 1 : 0, mqa_v2_ ? 1 : 0);
+                (pf_stage_gtt_ && C.stage_slots > 0) ? 1 : 0, pf_gdp_ ? 1 : 0, mqa_v2_ ? 1 : 0, pf_slim_ ? 1 : 0);
+        if (pf_slim_) {
+            const size_t scr_saved = C.pf_phase_unaliased_bytes > C.pf_phase_arena.n
+                ? (C.pf_phase_unaliased_bytes - C.pf_phase_arena.n) : 0;
+            const size_t mgn_saved = EXP_MARGIN - EXP_MARGIN_SLIM;
+            fprintf(stderr, "nemochonk: G9_NEMO_PF_SLIM=1: phase arena %.1f MiB (saved %.1f MiB scratch vs %.1f MiB unaliased) + %.1f MiB margin (384 vs 640 MiB) = %.1f MiB HBM2/card reclaimed\n",
+                    (double) C.pf_phase_arena.n * M, (double) scr_saved * M, (double) C.pf_phase_unaliased_bytes * M,
+                    (double) mgn_saved * M, (double) (scr_saved + mgn_saved) * M);
+        }
     }
 
     // HBM2-only self-speculation oracle recording buffer (mapped pinned on dev 0: 39 * 10 * 4 = ~1.5 KiB)
@@ -4821,6 +5256,12 @@ NemoChonk::~NemoChonk() {
     }
     for (void * p : h_top_) if (p) (void) hipHostFree(p);
     if (h_xchg_err_) (void) hipHostFree(h_xchg_err_);
+    if (h_k_cache_)  { (void) hipHostFree(h_k_cache_);  h_k_cache_  = nullptr; }
+    if (h_v_cache_)  { (void) hipHostFree(h_v_cache_);  h_v_cache_  = nullptr; }
+    if (h_mt_kc_)    { (void) hipHostFree(h_mt_kc_);    h_mt_kc_    = nullptr; }
+    if (h_mt_vc_)    { (void) hipHostFree(h_mt_vc_);    h_mt_vc_    = nullptr; }
+    if (h_ik_cache_) { (void) hipHostFree(h_ik_cache_); h_ik_cache_ = nullptr; }
+    if (h_mt_ikc_)   { (void) hipHostFree(h_mt_ikc_);   h_mt_ikc_   = nullptr; }
 }
 
 void NemoChonk::sync_all() const {
@@ -5190,16 +5631,18 @@ std::vector<StateRegion> NemoChonk::seq_regions(int rank, int n) const {
     if (n < 0 || n > o_.n_ctx) throw std::runtime_error("nemochonk: seq_regions out of range");
     const NemoCard & C = *card_[rank];
     const hipStream_t s = rank ? C.st : nullptr;
-    const size_t row = kv_rotor_row_bytes(o_.kv_type, c_.head_dim), irow = (size_t) c_.idx_dim * sizeof(__half);
+    const size_t row = kv_rotor_row_bytes(o_.kv_type, c_.head_dim), irow = C.ik_row_bytes;
     std::vector<StateRegion> r;
     if (n == 0) return r;
     for (size_t a = 0; a < (size_t) C.n_attn; ++a) {
-        for (const DevBuf * b : {&C.k_cache, &C.v_cache}) r.push_back({b->as<uint8_t>() + a * o_.n_ctx * row, n * row, s});
-        r.push_back({C.ik_cache.as<uint8_t>() + a * o_.n_ctx * irow, n * irow, s});
+        r.push_back({C.k_cache_d + a * C.kv_layer_bytes, n * row, s});
+        r.push_back({C.v_cache_d + a * C.kv_layer_bytes, n * row, s});
+        r.push_back({C.ik_cache_d + a * C.ik_layer_bytes, n * irow, s});
     }
     if (mtp_ && n > 1) {   // row n - 1 needs token n: it is made from the state's mt_h
-        for (const DevBuf * b : {&C.mt_kc, &C.mt_vc}) r.push_back({b->p, (n - 1) * row, s});
-        r.push_back({C.mt_ikc.p, (n - 1) * irow, s});
+        r.push_back({C.mt_kc_d, (n - 1) * row, s});
+        r.push_back({C.mt_vc_d, (n - 1) * row, s});
+        r.push_back({C.mt_ikc_d, (n - 1) * irow, s});
     }
     return r;
 }
@@ -5514,9 +5957,9 @@ void NemoChonk::decode_cpu_tier(int pos, int var) {
             } else {
                 const size_t a = lr.sub_idx;
                 const KvRotorCache * kr = C.kvr.empty() ? nullptr : &C.kvr[a];
-                rec_mqa(C, c_, lr, kr ? nullptr : C.k_cache.as<__half>() + a * o_.n_ctx * c_.head_dim,
-                        kr ? nullptr : C.v_cache.as<__half>() + a * o_.n_ctx * c_.head_dim,
-                        C.ik_cache.as<__half>() + a * o_.n_ctx * c_.idx_dim, kr, var, true);
+                rec_mqa(C, c_, lr, kr ? nullptr : C.k_layer_f16(a),
+                        kr ? nullptr : C.v_layer_f16(a),
+                        C.ik_layer_ptr(a), kr, var, true);
             }
 
             C.sum(C.tmp_embd.as<float>(), D);
@@ -5622,11 +6065,12 @@ void NemoChonk::verify_cpu_tier(int K, int pos0, int var, int n_plain) {
                 nemo_mv_q8_multi(C, am, ao, as, 4, q8, D / QK8, K, false);
 
                 const KvRotorCache * kr = C.kvr.empty() ? nullptr : &C.kvr[a];
-                __half * kc = kr ? nullptr : C.k_cache.as<__half>() + a * o_.n_ctx * c_.head_dim;
-                __half * vc = kr ? nullptr : C.v_cache.as<__half>() + a * o_.n_ctx * c_.head_dim;
-                __half * ikc = C.ik_cache.as<__half>() + a * o_.n_ctx * c_.idx_dim;
+                __half * kc = kr ? nullptr : C.k_layer_f16(a);
+                __half * vc = kr ? nullptr : C.v_layer_f16(a);
+                void * ikc = C.ik_layer_ptr(a);
                 if (!kr) k_nemo_store_kv_n<<<K, 256, 0, st>>>(C.pf_ak.as<float>(), C.pf_av.as<float>(), kc, vc, pos, c_.head_dim);
-                k_nemo_layernorm_n<<<K, 256, 0, st>>>(C.pf_ik.as<float>(), lr.idx_k_norm, lr.idx_k_norm_b, nullptr, ikc, pos, c_.idx_dim, c_.eps_ln);
+                if (C.ik_q8) k_nemo_layernorm_ik_q8_n<<<K, 128, 0, st>>>(C.pf_ik.as<float>(), lr.idx_k_norm, lr.idx_k_norm_b, (NemoIkQ8Row *) ikc, pos, c_.eps_ln);
+                else         k_nemo_layernorm_n<<<K, 256, 0, st>>>(C.pf_ik.as<float>(), lr.idx_k_norm, lr.idx_k_norm_b, nullptr, (__half *) ikc, pos, c_.idx_dim, c_.eps_ln);
                 if (var) {
                     k_nemo_layernorm_n<<<K, 256, 0, st>>>(cur, lr.idx_q_norm, lr.idx_q_norm_b, C.pf_qn.as<float>(), nullptr, pos, D, c_.eps_ln);
                     quantize_q8_1(C.pf_qn.as<float>(), q8, D, K, st);
@@ -5634,8 +6078,12 @@ void NemoChonk::verify_cpu_tier(int K, int pos0, int var, int n_plain) {
                     k_nemo_idx_proj_n<<<dim3(c_.idx_heads, K), 256, 0, st>>>(lr.idx_proj, cur, C.pf_iw.as<float>(), D, idx_scale);
                     for (int t0 = 0; t0 < K; t0 += C.pf_score_rows) {
                         const int rows = std::min(C.pf_score_rows, K - t0);
-                        k_nemo_idx_score_n<<<dim3(256, rows), 256, 0, st>>>(
-                            C.pf_iq.as<float>(), C.pf_iw.as<float>(), ikc, C.pf_scores.as<float>(), pos, t0, o_.n_ctx);
+                        if (C.ik_q8)
+                            k_nemo_idx_score_n_q8<<<dim3(256, rows), 256, 0, st>>>(
+                                C.pf_iq.as<float>(), C.pf_iw.as<float>(), (const NemoIkQ8Row *) ikc, C.pf_scores.as<float>(), pos, t0, o_.n_ctx);
+                        else
+                            k_nemo_idx_score_n<<<dim3(256, rows), 256, 0, st>>>(
+                                C.pf_iq.as<float>(), C.pf_iw.as<float>(), (const __half *) ikc, C.pf_scores.as<float>(), pos, t0, o_.n_ctx);
                         launch_idx_topk_n(st, C.topk_radix, rows, C.pf_scores.as<float>(), pos, t0, o_.n_ctx, c_.idx_topk, C.pf_topk_all.as<int>());
                     }
                 }
@@ -5756,9 +6204,9 @@ const float * NemoChonk::decode(int token) {
             } else {
                 const size_t a = lr.sub_idx;
                 const KvRotorCache * kr = C.kvr.empty() ? nullptr : &C.kvr[a];
-                rec_mqa(C, c_, lr, kr ? nullptr : C.k_cache.as<__half>() + a * o_.n_ctx * c_.head_dim,
-                        kr ? nullptr : C.v_cache.as<__half>() + a * o_.n_ctx * c_.head_dim,
-                        C.ik_cache.as<__half>() + a * o_.n_ctx * c_.idx_dim, kr, variant, true);
+                rec_mqa(C, c_, lr, kr ? nullptr : C.k_layer_f16(a),
+                        kr ? nullptr : C.v_layer_f16(a),
+                        C.ik_layer_ptr(a), kr, variant, true);
             }
 
             // 3. Fused 3-stream write + cross-card sum of mixer output (3072 floats = 12 KiB)
@@ -5852,7 +6300,7 @@ void NemoChonk::forward_chunk(const int32_t * tokens, int T, bool need_logits, f
     const size_t slot_elems = (size_t) o_.n_ubatch * D;
 
     // Legacy host-sync exchange helpers (used only when G9_NEMO_PF_DEV_XCHG=0 on fused 2-card path)
-    auto xchg_start_legacy = [&](DevBuf NemoCard::* buf, int n_floats) {
+    auto xchg_start_legacy = [&](NemoScratchBuf NemoCard::* buf, int n_floats) {
         const int slot = pf_->slot;
         pf_->slot = (slot + 1) % PF_SLOTS;
         for (int r = 0; r < 2; ++r) {
@@ -5866,8 +6314,8 @@ void NemoChonk::forward_chunk(const int32_t * tokens, int T, bool need_logits, f
     };
 
     // Cross-card sum (T * D) + 3-stream write: zero host sync on both fused (GPU spin-wait) and CommN paths!
-    auto do_hc_write = [&](int il, bool is_ffn, DevBuf NemoCard::* buf_f, DevBuf NemoCard::* buf_h,
-                           DevBuf NemoCard::* extra_f, DevBuf NemoCard::* extra_h) {
+    auto do_hc_write = [&](int il, bool is_ffn, NemoScratchBuf NemoCard::* buf_f, NemoScratchBuf NemoCard::* buf_h,
+                           NemoScratchBuf NemoCard::* extra_f, NemoScratchBuf NemoCard::* extra_h) {
         if (n_cards_ == 1) {
             ScopedDev sd(devs_[0]);
             NemoCard & C = *card_[0];
@@ -6119,22 +6567,30 @@ void NemoChonk::forward_chunk(const int32_t * tokens, int T, bool need_logits, f
                 const int hq = C.attn_h_loc * c_.head_dim;
                 const DevMat * am4[4] = {lr.wq, lr.wk, lr.wv, lr.idx_k};
                 const KvRotorCache * kr = C.kvr.empty() ? nullptr : &C.kvr[a];
-                __half * kc = kr ? nullptr : C.k_cache.as<__half>() + (size_t) a * o_.n_ctx * c_.head_dim;
-                __half * vc = kr ? nullptr : C.v_cache.as<__half>() + (size_t) a * o_.n_ctx * c_.head_dim;
-                __half * ikc = C.ik_cache.as<__half>() + (size_t) a * o_.n_ctx * c_.idx_dim;
+                __half * kc = kr ? nullptr : C.k_layer_f16((size_t) a);
+                __half * vc = kr ? nullptr : C.v_layer_f16((size_t) a);
+                void * ikc = C.ik_layer_ptr((size_t) a);
                 const int mqa_stride = hq + 2 * c_.head_dim + c_.idx_dim;
 
                 if (f16) {
                     C.gemm->run_multi_h(am4, 4, C.pf_cur_h.p, C.pf_out_h.p, T);
                     if (!kr) k_nemo_store_kv_h_n<<<T, 256, 0, st>>>(C.pf_out_h.as<__half>(), mqa_stride, hq, hq + c_.head_dim, kc, vc, row_pos(pos0), c_.head_dim);
-                    k_nemo_layernorm_h_n<<<T, 256, 0, st>>>(C.pf_out_h.as<__half>(), mqa_stride, hq + 2 * c_.head_dim,
-                                                            lr.idx_k_norm, lr.idx_k_norm_b, ikc, row_pos(pos0), c_.idx_dim, c_.eps_ln);
+                    if (C.ik_q8)
+                        k_nemo_layernorm_ik_q8_h_n<<<T, 128, 0, st>>>(C.pf_out_h.as<__half>(), mqa_stride, hq + 2 * c_.head_dim,
+                                                                      lr.idx_k_norm, lr.idx_k_norm_b, (NemoIkQ8Row *) ikc, row_pos(pos0), c_.eps_ln);
+                    else
+                        k_nemo_layernorm_h_n<<<T, 256, 0, st>>>(C.pf_out_h.as<__half>(), mqa_stride, hq + 2 * c_.head_dim,
+                                                                lr.idx_k_norm, lr.idx_k_norm_b, (__half *) ikc, row_pos(pos0), c_.idx_dim, c_.eps_ln);
                 } else {
                     float * ao4[4] = {C.pf_aq.as<float>(), C.pf_ak.as<float>(), C.pf_av.as<float>(), C.pf_ik.as<float>()};
                     C.gemm->run_multi(am4, 4, C.pf_cur.as<float>(), D, ao4, T);
                     if (!kr) k_nemo_store_kv_n<<<T, 256, 0, st>>>(C.pf_ak.as<float>(), C.pf_av.as<float>(), kc, vc, row_pos(pos0), c_.head_dim);
-                    k_nemo_layernorm_n<<<T, 256, 0, st>>>(C.pf_ik.as<float>(), lr.idx_k_norm, lr.idx_k_norm_b,
-                                                          nullptr, ikc, row_pos(pos0), c_.idx_dim, c_.eps_ln);
+                    if (C.ik_q8)
+                        k_nemo_layernorm_ik_q8_n<<<T, 128, 0, st>>>(C.pf_ik.as<float>(), lr.idx_k_norm, lr.idx_k_norm_b,
+                                                                    (NemoIkQ8Row *) ikc, row_pos(pos0), c_.eps_ln);
+                    else
+                        k_nemo_layernorm_n<<<T, 256, 0, st>>>(C.pf_ik.as<float>(), lr.idx_k_norm, lr.idx_k_norm_b,
+                                                              nullptr, (__half *) ikc, row_pos(pos0), c_.idx_dim, c_.eps_ln);
                 }
 
                 const int * idx_all = nullptr;
@@ -6146,8 +6602,12 @@ void NemoChonk::forward_chunk(const int32_t * tokens, int T, bool need_logits, f
                     for (int t0 = std::max(0, c_.idx_topk - pos0); t0 < T; t0 += C.pf_score_rows) {
                         const int rows = std::min(C.pf_score_rows, T - t0);
                         const int n_kv = pos0 + t0 + rows;
-                        k_nemo_idx_score_n<<<dim3(std::min(256, (n_kv + 3) / 4), rows), 256, 0, st>>>(
-                            C.pf_iq.as<float>(), C.pf_iw.as<float>(), ikc, C.pf_scores.as<float>(), row_pos(pos0), t0, o_.n_ctx);
+                        if (C.ik_q8)
+                            k_nemo_idx_score_n_q8<<<dim3(std::min(256, (n_kv + 3) / 4), rows), 256, 0, st>>>(
+                                C.pf_iq.as<float>(), C.pf_iw.as<float>(), (const NemoIkQ8Row *) ikc, C.pf_scores.as<float>(), row_pos(pos0), t0, o_.n_ctx);
+                        else
+                            k_nemo_idx_score_n<<<dim3(std::min(256, (n_kv + 3) / 4), rows), 256, 0, st>>>(
+                                C.pf_iq.as<float>(), C.pf_iw.as<float>(), (const __half *) ikc, C.pf_scores.as<float>(), row_pos(pos0), t0, o_.n_ctx);
                         launch_idx_topk_n(st, C.topk_radix, rows, C.pf_scores.as<float>(), row_pos(pos0), t0, o_.n_ctx, c_.idx_topk, C.pf_topk_all.as<int>());
                     }
                     idx_all = C.pf_topk_all.as<int>();
@@ -6535,11 +6995,12 @@ void NemoChonk::verify_n(const int32_t * tokens, int K) {
                 nemo_mv_q8_multi(C, am, ao, as, 4, q8, D / QK8, K, false);
 
                 const KvRotorCache * kr = C.kvr.empty() ? nullptr : &C.kvr[a];
-                __half * kc = kr ? nullptr : C.k_cache.as<__half>() + a * o_.n_ctx * c_.head_dim;
-                __half * vc = kr ? nullptr : C.v_cache.as<__half>() + a * o_.n_ctx * c_.head_dim;
-                __half * ikc = C.ik_cache.as<__half>() + a * o_.n_ctx * c_.idx_dim;
+                __half * kc = kr ? nullptr : C.k_layer_f16(a);
+                __half * vc = kr ? nullptr : C.v_layer_f16(a);
+                void * ikc = C.ik_layer_ptr(a);
                 if (!kr) k_nemo_store_kv_n<<<K, 256, 0, st>>>(C.pf_ak.as<float>(), C.pf_av.as<float>(), kc, vc, pos, c_.head_dim);
-                k_nemo_layernorm_n<<<K, 256, 0, st>>>(C.pf_ik.as<float>(), lr.idx_k_norm, lr.idx_k_norm_b, nullptr, ikc, pos, c_.idx_dim, c_.eps_ln);
+                if (C.ik_q8) k_nemo_layernorm_ik_q8_n<<<K, 128, 0, st>>>(C.pf_ik.as<float>(), lr.idx_k_norm, lr.idx_k_norm_b, (NemoIkQ8Row *) ikc, pos, c_.eps_ln);
+                else         k_nemo_layernorm_n<<<K, 256, 0, st>>>(C.pf_ik.as<float>(), lr.idx_k_norm, lr.idx_k_norm_b, nullptr, (__half *) ikc, pos, c_.idx_dim, c_.eps_ln);
                 if (var) {
                     k_nemo_layernorm_n<<<K, 256, 0, st>>>(cur, lr.idx_q_norm, lr.idx_q_norm_b, C.pf_qn.as<float>(), nullptr, pos, D, c_.eps_ln);
                     quantize_q8_1(C.pf_qn.as<float>(), q8, D, K, st);
@@ -6547,8 +7008,12 @@ void NemoChonk::verify_n(const int32_t * tokens, int K) {
                     k_nemo_idx_proj_n<<<dim3(c_.idx_heads, K), 256, 0, st>>>(lr.idx_proj, cur, C.pf_iw.as<float>(), D, idx_scale);
                     for (int t0 = 0; t0 < K; t0 += C.pf_score_rows) {
                         const int rows = std::min(C.pf_score_rows, K - t0);
-                        k_nemo_idx_score_n<<<dim3(256, rows), 256, 0, st>>>(
-                            C.pf_iq.as<float>(), C.pf_iw.as<float>(), ikc, C.pf_scores.as<float>(), pos, t0, o_.n_ctx);
+                        if (C.ik_q8)
+                            k_nemo_idx_score_n_q8<<<dim3(256, rows), 256, 0, st>>>(
+                                C.pf_iq.as<float>(), C.pf_iw.as<float>(), (const NemoIkQ8Row *) ikc, C.pf_scores.as<float>(), pos, t0, o_.n_ctx);
+                        else
+                            k_nemo_idx_score_n<<<dim3(256, rows), 256, 0, st>>>(
+                                C.pf_iq.as<float>(), C.pf_iw.as<float>(), (const __half *) ikc, C.pf_scores.as<float>(), pos, t0, o_.n_ctx);
                         launch_idx_topk_n(st, C.topk_radix, rows, C.pf_scores.as<float>(), pos, t0, o_.n_ctx, c_.idx_topk, C.pf_topk_all.as<int>());
                     }
                 }
@@ -6808,9 +7273,9 @@ int32_t NemoChonk::decode_hbm_draft_step(int32_t token, int pos, bool record_ora
             } else {
                 const size_t a = lr.sub_idx;
                 const KvRotorCache * kr = C.kvr.empty() ? nullptr : &C.kvr[a];
-                rec_mqa(C, c_, lr, kr ? nullptr : C.k_cache.as<__half>() + a * o_.n_ctx * c_.head_dim,
-                        kr ? nullptr : C.v_cache.as<__half>() + a * o_.n_ctx * c_.head_dim,
-                        C.ik_cache.as<__half>() + a * o_.n_ctx * c_.idx_dim, kr, variant, true);
+                rec_mqa(C, c_, lr, kr ? nullptr : C.k_layer_f16(a),
+                        kr ? nullptr : C.v_layer_f16(a),
+                        C.ik_layer_ptr(a), kr, variant, true);
             }
 
             C.sum(C.tmp_embd.as<float>(), D);
@@ -7030,8 +7495,9 @@ void NemoChonk::mtp_ingest(int pos0, const int32_t * next, const float * const *
             const int64_t as[3] = {c_.head_dim, c_.head_dim, c_.idx_dim};
             nemo_mv_q8_multi(C, am, ao, as, 3, q8, D / QK8, T, false);
             if (!C.kvr.empty()) kv_rotor_store_f32(st, C.kvr.back(), C.pf_ak.as<float>(), C.pf_av.as<float>(), T, pos0 + t0);
-            else k_nemo_store_kv_n<<<T, 256, 0, st>>>(C.pf_ak.as<float>(), C.pf_av.as<float>(), C.mt_kc.as<__half>(), C.mt_vc.as<__half>(), pos, c_.head_dim);
-            k_nemo_layernorm_n<<<T, 256, 0, st>>>(C.pf_ik.as<float>(), C.M.idx_k_norm, C.M.idx_k_norm_b, nullptr, C.mt_ikc.as<__half>(), pos, c_.idx_dim, c_.eps_ln);
+            else k_nemo_store_kv_n<<<T, 256, 0, st>>>(C.pf_ak.as<float>(), C.pf_av.as<float>(), C.mt_k_f16(), C.mt_v_f16(), pos, c_.head_dim);
+            if (C.ik_q8) k_nemo_layernorm_ik_q8_n<<<T, 128, 0, st>>>(C.pf_ik.as<float>(), C.M.idx_k_norm, C.M.idx_k_norm_b, (NemoIkQ8Row *) C.mt_ik_ptr(), pos, c_.eps_ln);
+            else         k_nemo_layernorm_n<<<T, 256, 0, st>>>(C.pf_ik.as<float>(), C.M.idx_k_norm, C.M.idx_k_norm_b, nullptr, (__half *) C.mt_ik_ptr(), pos, c_.idx_dim, c_.eps_ln);
         }
     }
 }
@@ -7115,7 +7581,7 @@ int NemoChonk::mtp_draft(int32_t tok, int depth, int32_t * out, float * lead) {
         norm(x, lr.ffn_pre_exp_norm, C.shortcut.as<float>(), C.q8_sc.p);
         norm(x, lr.attn_norm, cur, C.q8_buf.p);
         const KvRotorCache * kr = C.kvr.empty() ? nullptr : &C.kvr.back();
-        rec_mqa(C, c_, lr, kr ? nullptr : C.mt_kc.as<__half>(), kr ? nullptr : C.mt_vc.as<__half>(), C.mt_ikc.as<__half>(), kr, var, true);
+        rec_mqa(C, c_, lr, kr ? nullptr : C.mt_k_f16(), kr ? nullptr : C.mt_v_f16(), C.mt_ik_ptr(), kr, var, true);
         add(C.tmp_embd.as<float>(), nullptr, x);
         norm(x, lr.ffn_norm, cur, C.q8_buf.p);
         static const bool mtp_hbm_default = [] {

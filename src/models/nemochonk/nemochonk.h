@@ -75,6 +75,10 @@ public:
     int n_cards() const { return n_cards_; }
     bool graphs_on() const;          // steps are replayed as HIP graphs: G9_GRAPH, and not with CommN's host-sync mode
     const char * exchange() const;   // how the cards' parts are added up, for logs
+    bool kv_host() const { return kv_host_; }
+    bool ik_q8() const { return ik_q8_; }
+    bool ik_host() const { return ik_host_; }
+    bool pf_slim() const { return pf_slim_; }
 
     void reset();
     // Single-token decode step (HIP-graphed).
@@ -173,6 +177,16 @@ private:
     bool pf_stage_gtt_ = true;                    // G9_NEMO_PF_STAGE_GTT: device-side cold GTT staging in prefill
     bool pf_gdp_ = true;                          // G9_NEMO_GDP_PF: tile-parallel GDP prefill
     bool mqa_v2_ = true;                          // G9_NEMO_MQA_V2: v_pk_fma_f16 FA2 prefill + multi-head verify MQA
+    bool kv_host_ = false;                        // G9_NEMO_KV_HOST: shared mapped pinned host RAM for Sparse-MQA K/V rows
+    bool ik_q8_ = false;                          // G9_NEMO_IK_Q8: symmetric int8 (136 B/row) indexer key cache
+    bool ik_host_ = false;                        // G9_NEMO_IK_HOST: shared mapped pinned host RAM for indexer key cache
+    bool pf_slim_ = false;                        // G9_NEMO_PF_SLIM: aliased prefill phase arena + 384 MiB EXP_MARGIN
+    uint8_t * h_k_cache_ = nullptr;               // shared host K cache (owned on rank 0 when kv_host_)
+    uint8_t * h_v_cache_ = nullptr;               // shared host V cache (owned on rank 0 when kv_host_)
+    uint8_t * h_mt_kc_ = nullptr;                 // shared host MTP K cache (owned on rank 0 when kv_host_ && mtp_)
+    uint8_t * h_mt_vc_ = nullptr;                 // shared host MTP V cache (owned on rank 0 when kv_host_ && mtp_)
+    uint8_t * h_ik_cache_ = nullptr;              // shared host indexer key cache (owned on rank 0 when ik_host_)
+    uint8_t * h_mt_ikc_ = nullptr;                // shared host MTP indexer key cache (owned on rank 0 when ik_host_ && mtp_)
     mutable bool emb_busy_ = false;
     // Dynamic LFU ExpCache host state (shared across symmetric cards)
     struct ExpState;
