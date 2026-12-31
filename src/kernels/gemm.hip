@@ -515,7 +515,11 @@ Gemm::Gemm(hipStream_t s, bool own_queue) : st_(s) {
 #endif
     const char * fused = getenv("G9_GEMM_FUSED");
     fused_ = fused && *fused && strcmp(fused, "0") != 0;
-    pipe_ = getenv("G9_GEMM_SYNC") == nullptr && !prof_;
+    const char * tr = getenv("G9_GEMM_TRANSIENT");
+    transient_ = tr && *tr && atoi(tr) != 0;
+    const char * s1 = getenv("G9_GEMM_1SLOT");
+    single_slot_ = s1 && *s1 && atoi(s1) != 0;
+    pipe_ = getenv("G9_GEMM_SYNC") == nullptr && !prof_ && !single_slot_;
     {
 #ifdef G9_GFX900
         static const int dq_cus_def = 16;
@@ -533,6 +537,40 @@ Gemm::Gemm(hipStream_t s, bool own_queue) : st_(s) {
 void Gemm::set_stream(hipStream_t s) {
     st_ = s;
     if (h_ && rocblas_set_stream((rocblas_handle) h_, s) != rocblas_status_success) throw std::runtime_error("gemm: rocblas_set_stream");
+}
+
+size_t Gemm::scratch_bytes() const {
+    return xh_.n + oh_.n + aq_.n + as_.n + ap_.n + ao_.n + part_.n + qx_.n + qh_.n + slot_[0].n + slot_[1].n;
+}
+
+size_t Gemm::release_scratch() {
+    const size_t freed = scratch_bytes();
+    if (freed > 0) {
+        if (st_) G9_CK(hipStreamSynchronize(st_));
+        if (sdq_) G9_CK(hipStreamSynchronize(sdq_));
+        xh_.release();
+        oh_.release();
+        aq_.release();
+        as_.release();
+        ap_.release();
+        ao_.release();
+        part_.release();
+        qx_.release();
+        qh_.release();
+        slot_[0].release();
+        slot_[1].release();
+    }
+    slot_mat_[0] = slot_mat_[1] = Grp();
+    slot_pos_[0] = slot_pos_[1] = -1;
+    sched_.clear();
+    cur_.clear();
+    pos_ = 0;
+    off_ = false;
+    return freed;
+}
+
+void Gemm::end_prefill() {
+    if (transient_) (void) release_scratch();
 }
 
 Gemm::~Gemm() {
@@ -619,7 +657,7 @@ const void * Gemm::take(const Grp & g, bool trans, int & slot) {
         return slot_[slot].p;
     }
     // off the schedule (first chunk, or a different order): dequantise here into slot 0, no more prefetch this chunk
-    if (!off_) { off_ = true; G9_CK(hipStreamSynchronize(sdq_)); slot_pos_[0] = slot_pos_[1] = -1; }
+    if (!off_) { off_ = true; if (pipe_ && sdq_) G9_CK(hipStreamSynchronize(sdq_)); slot_pos_[0] = slot_pos_[1] = -1; }
     grow(slot_[0], g.bytes(), st_);
     dq_group(g, slot_[0].p, trans, st_);
     return slot_[0].p;
@@ -1025,7 +1063,7 @@ void Gemm::run_i8(const Grp & g, const float * x, int64_t ldx, float * const * o
         wp = slot_[slot].p;
         prefetch(i + 1);
     } else {
-        if (!off_) { off_ = true; G9_CK(hipStreamSynchronize(sdq_)); slot_pos_[0] = slot_pos_[1] = -1; }
+        if (!off_) { off_ = true; if (pipe_ && sdq_) G9_CK(hipStreamSynchronize(sdq_)); slot_pos_[0] = slot_pos_[1] = -1; }
         grow(slot_[0], g.bytes(), st_);
         dq_group(g, slot_[0].p, true, st_);
         wp = slot_[0].p;

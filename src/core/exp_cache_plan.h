@@ -909,4 +909,102 @@ struct ExpLayerMajorPlan {
     }
 };
 
+// ---- unified VRAM capacity & elastic prefill/KV coordination planner ----
+
+constexpr int VRAM_CAP_MAX_HOST_LAYERS = 256;
+
+struct VramCapCfg {
+    bool gemm_transient = false; // G9_GEMM_TRANSIENT=1 (default 0): release Gemm prefill scratch after prefill
+    bool gemm_1slot = false;     // G9_GEMM_1SLOT=1 (default 0): single Gemm weight slot (halves peak prefill weight scratch)
+    bool gl_vision_lazy = false; // G9_GL_VISION_LAZY=1 (default 0): lazy-load/release Glimmer vision tower
+    bool gl_swa_q8 = false;      // G9_GL_SWA_KV=q8_0 (default false): quantize Glimmer SWA KV rings to q8_0
+    int gl_host_layers = 0;      // G9_GL_HOST_LAYERS: 0 default, -1 for "auto", >0 explicit host-offloaded layers
+    bool nemo_kv_host = false;   // G9_NEMO_KV_HOST=1 (default 0): offload NemoChonk KV cache to host RAM
+    bool nemo_ik_q8 = false;     // G9_NEMO_IK_Q8=1 (default 0): quantize NemoChonk indexer keys to q8_0
+    bool nemo_ik_host = false;   // G9_NEMO_IK_HOST=1 (default 0): offload NemoChonk indexer keys to host RAM
+    bool nemo_pf_slim = false;   // G9_NEMO_PF_SLIM=1 (default 0): slim NemoChonk prefill scratch buffers
+    bool qsa_ip_q8 = false;      // G9_QSA_IP_Q8=1 (default 0): quantize Qwen4 QSA indexer projections/keys to q8_0
+};
+
+inline bool vram_cap_ieq(const char * a, const char * b) {
+    if (!a || !b) return false;
+    while (*a && *b) {
+        const unsigned char ca = (unsigned char) *a++;
+        const unsigned char cb = (unsigned char) *b++;
+        const unsigned char la = (ca >= 'A' && ca <= 'Z') ? (unsigned char) (ca - 'A' + 'a') : ca;
+        const unsigned char lb = (cb >= 'A' && cb <= 'Z') ? (unsigned char) (cb - 'A' + 'a') : cb;
+        if (la != lb) return false;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+inline bool vram_cap_parse_bool(const char * e) {
+    if (!e || !*e) return false;
+    char * end = nullptr;
+    const long v = strtol(e, &end, 10);
+    if (end != e && *end == '\0') return v != 0;
+    return vram_cap_ieq(e, "true") || vram_cap_ieq(e, "on") || vram_cap_ieq(e, "yes");
+}
+
+inline int vram_cap_parse_host_layers(const char * e) {
+    if (!e || !*e) return 0;
+    if (vram_cap_ieq(e, "auto")) return -1;
+    char * end = nullptr;
+    const long v = strtol(e, &end, 10);
+    if (end == e || *end != '\0') return 0;
+    if (v == -1) return -1;
+    if (v < 0) return 0;
+    return (int) std::min<long>(v, VRAM_CAP_MAX_HOST_LAYERS);
+}
+
+inline VramCapCfg vram_cap_cfg_from(const std::function<const char * (const char *)> & get) {
+    VramCapCfg c;
+    auto env = [&](const char * name) -> const char * {
+        if (!get) return nullptr;
+        const char * e = get(name);
+        return e && *e ? e : nullptr;
+    };
+    if (const char * e = env("G9_GEMM_TRANSIENT")) c.gemm_transient = vram_cap_parse_bool(e);
+    if (const char * e = env("G9_GEMM_1SLOT"))     c.gemm_1slot     = vram_cap_parse_bool(e);
+    if (const char * e = env("G9_GL_VISION_LAZY")) c.gl_vision_lazy = vram_cap_parse_bool(e);
+    if (const char * e = env("G9_GL_SWA_KV"))      c.gl_swa_q8      = vram_cap_ieq(e, "q8_0");
+    if (const char * e = env("G9_GL_HOST_LAYERS")) c.gl_host_layers = vram_cap_parse_host_layers(e);
+    if (const char * e = env("G9_NEMO_KV_HOST"))   c.nemo_kv_host   = vram_cap_parse_bool(e);
+    if (const char * e = env("G9_NEMO_IK_Q8"))     c.nemo_ik_q8     = vram_cap_parse_bool(e);
+    if (const char * e = env("G9_NEMO_IK_HOST"))   c.nemo_ik_host   = vram_cap_parse_bool(e);
+    if (const char * e = env("G9_NEMO_PF_SLIM"))   c.nemo_pf_slim   = vram_cap_parse_bool(e);
+    if (const char * e = env("G9_QSA_IP_Q8"))      c.qsa_ip_q8      = vram_cap_parse_bool(e);
+    return c;
+}
+
+inline VramCapCfg vram_cap_cfg() {
+    return vram_cap_cfg_from([](const char * name) -> const char * { return getenv(name); });
+}
+
+inline int vram_cap_gemm_slot_factor(const VramCapCfg & cfg) {
+    return cfg.gemm_1slot ? 1 : 2;
+}
+
+inline int vram_cap_gemm_persistent_factor(const VramCapCfg & cfg) {
+    return cfg.gemm_transient ? 0 : 1;
+}
+
+struct VramElasticTarget {
+    size_t shrink_bytes = 0;   // bytes ExpCache should release so kv_bytes_needed + min_free_bytes fit
+    size_t reclaim_bytes = 0;  // surplus bytes ExpCache may grow into while keeping kv_bytes_needed + min_free_bytes free
+    bool needs_shrink() const { return shrink_bytes > 0; }
+    bool can_reclaim() const { return reclaim_bytes > 0; }
+};
+
+inline VramElasticTarget vram_cap_elastic_target(size_t free_bytes, size_t kv_bytes_needed, size_t min_free_bytes) {
+    VramElasticTarget t;
+    const size_t required = (kv_bytes_needed > SIZE_MAX - min_free_bytes) ? SIZE_MAX : (kv_bytes_needed + min_free_bytes);
+    if (free_bytes < required) {
+        t.shrink_bytes = required - free_bytes;
+    } else if (free_bytes > required) {
+        t.reclaim_bytes = free_bytes - required;
+    }
+    return t;
+}
+
 } // namespace g9
