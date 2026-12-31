@@ -46,7 +46,7 @@ __global__ void __launch_bounds__(512) k_mv_f(const uint8_t * __restrict__ Wm, c
         uint32_t wv[W];
         const uint8_t * sb = base + (size_t) j * W * 256;
 #pragma unroll
-        for (int w = 0; w < W; ++w) wv[w] = w < W_tail ? ((const GAS uint32_t *) (sb + w * 256))[lane] : 0u;
+        for (int w = 0; w < W; ++w) wv[w] = w < W_tail ? g9_nt_load((const GAS uint32_t *) (sb + w * 256) + lane) : 0u;
         for (int t = 0; t < NT; ++t) {
             const float * xt = x + t * xstride + (int64_t) j * E;
             for (int i = 0; i < rem; ++i) acc[t] = fmaf(FT<T>::get(wv, i), xt[i], acc[t]);
@@ -65,23 +65,68 @@ __global__ void __launch_bounds__(512) k_mv_f(const uint8_t * __restrict__ Wm, c
     }
 }
 
-// ggml-cuda quantize_q8_1 math: d = amax / 127, q = round(x / d), ds = (d, d * sum q)
-__global__ void k_quantize_q8_1(const float * __restrict__ x, block_q8_1 * __restrict__ y, int64_t K, int64_t n) {
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;   // n % 32 == 0, so whole 32-groups exit together
-    const float xi = x[i];
-    float amax = fabsf(xi);
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o, 32));
+// ggml-cuda quantize_q8_1 math over a 32-lane half-wave (DPP + ds_swizzle, bit-identical to __shfl_xor):
+// d = amax / 127, q = round(v / d), ds = (d, d * sum q). Caller keeps whole 64-lane waves active; `in` guards stores.
+static __device__ __forceinline__ void q8_1_write32(bool in, float v, block_q8_1 * b, int k32) {
+    const float amax = g9_max32(fabsf(v));
     const float d = amax / 127.0f;
-    const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
-    int sum = q;
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor(sum, o, 32);
-    const int64_t t = i / K, k = i % K;
-    block_q8_1 * b = y + t * (K / QK8_1) + k / QK8_1;
-    b->qs[k % QK8_1] = q;
-    if (k % QK8_1 == 0) b->ds = make_half2(d, d * sum);
+    const int8_t q = amax == 0.0f ? 0 : (int8_t) roundf(v / d);
+    const int sum = g9_sum32((int) q);
+    if (in) {
+        b->qs[k32] = q;
+        if (k32 == 0) b->ds = make_half2(d, d * sum);
+    }
+}
+
+// ggml-cuda quantize_q8_1 math: d = amax / 127, q = round(x / d), ds = (d, d * sum q)
+__global__ void __launch_bounds__(256) k_quantize_q8_1(const float * __restrict__ x, block_q8_1 * __restrict__ y, int64_t K, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const bool in = i < n;   // n % 32 == 0, so whole 32-groups are in or out together
+    const float xi = in ? x[i] : 0.0f;
+    const int64_t t = in ? i / K : 0, k = in ? i % K : 0;
+    q8_1_write32(in, xi, y + t * (K / QK8_1) + k / QK8_1, (int) (k % QK8_1));
+}
+
+// Fused RMSNorm + q8_1 quantization (one 256-thread block per token row, g9_sum64 + g9_lsync + DPP 32-lane quant):
+// y = x * rsqrt(mean(x^2) + eps) * w (w optional), optionally written to y_opt (safe in-place), quantized to q8_out.
+__global__ void __launch_bounds__(256) k_rmsnorm_q8_1(const float * __restrict__ x, const float * __restrict__ w, float eps,
+                                                      float * y_opt, block_q8_1 * __restrict__ q8_out, int64_t K) {
+    __shared__ float sh[4];
+    const int tid = threadIdx.x;
+    const int64_t row = (int64_t) blockIdx.x;
+    const float * xr = x + row * K;
+    float * yr = y_opt ? y_opt + row * K : nullptr;
+    block_q8_1 * yq = q8_out + row * (K / QK8_1);
+    float s = 0.0f;
+    for (int64_t i = tid; i < K; i += 256) {
+        const float v = xr[i];
+        s += v * v;
+    }
+    s = g9_block_sum256(s, sh);
+    const float scale = rsqrtf(s / (float) K + eps);
+    for (int64_t base = 0; base < K; base += 256) {
+        const int64_t i = base + tid;
+        const bool in = i < K;
+        const float yi = in ? (w ? scale * xr[i] * w[i] : scale * xr[i]) : 0.0f;
+        if (in && yr) yr[i] = yi;
+        q8_1_write32(in, yi, yq + (i >> 5), (int) (i & 31));
+    }
+}
+
+// Fused SiLU(gate) * up + q8_1 quantization (DPP 32-lane quant, zero integer division):
+// v = (gate / (1 + exp(-gate))) * up, quantized to q8_out.
+__global__ void __launch_bounds__(256) k_silu_mul_q8_1(const float * __restrict__ gate, const float * __restrict__ up,
+                                                       block_q8_1 * __restrict__ q8_out, int64_t K) {
+    const int64_t row = (int64_t) blockIdx.x;
+    const int64_t k = (int64_t) blockIdx.y * blockDim.x + threadIdx.x;
+    const bool in = k < K;
+    const int64_t idx = row * K + k;
+    float v = 0.0f;
+    if (in) {
+        const float g = gate[idx];
+        v = (g / (1.0f + expf(-g))) * up[idx];
+    }
+    q8_1_write32(in, v, q8_out + row * (K / QK8_1) + (k >> 5), (int) (k & 31));
 }
 
 static std::vector<const void *> & mv_units() { static std::vector<const void *> v; return v; }
@@ -96,9 +141,23 @@ void mv_units_load() {   // on the current card, once. No error here (g9-info ma
 }
 
 void quantize_q8_1(const float * x, void * y, int64_t K, int nt, hipStream_t s) {
+    if (K <= 0 || nt <= 0) return;
     mv_units_load();
     const int64_t n = K * nt;
     k_quantize_q8_1<<<(unsigned) ((n + 255) / 256), 256, 0, s>>>(x, (block_q8_1 *) y, K, n);
+}
+
+void rmsnorm_q8_1(const float * x, const float * w, float eps, float * y_opt, void * q8_out, int64_t K, int nt, hipStream_t st) {
+    if (K <= 0 || nt <= 0) return;
+    mv_units_load();
+    k_rmsnorm_q8_1<<<(unsigned) nt, 256, 0, st>>>(x, w, eps, y_opt, (block_q8_1 *) q8_out, K);
+}
+
+void silu_mul_q8_1(const float * gate, const float * up, void * q8_out, int64_t K, int nt, hipStream_t st) {
+    if (K <= 0 || nt <= 0) return;
+    mv_units_load();
+    const unsigned gy = (unsigned) ((K + 255) / 256);
+    k_silu_mul_q8_1<<<dim3((unsigned) nt, gy), 256, 0, st>>>(gate, up, (block_q8_1 *) q8_out, K);
 }
 
 bool g_generic = getenv("G9_GENERIC") != nullptr;

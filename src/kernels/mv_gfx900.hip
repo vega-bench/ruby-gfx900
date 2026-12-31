@@ -145,9 +145,9 @@ static __device__ __forceinline__ void mv9_q8_acc(const uint8_t * base, const CA
     constexpr int S = 8, LPB = mv9_lpb(NT), V0 = mv9_v0(LPB) / 8;
     u32x4 a0, a1, b0, b1; uint32_t b2;
     const uint8_t * sb = base + (size_t) wave * (Q8W * 256);
-#define G9_LA(p) a0 = __builtin_nontemporal_load((const GAS u32x4 *) (p) + lane); a1 = __builtin_nontemporal_load((const GAS u32x4 *) ((p) + 1024) + lane)
-#define G9_LB(p) b0 = __builtin_nontemporal_load((const GAS u32x4 *) ((p) + 2048) + lane); b1 = __builtin_nontemporal_load((const GAS u32x4 *) ((p) + 3072) + lane); \
-                 b2 = __builtin_nontemporal_load((const GAS uint32_t *) ((p) + 4096) + lane)
+#define G9_LA(p) a0 = g9_nt_load((const GAS u32x4 *) (p) + lane); a1 = g9_nt_load((const GAS u32x4 *) ((p) + 1024) + lane)
+#define G9_LB(p) b0 = g9_nt_load((const GAS u32x4 *) ((p) + 2048) + lane); b1 = g9_nt_load((const GAS u32x4 *) ((p) + 3072) + lane); \
+                 b2 = g9_nt_load((const GAS uint32_t *) ((p) + 4096) + lane)
     G9_LA(sb); G9_LB(sb);
     const CAS f32x8 * q = (const CAS f32x8 *) yl + 4 * LPB * wave;
     f32x8 n0 = q[V0], n1 = q[V0 + 1], n2 = q[V0 + 2], n3 = q[V0 + 3]; float dn = *(const CAS float *) q;   // the next column's 32 activations, its scale
@@ -198,7 +198,7 @@ static __device__ __forceinline__ void mv9_bf_acc(const uint8_t * base, const CA
     u32x4 w[8];
     const uint8_t * sb = base + (size_t) wave * 8192;
 #pragma unroll
-    for (int i = 0; i < 8; ++i) w[i] = __builtin_nontemporal_load((const GAS u32x4 *) (sb + i * 1024) + lane);
+    for (int i = 0; i < 8; ++i) w[i] = g9_nt_load((const GAS u32x4 *) (sb + i * 1024) + lane);
     const CAS float * q = x + 64 * wave;
     f32x16 n = *(const CAS f32x16 *) q;
 #pragma clang loop unroll(disable)
@@ -210,7 +210,7 @@ static __device__ __forceinline__ void mv9_bf_acc(const uint8_t * base, const CA
             float f[16];
 #pragma unroll
             for (int i = 0; i < 8; ++i) { const uint32_t v = w[2 * c + i / 4][i % 4]; f[2 * i] = __uint_as_float(v << 16); f[2 * i + 1] = __uint_as_float(v & 0xFFFF0000u); }
-            if (more) { w[2 * c] = __builtin_nontemporal_load((const GAS u32x4 *) (sn + 2 * c * 1024) + lane); w[2 * c + 1] = __builtin_nontemporal_load((const GAS u32x4 *) (sn + (2 * c + 1) * 1024) + lane); }
+            if (more) { w[2 * c] = g9_nt_load((const GAS u32x4 *) (sn + 2 * c * 1024) + lane); w[2 * c + 1] = g9_nt_load((const GAS u32x4 *) (sn + (2 * c + 1) * 1024) + lane); }
 #pragma unroll
             for (int t = 0; t < NT; ++t) {
                 sync_s(q, n);
@@ -223,12 +223,13 @@ static __device__ __forceinline__ void mv9_bf_acc(const uint8_t * base, const CA
     }
 }
 
-// A row group's 8 partial sums (superblock j goes to partial j % 8, added in the order 0 .. 7) over PARTS blocks of 8 / PARTS
-// waves: the waves spread over twice the compute units. Block p adds its partials onto the sum of block p - 1, which it waits
-// for (flag = seq PARTS + p); blocks of a lower p are dispatched first and never wait for a later one.
+// A row group's 8 partial sums (superblock j goes to partial j % 8, added in the order 0 .. 7) over PARTS (1, 2, 4 or 8) blocks of
+// 8 / PARTS waves: the waves spread across PARTSx compute units while preserving exact 0..7 left-associative float summation order.
+// Block p adds its partials onto the sum of block p - 1, which it waits for (flag = seq * 8 + p; fixed stride 8 keeps every launch's
+// flag values disjoint across all PARTS values and k_lm9); lower p blocks are dispatched first and never wait for a later one.
 static constexpr int mv9_wpe(int nt) { return nt <= 4 ? 4 : 3; }
 template <int NT, int PARTS>
-__global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(mv9_wpe(NT)))) k_mv9(Mv9A A) {
+__global__ void __launch_bounds__(64 * (8 / PARTS)) __attribute__((amdgpu_waves_per_eu(mv9_wpe(NT)))) k_mv9(Mv9A A) {
     constexpr int SW = 8 / PARTS;
     __shared__ float red[NT][SW * 64];
     const int base = PARTS > 1 ? dint_base(g_mv9_step) : 0;   // first: beside the arguments
@@ -245,15 +246,20 @@ __global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(mv9_wp
     } else if (wave < A.nsbf) mv9_bf_acc<NT>(A.W[i] + (size_t) rg * A.rgbf, (const CAS float *) A.x, A.xs, A.nsbf, wave, lane, acc);
 #pragma unroll
     for (int t = 0; t < NT; ++t) red[t][wv * 64 + lane] = acc[t];
-    __syncthreads();
+    if constexpr (SW > 1) __syncthreads();
     if (wv == 0) {
         const int row = rg * 64 + lane, N = A.N[i], t0 = A.t0[i];
         float * const out = A.out[i];
         const int64_t os = A.os[i];
         int * const fl = A.flag + blockIdx.x * 16;
-        const int sq = (int) ((PARTS > 1 ? (uint32_t) A.seq.get(base) : 0u) * PARTS + blockIdx.y);
-        if (PARTS > 1 && blockIdx.y > 0)
-            while (__hip_atomic_load(fl, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) != sq) __builtin_amdgcn_s_sleep(1);
+        const int sq = (int) ((PARTS > 1 ? (uint32_t) A.seq.get(base) : 0u) * 8u + blockIdx.y);
+        if (PARTS > 1 && blockIdx.y > 0) {
+            if (lane == 0)
+                while (__hip_atomic_load(fl, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) != sq) __builtin_amdgcn_s_sleep(1);
+#ifdef __HIP_DEVICE_COMPILE__
+            asm volatile("" ::: "memory");
+#endif
+        }
 #pragma clang loop unroll(disable)
         for (int t = t0; t < NT; ++t) {
             float * const o = out + (t - t0) * os + row;
@@ -341,10 +347,10 @@ __global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(LM9_WP
     const uint8_t * rg = Wm + (size_t) blockIdx.x * LM_RG, * cb = rg + (size_t) c * LM_CB;
     constexpr int LPC = lm_lines(NT);
     const CAS u32x16 * yp = (const CAS u32x16 *) yl + c * 8 * LPC;
-    const u32x4 sc = __builtin_nontemporal_load((const GAS u32x4 *) cb + lane);
-    const u32x4 dd = *((const GAS u32x4 *) (rg + 8 * LM_CB) + lane);
+    const u32x4 sc = g9_nt_load((const GAS u32x4 *) cb + lane);
+    const u32x4 dd = g9_nt_load((const GAS u32x4 *) (rg + 8 * LM_CB) + lane);
     u32x4 q[2]; u32x2 h[2];
-#define G9_LC(x, i) q[x] = __builtin_nontemporal_load((const GAS u32x4 *) (cb + 1024 + (i) * 1536) + lane); h[x] = __builtin_nontemporal_load((const GAS u32x2 *) (cb + 2048 + (i) * 1536) + lane)
+#define G9_LC(x, i) q[x] = g9_nt_load((const GAS u32x4 *) (cb + 1024 + (i) * 1536) + lane); h[x] = g9_nt_load((const GAS u32x2 *) (cb + 2048 + (i) * 1536) + lane)
     G9_LC(0, 0); G9_LC(1, 1);
     u32x16 yn = *yp++;
 #define G9_POP(v) sync_s(yp, yn); const u32x16 v = yn; yn = *yp++
@@ -400,7 +406,7 @@ __global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(LM9_WP
     __syncthreads();
     if constexpr (PARTS == 2) {
         const int row = blockIdx.x * 64 + lane, p = blockIdx.y;
-        const int seq = (int) ((uint32_t) sq_.get(dint_base(g_mv9_step)) * 2u);
+        const int seq = (int) ((uint32_t) sq_.get(dint_base(g_mv9_step)) * 8u);
         int * const fl = flag + blockIdx.x * 16;
         if (p) {
             if (threadIdx.x == 0) while (__hip_atomic_load(fl, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) != seq) __builtin_amdgcn_s_sleep(1);
@@ -490,6 +496,24 @@ static bool mv9_ok(const V4Layout & L) { return !L.row && !L.rem && L.nsb_full >
 bool mv9_ok_q8(const DevMat & W) { return W.L.type == GGML_TYPE_Q8_0 && W.L.K <= MV9_K && mv9_ok(W.L); }
 bool mv9_ok_bf(const DevMat & W) { return W.L.type == GGML_TYPE_BF16 && mv9_ok(W.L); }
 
+// Split-K factor for k_mv9 (1, 2, 4 or 8 blocks per row-group). Depends ONLY on (nq, rg, nsb), NEVER on nt,
+// so decode() (nt=1) and forward_n()/verify_n() (nt=2..24) always take the identical reduction path (bit-identical).
+// Env overrides for A/B testing: G9_MV9_PARTS=1|2|4|8 (all launches), G9_MV9_SMALL_P=1|2|4|8 (small/medium rg <= 32).
+static int mv9_parts(int nq, int rg, int nsb) {
+    static const int env = getenv("G9_MV9_PARTS") ? atoi(getenv("G9_MV9_PARTS")) : 0;
+    if (env == 1 || env == 2 || env == 4 || env == 8) return env;
+    if (!nq) return 1;
+    static const int sm = getenv("G9_MV9_SMALL_P") ? atoi(getenv("G9_MV9_SMALL_P")) : 0;
+    if (rg <= 32 && (sm == 1 || sm == 2 || sm == 4 || sm == 8)) return sm;
+    // Small-N (rg <= 16, N <= 1024) with K >= 2048 (nsb >= 32): 4 blocks/RG (2 waves/block) boosts MI25 CU occupancy 4x.
+    // Medium-N (rg <= 32, N <= 2048) with K >= 1024 (nsb >= 16): 2 blocks/RG (4 waves/block) fills up to 64 CUs.
+    // Large-N (rg >= 64): 2 blocks/RG (4 waves/block) reaches 12 waves/CU (vs 8 waves/CU for 1 block of 8 waves).
+    if (rg <= 16 && nsb >= 32) return 4;
+    if (rg <= 32 && nsb >= 16) return 2;
+    if (rg >= 64) return 2;
+    return 1;
+}
+
 void mv9(Mv9Buf & b, const Mv9Job * q, int nq, const void * y, int64_t ys, const Mv9Job * f, int nf, const float * x, int64_t xs, int nt,
          hipStream_t s, int parts) {
     if (nq + nf < 1 || nq + nf > MV9_JOBS || nt < 1 || nt > MV9_COLS) throw std::runtime_error("mv9: jobs");
@@ -513,23 +537,27 @@ void mv9(Mv9Buf & b, const Mv9Job * q, int nq, const void * y, int64_t ys, const
             k_mv9_y<<<std::min(64, (K * nt + 255) / 256), 256, 0, s>>>((const q81 *) y, ys, b.yf.as<float>(), K, nt);
     }
     if (nf) { const V4Layout & L = f[0].W->L; A.nsbf = (int) L.nsb_full; A.rgbf = L.rg_bytes; A.x = x; A.xs = xs; }
-    // G9_MV9_P2: from this many columns a matrix of 32 .. 63 row groups is cut in 2 parts too (default off: no gain at 4 .. 16 on two MI25s)
-    static const int p2 = getenv("G9_MV9_P2") ? atoi(getenv("G9_MV9_P2")) : 99;
-    if (!parts) parts = nq && (rg >= 64 || (rg >= 32 && nt >= p2)) ? 2 : 1;   // (measured: a few row groups, or BF16 alone, are faster in whole blocks)
+    if (!parts) parts = mv9_parts(nq, rg, A.nsb);
+    else parts = parts >= 8 ? 8 : parts >= 4 ? 4 : parts >= 2 ? 2 : 1;
     const dim3 g(rg, parts);
+    const int tpb = 64 * (8 / parts);
     switch (nt) {
-#define C(T) case T: if (parts == 1) k_mv9<T, 1><<<g, 512, 0, s>>>(A); else k_mv9<T, 2><<<g, 256, 0, s>>>(A); return;
+#define C(T) case T: \
+        if (parts == 1) k_mv9<T, 1><<<g, tpb, 0, s>>>(A); \
+        else if (parts == 2) k_mv9<T, 2><<<g, tpb, 0, s>>>(A); \
+        else if (parts == 4) k_mv9<T, 4><<<g, tpb, 0, s>>>(A); \
+        else k_mv9<T, 8><<<g, tpb, 0, s>>>(A); return;
         C(1) C(2) C(3) C(4) C(5) C(6) C(7) C(8) C(9) C(10) C(11) C(12) C(13) C(14) C(15) C(16) C(17) C(18) C(19) C(20) C(21) C(22) C(23) C(24)
 #undef C
     }
 }
 
 // ---- packed fp16 K-quant matvecs (mv_gfx900.h: pk16) ---------------------------------------------------------------------
-// After Muse Glimmer's k_gl_w4_f16 (gl_w4.hip), with Q5_K and Q6_K, and a row group's K spread over 1, 2 or 4 blocks of 4 waves.
+// After Muse Glimmer's k_gl_w4_f16 (gl_w4.hip), with Q5_K and Q6_K, and a row group's K spread over 1..PK_MAX_PARTS blocks of 4 waves.
 // One lane is one row, a wave takes every (4 parts)th ggml block of 256 weights, the activations come in scalar registers as pairs
 // of halves (x[4c + o], x[4c + o + 2]): the order the bytes of a weight dword fall into two packed halves.
 // A block is 4 steps of 64 weights (2 sub-blocks of 32); a step's weights are asked for one step ahead.
-constexpr int PK_S = 4, PK_REC = 16, PK_PART_RG = 192;   // waves a block; dwords a record (32 activations of a column); row groups of a split launch
+constexpr int PK_S = 4, PK_REC = 16, PK_PART_RG = 192, PK_MAX_PARTS = 8;   // waves/block; dwords/record; max RGs & parts of a split launch
 template <ggml_type T> struct PkT;
 template <> struct PkT<GGML_TYPE_Q4_K> { static constexpr int W = 36, G = 1; };
 template <> struct PkT<GGML_TYPE_Q5_K> { static constexpr int W = 44, G = 1; };
@@ -595,8 +623,8 @@ template <> struct PkR<GGML_TYPE_Q4_K> { u32x4 hd, lo[2]; };
 template <> struct PkR<GGML_TYPE_Q5_K> { u32x4 hd, hi[2], lo[2]; };
 template <> struct PkR<GGML_TYPE_Q6_K> { u32x4 hd, hi[2], lo[2]; uint32_t d, hc, lc; };
 
-#define G9_LQ(q) __builtin_nontemporal_load((const GAS u32x4 *) (sb + (q) * 1024 + loff))
-#define G9_LD(q) __builtin_nontemporal_load((const GAS uint32_t *) (sb + (q) * 1024 + loff))
+#define G9_LQ(q) g9_nt_load((const GAS u32x4 *) (sb + (q) * 1024 + loff))
+#define G9_LD(q) g9_nt_load((const GAS uint32_t *) (sb + (q) * 1024 + loff))
 // ask for step P of the block at sb: r's fields that change with P
 template <ggml_type T, int B, int P> static __device__ __forceinline__ void pk_load(PkR<T> & r, const uint8_t * sb, uint32_t loff, uint32_t loff4) {
     if constexpr (T == GGML_TYPE_Q4_K) {
@@ -610,7 +638,7 @@ template <ggml_type T, int B, int P> static __device__ __forceinline__ void pk_l
         if constexpr (P % 2 == 0) { r.hi[0] = G9_LQ(8 + P); r.hi[1] = G9_LQ(9 + P); }
         r.lo[0] = G9_LQ(2 * P); r.lo[1] = G9_LQ(1 + 2 * P);
     } else {   // backwards: a window's last half dword is the first word of the window before it, which is here already
-        if constexpr (P == 0) { r.hd = G9_LQ(25); r.d = __builtin_nontemporal_load((const GAS uint32_t *) (sb + 26 * 1024 + loff4)); r.lc = G9_LD(21); }
+        if constexpr (P == 0) { r.hd = G9_LQ(25); r.d = g9_nt_load((const GAS uint32_t *) (sb + 26 * 1024 + loff4)); r.lc = G9_LD(21); }
         else r.lc = r.lo[0].x;
         if constexpr (P == 0) { r.hi[0] = G9_LQ(23); r.hi[1] = G9_LQ(24); }
         if constexpr (P == 2) { r.hc = r.hi[0].x; r.hi[0] = G9_LQ(21); r.hi[1] = G9_LQ(22); }
@@ -746,7 +774,7 @@ __global__ void __launch_bounds__(PK_S * 64) __attribute__((amdgpu_waves_per_eu(
     float * const out = A.j[i].out;
     const int64_t os = A.j[i].os;
     const bool in = row < A.j[i].N;
-    float * const pb = A.part + (size_t) blockIdx.x * 4 * PK16_COLS * 64;
+    float * const pb = A.part + (size_t) blockIdx.x * PK_MAX_PARTS * PK16_COLS * 64;
 #pragma clang loop unroll(disable)
     for (int t = 0; t < A.nt; ++t) {
         const float s = (red[t][lane] + red[t][64 + lane]) + (red[t][128 + lane] + red[t][192 + lane]);
@@ -795,13 +823,18 @@ bool pk16_relayout(DevMat & W, DevBuf & tmp, hipStream_t s) {
     return true;
 }
 
-// how many blocks share a row group's K. By the matrix alone (its order of a sum must not depend on the launch)
+// how many blocks share a row group's K. By the matrix alone (its order of a sum must not depend on the launch or nt)
 static int pk_parts(const V4Layout & L) {
     static const int env = getenv("G9_MV_PK16_P") ? atoi(getenv("G9_MV_PK16_P")) : 0;
+    if (L.n_rg > PK_PART_RG) return 1;
     const int nblk = (int) (L.K / 256);
-    int p = env > 0 ? env : L.n_rg <= 48 ? 4 : L.n_rg <= 128 ? 2 : 1;
-    while (p > 1 && nblk < 4 * p) p /= 2;
-    return L.n_rg > PK_PART_RG ? 1 : p >= 4 ? 4 : p;
+    const int maxp = std::min(PK_MAX_PARTS, std::max(1, nblk / PK_S));
+    if (env > 0) return std::min(env, maxp);
+    // Small-N (n_rg <= 16, N <= 1024): up to 8 blocks/RG to fill MI25's 64 CUs; for K=5120/6144 (nblk=20/24) pick exact 5/6 (1 blk/wave).
+    // Medium-N (n_rg <= 32, N <= 2048): exact 5/6 for nblk=20..24 (eliminates 2:1 wave imbalance), else 4.
+    int want = L.n_rg <= 16 ? 8 : L.n_rg <= 32 ? (nblk >= 20 && nblk <= 24 ? nblk / PK_S : 4) : L.n_rg <= 48 ? 4 : L.n_rg <= 128 ? 2 : 1;
+    if (L.n_rg <= 16 && nblk > 16 && nblk < 32) want = nblk / PK_S;
+    return std::min(want, maxp);
 }
 
 template <ggml_type T> static void pk_launch(const PkA & A, int ntl, hipStream_t s) {
@@ -825,8 +858,8 @@ static Pk16Buf & pk_buf(hipStream_t s) {
     std::lock_guard<std::mutex> lk(g_pk_mu);
     Pk16Buf & b = g_pk_buf[s];
     if (b.dev != dev) {
-        b.y.alloc((size_t) (32768 / 32 + 16 * 8) * PK16_COLS * PK_REC * 4);   // the read ahead goes a step of 16 blocks past the end
-        b.part.alloc((size_t) PK_PART_RG * 4 * PK16_COLS * 64 * 4);
+        b.y.alloc((size_t) (32768 / 32 + PK_MAX_PARTS * PK_S * 8) * PK16_COLS * PK_REC * 4);   // the read ahead goes a step of W_TOT blocks past the end
+        b.part.alloc((size_t) PK_PART_RG * PK_MAX_PARTS * PK16_COLS * 64 * 4);
         b.fl.alloc((size_t) PK_PART_RG * 64);
         G9_CK(hipMemsetAsync(b.fl.p, 0, b.fl.n, s));
         b.dev = dev;
