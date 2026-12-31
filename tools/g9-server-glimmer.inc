@@ -243,6 +243,8 @@ public:
         m_ = std::make_unique<Glimmer>(f_, mc_.glim, o);
         dev_ = m_->home_device();
         G9_CK(hipSetDevice(dev_));
+        repo_idx_ = g9_build_repo_index(*tx);
+        if (repo_idx_) stack_.set_repo_index(repo_idx_.get());
         if (!dflash.empty()) {
             DFlash2Drafter::Opts op;
             op.n_max = std::max(1, std::min(dfl2::P, dfl_n_max));
@@ -869,6 +871,7 @@ private:
     LookupIndex ix_;                // cur_, for lookup drafts
     std::shared_ptr<NgramPools> pools_ = std::make_shared<NgramPools>();   // every reply's text (host RAM, made at the first token)
     NgramStack stack_{pools_};
+    std::shared_ptr<RepoNgramIndex> repo_idx_;
     GlLookGate gate_;               // lookup vs DFlash-2
     GlDflCtl ctl_;                  // how many of DFlash-2's drafts to verify (its times hold for the process)
     GlTreeCfg tree_cfg_;            // G9_GL_TREE / G9_GL_HYBRID_TREE
@@ -916,7 +919,12 @@ public:
         m_ = std::make_unique<Glimmer>(f_, mc_.glim, o);
         dev_ = m_->home_device();
         G9_CK(hipSetDevice(dev_));
-        for (int s = 0; s < m_->n_slots(); ++s) S_.emplace_back().stack.share(pools_);
+        repo_idx_ = g9_build_repo_index(*tx);
+        for (int s = 0; s < m_->n_slots(); ++s) {
+            auto & S = S_.emplace_back();
+            S.stack.share(pools_);
+            if (repo_idx_) S.stack.set_repo_index(repo_idx_.get());
+        }
         if (!dflash.empty()) {
             DFlash2Drafter::Opts op;
             op.n_max = std::max(1, std::min(dfl2::P, dfl_n_max));
@@ -1922,7 +1930,8 @@ private:
     ModelConfig mc_;
     std::unique_ptr<Glimmer> m_;
     std::unique_ptr<DFlash2Drafter> dft_;    // its weights and buffers serve every slot (S.dctx: a context each)
-    std::shared_ptr<NgramPools> pools_ = std::make_shared<NgramPools>();   // every slot's text (host RAM, made at the first token)
+    std::shared_ptr<NgramPools> pools_ = std::make_shared<NgramPools>();
+    std::shared_ptr<RepoNgramIndex> repo_idx_;   // every slot's text (host RAM, made at the first token)
     std::deque<Slot> S_;
     std::unique_ptr<ConvArchive> arch_[2];
     size_t part_bytes_ = 0;                  // a checkpoint's bytes on card 0

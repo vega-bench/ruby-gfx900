@@ -67,6 +67,7 @@
 #include "spec_ctl.h"
 #include "read_order.h"
 #include "ngram_pool.h"
+#include "repo_index.h"
 #include "dfl_ctl.h"
 #include "../src/models/qwen4-35b-a3b/dflash2.h"
 #include <hip/hip_runtime.h>
@@ -500,6 +501,24 @@ private:
 };
 static PrefillGauge g_pf;
 
+// Optional process-wide whole-repo zero-VRAM n-gram / suffix-automaton index (G9_REPO_INDEX=<dir>).
+// Built once per engine startup using the model's own tokenizer, frozen for lock-free reads, and attached
+// to every NgramStack as the final fallback behind LookupTrail / NgramModPool / NgramMapK4v.
+static std::shared_ptr<RepoNgramIndex> g9_build_repo_index(const Text & tx) {
+    const std::string dir = RepoNgramIndex::env_dir();
+    if (dir.empty()) return nullptr;
+    auto idx = std::make_shared<RepoNgramIndex>(RepoNgramIndex::from_env());
+    const auto t0 = std::chrono::steady_clock::now();
+    const size_t nfiles = idx->index_directory(dir, [&](const std::string & content, std::vector<int32_t> & out) {
+        out = tx.tokenize(content, false, false);
+    });
+    idx->freeze();
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    fprintf(stderr, "g9-server: G9_REPO_INDEX=%s indexed %zu files (%zu tokens, %.1f MiB host RAM) in %.0f ms\n",
+            dir.c_str(), nfiles, idx->n_tokens(), idx->approx_bytes() / (1024.0 * 1024.0), ms);
+    return idx;
+}
+
 class Engine : public GenEngine {
 public:
     bool kv_host() const override { return m_->kv_host(); }
@@ -519,7 +538,11 @@ public:
         S_.resize(n_slots);
         if (copies() && mtp_d_ > 0) {   // what one slot read or wrote, all draft from
             const auto pools = std::make_shared<NgramPools>();
-            for (auto & S : S_) S.stack.share(pools);
+            repo_idx_ = g9_build_repo_index(*tx);
+            for (auto & S : S_) {
+                S.stack.share(pools);
+                if (repo_idx_) S.stack.set_repo_index(repo_idx_.get());
+            }
         }
         live_ = std::make_unique<LiveSlot[]>(n_slots);
         for (int s = 0; s < n_slots; ++s) {
@@ -1985,6 +2008,7 @@ private:
     GGUFFile f_;
     ModelConfig mc_;
     std::unique_ptr<Qwen35> m_;
+    std::shared_ptr<RepoNgramIndex> repo_idx_;
     std::vector<Slot> S_;
     std::unique_ptr<ConvArchive> arch_;   // chat resume (G9_CHAT_RESUME_MB), else none
     int mtp_d_, n_ctx_, bmax_;
@@ -2806,6 +2830,10 @@ public:
         o.mtp_path = fo.mtp_path;
         stop_.init(joint_on);
         m_ = std::make_unique<NemoChonk>(f_, mc_.nemo, o);
+        if (lookup_) {
+            repo_idx_ = g9_build_repo_index(*tx);
+            if (repo_idx_) stack_.set_repo_index(repo_idx_.get());
+        }
         G9_CK(hipStreamGetDevice(m_->stream(0), &home_));
         init_ckpt();
         warmup();
@@ -3190,6 +3218,7 @@ private:
     int mtp_d_ = 0;              // the MTP block's drafts a cycle at most
     LookupIndex ix_;             // cur_, for the lookups
     NgramStack stack_;           // the copies, and what earlier replies held (host RAM)
+    std::shared_ptr<RepoNgramIndex> repo_idx_;
     LookupCtl lkc_;              // copies or not, by measured rate, over all replies
     DraftStop stop_;
     uint64_t timed_ = 0;

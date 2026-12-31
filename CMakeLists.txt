@@ -98,7 +98,8 @@ list(APPEND G9_SOURCES ${G9_MV_UNITS})
 # gfx900 only: matvecs without v_dot4 (mv_gfx900.hip), called where G9_GFX900 is defined
 if (CMAKE_HIP_ARCHITECTURES STREQUAL "gfx900" OR CMAKE_HIP_ARCHITECTURES STREQUAL "gfx900;gfx900")
     set(G9_GFX900 ON)
-    list(APPEND G9_SOURCES src/kernels/mv_gfx900.hip)
+    list(APPEND G9_SOURCES src/kernels/mv_gfx900.hip src/kernels/mv_iq_lds.hip)
+    set_source_files_properties(src/kernels/mv_iq_lds.hip PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 endif()
 find_package(OpenMP REQUIRED)
 add_library(g9core STATIC ${G9_SOURCES})
@@ -320,4 +321,18 @@ if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests)
     add_executable(test_ncard_slice EXCLUDE_FROM_ALL tests/test_ncard_slice.cpp)
     target_include_directories(test_ncard_slice PRIVATE src/core ${LCPP}/ggml/include)
     set_target_properties(test_ncard_slice PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+
+    # Wave 21 CPU-only unit tests: token-tree spec core, whole-repo n-gram index, Glimmer tree parity
+    add_executable(test_tree_spec EXCLUDE_FROM_ALL tests/test_tree_spec.cpp)
+    target_include_directories(test_tree_spec PRIVATE src/core)
+    set_target_properties(test_tree_spec PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+
+    add_executable(test_repo_index EXCLUDE_FROM_ALL tests/test_repo_index.cpp)
+    target_include_directories(test_repo_index PRIVATE src/core)
+    target_link_libraries(test_repo_index PRIVATE Threads::Threads)
+    set_target_properties(test_repo_index PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+
+    add_executable(test_glimmer_tree EXCLUDE_FROM_ALL tests/test_glimmer_tree.cpp)
+    target_include_directories(test_glimmer_tree PRIVATE src/core src/models/muse-glimmer)
+    set_target_properties(test_glimmer_tree PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 endif()

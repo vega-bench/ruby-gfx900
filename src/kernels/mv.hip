@@ -2,6 +2,9 @@
 // not per quant type (q8_1 quantisation, fp32 / fp16 / bf16 matvecs). The quant kernels are in the mv_*.hip units
 // (mv_common.cuh has the map).
 #include "mv_common.cuh"
+#ifdef G9_GFX900
+#include "mv_iq_lds.h"
+#endif
 #include <mutex>
 #include <stdexcept>
 #include <vector>
@@ -477,6 +480,12 @@ static bool mv_wide(const DevMat & W, int64_t m, const block_q8_1 * y, int64_t y
 
 void mv_q8(const DevMat & W, int64_t m, const void * y, int64_t ys, float * out, int64_t os, int nt, hipStream_t s, int ks, int64_t ps) {
     mv_units_load();
+#ifdef G9_GFX900
+    if (mv_iq_lds_enabled()) {
+        if (W.L.type == GGML_TYPE_IQ3_XXS && mv_iq3_xxs_lds(W, m, y, ys, out, os, nt, s, ks, ps)) return;
+        if (W.L.type == GGML_TYPE_IQ2_S   && mv_iq2_s_lds(W, m, y, ys, out, os, nt, s, ks, ps))   return;
+    }
+#endif
     const block_q8_1 * yb = (const block_q8_1 *) y;
     if (nt == 5 && mv_wide<5>(W, m, yb, ys, out, os, s, ks, ps)) return;
     if (nt == 6 && mv_wide<6>(W, m, yb, ys, out, os, s, ks, ps)) return;
