@@ -21,7 +21,6 @@
 //      (or ingest all k + 1 verify rows, then trim(ctx, pos + a + 1)). The block's own K / V never enter the ring,
 //      so a rejected draft leaves nothing to undo.
 #pragma once
-#include <hip/hip_runtime.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -32,11 +31,15 @@
 #include <memory>
 #include <string>
 #include <vector>
+#ifndef G9_GL_TREE_HEADER_ONLY
+#include <hip/hip_runtime.h>
 #include "device.h"
 #include "gguf_file.h"
 #include "gl_w4.h"
 #include "mv.h"
 #include "tq1.h"
+#endif
+#include "glimmer.h"
 
 #if defined(__HIPCC__) || defined(__HIP__)
 #define G9_DFL2_HD __host__ __device__ __forceinline__
@@ -103,9 +106,11 @@ G9_DFL2_HD float bf16_dot32(const uint16_t * w, const float * x) {
     return s;
 }
 // element e of row tok of a selector table [n_vocab][RK]: BF16 (the file's) or TQ1_0 rows
+#ifndef G9_GL_TREE_HEADER_ONLY
 G9_DFL2_HD float sel_value(const uint8_t * tab, bool tq1, int tok, int e) {
     return tq1 ? tq1_value(tab + (size_t) tok * TQ1_BYTES, e) : bf16_f32(((const uint16_t *) tab)[(size_t) tok * RK + e]);
 }
+#endif
 
 // the logit transforms llama.cpp applies before the selector (build_logits): scale, then (pre) softcap
 G9_DFL2_HD float logit_xform(float v, float scale, float softcap_pre) {
@@ -173,6 +178,147 @@ inline int walk(const LatticeRow * lat, int n, float p_min, int32_t * out, float
     return k;
 }
 
+// Top-K candidates + conditional softmax probabilities for one draft position from DFlash-2's LatticeRow.
+struct TreeCand {
+    static constexpr int MAX_K = 4;
+    int n = 0;
+    int32_t tok[MAX_K] = {};
+    float prob[MAX_K] = {};
+    int8_t lat_idx[MAX_K] = {};   // index 0..TOP-1 in LatticeRow (predecessor index for the next position)
+};
+
+inline TreeCand row_topk(const LatticeRow & row, int pred_idx, int K = 3) {
+    TreeCand out{};
+    K = std::max(1, std::min(K, std::min(TreeCand::MAX_K, TOP)));
+    if (pred_idx < 0 || pred_idx >= TOP) pred_idx = 0;
+    const float * s = row.s[pred_idx];
+    float mx = s[0];
+    for (int c = 1; c < TOP; ++c) if (s[c] > mx) mx = s[c];
+    float p[TOP], sum = 0.0f;
+    for (int c = 0; c < TOP; ++c) { p[c] = std::exp(s[c] - mx); sum += p[c]; }
+    const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
+    bool used[TOP] = {};
+    for (int k = 0; k < K; ++k) {
+        int b = -1;
+        for (int c = 0; c < TOP; ++c)
+            if (!used[c] && (b < 0 || s[c] > s[b])) b = c;
+        if (b < 0) break;
+        used[b] = true;
+        out.tok[out.n] = row.id[b];
+        out.prob[out.n] = p[b] * inv;
+        out.lat_idx[out.n] = (int8_t) b;
+        ++out.n;
+    }
+    return out;
+}
+
+// Extract top-K candidates + probabilities along the greedy spine of lat[0..n_lat-1] (zero extra forward pass).
+inline int extract_tree_candidates(const LatticeRow * lat, int n_lat, TreeCand * out, int K = 3) {
+    if (!lat || !out || n_lat <= 0) return 0;
+    int pred = 0;
+    for (int i = 0; i < n_lat; ++i) {
+        out[i] = row_topk(lat[i], pred, K);
+        if (out[i].n <= 0) return i;
+        pred = out[i].lat_idx[0];
+    }
+    return n_lat;
+}
+
+struct TreeBuildOpts {
+    int max_nodes = 12;                  // 1 .. 16 (including root node 0)
+    int max_depth = P;                   // cap on tree depth (<= min(n_lat, room))
+    int top_k = 3;                       // max children expanded per lattice node (1 .. 4)
+    float cal = 1.0f;                    // confidence calibration multiplier
+    float p_min = 0.0f;                  // optional minimum cumulative probability threshold
+    const int32_t * lk_toks = nullptr;   // optional LookupIndex / NgramStack branch (G9_GL_HYBRID_TREE=1)
+    int lk_n = 0;
+    int lk_max_nodes = 6;                // max new nodes reserved for hybrid lookup branch when it disagrees
+};
+
+struct TreeBuildResult {
+    int n_nodes = 0;
+    int lk_added = 0;                    // new nodes injected from hybrid lookup branch
+    float expected_acc = 0.0f;           // sum_{u > 0} cum_p[u] (expected accepted drafts under DFlash-2 model)
+    float node_prob[GlTreeSpec::MAX_NODES] = {};
+};
+
+// Build a greedy expected-acceptance optimal sparse token tree from DFlash-2's conditioned LatticeRow[n_lat],
+// optionally merging a secondary LookupIndex/NgramStack branch whenever it disagrees with DFlash-2.
+inline TreeBuildResult build_lattice_tree(const LatticeRow * lat, int n_lat, int32_t root_tok,
+                                          const TreeBuildOpts & opt, GlTreeSpec & tree) {
+    TreeBuildResult res{};
+    tree.init_root(root_tok);
+    res.node_prob[0] = 1.0f;
+    const int max_n = std::max(1, std::min(opt.max_nodes, GlTreeSpec::MAX_NODES));
+    const int max_d_all = std::max(0, std::min(opt.max_depth, GlTreeSpec::MAX_NODES - 1));
+    const int max_d_lat = lat && n_lat > 0 ? std::min(max_d_all, n_lat) : 0;
+    const int K = std::max(1, std::min(opt.top_k, TreeCand::MAX_K));
+    const float cal = std::max(0.1f, std::min(2.0f, opt.cal));
+
+    struct FItem { int parent; int32_t tok; float cum_p; int8_t lat_idx; int8_t depth; };
+    std::vector<FItem> front;
+    front.reserve(64);
+    auto push_children = [&](int parent_node, int parent_depth, int pred_lat_idx, float parent_p) {
+        if (!lat || parent_depth >= max_d_lat) return;
+        const TreeCand tc = row_topk(lat[parent_depth], pred_lat_idx, K);
+        for (int c = 0; c < tc.n; ++c) {
+            if (tc.tok[c] < 0) continue;
+            const float cp = parent_p * std::min(1.0f, tc.prob[c] * cal);
+            front.push_back(FItem{parent_node, tc.tok[c], cp, tc.lat_idx[c], (int8_t) (parent_depth + 1)});
+        }
+    };
+    auto expand_to = [&](int target_n) {
+        while (tree.n_nodes < target_n && !front.empty()) {
+            int bi = 0;
+            for (int i = 1; i < (int) front.size(); ++i) {
+                const FItem & a = front[i], & b = front[bi];
+                if (a.cum_p > b.cum_p ||
+                    (a.cum_p == b.cum_p && (a.depth < b.depth ||
+                    (a.depth == b.depth && (a.parent < b.parent ||
+                    (a.parent == b.parent && a.tok < b.tok)))))) bi = i;
+            }
+            const FItem best = front[bi];
+            front[bi] = front.back();
+            front.pop_back();
+            if (opt.p_min > 0.0f && best.cum_p < opt.p_min && tree.n_nodes > 1) break;
+            if (tree.find_child(best.parent, best.tok) >= 0) continue;
+            const int u = tree.add_node(best.tok, best.parent);
+            if (u < 0) continue;
+            res.node_prob[u] = best.cum_p;
+            res.expected_acc += best.cum_p;
+            push_children(u, best.depth, best.lat_idx, best.cum_p);
+        }
+    };
+
+    if (max_d_lat > 0) push_children(0, 0, 0, 1.0f);
+
+    int lk_use = 0;
+    if (opt.lk_toks && opt.lk_n > 0) {
+        while (lk_use < opt.lk_n && lk_use < max_d_all && opt.lk_toks[lk_use] >= 0) ++lk_use;
+    }
+
+    if (lk_use > 0 && max_n > 1) {
+        if (max_d_lat > 0) {
+            const int lk_cap = max_n <= 2 ? 1 : std::max(0, std::min(opt.lk_max_nodes, max_n - 2));
+            const int lk_res = std::min(lk_use, lk_cap);
+            // Phase 1: expand DFlash-2 optimal tree leaving room for the hybrid lookup branch
+            expand_to(max_n - lk_res);
+            // Phase 2: inject lookup branch (reuses any matching prefix/sibling nodes without duplication)
+            res.lk_added = gl_tree_merge_branch(tree, opt.lk_toks, lk_use, max_n, lk_res);
+            // Phase 3: fill any leftover slots (when lookup shared prefix nodes) with next-best DFlash-2 frontier nodes
+            expand_to(max_n);
+        } else {
+            res.lk_added = gl_tree_merge_branch(tree, opt.lk_toks, lk_use, max_n, max_n - 1);
+        }
+    } else {
+        expand_to(max_n);
+    }
+
+    tree.finalize();
+    res.n_nodes = tree.n_nodes;
+    return res;
+}
+
 // mmqk_pk items for a product of nt rows (1 .. ING): ceil(nt / 16) int pairs (rows << 16 | matrix 0, first row), 16 rows
 // an item, the last rounded up to 8 (the kernel's step: up to 7 pad rows read and written). Returns the items.
 inline int pk_items(int nt, int * it) {
@@ -194,7 +340,10 @@ inline int smv_split(int64_t N, int nb, int want, int & nbk) {
 }
 
 } // namespace dfl2
+} // namespace g9
 
+#ifndef G9_GL_TREE_HEADER_ONLY
+namespace g9 {
 // ---- the model's metadata, its tensor manifest and the host-side repack (no GPU needed) ----
 
 struct DFlash2Spec {
@@ -325,7 +474,11 @@ public:
     // and one context. bf16: the published file (BF16 small matrices), else a TQ1_0 repack, whose conv projections are whole on both cards
     struct Split { size_t off0 = 0, card1 = 0, whole = 0; };
     static Split split_bytes(int64_t n_vocab, bool bf16 = true);
-    static bool split_on() { const char * v = getenv("G9_DFL_TS"); return !v || atoi(v) != 0; }   // wanted, where the target's lm head is split over two cards
+    static bool split_on() {
+        if (const char * v = getenv("G9_DFL_TSPLIT"); v && *v) return atoi(v) != 0;
+        const char * v = getenv("G9_DFL_TS");
+        return !v || atoi(v) != 0;
+    }   // wanted, where the target's lm head is split over two cards (G9_DFL_TSPLIT or G9_DFL_TS)
     void set_stream(hipStream_t s) { st_ = s; }
     // optional: ingest chunks of >= 16 rows through the GEMM instead of matvecs, when the packed 16-column kernels are
     // off (not gfx900, G9_DFL_PK=0 or G9_MMQK_PK=0); with them, every Q4_K product of up to ING rows is one weight pass
@@ -353,6 +506,12 @@ public:
     void draft_queue(DFlash2Ctx & ctx, int32_t id_last, int pos, int n_want = -1);
     // wait for the stream, walk the lattice: up to n_max tokens (at most the rows queued) into out (conf: the selector's probability of each)
     int draft_finish(int32_t * out, float * conf = nullptr, int n_max = -1, float p_min = -1.0f);
+    // wait for the stream and extract top-K (2..4) candidates + probabilities per draft position from the already-computed lattice
+    // (zero extra DFlash-2 forward pass!)
+    int draft_tree_candidates(dfl2::TreeCand * out, int n_max = -1, int K = 3);
+    // wait for the stream and build an expected-acceptance optimal sparse token tree (plus optional hybrid lookup branch)
+    // directly from the already-computed lattice (zero extra DFlash-2 forward pass!)
+    dfl2::TreeBuildResult draft_tree_finish(int32_t root_tok, const dfl2::TreeBuildOpts & opt, GlTreeSpec & tree);
     int draft(DFlash2Ctx & ctx, int32_t id_last, int pos, int32_t * out, float * conf = nullptr, int n_draft = -1) {
         if (n_draft > 0) n_draft = std::min(n_draft, opt_.n_max);   // never past the limit the drafter was made with
         draft_queue(ctx, id_last, pos, n_draft);
@@ -435,3 +594,4 @@ private:
 };
 
 } // namespace g9
+#endif // !G9_GL_TREE_HEADER_ONLY

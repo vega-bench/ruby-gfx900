@@ -24,7 +24,65 @@
 // prefill chunk, H with G9_TS_F16), all through dbuf / dfl / lb / lf, which p2p_init moves; nothing there runs join's host-pointer staging
 // (G9_RS_DMA), and its decode graph (graph27.inc) freezes the moved pointers as the row split's does. Measured on two MI25s in wave 12
 // (Qwen3.8-27B UD-Q6_K): 128 tokens of plain decode 5.71 s against 5.79 s, the same text; with MTP even.
+// Dedicated async secondary HIP stream + fork/join events per (TsComm, rank) for G9_RS_P2P_OVERLAP=1 (default 0).
+// Created once in TsComm::p2p_init() and destroyed in TsComm::p2p_free() so forward passes and HIP graph captures
+// never allocate streams/events or call hipSetDevice(). Fork/join via hipEventRecord + hipStreamWaitEvent is natively
+// capturable inside hipStreamBeginCapture(st_, hipStreamCaptureModeRelaxed).
+struct RsP2pOvl {
+    hipStream_t st[2] = {};
+    hipEvent_t fork_ev[2] = {}, join_ev[2] = {};
+    bool ready = false;
+};
+static std::mutex g_rs_ovl_mu;
+static std::map<const TsComm *, RsP2pOvl> g_rs_ovl;
+
+static bool rs_p2p_overlap_on() {
+    static const bool on = getenv("G9_RS_P2P_OVERLAP") && atoi(getenv("G9_RS_P2P_OVERLAP")) != 0;
+    return on;
+}
+static RsP2pOvl * rs_p2p_ovl(const TsComm * c) {
+    if (!c) return nullptr;
+    std::lock_guard<std::mutex> lk(g_rs_ovl_mu);
+    auto it = g_rs_ovl.find(c);
+    return (it != g_rs_ovl.end() && it->second.ready) ? &it->second : nullptr;
+}
+static void rs_p2p_ovl_init(const TsComm * c) {
+    if (!c || !rs_p2p_overlap_on()) return;
+    RsP2pOvl o{};
+    for (int q = 0; q < 2; ++q) {
+        G9_CK(hipSetDevice(c->dev[q]));
+        G9_CK(hipStreamCreateWithFlags(&o.st[q], hipStreamNonBlocking));
+        G9_CK(hipEventCreateWithFlags(&o.fork_ev[q], hipEventDisableTiming));
+        G9_CK(hipEventCreateWithFlags(&o.join_ev[q], hipEventDisableTiming));
+    }
+    o.ready = true;
+    {
+        std::lock_guard<std::mutex> lk(g_rs_ovl_mu);
+        g_rs_ovl[c] = o;
+    }
+    G9_CK(hipSetDevice(c->dev[0]));
+    fprintf(stderr, "g9: G9_RS_P2P_OVERLAP=1: dedicated async P2P overlap streams ready on cards %d,%d\n", c->dev[0], c->dev[1]);
+}
+static void rs_p2p_ovl_free(const TsComm * c) {
+    if (!c) return;
+    RsP2pOvl o{};
+    {
+        std::lock_guard<std::mutex> lk(g_rs_ovl_mu);
+        auto it = g_rs_ovl.find(c);
+        if (it == g_rs_ovl.end()) return;
+        o = it->second;
+        g_rs_ovl.erase(it);
+    }
+    for (int q = 0; q < 2; ++q) {
+        (void) hipSetDevice(c->dev[q]);
+        if (o.fork_ev[q]) (void) hipEventDestroy(o.fork_ev[q]);
+        if (o.join_ev[q]) (void) hipEventDestroy(o.join_ev[q]);
+        if (o.st[q])      (void) hipStreamDestroy(o.st[q]);
+    }
+}
+
 inline void TsComm::p2p_init() {
+    rs_p2p_ovl_init(this);
     const char * e = getenv("G9_RS_P2P");
     const int want = e ? atoi(e) : 2;   // unset: symmetric, on the row split (wave 10) and the tensor split (wave 12)
     if (want <= 0) return;
@@ -103,6 +161,7 @@ inline void TsComm::p2p_init() {
     G9_CK(hipSetDevice(dev[0]));
 }
 inline void TsComm::p2p_free() {
+    rs_p2p_ovl_free(this);
     for (int q = 0; q < 2; ++q) {
         if (!p2p_mem[q]) continue;
         (void) hipSetDevice(dev[q ^ 1]);

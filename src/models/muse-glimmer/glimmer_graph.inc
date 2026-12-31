@@ -65,12 +65,14 @@ bool Glimmer::graph_begin(int nt, int lm, const float * host, bool gemm, bool w4
     }
     ++G.passes;
     const int p0 = n_past_;
-    G.nch[0] = gl_nch_up(dec_nch(nt, p0, 0), nchmax_);
-    G.nch[1] = gl_nch_up(dec_nch(nt, p0, c_.n_swa), nchmax_);
+    const bool tr = tree_.n > 0;
+    G.nch[0] = gl_nch_up(tr ? dec_nch_tree(nt, p0, 0) : dec_nch(nt, p0, 0), nchmax_);
+    G.nch[1] = gl_nch_up(tr ? dec_nch_tree(nt, p0, c_.n_swa) : dec_nch(nt, p0, c_.n_swa), nchmax_);
     uint64_t h = 1469598103934665603ull;
     auto mix = [&](uint64_t x) { h = (h ^ x) * 1099511628211ull; h ^= h >> 29; };
     mix((uint64_t) nt | (uint64_t) lm << 8 | (uint64_t) cur_ << 12 | (uint64_t) w4y_direct << 13 | (uint64_t) tap_on_ << 14 | (uint64_t) tap_both_ << 15 |
         (uint64_t) G.nch[0] << 16 | (uint64_t) G.nch[1] << 32 | (uint64_t) slot_ << 48);   // the slot: its K and V are among the arguments
+    mix(tr ? 1ull : 0ull);
     for (const DevBuf * b : {&w4y_, &tapb_, &logits_}) mix((uintptr_t) b->p);
     for (int il : taps_) mix((uint64_t) il);
     G.key = h;
@@ -88,6 +90,7 @@ bool Glimmer::graph_begin(int nt, int lm, const float * host, bool gemm, bool w4
         CommN::set_seq(st_, dseq_.as<int>(), q.q0);
     }
     k_gl_step<<<1, 1, 0, st_>>>(v);
+    if (tr) k_gl_tree_step<<<1, 1, 0, st_>>>(tree_);
     G.on = true;
     return true;
 }

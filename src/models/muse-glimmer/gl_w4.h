@@ -50,6 +50,8 @@ inline int gl_w4_ntl(int cw) { return cw == 1 ? 1 : (cw + 1) & ~1; }
 bool gl_w4_use_f16();
 // true when fused gate + up + SwiGLU -> w4y_out (k_gl_w4_f16_glu) is enabled (G9_GL_W4_GLU, default 1 on gfx900)
 bool gl_w4_use_glu();
+// true when wide-verify (W=12..16) LDS & flush optimization is enabled (G9_GL_W4_FAST16, default 0)
+bool gl_w4_use_fast16();
 // Q4_K, one matrix, whole 256-weight superblocks, in v4 with one block a superblock (g 1, W 36), or in ROW (ggml rows) while
 // gl_w4_use_f16() is off: k_gl_w4_f16 reads v4 only (gl_w4_mv_f32, and gl_w4_mv_y with fp16 records, throw on a ROW matrix)
 bool gl_w4_ok(const DevMat & W);

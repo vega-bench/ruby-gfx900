@@ -24,7 +24,7 @@ __global__ void __launch_bounds__(64) k_q4_r5_bf16_pack(const float * __restrict
 template <bool B16 = false>
 __global__ void __launch_bounds__(256) k_q4_router_r5(const float * __restrict__ W, const uint4 * __restrict__ Wb,
         const float * __restrict__ x, float * lg, float scale, const float * __restrict__ ws, int * __restrict__ ids,
-        float * __restrict__ wts, float * __restrict__ sg, int nt) {
+        float * __restrict__ wts, float * __restrict__ sg, int nt, float prune = 0.0f) {
     const int b = blockIdx.x, e = threadIdx.x, lane = e & 63;
     const int wave = __builtin_amdgcn_readfirstlane(e >> 6);
     const uint32_t cpf = g9_code_pf<3>(b * 256 + e);
@@ -149,8 +149,25 @@ __global__ void __launch_bounds__(256) k_q4_router_r5(const float * __restrict__
         float s = 0.0f;
 #pragma unroll
         for (int j = 0; j < 8; ++j) s += win[j];
-        ids[t * 8 + e] = wid[e];
-        wts[t * 8 + e] = win[e] / fmaxf(s, 6.103515625e-5f) * scale;
+        if (prune > 0.0f) {
+            // Dynamic MoE tail pruning (G9_Q4_MOE_PRUNE): always keep at least top-2 experts (j < 2),
+            // drop tail experts whose normalized softmax weight is below threshold, and renormalize.
+            // Pruned slots keep wid[0] (valid L2-warm ID for unmodified k_q4_gu/k_q4_down) with wts = 0.0f.
+            const float inv_s = 1.0f / fmaxf(s, 6.103515625e-5f);
+            float sk = 0.0f;
+            bool keep_me = false;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const bool keep = j < 2 || (win[j] * inv_s) >= prune;
+                if (keep) sk += win[j];
+                if (j == e) keep_me = keep;
+            }
+            ids[t * 8 + e] = keep_me ? wid[e] : wid[0];
+            wts[t * 8 + e] = keep_me ? (win[e] / fmaxf(sk, 6.103515625e-5f) * scale) : 0.0f;
+        } else {
+            ids[t * 8 + e] = wid[e];
+            wts[t * 8 + e] = win[e] / fmaxf(s, 6.103515625e-5f) * scale;
+        }
     }
 }
 

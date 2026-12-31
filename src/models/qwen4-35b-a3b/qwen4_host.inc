@@ -127,8 +127,15 @@ void Qwen35::q4_coop_warmup() {
             (const void *) rs::k_ffm<GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, 1>, (const void *) rs::k_ffm<GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, 2>, (const void *) rs::k_ffm<GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, 3>,
             (const void *) rs::k_ffm<GGML_TYPE_Q6_K, GGML_TYPE_Q6_K, 1>, (const void *) rs::k_ffm<GGML_TYPE_Q6_K, GGML_TYPE_Q6_K, 2>, (const void *) rs::k_ffm<GGML_TYPE_Q6_K, GGML_TYPE_Q6_K, 3>,
         };
+        static const void * const kffm1c[] = {
+            (const void *) rs::k_ffm_1c<GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, 1>, (const void *) rs::k_ffm_1c<GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, 2>, (const void *) rs::k_ffm_1c<GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, 3>,
+            (const void *) rs::k_ffm_1c<GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, 1>, (const void *) rs::k_ffm_1c<GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, 2>, (const void *) rs::k_ffm_1c<GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, 3>,
+            (const void *) rs::k_ffm_1c<GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, 1>, (const void *) rs::k_ffm_1c<GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, 2>, (const void *) rs::k_ffm_1c<GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, 3>,
+            (const void *) rs::k_ffm_1c<GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, 1>, (const void *) rs::k_ffm_1c<GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, 2>, (const void *) rs::k_ffm_1c<GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, 3>,
+        };
         for (const void * k : kffn) (void) coop_max_resident(dev, k, rs::BT);
         for (const void * k : kffm) (void) coop_max_resident(dev, k, rs::BT);
+        for (const void * k : kffm1c) (void) coop_max_resident(dev, k, rs::BT);
         for (int n = 4; n <= 12; ++n) (void) coop_max_resident(dev, q4_hcx_kern(n), 512);
         for (int n = 1; n <= 4; ++n) (void) coop_max_resident(dev, q4_hcw_kern(n), 512);
         for (int n = 2; n <= 16; ++n) (void) coop_max_resident(dev, q4_hcfn_kern(n), 256);
@@ -1058,6 +1065,45 @@ bool Qwen35::q4_moe(int il, int nt) {
     if (q8_src_ != x) { quantize_q8_1(x, q8_.p, E, nt, st_); q8_src_ = x; }
     int * ids = msel_.as<int>();
     float * wts = (float *) (ids + (size_t) mnb_ * K), * sg = wts + (size_t) mnb_ * K;
+    const float prune = q4_moe_prune();
+    // G9_Q4_FUSE_RFFM=1 (opt-in, default 0): single-card 64-block cooperative fused Router + MoE (rs::k_ffm_1c),
+    // eliminating the 2 CP launch gaps and HBM2 CU drains between k_q4_router_r5 -> k_q4_gu -> k_q4_down.
+    if (q4_fuse_rffm() && !rs_ && !comm_ && !split_ && !card_shared && !o_.reader && NE == 256 && nt <= rs::CM &&
+            ts == GGML_TYPE_Q8_0 && !e8 && !Wg.L.r11 && !Wu.L.r11 && !Wd.L.r11 && !getenv("G9_MOE_STAT") && !getenv("G9_R5_CHECK")) {
+        const float * ws = Vv(L(il, "ffn_gate_inp_shexp.weight"));
+        const int rdev = coop_dev_;
+#define G9_FFM1_K(G_, D_) (nt == 1 ? rs::k_ffm_1c<G_, D_, 1> : nt == 2 ? rs::k_ffm_1c<G_, D_, 2> : rs::k_ffm_1c<G_, D_, 3>)
+        auto * kern1c = tg == GGML_TYPE_Q4_K && td == GGML_TYPE_Q5_K ? G9_FFM1_K(GGML_TYPE_Q4_K, GGML_TYPE_Q5_K)
+                      : tg == GGML_TYPE_Q4_K && td == GGML_TYPE_Q6_K ? G9_FFM1_K(GGML_TYPE_Q4_K, GGML_TYPE_Q6_K)
+                      : tg == GGML_TYPE_Q5_K && td == GGML_TYPE_Q5_K ? G9_FFM1_K(GGML_TYPE_Q5_K, GGML_TYPE_Q5_K)
+                      : tg == GGML_TYPE_Q5_K && td == GGML_TYPE_Q6_K ? G9_FFM1_K(GGML_TYPE_Q5_K, GGML_TYPE_Q6_K) : nullptr;
+#undef G9_FFM1_K
+        if (ws && kern1c && rdev >= 0 && rdev < 16 && coop_max_resident(rdev, (const void *) kern1c, rs::BT) >= rs::RS_G) {
+            if (!rs_bar_.p) { rs_bar_.alloc(rs::RS_BAR); G9_CK(hipMemsetAsync(rs_bar_.p, 0, rs::RS_BAR, st_)); }
+            static float * fmb1c[16] = {};
+            constexpr size_t N = rs::CM, ny = N * 64 * rs::YR, nh = N * rs::KX * 16 * rs::YR, ns = N * 16 * rs::YR, nd = N * rs::KX * Q4_E, nsd = N * Q4_E;
+            if (!fmb1c[rdev]) G9_CK(hipMalloc((void **) &fmb1c[rdev], (ny + nh + ns + nd + nsd) * 4));
+            rs::FfmBuf B;
+            B.yp = (uint32_t *) fmb1c[rdev]; B.hp = B.yp + ny; B.sp = B.hp + nh; B.dn = (float *) (B.sp + ns); B.sd = B.dn + nd;
+            rs::FfnArgs A{};
+            A.Wr = Vv(L(il, "ffn_gate_inp.weight")); A.ws = ws;
+            A.Wb = q4_r5_bf16(rdev, il, A.Wr, ws, st_);
+            A.gm = Wg.L.mat_bytes; A.gr = Wg.L.rg_bytes; A.dm = Wd.L.mat_bytes; A.dr = Wd.L.rg_bytes; A.sgr = Sg.L.rg_bytes; A.sdr = Sd.L.rg_bytes;
+            A.Wg = Wg.d; A.Wu = Wu.d; A.Wd = Wd.d;
+            A.Wg_p = Wg.exps; A.Wu_p = Wu.exps; A.Wd_p = Wd.exps;
+            A.Sg = Sg.mat(0); A.Su = Su.mat(0); A.Sd = Sd.mat(0);
+            A.x = x; A.y = (const block_q8_1 *) q8_.p; A.lg = mlog_.as<float>();
+            A.ids = ids; A.wts = wts; A.sg = sg; A.out = t_.as<float>();
+            A.bar = rs_bar_.as<unsigned>(); A.scale = c.expert_weights_scale;
+            A.exp_hits = exp_cache_.hits_ptr(il); A.prune = prune; A.fuse_r5 = 1;
+            static const int logged = fprintf(stderr, "qwen4: G9_Q4_FUSE_RFFM=1 active (single-card 64-block k_ffm_1c, first layer %d, nt=%d, bf16=%d, prune=%.3f)\n",
+                                              il, nt, (int) (A.Wb != nullptr), (double) prune);
+            (void) logged;
+            kern1c<<<rs::RS_G, rs::BT, 0, st_>>>(A, B, nt, q4g_gen(rs_gen_ + 1));
+            rs_gen_ += 2;
+            return true;
+        }
+    }
     static const bool r1 = !getenv("G9_ROUTE1") || atoi(getenv("G9_ROUTE1")) != 0;   // 0: router and route as 2 launches
     if (r1 && NE <= 256 && nt <= 64)
     {
@@ -1081,8 +1127,8 @@ bool Qwen35::q4_moe(int il, int nt) {
                 static const int logged = fprintf(stderr, "qwen4: G9_R5_ROUTER=1 active (first layer %d, nt=%d, bf16=%d, bit check=%d)\n",
                                                   il, nt, (int) (Wb != nullptr), (int) check);
                 (void) logged;
-                if (Wb) k_q4_router_r5<true><<<64 + nt, 256, 0, st_>>>(W, Wb, x, mlog_.as<float>(), c.expert_weights_scale, ws, ids, wts, sg, nt);
-                else k_q4_router_r5<false><<<64 + nt, 256, 0, st_>>>(W, nullptr, x, mlog_.as<float>(), c.expert_weights_scale, ws, ids, wts, sg, nt);
+                if (Wb) k_q4_router_r5<true><<<64 + nt, 256, 0, st_>>>(W, Wb, x, mlog_.as<float>(), c.expert_weights_scale, ws, ids, wts, sg, nt, prune);
+                else k_q4_router_r5<false><<<64 + nt, 256, 0, st_>>>(W, nullptr, x, mlog_.as<float>(), c.expert_weights_scale, ws, ids, wts, sg, nt, prune);
                 if (check) q4_r5_check(W, x, mlog_.as<float>(), c.expert_weights_scale, ws, ids, wts, sg, msh_.as<int>(), il, nt, st_);
                 goto router_done;
             }
