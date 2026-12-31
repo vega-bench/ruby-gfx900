@@ -10,6 +10,7 @@
 #include <list>
 #include <string>
 #include <functional>
+#include <utility>
 #include <hip/hip_runtime.h>
 #include "device.h"
 
@@ -36,9 +37,11 @@ public:
     // longer match them even for the same token ids. Off (the release path), the server feeds [from, size - 1) in one range.
     // sys_cut (--sys-checkpoint, > 0): also a checkpoint at that length, the end of the system prompt and tools, so a new
     // conversation that shares them restores there. tail_cut false: no before-tail checkpoint (--edit-checkpoint off).
+    // fork_cut (G9_GL_CKPT_FORK, > 0): also a 512-aligned checkpoint at a detected prefix divergence boundary.
     template<class Feed, class Prepare>
     void prefill(const std::vector<int32_t> & tokens, int from, hipStream_t s, Feed feed, Prepare prepare,
-                 const std::function<std::string(size_t)> & identity = {}, int sys_cut = 0, bool tail_cut = true) {
+                 const std::function<std::string(size_t)> & identity = {}, int sys_cut = 0, bool tail_cut = true,
+                 int fork_cut = 0) {
         discard_from((size_t) from + 1);
         const int end = (int) tokens.size() - 1;
         if (from >= end) return;
@@ -46,10 +49,14 @@ public:
             prepare();
             save({tokens.begin(), tokens.begin() + n}, s, identity ? identity(n) : std::string{}, before_tail);
         };
-        if (sys_cut > from && sys_cut < end && !(tokens[sys_cut - 1] < 0 && tokens[sys_cut] < 0)) {
-            feed(from, sys_cut);
-            snapshot(sys_cut, false);
-            from = sys_cut;
+        int cuts[2] = {sys_cut, fork_cut};
+        if (cuts[0] > cuts[1]) std::swap(cuts[0], cuts[1]);
+        for (int c : cuts) {
+            if (c > from && c < end && !(tokens[c - 1] < 0 && tokens[c] < 0)) {
+                feed(from, c);
+                snapshot(c, false);
+                from = c;
+            }
         }
         // leave 128 .. 255 tokens for a changing suffix on long prompts, the cut aligned so that small edits on successive
         // turns reuse the same checkpoint
@@ -74,8 +81,12 @@ public:
     // restored correctly again (audit 12-16, G9_CKPT_DROP_PAST in the server)
     void drop_after(size_t n) { discard_from(n + 1); }
     size_t count() const { return items_.size(); }
+    // maximum checkpoints that fit in VRAM + host budget simultaneously
+    size_t max_checkpoints() const { return (size_t) n_vram_ + (per_ ? host_budget_ / per_ : 0); }
     // the length restore_longest(tokens, s) would restore, without restoring (0: none)
     size_t longest(const std::vector<int32_t> & tokens) const;
+    size_t longest(const std::vector<int32_t> & tokens,
+                   const std::function<bool(const std::vector<int32_t> &, const std::string &)> & accept) const;
     // chat resume: every checkpoint with an empty ident whose prefix is a prefix of `tokens`, longer than min_len and at
     // most max_len: f(length, its bytes (bytes_per_checkpoint(), the regions in order), bytes on the host)
     void each_prefix_of(const std::vector<int32_t> & tokens, size_t min_len, size_t max_len,

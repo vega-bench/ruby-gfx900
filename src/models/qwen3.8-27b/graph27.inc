@@ -6,10 +6,12 @@
 // What changes from pass to pass, and where a graph takes it from (rule 1):
 //   the input row         the host's embedding, uploaded before the graph from pinned memory (q4_stage; rule 3), into xres_[cur_]
 //   KV row, RoPE position k_attn_prep: Q4Step::row / ::pos (layer_attn's q4g_on path, as Qwen4's)
-//   attention length      k_attn_split2 (k_attn_split with G9_ATTN2=0): n_kv from Q4Step::past + 1; the grid is attn_nch() chunks of
-//                         decode()'s own chunk size for this length (in the key: it changes every 32 attn_nch() tokens), the chunks
-//                         past the last key empty (m = -inf: k_attn_combine skips them, every sum it makes gains exact zeros only), so
-//                         the attention is the plain launch's bit for bit
+//   attention length      k_attn_split2 (k_attn_split with G9_ATTN2=0): n_kv from Q4Step::past + 1; the grid uses a power-of-2
+//                         chunk count nch (8, 16, 32, 64, 128, 256 clamped to attn_nch(), matching k_attn_combine's power-of-2
+//                         tree) with decode()'s own chunk size CH for this length (both in the key: 6 buckets below 32*attn_nch(),
+//                         then CH steps every 32 attn_nch() tokens). Chunks past the last key are empty (m = -inf: k_attn_combine
+//                         skips them and adds exact +0.0f only), so attention is the plain launch's bit for bit while cutting empty
+//                         chunk launches and attn_part_ HBM reads by 2x-32x at short/medium contexts.
 //   GDN conv window half  k_gdn_head: Q4Step::conv (n_past & 1), as Qwen4's
 //   TsComm's seq          k_ts_sum: TsComm::sq (dg[r]: the pass's count on the device plus a fixed offset; rule 7). The pointers G9_RS_P2P
 //                         moves (dbuf, dfl, lb, lf) are fixed at start: a graph may hold them
@@ -48,8 +50,6 @@ bool Qwen35::g27_begin(int mode, int n, int row) {
     const QwenConfig & c = c_;
     if (!g27_graph_on() || c.qwen4 || rs_ || split_ || dfl_ || card_shared || img_pos_ || kvq8_ || attn_old_ || prof_lm || gq_ >= 0) return false;
     if (c.head_dim != 256 || row + n > o_.n_ctx || !c.n_head_kv || c.n_head % c.n_head_kv) return false;
-    int dev = ts_dev_;
-    if (!comm_) G9_CK(hipGetDevice(&dev));   // one card: ts_dev_ is not set
     const int A = attn_nch();   // decode()'s chunking of k keys (layer_attn): A chunks at most, of a multiple of 32
     auto chf = [A](int k) { return 32 * (((k + 31) / 32 + A - 1) / A); };
     const int CH = chf(row + n);
@@ -61,16 +61,24 @@ bool Qwen35::g27_begin(int mode, int n, int row) {
     G.q27 = true;
     ++G.passes; ++G.plain;
     if (G.dev < 0) {   // g_q4_step is the card's: the first engine on it that asks has it
+        int dev = ts_dev_;
+        if (!comm_) G9_CK(hipGetDevice(&dev));   // one card: ts_dev_ is not set
         if (dev < 0 || dev >= 16 || Q4Graphs::own[dev]) return false;
         G.dev = dev; Q4Graphs::own[dev] = &G;
 #ifdef G9_GFX900
         G.m9 = mv9_step(st_);
 #endif
     }
-    G.nch = A; G.ch = CH; G.nblk = 0;
+    // Power-of-2 bucket of active chunks (min(A, 8) .. A): matches k_attn_combine's pairwise tree with exact bit-identity
+    const int need_nch = (row + n + CH - 1) / CH;
+    int nch = std::min(A, 8);
+    while (nch < need_nch && nch < A) nch <<= 1;
+    if (nch > A) nch = A;
+    G.nch = nch; G.ch = CH; G.nblk = 0;
     uint64_t h = 1469598103934665603ull;
     auto mix = [&](uint64_t x) { h = (h ^ x) * 1099511628211ull; h ^= h >> 29; };
     mix((uint64_t) 27 | (uint64_t) (CH / 32) << 8 | (uint64_t) cur_ << 40 | (uint64_t) n << 44 | (uint64_t) mode << 52);
+    mix((uint64_t) nch);
     mix((uintptr_t) st_); mix((uint64_t) slot_);
     for (const DevBuf * b : {&xres_[0], &xres_[1], &xn_, &q8_, &q8b_, &t_, &qkv_, &z_, &beta_, &alpha_, &co_, &g_, &b_, &go_, &gn_, &qg_, &kk_, &vv_, &q_,
                              &gate_, &ao_, &fg_, &fu_, &fh_, &logits_, &attn_part_, &hbuf_, &qkvs_, &gsv_, &gpf_})

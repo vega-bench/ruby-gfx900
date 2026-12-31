@@ -3,6 +3,7 @@
 // kernels, not formula drift. Layer order from llama.cpp src/models/muse-glimmer.cpp (see GlimmerConfig in config.h).
 #include "glimmer.h"
 #include "comm_n.h"
+#include "g9_dot.h"
 #include "gemm.h"
 #include "gl_w4.h"
 #include "mv.h"
@@ -56,16 +57,76 @@ __global__ void k_gl_step(GlStep v) { g_gl_step = v; }
 // positions, so with base = the last multiple of W at or below its last position one compare gives the row (base 0: row = k)
 __host__ __device__ __forceinline__ int gl_row(int k, int base, int W) { const int r = k - base; return r < 0 ? r + W : r; }
 
+// DPP + ds_swizzle subgroup reductions (bit-identical to __shfl_xor loops on gfx900/gfx906; every lane in subgroup active)
+template <int CTRL> static __device__ __forceinline__ int gl_dppi(int v) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_amdgcn_update_dpp(0, v, CTRL, 0xf, 0xf, false);
+#else
+    return v;
+#endif
+}
+template <int MASK> static __device__ __forceinline__ float gl_swzf(float v) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), MASK));
+#else
+    return v;
+#endif
+}
+template <int MASK> static __device__ __forceinline__ int gl_swzi(int v) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_amdgcn_ds_swizzle(v, MASK);
+#else
+    return v;
+#endif
+}
+// 8-lane subgroup (o = 4, 2, 1): ds_swizzle xor-4 (0x101F) + DPP xor-2 (0x4E) + DPP xor-1 (0xB1)
+static __device__ __forceinline__ float gl_max8(float v) {
+    v = fmaxf(v, gl_swzf<0x101F>(v));
+    v = fmaxf(v, g9_dppf<0x4E>(v));
+    v = fmaxf(v, g9_dppf<0xB1>(v));
+    return v;
+}
+static __device__ __forceinline__ int gl_isum8(int v) {
+    v += gl_swzi<0x101F>(v);
+    v += gl_dppi<0x4E>(v);
+    v += gl_dppi<0xB1>(v);
+    return v;
+}
+// 16-lane subgroup (o = 8, 4, 2, 1): pure VALU DPP within one 16-lane row (exact bit-for-bit match to __shfl_xor 8..1)
+static __device__ __forceinline__ float gl_max16(float v) {
+    v = fmaxf(v, g9_dppf<0x128>(v));
+    v = fmaxf(v, g9_dppf<0x124>(v));
+    v = fmaxf(v, g9_dppf<0x4E>(v));
+    v = fmaxf(v, g9_dppf<0xB1>(v));
+    return v;
+}
+static __device__ __forceinline__ float gl_sum16(float v) {
+    v += g9_dppf<0x128>(v);
+    v += g9_dppf<0x124>(v);
+    v += g9_dppf<0x4E>(v);
+    v += g9_dppf<0xB1>(v);
+    return v;
+}
+// 32-lane subgroup (o = 16, 8, 4, 2, 1): ds_swizzle xor-16 (0x401F) + 4 DPP ops
+static __device__ __forceinline__ float gl_max32(float v) {
+    v = fmaxf(v, gl_swzf<0x401F>(v));
+    return gl_max16(v);
+}
+static __device__ __forceinline__ int gl_isum32(int v) {
+    v += gl_swzi<0x401F>(v);
+    v += gl_dppi<0x128>(v);
+    v += gl_dppi<0x124>(v);
+    v += gl_dppi<0x4E>(v);
+    v += gl_dppi<0xB1>(v);
+    return v;
+}
+
 // q8_1 of v at element i of rows of q8 blocks (i % 32 == lane within 32 consecutive lanes): k_quantize_q8_1's math
 __device__ __forceinline__ void gl_q8_store(float v, int64_t i, gl_q8_1 * __restrict__ yq) {
-    float amax = fabsf(v);
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o, 32));
+    const float amax = gl_max32(fabsf(v));
     const float d = amax / 127.0f;
     const int8_t q = amax == 0.0f ? 0 : (int8_t) roundf(v / d);
-    int sum = q;
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor(sum, o, 32);
+    const int sum = gl_isum32((int) q);
     gl_q8_1 * bq = yq + i / 32;
     bq->qs[i % 32] = q;
     if (i % 32 == 0) bq->ds = make_half2(d, d * sum);
@@ -73,20 +134,20 @@ __device__ __forceinline__ void gl_q8_store(float v, int64_t i, gl_q8_1 * __rest
 
 template <int BS>
 __device__ __forceinline__ float gl_block_sum(float v, float * sh) {
-#pragma unroll
-    for (int o = 32; o > 0; o >>= 1) v += __shfl_xor(v, o, 64);
+    v = g9_sum64(v);
     if (BS > 64) {
         const int w = threadIdx.x / 64, l = threadIdx.x % 64;
-        __syncthreads();
+        g9_lsync();
         if (l == 0) sh[w] = v;
-        __syncthreads();
+        g9_lsync();
         v = 0.0f;
         for (int i = 0; i < BS / 64; ++i) v += sh[i];
     }
     return v;
 }
 
-// single-block-per-row vectorized norm+add+norm (float4/uint2 loads & stores; OUT_MODE: 0=f32, 1=f16, 2=f32+q8, 3=w4y direct)
+// single-block-per-row vectorized norm+add+norm (float4/uint2 loads & stores; OUT_MODE: 0=f32, 1=f16, 2=f32+q8, 3=w4y direct, 4=w4y fp16)
+// Preloads xi4/wp4 ahead of the first block reduction and wn4 ahead of the second: g9_lsync() leaves global loads in flight across the barriers.
 template <int MODE, bool T_F16, int OUT_MODE>
 __global__ void __launch_bounds__(MBS) k_gl_mix_row4(const float * __restrict__ xi, const void * __restrict__ tv,
         const float * __restrict__ wp, float eps1, float * __restrict__ xo, const float * __restrict__ wn, float eps2,
@@ -106,23 +167,37 @@ __global__ void __launch_bounds__(MBS) k_gl_mix_row4(const float * __restrict__ 
     if constexpr (OUT_MODE == 2) yq += (int64_t) tk * (n >> 5);
 
     float4 buf[4];
+    float4 xib[MODE == 0 ? 1 : 4], wpb[MODE == 0 ? 1 : 4];
+    // Issue all 4 input loads together before accumulating s, and prefetch xi/wp ahead of the first reduction
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int i4 = tid + j * MBS;
+        if (i4 < n4) {
+            if constexpr (MODE == 0) {
+                buf[j] = xi4[i4];
+            } else if constexpr (T_F16) {
+                const uint2 u = th4[i4];
+                const float2 f0 = __half22float2(__builtin_bit_cast(__half2, u.x));
+                const float2 f1 = __half22float2(__builtin_bit_cast(__half2, u.y));
+                buf[j] = make_float4(f0.x, f0.y, f1.x, f1.y);
+            } else {
+                buf[j] = tf4[i4];
+            }
+        }
+    }
+    if constexpr (MODE != 0) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int i4 = tid + j * MBS;
+            if (i4 < n4) { xib[j] = xi4[i4]; wpb[j] = wp4[i4]; }
+        }
+    }
     float s = 0.0f;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const int i4 = tid + j * MBS;
         if (i4 < n4) {
-            float4 a;
-            if constexpr (MODE == 0) {
-                a = xi4[i4];
-            } else if constexpr (T_F16) {
-                const uint2 u = th4[i4];
-                const float2 f0 = __half22float2(__builtin_bit_cast(__half2, u.x));
-                const float2 f1 = __half22float2(__builtin_bit_cast(__half2, u.y));
-                a = make_float4(f0.x, f0.y, f1.x, f1.y);
-            } else {
-                a = tf4[i4];
-            }
-            buf[j] = a;
+            const float4 a = buf[j];
             s += a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w;
         }
     }
@@ -138,7 +213,7 @@ __global__ void __launch_bounds__(MBS) k_gl_mix_row4(const float * __restrict__ 
             if constexpr (MODE == 0) {
                 v = make_float4(buf[j].x * r1, buf[j].y * r1, buf[j].z * r1, buf[j].w * r1);
             } else {
-                const float4 x = xi4[i4], w = wp4[i4];
+                const float4 x = xib[j], w = wpb[j];
                 v = make_float4(x.x + (buf[j].x * r1) * w.x, x.y + (buf[j].y * r1) * w.y,
                                 x.z + (buf[j].z * r1) * w.z, x.w + (buf[j].w * r1) * w.w);
             }
@@ -147,6 +222,13 @@ __global__ void __launch_bounds__(MBS) k_gl_mix_row4(const float * __restrict__ 
             s2 += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
         }
     }
+    // Prefetch wn4 ahead of the second reduction (xib/wpb are dead: 32 VGPRs live across barrier)
+    float4 wnb[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int i4 = tid + j * MBS;
+        if (i4 < n4) wnb[j] = wn4[i4];
+    }
     s2 = gl_block_sum<MBS>(s2, sh);
     const float r2 = rsqrtf(s2 / n + eps2);
 
@@ -154,7 +236,7 @@ __global__ void __launch_bounds__(MBS) k_gl_mix_row4(const float * __restrict__ 
     for (int j = 0; j < 4; ++j) {
         const int i4 = tid + j * MBS;
         if (i4 < n4) {
-            const float4 w = wn4[i4];
+            const float4 w = wnb[j];
             const float4 yi = make_float4((buf[j].x * r2) * w.x, (buf[j].y * r2) * w.y,
                                           (buf[j].z * r2) * w.z, (buf[j].w * r2) * w.w);
             if constexpr (OUT_MODE == 1) {
@@ -165,17 +247,13 @@ __global__ void __launch_bounds__(MBS) k_gl_mix_row4(const float * __restrict__ 
                 yf4[i4] = yi;
                 if constexpr (OUT_MODE == 2) {
                     const int b = i4 >> 3, c = tid & 7;
-                    float amax = fmaxf(fmaxf(fabsf(yi.x), fabsf(yi.y)), fmaxf(fabsf(yi.z), fabsf(yi.w)));
-#pragma unroll
-                    for (int o = 4; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o, 8));
+                    const float amax = gl_max8(fmaxf(fmaxf(fabsf(yi.x), fabsf(yi.y)), fmaxf(fabsf(yi.z), fabsf(yi.w))));
                     const float d = amax / 127.0f;
                     const int8_t q0 = amax == 0.0f ? 0 : (int8_t) roundf(yi.x / d);
                     const int8_t q1 = amax == 0.0f ? 0 : (int8_t) roundf(yi.y / d);
                     const int8_t q2 = amax == 0.0f ? 0 : (int8_t) roundf(yi.z / d);
                     const int8_t q3 = amax == 0.0f ? 0 : (int8_t) roundf(yi.w / d);
-                    int sum = (int) q0 + (int) q1 + (int) q2 + (int) q3;
-#pragma unroll
-                    for (int o = 4; o > 0; o >>= 1) sum += __shfl_xor(sum, o, 8);
+                    const int sum = gl_isum8((int) q0 + (int) q1 + (int) q2 + (int) q3);
                     gl_q8_1 * bq = yq + b;
                     bq->qs[4 * c] = q0; bq->qs[4 * c + 1] = q1; bq->qs[4 * c + 2] = q2; bq->qs[4 * c + 3] = q3;
                     if (c == 0) bq->ds = make_half2(d, d * sum);
@@ -189,7 +267,7 @@ __global__ void __launch_bounds__(MBS) k_gl_mix_row4(const float * __restrict__ 
     }
 }
 
-// single-block-per-row scalar fallback (E not a multiple of 32 or > 8192)
+// single-block-per-row scalar fallback (E not a multiple of 32 or > 8192) with 4-way load-ahead
 template <int MODE, bool T_F16, bool Y_F16, bool WRITE_Q8>
 __global__ void __launch_bounds__(MBS) k_gl_mix_row(const float * __restrict__ xi, const void * __restrict__ tv,
         const float * __restrict__ wp, float eps1, float * __restrict__ xo, const float * __restrict__ wn, float eps2,
@@ -204,13 +282,11 @@ __global__ void __launch_bounds__(MBS) k_gl_mix_row(const float * __restrict__ x
     __half * yh = Y_F16 ? (__half *) yv + ro : nullptr;
 
     float buf[MMAXJ];
-    float s = 0.0f;
     int nj = 0;
-    for (int i = threadIdx.x; i < n; i += MBS, ++nj) {
-        const float a = MODE == 0 ? xi[i] : (T_F16 ? __half2float(th[i]) : tf[i]);
-        buf[nj] = a;
-        s += a * a;
-    }
+    for (int i = threadIdx.x; i < n; i += MBS, ++nj)
+        buf[nj] = MODE == 0 ? xi[i] : (T_F16 ? __half2float(th[i]) : tf[i]);
+    float s = 0.0f;
+    for (int j = 0; j < nj; ++j) s += buf[j] * buf[j];
     s = gl_block_sum<MBS>(s, sh);
     const float r1 = rsqrtf(s / n + eps1);
 
@@ -307,7 +383,7 @@ static __device__ __forceinline__ void gl_qk_body(float * __restrict__ q, const 
         const float th = (float) p * inv_freq[d >> 1];
         float sn, c;
         sincosf(th, &sn, &c);
-        const float yp = __shfl_xor(y, 1, 64);
+        const float yp = g9_dppf<0xB1>(y);
         y = (d & 1) ? (yp * sn + y * c) : (y * c - yp * sn);
     }
     if (isq) { q[((int64_t) tk * Hq + h) * HD + d] = y; return; }
@@ -361,7 +437,7 @@ __global__ void __launch_bounds__(HD) k_gl_qk_h(const __half * __restrict__ qkvg
         const float r = rsqrtf(s / HD + eps);
         float y = (x * r) * qnd;
         if (rope) {
-            const float yp = __shfl_xor(y, 1, 64);
+            const float yp = g9_dppf<0xB1>(y);
             y = (d & 1) ? (yp * sn + y * cs) : (y * cs - yp * sn);
         }
         const int g = h / G, j = h % G;
@@ -373,7 +449,7 @@ __global__ void __launch_bounds__(HD) k_gl_qk_h(const __half * __restrict__ qkvg
         const float r = rsqrtf(s / HD + eps);
         float y = (x * r) * knd;
         if (rope) {
-            const float yp = __shfl_xor(y, 1, 64);
+            const float yp = g9_dppf<0xB1>(y);
             y = (d & 1) ? (yp * sn + y * cs) : (y * cs - yp * sn);
         }
         const int64_t o = (int64_t) gl_row(p, base, W) * kvrow + (int64_t) hk * HD + d;
@@ -591,47 +667,92 @@ __global__ void __launch_bounds__(256) k_gl_attn_batch1(const float * __restrict
 }
 
 // merge the chunks of (q head, token) in chunk order, times sigmoid(gate): W4Y 1 = q8 w4y, 2 = fp16 w4y, 0 = ao_ + optional q8_1.
-// The loads of 8 chunks are issued together, then summed one by one in chunk order (the sums of a chunk-at-a-time loop, bit for bit);
-// their (max, sum) pairs, the same for the whole block, are one scalar load.
+// For nch <= COMB_LDS (256: covers all default 1- and 2-card runs), the 128 threads cooperatively compute the chunk max M and
+// expf(m - M) weights once into LDS (128x fewer expf calls), skip HBM loads on empty / zero-weight chunks, and sum 8-chunk
+// batches in exact chunk order (bit-identical to the scalar fallback used above COMB_LDS).
 typedef float gl_f32x16 __attribute__((ext_vector_type(16), aligned(4)));
 template <int W4Y>
 __global__ void __launch_bounds__(HD) k_gl_comb(const float * __restrict__ part, const float * __restrict__ gate, float * __restrict__ ao,
         int nch, int Hq, int nt, int ntl, gl_q8_1 * __restrict__ aq, uint32_t * __restrict__ ylg) {
+    constexpr int COMB_LDS = 256, CB = 8;
+    __shared__ float sw[COMB_LDS], sl[COMB_LDS], sm[2];
     const int h = blockIdx.x, tk = blockIdx.y, d = threadIdx.x;
     const int64_t row = (int64_t) tk * Hq + h;
     const float * pm = part + (int64_t) nt * Hq * nch * HD + row * nch * 2;
     const float * pr = part + row * nch * HD + d;
-    const auto pm8 = [&](int c) { return *(const __attribute__((address_space(4))) gl_f32x16 *) (pm + 2 * c); };
-    constexpr int CB = 8;
-    const int n8 = nch & ~(CB - 1);
-    float M = -INFINITY;
-#pragma clang loop unroll(disable)
-    for (int c = 0; c < n8; c += CB) {
-        const gl_f32x16 ml = pm8(c);
-#pragma unroll
-        for (int k = 0; k < CB; ++k) M = fmaxf(M, ml[2 * k]);
-    }
-#pragma clang loop unroll(disable)
-    for (int c = n8; c < nch; ++c) M = fmaxf(M, pm[2 * c]);
-    float L = 0.0f, o = 0.0f;
-    auto add = [&](float m, float l, float p) {
-        if (m == -INFINITY) return;   // an empty chunk: its part was never written
-        const float w = expf(m - M);
-        L += l * w;
-        o += p * w;
-    };
-#pragma clang loop unroll(disable)
-    for (int c = 0; c < n8; c += CB) {
-        const gl_f32x16 ml = pm8(c);
-        float p[CB];
-#pragma unroll
-        for (int k = 0; k < CB; ++k) p[k] = pr[(int64_t) (c + k) * HD];
-#pragma unroll
-        for (int k = 0; k < CB; ++k) add(ml[2 * k], ml[2 * k + 1], p[k]);
-    }
-#pragma clang loop unroll(disable)
-    for (int c = n8; c < nch; ++c) add(pm[2 * c], pm[2 * c + 1], pr[(int64_t) c * HD]);
+    // Prefetch gate ahead of LDS barriers (g9_lsync leaves global loads in flight)
     const float g = gate[row * HD + d];
+    float L = 0.0f, o = 0.0f;
+    if (nch <= COMB_LDS) {
+        const float2 ml0 = d < nch ? ((const float2 *) pm)[d] : make_float2(-INFINITY, 0.0f);
+        const float2 ml1 = d + HD < nch ? ((const float2 *) pm)[d + HD] : make_float2(-INFINITY, 0.0f);
+        const float wm = g9_max64(fmaxf(ml0.x, ml1.x));
+        if ((d & 63) == 0) sm[d >> 6] = wm;
+        g9_lsync();
+        const float M = fmaxf(sm[0], sm[1]);
+        sw[d] = (d < nch && ml0.x != -INFINITY) ? expf(ml0.x - M) : 0.0f;
+        sl[d] = (d < nch && ml0.x != -INFINITY) ? ml0.y : 0.0f;
+        if (d + HD < nch) {
+            sw[d + HD] = ml1.x != -INFINITY ? expf(ml1.x - M) : 0.0f;
+            sl[d + HD] = ml1.x != -INFINITY ? ml1.y : 0.0f;
+        }
+        g9_lsync();
+        const int n8 = nch & ~(CB - 1);
+#pragma clang loop unroll(disable)
+        for (int c = 0; c < n8; c += CB) {
+            float w[CB], p[CB];
+            bool any = false;
+#pragma unroll
+            for (int k = 0; k < CB; ++k) { w[k] = sw[c + k]; any |= (w[k] != 0.0f); }
+            if (!any) continue;
+#pragma unroll
+            for (int k = 0; k < CB; ++k) p[k] = w[k] != 0.0f ? pr[(int64_t) (c + k) * HD] : 0.0f;
+#pragma unroll
+            for (int k = 0; k < CB; ++k) {
+                if (w[k] != 0.0f) {
+                    L += sl[c + k] * w[k];
+                    o += p[k] * w[k];
+                }
+            }
+        }
+#pragma clang loop unroll(disable)
+        for (int c = n8; c < nch; ++c) {
+            const float w = sw[c];
+            if (w != 0.0f) {
+                L += sl[c] * w;
+                o += pr[(int64_t) c * HD] * w;
+            }
+        }
+    } else {
+        const auto pm8 = [&](int c) { return *(const __attribute__((address_space(4))) gl_f32x16 *) (pm + 2 * c); };
+        const int n8 = nch & ~(CB - 1);
+        float M = -INFINITY;
+#pragma clang loop unroll(disable)
+        for (int c = 0; c < n8; c += CB) {
+            const gl_f32x16 ml = pm8(c);
+#pragma unroll
+            for (int k = 0; k < CB; ++k) M = fmaxf(M, ml[2 * k]);
+        }
+#pragma clang loop unroll(disable)
+        for (int c = n8; c < nch; ++c) M = fmaxf(M, pm[2 * c]);
+        auto add = [&](float m, float l, float p) {
+            if (m == -INFINITY) return;   // an empty chunk: its part was never written
+            const float w = expf(m - M);
+            L += l * w;
+            o += p * w;
+        };
+#pragma clang loop unroll(disable)
+        for (int c = 0; c < n8; c += CB) {
+            const gl_f32x16 ml = pm8(c);
+            float p[CB];
+#pragma unroll
+            for (int k = 0; k < CB; ++k) p[k] = pr[(int64_t) (c + k) * HD];
+#pragma unroll
+            for (int k = 0; k < CB; ++k) add(ml[2 * k], ml[2 * k + 1], p[k]);
+        }
+#pragma clang loop unroll(disable)
+        for (int c = n8; c < nch; ++c) add(pm[2 * c], pm[2 * c + 1], pr[(int64_t) c * HD]);
+    }
     const float v = (o / L) * (1.0f / (1.0f + expf(-g)));
     if constexpr (W4Y == 2) {
         glw4::store_lane_h(v, ylg, (h * HD + d) >> 5, tk, ntl, nt, d & 31);
@@ -898,6 +1019,27 @@ __host__ __device__ __forceinline__ int gl_ch2(int R, int cap) { return ((R + ca
 __host__ __device__ __forceinline__ int gl_lo(int p, int swa) { return swa > 0 && p >= swa ? p - swa + 1 : 0; }
 // rows (tokens) a lane holds in a block of TB tokens of G heads
 constexpr int gl_v2_rows(int G, int TB) { return TB * G > 16 ? TB * G / 16 : 1; }
+// Safe natural-alignment LDS row loader for MR in {1, 2, 3, 4}: MR == 3 reads 12 bytes at 4-byte alignment
+// (coalescing to ds_read_b96 without ext_vector_type(3)'s 16-byte alignment hazard).
+template <int MR> struct GlRowV { uint32_t v[MR]; };
+template <int MR> static __device__ __forceinline__ GlRowV<MR> gl_v2_load_row(const uint32_t (&src)[MR]) {
+    GlRowV<MR> r;
+    if constexpr (MR == 1) {
+        r.v[0] = src[0];
+    } else if constexpr (MR == 2) {
+        const uint2 u = *(const uint2 *) src;
+        r.v[0] = u.x; r.v[1] = u.y;
+    } else if constexpr (MR == 3) {
+        r.v[0] = src[0]; r.v[1] = src[1]; r.v[2] = src[2];
+    } else if constexpr (MR == 4) {
+        const uint4 u = *(const uint4 *) src;
+        r.v[0] = u.x; r.v[1] = u.y; r.v[2] = u.z; r.v[3] = u.w;
+    } else {
+#pragma unroll
+        for (int m = 0; m < MR; ++m) r.v[m] = src[m];
+    }
+    return r;
+}
 // chunks a token's keys are cut in at most. A window that slides over absolute chunks touches one more, a pass's later columns another
 __host__ __device__ __forceinline__ int gl_cap2(int nchmax, int swa) { return swa > 0 ? nchmax - 2 : nchmax; }
 
@@ -930,8 +1072,8 @@ static __device__ __forceinline__ void gl_attn_v2_body(const float * __restrict_
         float * __restrict__ part, int t0, int t1, int p0, int lo0, int base, int W, int swa, int64_t kvrow, int Hq, int nt, int nch, int cap, float scale) {
     constexpr int BK = 64, MR = gl_v2_rows(G, TB);
     static_assert(G == 16 || G == 8, "G");
+    static_assert(G == 16 || TB == 1 || (TB & 1) == 0, "G=8 requires TB == 1 or even TB");
     constexpr int UK = 8, UV = 4;   // iterations of the QK / PV loops unrolled together: 16 / 8 have more loads in flight than 128 VGPRs hold (spills)
-    typedef uint32_t rowv __attribute__((ext_vector_type(MR)));
     alignas(16) __shared__ uint32_t qs[HD / 2][16][MR];   // q * scale, dims (2i, 2i + 1)
     alignas(16) __shared__ uint32_t ps[BK / 2][16][MR];   // the tile's exps, keys (2i, 2i + 1)
     __shared__ uint4 kv[256];                            // K [32 dims][64 keys], then V [16 keys][128 dims]
@@ -986,7 +1128,7 @@ static __device__ __forceinline__ void gl_attn_v2_body(const float * __restrict_
 #pragma unroll
         for (int d = 0; d < 8; ++d) O[m][d] = 0.0f;
     }
-    __syncthreads();
+    g9_lsync();
 
 #pragma clang loop unroll(disable)
     for (int u = 0; u < nsw; ++u) {
@@ -1007,7 +1149,7 @@ static __device__ __forceinline__ void gl_attn_v2_body(const float * __restrict_
 #pragma unroll
                     for (int i = 0; i < 4; ++i) { ks[2 * i * BK] = (uint16_t) w[i]; ks[(2 * i + 1) * BK] = (uint16_t) (w[i] >> 16); }
                 }
-                __syncthreads();
+                g9_lsync();
                 cur = d0 + 32 < HD ? fetch_k(k0, d0 + 32) : fetch_v(k0);
                 const uint2 * ks2 = (const uint2 *) kv;
                 uint32_t acc[2][MR] = {};
@@ -1016,11 +1158,11 @@ static __device__ __forceinline__ void gl_attn_v2_body(const float * __restrict_
 #pragma unroll
                     for (int i = i0; i < i0 + UK; ++i) {
                         const uint2 e = ks2[2 * i * 16 + a], o = ks2[(2 * i + 1) * 16 + a];
-                        const rowv qv = *(const rowv *) qs[(d0 >> 1) + i][h];
+                        const GlRowV<MR> qv = gl_v2_load_row<MR>(qs[(d0 >> 1) + i][h]);
 #pragma unroll
                         for (int m = 0; m < MR; ++m) {
-                            acc[0][m] = gl_fa_fma_hi(o.x, qv[m], gl_fa_fma_lo(e.x, qv[m], acc[0][m]));
-                            acc[1][m] = gl_fa_fma_hi(o.y, qv[m], gl_fa_fma_lo(e.y, qv[m], acc[1][m]));
+                            acc[0][m] = gl_fa_fma_hi(o.x, qv.v[m], gl_fa_fma_lo(e.x, qv.v[m], acc[0][m]));
+                            acc[1][m] = gl_fa_fma_hi(o.y, qv.v[m], gl_fa_fma_lo(e.y, qv.v[m], acc[1][m]));
                         }
                     }
                 }
@@ -1029,7 +1171,7 @@ static __device__ __forceinline__ void gl_attn_v2_body(const float * __restrict_
                     s[m][0] = gl_mix_lo(acc[0][m], 1.0f, s[m][0]); s[m][1] = gl_mix_hi(acc[0][m], 1.0f, s[m][1]);
                     s[m][2] = gl_mix_lo(acc[1][m], 1.0f, s[m][2]); s[m][3] = gl_mix_hi(acc[1][m], 1.0f, s[m][3]);
                 }
-                __syncthreads();
+                g9_lsync();
             }
             // ---- online softmax. The tile's exps are relative to its own maximum: fp16 keeps their 11 bits however far the tile is
             // below the chunk's maximum (a long context's tail)
@@ -1043,18 +1185,14 @@ static __device__ __forceinline__ void gl_attn_v2_body(const float * __restrict_
 #pragma unroll
                     for (int i = 0; i < 4; ++i) { const int k = k0 + 4 * a + i; if (!on || k < lo || k > p) s[m][i] = NONE; }
                 }
-                float mt = fmaxf(fmaxf(s[m][0], s[m][1]), fmaxf(s[m][2], s[m][3]));
-#pragma unroll
-                for (int o = 8; o > 0; o >>= 1) mt = fmaxf(mt, __shfl_xor(mt, o, 16));
+                const float mt = gl_max16(fmaxf(fmaxf(s[m][0], s[m][1]), fmaxf(s[m][2], s[m][3])));
                 const bool none = mt < ISNONE;
                 const float mo = mx[m], mn = fmaxf(mo, mt), m0 = none ? 0.0f : mt;
                 const float corr = mo < ISNONE ? 0.0f : exp2f((mo - mn) * LOG2E);
                 wt[m] = none ? 0.0f : exp2f((mt - mn) * LOG2E);
                 const float e0 = exp2f((s[m][0] - m0) * LOG2E), e1 = exp2f((s[m][1] - m0) * LOG2E);
                 const float e2 = exp2f((s[m][2] - m0) * LOG2E), e3 = exp2f((s[m][3] - m0) * LOG2E);
-                float ls = (e0 + e1) + (e2 + e3);
-#pragma unroll
-                for (int o = 8; o > 0; o >>= 1) ls += __shfl_xor(ls, o, 16);
+                const float ls = gl_sum16((e0 + e1) + (e2 + e3));
                 l[m] = l[m] * corr + ls * wt[m];
                 mx[m] = mn;
 #pragma unroll
@@ -1067,7 +1205,7 @@ static __device__ __forceinline__ void gl_attn_v2_body(const float * __restrict_
 #pragma clang loop unroll(disable)
             for (int ks0 = 0; ks0 < BK; ks0 += 16) {
                 kv[tid] = cur;
-                __syncthreads();
+                g9_lsync();
                 if (ks0 + 16 < BK) cur = fetch_v(k0 + ks0 + 16);
                 else if (k0 + BK < k1) cur = fetch_k(k0 + BK, 0);
 #pragma clang loop unroll(disable)
@@ -1075,15 +1213,15 @@ static __device__ __forceinline__ void gl_attn_v2_body(const float * __restrict_
 #pragma unroll
                     for (int i = i0; i < i0 + UV; ++i) {
                         const uint4 e = kv[2 * i * 16 + a], o = kv[(2 * i + 1) * 16 + a];
-                        const rowv pv = *(const rowv *) ps[(ks0 >> 1) + i][h];
+                        const GlRowV<MR> pv = gl_v2_load_row<MR>(ps[(ks0 >> 1) + i][h]);
                         const uint32_t ea[4] = {e.x, e.y, e.z, e.w}, oa[4] = {o.x, o.y, o.z, o.w};
 #pragma unroll
                         for (int n = 0; n < 4; ++n)
 #pragma unroll
-                            for (int m = 0; m < MR; ++m) acc[n][m] = gl_fa_fma_hi(oa[n], pv[m], gl_fa_fma_lo(ea[n], pv[m], acc[n][m]));
+                            for (int m = 0; m < MR; ++m) acc[n][m] = gl_fa_fma_hi(oa[n], pv.v[m], gl_fa_fma_lo(ea[n], pv.v[m], acc[n][m]));
                     }
                 }
-                __syncthreads();
+                g9_lsync();
             }
 #pragma unroll
             for (int m = 0; m < MR; ++m)
@@ -1243,10 +1381,10 @@ static __device__ __forceinline__ void gl_attn_lb_body(const float * __restrict_
         int Hq, int Hkv, int nt, int nch, int cap, float scale) {
     constexpr int BK = 64, MR = gl_v2_rows(G, TB);
     static_assert(G == 16 || G == 8, "G");
+    static_assert(G == 16 || TB == 1 || (TB & 1) == 0, "G=8 requires TB == 1 or even TB");
     constexpr int UK = 8, UV = 4;
     constexpr KvQuantType KTY = kv_rotor_k_type(TY), VTY = kv_rotor_v_type(TY);
     constexpr int RBK = (int) kv_rotor_row_bytes(KTY, HD), RBV = (int) kv_rotor_row_bytes(VTY, HD);
-    typedef uint32_t rowv __attribute__((ext_vector_type(MR)));
     alignas(16) __shared__ uint32_t qs[HD / 2][16][MR];
     alignas(16) __shared__ uint32_t ps[BK / 2][16][MR];
     __shared__ uint4 kv[256];
@@ -1309,7 +1447,7 @@ static __device__ __forceinline__ void gl_attn_lb_body(const float * __restrict_
 #pragma unroll
         for (int d = 0; d < 8; ++d) O[m][d] = 0.0f;
     }
-    __syncthreads();
+    g9_lsync();
 
 #pragma clang loop unroll(disable)
     for (int u = 0; u < nsw; ++u) {
@@ -1339,7 +1477,7 @@ static __device__ __forceinline__ void gl_attn_lb_body(const float * __restrict_
 #pragma unroll
                     for (int i = 0; i < 4; ++i) { ks[2 * i * BK] = (uint16_t) w[i]; ks[(2 * i + 1) * BK] = (uint16_t) (w[i] >> 16); }
                 }
-                __syncthreads();
+                g9_lsync();
                 cur = d0 + 32 < HD ? fetch_k(t, d0 + 32) : fetch_v(t, 0);
                 const uint2 * ks2 = (const uint2 *) kv;
                 uint32_t acc[2][MR] = {};
@@ -1348,11 +1486,11 @@ static __device__ __forceinline__ void gl_attn_lb_body(const float * __restrict_
 #pragma unroll
                     for (int i = i0; i < i0 + UK; ++i) {
                         const uint2 e = ks2[2 * i * 16 + a], o = ks2[(2 * i + 1) * 16 + a];
-                        const rowv qv = *(const rowv *) qs[(d0 >> 1) + i][h];
+                        const GlRowV<MR> qv = gl_v2_load_row<MR>(qs[(d0 >> 1) + i][h]);
 #pragma unroll
                         for (int m = 0; m < MR; ++m) {
-                            acc[0][m] = gl_fa_fma_hi(o.x, qv[m], gl_fa_fma_lo(e.x, qv[m], acc[0][m]));
-                            acc[1][m] = gl_fa_fma_hi(o.y, qv[m], gl_fa_fma_lo(e.y, qv[m], acc[1][m]));
+                            acc[0][m] = gl_fa_fma_hi(o.x, qv.v[m], gl_fa_fma_lo(e.x, qv.v[m], acc[0][m]));
+                            acc[1][m] = gl_fa_fma_hi(o.y, qv.v[m], gl_fa_fma_lo(e.y, qv.v[m], acc[1][m]));
                         }
                     }
                 }
@@ -1361,7 +1499,7 @@ static __device__ __forceinline__ void gl_attn_lb_body(const float * __restrict_
                     s[m][0] = gl_mix_lo(acc[0][m], 1.0f, s[m][0]); s[m][1] = gl_mix_hi(acc[0][m], 1.0f, s[m][1]);
                     s[m][2] = gl_mix_lo(acc[1][m], 1.0f, s[m][2]); s[m][3] = gl_mix_hi(acc[1][m], 1.0f, s[m][3]);
                 }
-                __syncthreads();
+                g9_lsync();
             }
             // ---- online softmax
             const bool all = nsw == 1 && t1 - t0 == TB - 1 && low(t) && t.k0 >= LB_SINK && t.k0 + BK <= r0;   // nothing to mask
@@ -1378,18 +1516,14 @@ static __device__ __forceinline__ void gl_attn_lb_body(const float * __restrict_
                         if (!on || k > p || lowk != low(t)) s[m][i] = NONE;
                     }
                 }
-                float mt = fmaxf(fmaxf(s[m][0], s[m][1]), fmaxf(s[m][2], s[m][3]));
-#pragma unroll
-                for (int o = 8; o > 0; o >>= 1) mt = fmaxf(mt, __shfl_xor(mt, o, 16));
+                const float mt = gl_max16(fmaxf(fmaxf(s[m][0], s[m][1]), fmaxf(s[m][2], s[m][3])));
                 const bool none = mt < ISNONE;
                 const float mo = mx[m], mn = fmaxf(mo, mt), m0 = none ? 0.0f : mt;
                 const float corr = mo < ISNONE ? 0.0f : exp2f((mo - mn) * LOG2E);
                 wt[m] = none ? 0.0f : exp2f((mt - mn) * LOG2E);
                 const float e0 = exp2f((s[m][0] - m0) * LOG2E), e1 = exp2f((s[m][1] - m0) * LOG2E);
                 const float e2 = exp2f((s[m][2] - m0) * LOG2E), e3 = exp2f((s[m][3] - m0) * LOG2E);
-                float ls = (e0 + e1) + (e2 + e3);
-#pragma unroll
-                for (int o = 8; o > 0; o >>= 1) ls += __shfl_xor(ls, o, 16);
+                const float ls = gl_sum16((e0 + e1) + (e2 + e3));
                 l[m] = l[m] * corr + ls * wt[m];
                 mx[m] = mn;
 #pragma unroll
@@ -1402,7 +1536,7 @@ static __device__ __forceinline__ void gl_attn_lb_body(const float * __restrict_
 #pragma clang loop unroll(disable)
             for (int ks0 = 0; ks0 < BK; ks0 += 16) {
                 kv[tid] = low(t) ? gl_lb_open<VTY>(cur) : cur;
-                __syncthreads();
+                g9_lsync();
                 if (ks0 + 16 < BK) cur = fetch_v(t, ks0 + 16);
                 else if (nx.run < 3) cur = fetch_k(nx, 0);
 #pragma clang loop unroll(disable)
@@ -1410,15 +1544,15 @@ static __device__ __forceinline__ void gl_attn_lb_body(const float * __restrict_
 #pragma unroll
                     for (int i = i0; i < i0 + UV; ++i) {
                         const uint4 e = kv[2 * i * 16 + a], o = kv[(2 * i + 1) * 16 + a];
-                        const rowv pv = *(const rowv *) ps[(ks0 >> 1) + i][h];
+                        const GlRowV<MR> pv = gl_v2_load_row<MR>(ps[(ks0 >> 1) + i][h]);
                         const uint32_t ea[4] = {e.x, e.y, e.z, e.w}, oa[4] = {o.x, o.y, o.z, o.w};
 #pragma unroll
                         for (int n = 0; n < 4; ++n)
 #pragma unroll
-                            for (int m = 0; m < MR; ++m) acc[n][m] = gl_fa_fma_hi(oa[n], pv[m], gl_fa_fma_lo(ea[n], pv[m], acc[n][m]));
+                            for (int m = 0; m < MR; ++m) acc[n][m] = gl_fa_fma_hi(oa[n], pv.v[m], gl_fa_fma_lo(ea[n], pv.v[m], acc[n][m]));
                     }
                 }
-                __syncthreads();
+                g9_lsync();
             }
 #pragma unroll
             for (int m = 0; m < MR; ++m)
@@ -2610,6 +2744,10 @@ template <int MAX8 = 8, int MAX16 = 4, class F> static void gl_with_block(int G,
         else if (nt == 2) f(g, std::integral_constant<int, 2>{});
         else if constexpr (decltype(g)::value == 8) {
             if (nt <= 4) f(g, std::integral_constant<int, 4>{}); else f(g, std::integral_constant<int, MAX8>{});
+        } else if constexpr (MAX16 >= 3) {
+            // 3-column blocks for nt in {3, 5, 6, 9} launch the same number of K/V-reading blocks as TB=4 with 25% less ALU/LDS
+            if (nt == 3 || nt == 5 || nt == 6 || nt == 9) f(g, std::integral_constant<int, 3>{});
+            else f(g, std::integral_constant<int, MAX16>{});
         } else f(g, std::integral_constant<int, MAX16>{});
     });
 }
