@@ -60,6 +60,15 @@ public:
     // Opt into the fused dequant-in-register v_pk_fma_f16 prefill GEMM (G9_GEMM_FUSED, default 0; gemm_f16_fused.inc).
     void set_fused(bool on) { fused_ = on; }
     void set_stream(hipStream_t s);   // the old one must be idle
+    // Exact sum of currently allocated transient DevBuf scratch bytes in Gemm.
+    size_t scratch_bytes() const;
+    // Syncs active streams (if any scratch is allocated), frees all transient scratch DevBufs, resets schedule/slot
+    // state, and returns the bytes freed. Subsequent GEMM/attn calls reallocate lazily with identical results.
+    size_t release_scratch();
+    // Releases scratch automatically when G9_GEMM_TRANSIENT=1 is enabled.
+    void end_prefill();
+    bool transient() const { return transient_; }
+    bool single_slot() const { return single_slot_; }
     // causal attention of nt query tokens at positions pbase .. pbase + nt - 1 over an f16 KV cache (key row stride
     // n_head_kv * hd halves): ao[nt][n_head][hd] = softmax(scale q k^T) v * sigmoid(gate) (gate null: no gate); q / gate [nt][n_head][hd] fp32
     void attn(const float * q, const void * kc, const void * vc, const float * gate, float * ao, int nt, int pbase,
@@ -101,6 +110,8 @@ private:
     int pos_ = 0;
     bool off_ = false, pipe_ = true;
     bool prof_ = false;
+    bool transient_ = false;       // G9_GEMM_TRANSIENT=1 (default 0): release scratch at end_prefill()
+    bool single_slot_ = false;     // G9_GEMM_1SLOT=1 (default 0): disable slot_[1] double buffering
 };
 
 } // namespace g9

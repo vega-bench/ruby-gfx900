@@ -54,9 +54,19 @@
 //                             PV in packed fp16; at most 128 chunks a column unless G9_GL_NCH is set. 0: k_gl_attn (a column a block).
 //                             Either way forward_n == decode() bit for bit; the two kernels' logits differ in the last bits.
 //   G9_RS_P2P (2)             tensor split all-reduce buffers in the reading card's VRAM, written over P2P (tsplit.inc; four cards: comm_n.h).
+//
+// Wave 23 VRAM & context capacity knobs (all opt-in, default off = 100% bit-identical to baseline):
+//   G9_GL_VISION_LAZY (0)     1: zero-idle-VRAM streaming ViT-G/14 vision tower (allocates 2-slot streaming buffers transiently
+//                             only during image encode(), freeing ~1.21 GiB idle VRAM on Card 0 for text-only KV).
+//   G9_GL_SWA_KV (f16)        q8_0: compress all 39 sliding-window attention layers' K/V cache to symmetric q8_0 per 32-dim block
+//                             (136 B/head/tok vs 256 B f16: 1.88x smaller per slot across all decode, verify, tree, batch and prefill paths).
+//   G9_GL_HOST_LAYERS (0)     N or auto: keep FFN matrices (ffn_gate/up/down) of the last N layers in zero-copy mapped pinned host RAM
+//                             (hipHostMallocMapped | hipHostMallocPortable, GPU-readable over GTT) so 30B fits on a single 16 GiB MI25.
 #pragma once
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -276,6 +286,165 @@ inline int gl_tree_merge_branch(GlTreeSpec & tree, const int32_t * branch, int n
     return added;
 }
 
+// ---- Wave 23 Track B: VRAM & Context Capacity helpers (host-only safe, shared by GPU kernels, fit & unit tests) ----
+
+// 1. G9_GL_VISION_LAZY (default 0): zero-idle-VRAM streaming GPU vision tower.
+inline bool gl_parse_vision_lazy(const char * v) {
+    if (!v || !*v) return false;
+    return std::atoi(v) != 0;
+}
+inline bool gl_env_vision_lazy() { return gl_parse_vision_lazy(std::getenv("G9_GL_VISION_LAZY")); }
+inline size_t gl_vision_idle_vram_bytes(bool lazy, size_t eager_vram_bytes) { return lazy ? 0 : eager_vram_bytes; }
+
+// 2. G9_GL_SWA_KV=f16|q8_0 (default f16): symmetric q8_0 per 32-dim block for all SWA layers.
+// Layout per (token, kv_head) row of D = 128 dims: int8_t q[128] + uint16_t sc[4] (IEEE-754 fp16) = 136 bytes (8-byte aligned).
+constexpr int GL_SWA_Q8_BLOCK = 32;
+constexpr size_t gl_swa_q8_row_bytes(int D) { return (size_t) D + (size_t) (D / GL_SWA_Q8_BLOCK) * 2; }
+constexpr size_t gl_swa_row_bytes(bool swa_q8, int D) { return swa_q8 ? gl_swa_q8_row_bytes(D) : (size_t) D * 2; }
+constexpr size_t GL_SWA_Q8_ROW_BYTES = gl_swa_q8_row_bytes(128);
+static_assert(GL_SWA_Q8_ROW_BYTES == 136, "SWA q8_0 head row must be 136 bytes");
+static_assert(gl_swa_row_bytes(false, 128) == 256, "SWA f16 head row must be 256 bytes");
+
+inline bool gl_parse_swa_kv(const char * v) {
+    if (!v || !*v || std::strcmp(v, "f16") == 0) return false;
+    if (std::strcmp(v, "q8_0") == 0) return true;
+    throw std::runtime_error(std::string("G9_GL_SWA_KV=") + v + ": expected f16 or q8_0");
+}
+inline bool gl_env_swa_kv_q8() { return gl_parse_swa_kv(std::getenv("G9_GL_SWA_KV")); }
+
+// IEEE-754 f32 <-> f16 (ties to even, matching kv_rotor.h's kvr_f2h / kvr_h2f bit-for-bit on host)
+inline uint16_t gl_f32_to_f16(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    const uint32_t sg = (u >> 16) & 0x8000u, a = u & 0x7fffffffu;
+    if (a >= 0x7f800000u) return (uint16_t) (sg | (a > 0x7f800000u ? 0x7e00u : 0x7c00u));
+    if (a >= 0x477ff000u) return (uint16_t) (sg | 0x7c00u);
+    if (a < 0x38800000u) {
+        float af;
+        std::memcpy(&af, &a, 4);
+        return (uint16_t) (sg | (uint32_t) std::rintf(af * 16777216.0f));
+    }
+    const uint32_t m = a - 0x38000000u;
+    return (uint16_t) (sg | ((m + 0x0fffu + ((m >> 13) & 1u)) >> 13));
+}
+inline float gl_f16_to_f32(uint16_t h) {
+    const uint32_t sg = (uint32_t) (h & 0x8000u) << 16, e = (h >> 10) & 31u, m = h & 0x3ffu;
+    uint32_t u;
+    if (e == 0) {
+        const float sub = (float) m * (1.0f / 16777216.0f);
+        std::memcpy(&u, &sub, 4);
+        u |= sg;
+    } else {
+        u = sg | (e == 31u ? 0x7f800000u : (e + 112u) << 23) | (m << 13);
+    }
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+// Host reference pack/unpack for SWA q8_0 rows (matches GPU gl_swa_q8_store / gl_swa_q8_open bit-for-bit)
+inline void gl_swa_q8_pack(const float * x, int D, uint8_t * row) {
+    const int nb = D / GL_SWA_Q8_BLOCK;
+    for (int b = 0; b < nb; ++b) {
+        const float * xb = x + b * GL_SWA_Q8_BLOCK;
+        float amax = 0.0f;
+        for (int i = 0; i < GL_SWA_Q8_BLOCK; ++i) {
+            const float a = std::fabs(xb[i]);
+            if (a > amax) amax = a;
+        }
+        const uint16_t sh = gl_f32_to_f16(amax * (1.0f / 127.0f));
+        const float sf = gl_f16_to_f32(sh);
+        const float inv = sf > 0.0f ? 1.0f / sf : 0.0f;
+        std::memcpy(row + D + b * 2, &sh, 2);
+        for (int i = 0; i < GL_SWA_Q8_BLOCK; ++i) {
+            const float v = std::rintf(xb[i] * inv);
+            const int q = (int) std::max(-127.0f, std::min(127.0f, v));
+            row[b * GL_SWA_Q8_BLOCK + i] = (uint8_t) (int8_t) q;
+        }
+    }
+}
+inline void gl_swa_q8_unpack(const uint8_t * row, int D, float * out) {
+    const int nb = D / GL_SWA_Q8_BLOCK;
+    for (int b = 0; b < nb; ++b) {
+        uint16_t sh;
+        std::memcpy(&sh, row + D + b * 2, 2);
+        const float sf = gl_f16_to_f32(sh);
+        for (int i = 0; i < GL_SWA_Q8_BLOCK; ++i)
+            out[b * GL_SWA_Q8_BLOCK + i] = sf * (float) (int8_t) row[b * GL_SWA_Q8_BLOCK + i];
+    }
+}
+
+// 3. G9_GL_HOST_LAYERS=0|N|auto (default 0): keep FFN weights (gate/up/down) of last N layers in pinned mapped GTT RAM.
+struct GlHostLayersSpec {
+    bool is_auto = false;
+    int explicit_n = 0;
+    bool was_set = false;
+};
+
+inline GlHostLayersSpec gl_parse_host_layers(const char * v) {
+    GlHostLayersSpec s{};
+    if (!v || !*v) return s;
+    s.was_set = true;
+    if (std::strcmp(v, "auto") == 0) { s.is_auto = true; return s; }
+    char * end = nullptr;
+    const bool digit0 = v[0] >= '0' && v[0] <= '9';
+    const long val = digit0 ? std::strtol(v, &end, 10) : -1;
+    if (!digit0 || !end || *end != '\0' || end == v || val < 0 || val > 10000)
+        throw std::runtime_error(std::string("G9_GL_HOST_LAYERS=") + v + ": expected non-negative integer or \"auto\"");
+    s.explicit_n = (int) val;
+    return s;
+}
+inline GlHostLayersSpec gl_env_host_layers() { return gl_parse_host_layers(std::getenv("G9_GL_HOST_LAYERS")); }
+
+struct GlHostLayersPlan {
+    int n_layers = 0;
+    size_t saved_bytes = 0;
+};
+
+inline GlHostLayersPlan gl_plan_host_layers(const GlHostLayersSpec & spec, size_t free_vram, size_t non_weight_bytes,
+                                            size_t total_weight_bytes, const std::vector<size_t> & ffn_layer_bytes) {
+    const int L = (int) ffn_layer_bytes.size();
+    GlHostLayersPlan plan{};
+    if (!spec.is_auto) {
+        plan.n_layers = std::max(0, std::min(L, spec.explicit_n));
+        for (int il = L - plan.n_layers; il < L; ++il) plan.saved_bytes += ffn_layer_bytes[(size_t) il];
+        return plan;
+    }
+    const size_t total_need = total_weight_bytes + non_weight_bytes;
+    if (total_need <= free_vram) return plan;
+    const size_t deficit = total_need - free_vram;
+    for (int il = L - 1; il >= 0 && plan.saved_bytes < deficit; --il) {
+        plan.saved_bytes += ffn_layer_bytes[(size_t) il];
+        ++plan.n_layers;
+    }
+    return plan;
+}
+
+inline int gl_tensor_layer_idx(const std::string & name) {
+    if (name.rfind("blk.", 0) != 0) return -1;
+    const size_t dot = name.find('.', 4);
+    if (dot == std::string::npos || dot == 4) return -1;
+    int il = 0;
+    for (size_t i = 4; i < dot; ++i) {
+        if (name[i] < '0' || name[i] > '9') return -1;
+        il = il * 10 + (name[i] - '0');
+    }
+    return il;
+}
+inline bool gl_is_ffn_weight_name(const std::string & name) {
+    for (const char * s : {".ffn_gate.weight", ".ffn_up.weight", ".ffn_down.weight"}) {
+        const size_t n = std::strlen(s);
+        if (name.size() > n && name.compare(name.size() - n, n, s) == 0) return true;
+    }
+    return false;
+}
+inline bool gl_is_host_ffn_tensor(const std::string & name, int n_layer, int host_layers) {
+    if (host_layers <= 0) return false;
+    if (!gl_is_ffn_weight_name(name)) return false;
+    const int il = gl_tensor_layer_idx(name);
+    return il >= 0 && il >= n_layer - host_layers && il < n_layer;
+}
+
 } // namespace g9
 
 #ifndef G9_GL_TREE_HEADER_ONLY
@@ -397,6 +566,9 @@ public:
     int swa_base() const { return sbase_; }   // the oldest position the sliding-window rings hold
     int swa_rows() const { return W_; }
     KvQuantType kv_type() const { return kvq_; }   // of the global layers' rows
+    bool swa_q8() const { return swa_q8_; }        // G9_GL_SWA_KV=q8_0
+    int host_layers() const { return host_layers_; }
+    size_t host_ffn_bytes() const { return host_ffn_bytes_; }
 
     // ---- checkpoints (ckpt.h) of a state at n_past(): what a rewind cannot get back, the sliding-window rings. rank 0: this
     // card's; 1: those of ALL the other cards, one after the other, each region with its stream (empty without a tensor split)
@@ -467,6 +639,8 @@ private:
     template <class F> void ts_each(F f);     // f(rank, its object) on every rank's thread
     const Glimmer & at(int rank) const;       // rank's object
     void load_ffn(const std::function<V4Layout(const TensorInfo &)> & layout_fn);
+    void load_host_ffn(const std::function<V4Layout(const TensorInfo &)> & layout_fn,
+                       const std::function<TensorSlice(const TensorInfo &)> & cut, bool ff_own, int parts);
     bool ts_fan() const;
     void ts_sum(float * x, size_t n);
     void ts_sum_h(const void * x_in, float * out, size_t n);
@@ -520,14 +694,24 @@ private:
     int rank_ = 0, ranks_ = 1, dev_ = 0;
     int ff_min_ = 0;                          // the narrowest rank's FFN width: what the ranks decide alike goes by it
     DevBuf ffn_;                              // the FFN matrices when n_ff does not divide evenly (load_ffn)
+    void * ffn_host_ = nullptr;               // pinned mapped host slab for G9_GL_HOST_LAYERS (freed with hipHostFree)
+    int host_layers_ = 0;                     // trailing layers whose FFN matrices live in pinned GTT
+    size_t host_ffn_bytes_ = 0;
     bool lm_split_ = false;
     int64_t v_loc_ = 0, v_off_ = 0;           // this rank's lm_head rows (n_vocab / n_ranks() under lm_split_) and vocab offset
 
     // KV: per layer K, V, the slots' one after the other; SWA layers a ring of W_ rows
     std::vector<DevBuf> kc_, vc_;
+    bool swa_q8_ = false;                     // G9_GL_SWA_KV=q8_0: 39 SWA layers in symmetric q8_0 (136 B/head/tok)
     int64_t kv_slot(int il) const { return (int64_t) (c_.is_swa[il] ? W_ : o_.n_ctx) * kvrow_; }   // halves a slot (fp16 rows)
-    size_t k_row_bytes(int il) const { return c_.n_head_kv * kv_rotor_row_bytes(lowbit(il) ? kv_rotor_k_type(kvq_) : KvQuantType::F16, c_.head_dim); }
-    size_t v_row_bytes(int il) const { return c_.n_head_kv * kv_rotor_row_bytes(lowbit(il) ? kv_rotor_v_type(kvq_) : KvQuantType::F16, c_.head_dim); }
+    size_t k_row_bytes(int il) const {
+        return (size_t) c_.n_head_kv * (c_.is_swa[il] && swa_q8_ ? gl_swa_q8_row_bytes(c_.head_dim)
+            : kv_rotor_row_bytes(lowbit(il) ? kv_rotor_k_type(kvq_) : KvQuantType::F16, c_.head_dim));
+    }
+    size_t v_row_bytes(int il) const {
+        return (size_t) c_.n_head_kv * (c_.is_swa[il] && swa_q8_ ? gl_swa_q8_row_bytes(c_.head_dim)
+            : kv_rotor_row_bytes(lowbit(il) ? kv_rotor_v_type(kvq_) : KvQuantType::F16, c_.head_dim));
+    }
     size_t k_bytes(int il) const { return (size_t) (c_.is_swa[il] ? W_ : o_.n_ctx) * k_row_bytes(il); }   // a slot
     size_t v_bytes(int il) const { return (size_t) (c_.is_swa[il] ? W_ : o_.n_ctx) * v_row_bytes(il); }
     void * Kc(int il) const { return kc_[il].as<char>() + slot_ * k_bytes(il); }                          // the active slot's
@@ -572,6 +756,7 @@ private:
     float * pin_ = nullptr;                   // pinned input rows (T_ x n_embd)
     hipEvent_t pin_ev_ = nullptr;
     DevBuf as_, ap_, aq_, ao2_;               // prefill attention scratch
+    DevBuf swa_dk_, swa_dv_;                  // rocBLAS prefill fallback: tile dequant scratch for G9_GL_SWA_KV=q8_0
     DevBuf ml_, ao_acc_, tile_w_;             // K-tiled online softmax scratch
     size_t att_budget_ = 0;
     int attn_bk_ = 1024;                      // G9_GL_ATTN_BK: key tile size for prefill attention

@@ -385,3 +385,62 @@ __global__ void __launch_bounds__(64 * BW) k_qs_score(const float * __restrict__
         sc[(int64_t) (qb + q) * ldsc + j] = s * scale;
     }
 }
+
+// k_qsa_score_ip_q8 for a prompt group, without LDS: a wave = 64 blocks, QT queries as SGPR operands.
+// Reads 8 coalesced uint4 pieces (16 int8 dims each) + 4 fp16 scales (32 dims/group) from piece-major ip_q8 (136 B/block).
+// Accumulation order matches k_qsa_score_ip_q8 bit-for-bit.
+template <int NH, int QT, int BW>
+__global__ void __launch_bounds__(64 * BW) k_qs_score_ip_q8(const float * __restrict__ qi, const uint8_t * __restrict__ ip, float * __restrict__ sc,
+                                                            int64_t ldsc, int nq, QInt<&Q4Step::past> t0_, int P, float scale) {
+    const int t0 = t0_.get();
+    constexpr int DI = 128;
+    const int qb = blockIdx.y * QT, j = blockIdx.x * 64 * BW + threadIdx.x;
+    const int nqt = min(QT, nq - qb);
+    if (j >= (t0 + qb + nqt) / P) return;   // not visible to the tile's last query
+    const int64_t g = (int64_t) (j >> 6);
+    const int lane = j & 63, gs = (int) (g & 7);
+    const uint8_t * grp = ip + g * (int64_t) (64 * Q4_IP_Q8_BYTES);
+    const uint4 * kp = (const uint4 *) grp + lane;
+    const __half * ks = (const __half *) (grp + 8192 + (lane << 3));
+    const float kscale[4] = {__half2float(ks[0]), __half2float(ks[1]), __half2float(ks[2]), __half2float(ks[3])};
+    const QS_CAS float * qp = (const QS_CAS float *) (qi + (int64_t) qb * NH * DI);
+    float dot[QT][NH], d0[QT][NH], d1[QT][NH];
+#pragma unroll
+    for (int q = 0; q < QT; ++q)
+#pragma unroll
+        for (int h = 0; h < NH; ++h) dot[q][h] = d0[q][h] = d1[q][h] = 0.0f;
+    uint4 kw = kp[gs * 64];
+#pragma unroll
+    for (int u = 0; u < 8; ++u) {
+        uint4 kn;
+        if (u + 1 < 8) kn = kp[((u + 1 + gs) & 7) * 64];
+        const int8_t * kv = (const int8_t *) &kw;
+        float kf[16];
+#pragma unroll
+        for (int e = 0; e < 16; ++e) kf[e] = (float) kv[e];
+#pragma unroll
+        for (int q = 0; q < QT; ++q) {
+            const int qr = min(q, nqt - 1);
+#pragma unroll
+            for (int h = 0; h < NH; ++h) {
+                const QS_CAS float * qh = qp + (qr * NH + h) * DI + 16 * u;
+                const qs_f8 y0 = *(const QS_CAS qs_f8 *) qh;
+                const qs_f8 y1 = *(const QS_CAS qs_f8 *) (qh + 8);
+#pragma unroll
+                for (int e = 0; e < 4; ++e) { d0[q][h] += y0[2 * e] * kf[2 * e]; d1[q][h] += y0[2 * e + 1] * kf[2 * e + 1]; }
+#pragma unroll
+                for (int e = 0; e < 4; ++e) { d0[q][h] += y1[2 * e] * kf[8 + 2 * e]; d1[q][h] += y1[2 * e + 1] * kf[8 + 2 * e + 1]; }
+                if (u & 1) { dot[q][h] += (d0[q][h] + d1[q][h]) * kscale[u >> 1]; d0[q][h] = d1[q][h] = 0.0f; }
+            }
+        }
+        kw = kn;
+    }
+#pragma unroll
+    for (int q = 0; q < QT; ++q) {
+        if (q >= nqt || j >= (t0 + qb + q + 1) / P) continue;
+        float s = 0.0f;
+#pragma unroll
+        for (int h = 0; h < NH; ++h) s += fmaxf(dot[q][h], 0.0f);
+        sc[(int64_t) (qb + q) * ldsc + j] = s * scale;
+    }
+}

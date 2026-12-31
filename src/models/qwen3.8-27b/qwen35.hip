@@ -2151,7 +2151,7 @@ __global__ void __launch_bounds__(256) k_attn_splitq_q8(const float * __restrict
 // serial loop ran ~27 GB/s at 256 chunks (3.66 ms a token at 258K f16). nch <= ATTN_NCH_MAX.
 #define ATTN_NCH_MAX 1024
 #define ATTN_CG 16
-template <int QB, int GW>
+template <int QB, int GW, bool HAS_GATE = true>
 static __device__ __forceinline__ float attn_combine_body(const float * __restrict__ part, const float * __restrict__ gate,
                                float * __restrict__ out, int nch, int n_head, int h, int by) {
     constexpr int HD = 256, BT = QB * GW * 64;
@@ -2216,19 +2216,24 @@ static __device__ __forceinline__ float attn_combine_body(const float * __restri
         }
     }
     if (gs == 0) {
-        const float gg = gate[h * HD + d];
-        const float v = (n / den) * (1.0f / (1.0f + expf(-gg)));
+        float v;
+        if constexpr (HAS_GATE) {
+            const float gg = gate[h * HD + d];
+            v = (n / den) * (1.0f / (1.0f + expf(-gg)));
+        } else {
+            v = n / den;
+        }
         out[h * HD + d] = v;
         return v;   // R8 also packs this same lane's value into q8_1
     }
     return 0.0f;    // non-writers, unused
 }
 
-template <int QB, int GW>
+template <int QB, int GW, bool HAS_GATE = true>
 __global__ void __launch_bounds__(QB * GW * 64) k_attn_combine(const float * __restrict__ part, const float * __restrict__ gate,
                                float * __restrict__ out, int nch, int n_head, block_q8_1 * __restrict__ qo = nullptr) {
     const CodePf<44> cpf_(threadIdx.x, blockIdx.y == 0);
-    const float v = attn_combine_body<QB, GW>(part, gate, out, nch, n_head, blockIdx.x, blockIdx.y);
+    const float v = attn_combine_body<QB, GW, HAS_GATE>(part, gate, out, nch, n_head, blockIdx.x, blockIdx.y);
     if (qo) {
         const int t = threadIdx.x, w = t / 64, qb = w / GW, gs = w % GW, lane = t % 64;
         if (gs == 0) {
@@ -2275,6 +2280,285 @@ static void attn_combine(hipStream_t st, const float * part, const float * gate,
     else if (w >= 4) k_attn_combine<1, 4><<<dim3(rows, 4), 256, 0, st>>>(part, gate, out, nch, rows, qo);
     else if (w >= 1) k_attn_combine<1, 1><<<dim3(rows, 4), 64, 0, st>>>(part, gate, out, nch, rows, qo);
     else k_attn_combine<4, 1><<<dim3(rows, 1), 256, 0, st>>>(part, gate, out, nch, rows, qo);
+}
+
+static void attn_combine_nogate(hipStream_t st, const float * part, float * out, int nch, int rows) {
+    static const int cw = getenv("G9_ATTN_CW") ? atoi(getenv("G9_ATTN_CW")) : 4;
+    const int w = rows * g_ac_mul <= 48 ? 16 : cw;
+    if (w >= 16) k_attn_combine<1, 16, false><<<dim3(rows, 4), 1024, 0, st>>>(part, nullptr, out, nch, rows, nullptr);
+    else if (w >= 4) k_attn_combine<1, 4, false><<<dim3(rows, 4), 256, 0, st>>>(part, nullptr, out, nch, rows, nullptr);
+    else if (w >= 1) k_attn_combine<1, 1, false><<<dim3(rows, 4), 64, 0, st>>>(part, nullptr, out, nch, rows, nullptr);
+    else k_attn_combine<4, 1, false><<<dim3(rows, 1), 256, 0, st>>>(part, nullptr, out, nch, rows, nullptr);
+}
+
+// ---- Qwen4 G9_KV=rotor4 (D = 256, 144 B/head: 128 B u4 codes + 16 B hdr[4], SO(4) + 4-stage butterfly) ----
+// Matches kv_rotor.h / kv_rotor.hip bit-for-bit; supports in-VRAM, G9_KV_HOST=1 ring wrap, G9_RSPLIT, and HIP graphs.
+__constant__ KvRotorTab g_q4_kvr_tab = kv_rotor_make_tab();
+
+static __device__ __forceinline__ void q4_kvr_butterfly(float * x, int j, int s) {
+    const bool up = (j >> s) & 1;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float o = __shfl_xor(x[i], 1 << s, 64);
+        x[i] = up ? o - x[i] : x[i] + o;
+    }
+}
+static __device__ __forceinline__ void q4_kvr_rotate(float * x, int j, int rot, int n_stage) {
+    if (n_stage < 0) return;
+    const float in[4] = {x[0], x[1], x[2], x[3]};
+    kvr_so4(g_q4_kvr_tab.m[rot], in, x);
+#pragma unroll
+    for (int s = 0; s < 6; ++s)
+        if (s < n_stage) q4_kvr_butterfly(x, j, s);
+    const float sc = kvr_stage_scale(n_stage);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) x[i] *= sc;
+}
+static __device__ __forceinline__ void q4_kvr_inv_rotate(float * x, int j, int rot, int n_stage) {
+    if (n_stage < 0) return;
+#pragma unroll
+    for (int s = 5; s >= 0; --s)
+        if (s < n_stage) q4_kvr_butterfly(x, j, s);
+    const float sc = kvr_stage_scale(n_stage);
+    const float in[4] = {x[0] * sc, x[1] * sc, x[2] * sc, x[3] * sc};
+    kvr_so4_t(g_q4_kvr_tab.m[rot], in, x);
+}
+
+// Rotate and pack K and V rows [nt][n_kvh][256] into 144-byte ROTOR4 rows at ring rows (past + t) % R,
+// with optional write-through of rotated fp16 sink rows (logical pos < n_sink) into kf / vf.
+__global__ void __launch_bounds__(256)
+k_q4_rotor4_store(const float * __restrict__ k, const float * __restrict__ v,
+                  uint8_t * __restrict__ kc, uint8_t * __restrict__ vc,
+                  uint16_t * __restrict__ kf, uint16_t * __restrict__ vf, int n_sink,
+                  int nt, int n_kvh, int seed, int n_stage, QInt<&Q4Step::past> past_base, int R) {
+    constexpr int D = 256, RB = 144;
+    const int64_t gl = (int64_t) blockIdx.x * 256 + threadIdx.x;
+    const int row = (int) (gl >> 6), j = (int) (gl & 63);
+    const int kv = row >> 1, t = kv / n_kvh, kvh = kv % n_kvh;
+    const bool is_v = (row & 1) != 0;
+    if (t >= nt) return;
+    const int lpos = past_base.get() + t;
+    const int pos = lpos % R;
+    const float4 in = ((const float4 *) ((is_v ? v : k) + (size_t) kv * D))[j];
+    float x[4] = {in.x, in.y, in.z, in.w};
+    q4_kvr_rotate(x, j, kvr_rotor_of(j, kvh, seed), n_stage);
+    if (kf && lpos < n_sink) {
+        const uint32_t h01 = (uint32_t) kvr_f2h(x[0]) | ((uint32_t) kvr_f2h(x[1]) << 16);
+        const uint32_t h23 = (uint32_t) kvr_f2h(x[2]) | ((uint32_t) kvr_f2h(x[3]) << 16);
+        const size_t sr = (size_t) lpos * n_kvh + kvh;
+        ((uint2 *) ((is_v ? vf : kf) + sr * D))[j] = make_uint2(h01, h23);
+    }
+    float lo = x[0], hi = x[0];
+#pragma unroll
+    for (int i = 1; i < 4; ++i) { lo = x[i] < lo ? x[i] : lo; hi = x[i] > hi ? x[i] : hi; }
+#pragma unroll
+    for (int o = 1; o < 16; o <<= 1) {
+        const float l = __shfl_xor(lo, o, 64), h = __shfl_xor(hi, o, 64);
+        lo = l < lo ? l : lo; hi = h > hi ? h : hi;
+    }
+    const KvrQ q = kvr_fit(KvQuantType::ROTOR4, lo, hi);
+    uint32_t * w = (uint32_t *) ((is_v ? vc : kc) + ((size_t) pos * n_kvh + kvh) * RB);
+    const uint32_t c = kvr_code4(x[0], q) | (kvr_code4(x[1], q) << 4) | (kvr_code4(x[2], q) << 8) | (kvr_code4(x[3], q) << 12);
+    const uint32_t c1 = __shfl_xor(c, 1, 64);
+    if (!(j & 1)) w[j >> 1] = c | (c1 << 16);
+    if (!(j & 15)) w[32 + (j >> 4)] = q.hdr;
+}
+
+// Rotate rows [rows][256] of query heads in place (1 wave64 per head).
+__global__ void __launch_bounds__(256)
+k_q4_rotor4_rot_q(float * __restrict__ q, int rows, int G, int n_kvh, int seed, int n_stage) {
+    constexpr int D = 256;
+    const int64_t gl = (int64_t) blockIdx.x * 256 + threadIdx.x;
+    const int row = (int) (gl >> 6), j = (int) (gl & 63);
+    if (row >= rows) return;
+    float4 * p = (float4 *) (q + (size_t) row * D) + j;
+    const float4 in = *p;
+    float x[4] = {in.x, in.y, in.z, in.w};
+    q4_kvr_rotate(x, j, kvr_rotor_of(j, (row / G) % n_kvh, seed), n_stage);
+    *p = make_float4(x[0], x[1], x[2], x[3]);
+}
+
+// Inverse-rotate attention output [rows][256] in place, apply sigmoid(gate), and optionally emit q8_1 rows.
+__global__ void __launch_bounds__(256)
+k_q4_rotor4_unrot_gate(float * __restrict__ ao, const float * __restrict__ gate, block_q8_1 * __restrict__ qo,
+                       int rows, int G, int n_kvh, int seed, int n_stage) {
+    constexpr int D = 256;
+    const int64_t gl = (int64_t) blockIdx.x * 256 + threadIdx.x;
+    const int row = (int) (gl >> 6), j = (int) (gl & 63);
+    if (row >= rows) return;
+    float4 * ap = (float4 *) (ao + (size_t) row * D) + j;
+    const float4 in = *ap;
+    const float4 gv = ((const float4 *) (gate + (size_t) row * D))[j];
+    float x[4] = {in.x, in.y, in.z, in.w};
+    q4_kvr_inv_rotate(x, j, kvr_rotor_of(j, (row / G) % n_kvh, seed), n_stage);
+    x[0] *= 1.0f / (1.0f + expf(-gv.x));
+    x[1] *= 1.0f / (1.0f + expf(-gv.y));
+    x[2] *= 1.0f / (1.0f + expf(-gv.z));
+    x[3] *= 1.0f / (1.0f + expf(-gv.w));
+    *ap = make_float4(x[0], x[1], x[2], x[3]);
+    if (qo) {
+        float amax = fmaxf(fmaxf(fabsf(x[0]), fabsf(x[1])), fmaxf(fabsf(x[2]), fabsf(x[3])));
+#pragma unroll
+        for (int o = 4; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o, 64));
+        const float sc = amax / 127.0f;
+        int8_t qv[4];
+        int sum = 0;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            qv[i] = amax == 0.0f ? 0 : (int8_t) roundf(x[i] / sc);
+            sum += (int) qv[i];
+        }
+#pragma unroll
+        for (int o = 4; o > 0; o >>= 1) sum += __shfl_xor(sum, o, 64);
+        block_q8_1 * bq = qo + (size_t) row * 8 + (j >> 3);
+        const int off = (j & 7) * 4;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) bq->qs[off + i] = qv[i];
+        if ((j & 7) == 0) bq->ds = make_half2(sc, sc * sum);
+    }
+}
+
+// Split-K dense attention over ROTOR4 K/V rows (D = 256, 144 B/head) with optional fp16 sink rows, graph-safe via QInt<&Q4Step::past>.
+template <int G>
+__global__ void __launch_bounds__(256) k_attn_split_rotor4(const float * __restrict__ q, const uint8_t * __restrict__ K,
+        const uint8_t * __restrict__ V, const uint16_t * __restrict__ kf_sink, const uint16_t * __restrict__ vf_sink,
+        int n_sink, float * __restrict__ part, QInt<&Q4Step::past> n_kv_arg, int n_head_kv,
+        int CH, float scale, int n_head) {
+    constexpr int HD = 256, RB = 144;
+    const int n_kv = n_kv_arg.get();
+    __shared__ float qs[G][HD], sc[G][32], cr[G], ml[G][2];
+    const int kvh = blockIdx.x, ch = blockIdx.y, t = threadIdx.x, key = t >> 3, part8 = t & 7;
+    for (int i = t; i < G * HD; i += 256) qs[i / HD][i % HD] = q[kvh * G * HD + i];
+    if (t < G) { ml[t][0] = -INFINITY; ml[t][1] = 0.0f; }
+    float acc[G];
+#pragma unroll
+    for (int h = 0; h < G; ++h) acc[h] = 0.0f;
+    const int p0 = ch * CH, p1 = min(n_kv, p0 + CH);
+    const int64_t rs = (int64_t) n_head_kv * RB;
+    const int vbyte = t >> 1, vsh = 4 * (t & 1), vgrp = t >> 6;
+    __syncthreads();
+    for (int pb = p0; pb < p1; pb += 32) {
+        const int p = pb + key;
+        const int pm_k = min(p, p1 - 1);
+        float s[G];
+#pragma unroll
+        for (int h = 0; h < G; ++h) s[h] = 0.0f;
+        if (kf_sink && pm_k < n_sink) {
+            const uint4 * k4 = (const uint4 *) (kf_sink + ((int64_t) pm_k * n_head_kv + kvh) * HD);
+            uint4 kw[4];
+#pragma unroll
+            for (int u = 0; u < 4; ++u) kw[u] = k4[part8 + 8 * u];
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const __half2 * h2 = (const __half2 *) &kw[u];
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const float2 f = __half22float2(h2[e]);
+                    const int i = 8 * (part8 + 8 * u) + 2 * e;
+#pragma unroll
+                    for (int h = 0; h < G; ++h) s[h] += qs[h][i] * f.x + qs[h][i + 1] * f.y;
+                }
+            }
+        } else {
+            const uint8_t * kr = K + (int64_t) pm_k * rs + kvh * RB;
+            const uint4 kw = ((const uint4 *) kr)[part8];
+            const uint32_t khdr = ((const uint32_t *) (kr + 128))[part8 >> 1];
+            const float ks = kvr_h2f((uint16_t) khdr), kz = kvr_h2f((uint16_t) (khdr >> 16));
+            const uint32_t words[4] = {kw.x, kw.y, kw.z, kw.w};
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const uint32_t w = words[u];
+                const int d0 = 32 * part8 + 8 * u;
+                float kf[8];
+#pragma unroll
+                for (int e = 0; e < 8; ++e) kf[e] = fmaf(ks, (float) ((w >> (4 * e)) & 15u), kz);
+#pragma unroll
+                for (int h = 0; h < G; ++h) {
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) s[h] += qs[h][d0 + e] * kf[e];
+                }
+            }
+        }
+#pragma unroll
+        for (int h = 0; h < G; ++h) {
+            s[h] += __shfl_xor(s[h], 1, 64); s[h] += __shfl_xor(s[h], 2, 64); s[h] += __shfl_xor(s[h], 4, 64);
+        }
+        if (part8 == 0)
+#pragma unroll
+            for (int h = 0; h < G; ++h) sc[h][key] = p < p1 ? s[h] * scale : -INFINITY;
+        __syncthreads();
+        if (t < 32 * G) {
+            const int h = t >> 5, k = t & 31;
+            const float x = sc[h][k];
+            float mx = x;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor(mx, o, 64));
+            const float mo = ml[h][0], mn = fmaxf(mo, mx);
+            const float e = x == -INFINITY ? 0.0f : expf(x - mn);
+            float sum = e;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor(sum, o, 64);
+            sc[h][k] = e;
+            if (k == 0) { const float c = mo == -INFINITY ? 0.0f : expf(mo - mn); cr[h] = c; ml[h][0] = mn; ml[h][1] = ml[h][1] * c + sum; }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int h = 0; h < G; ++h) acc[h] *= cr[h];
+        if (vf_sink && pb < n_sink) {
+            for (int k = 0; k < 32; ++k) {
+                const int pk = min(pb + k, p1 - 1);
+                float v;
+                if (pk < n_sink) {
+                    v = kvr_h2f(vf_sink[((int64_t) pk * n_head_kv + kvh) * HD + t]);
+                } else {
+                    const uint8_t * vr = V + (int64_t) pk * rs + kvh * RB;
+                    const uint32_t vh = ((const uint32_t *) (vr + 128))[vgrp];
+                    v = fmaf(kvr_h2f((uint16_t) vh), (float) ((vr[vbyte] >> vsh) & 15u), kvr_h2f((uint16_t) (vh >> 16)));
+                }
+#pragma unroll
+                for (int h = 0; h < G; ++h) acc[h] += sc[h][k] * v;
+            }
+        } else {
+            for (int k0 = 0; k0 < 32; k0 += 8) {
+                uint8_t vc[8]; uint32_t vhdr[8];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const uint8_t * vr = V + (int64_t) min(pb + k0 + j, p1 - 1) * rs + kvh * RB;
+                    vc[j] = vr[vbyte];
+                    vhdr[j] = ((const uint32_t *) (vr + 128))[vgrp];
+                }
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const float v = fmaf(kvr_h2f((uint16_t) vhdr[j]), (float) ((vc[j] >> vsh) & 15u), kvr_h2f((uint16_t) (vhdr[j] >> 16)));
+#pragma unroll
+                    for (int h = 0; h < G; ++h) acc[h] += sc[h][k0 + j] * v;
+                }
+            }
+        }
+        __syncthreads();
+    }
+    const int nch = gridDim.y;
+    float * pa = part + (int64_t) ch * n_head * HD;
+    float * pm = part + (int64_t) nch * n_head * HD + (int64_t) ch * n_head * 2;
+#pragma unroll
+    for (int h = 0; h < G; ++h) pa[(kvh * G + h) * HD + t] = acc[h];
+    if (t < G) { pm[(kvh * G + t) * 2] = ml[t][0]; pm[(kvh * G + t) * 2 + 1] = ml[t][1]; }
+}
+
+static void q4_rotor4_store(hipStream_t st, const float * k, const float * v, uint8_t * kc, uint8_t * vc,
+                            uint16_t * kf, uint16_t * vf, int n_sink,
+                            int nt, int n_kvh, int seed, int n_stage, QInt<&Q4Step::past> past_base, int R) {
+    const int grid = (int) (((int64_t) nt * n_kvh * 2 * 64 + 255) / 256);
+    k_q4_rotor4_store<<<grid, 256, 0, st>>>(k, v, kc, vc, kf, vf, n_sink, nt, n_kvh, seed, n_stage, past_base, R);
+}
+static void q4_rotor4_rot_q(hipStream_t st, float * q, int rows, int G, int n_kvh, int seed, int n_stage) {
+    const int grid = (int) (((int64_t) rows * 64 + 255) / 256);
+    k_q4_rotor4_rot_q<<<grid, 256, 0, st>>>(q, rows, G, n_kvh, seed, n_stage);
+}
+static void q4_rotor4_unrot_gate(hipStream_t st, float * ao, const float * gate, block_q8_1 * qo,
+                                 int rows, int G, int n_kvh, int seed, int n_stage) {
+    const int grid = (int) (((int64_t) rows * 64 + 255) / 256);
+    k_q4_rotor4_unrot_gate<<<grid, 256, 0, st>>>(ao, gate, qo, rows, G, n_kvh, seed, n_stage);
 }
 
 __global__ void k_silu_mul(const float * __restrict__ g, const float * __restrict__ u, float * __restrict__ y, int n) {
@@ -2681,6 +2965,62 @@ static __device__ __forceinline__ void ts_trip_cnt(int * err) {
 #include "qwen4_vision_rope.inc"
 #include "qwen4.inc"
 
+// ---- G9_QSA_IP_Q8=1: symmetric int8 QSA pooled indexer keys (136 B/block = 128 B int8 + 4x fp16 scales per 32 dims) ----
+// Stored piece-major in 64-block groups (64 * 136 = 8704 B = 544 uint4s: 8 pieces of 16 dims x 64 blocks = 8192 B,
+// followed by 64 x 8 B scale slots [4 x __half] = 512 B) so scoring waves issue coalesced 16-byte aligned uint4 loads.
+static constexpr size_t Q4_IP_Q8_BYTES = 136;
+static __host__ __device__ __forceinline__ int64_t q4_ipq8_byte(int64_t j, int t) {
+    return (j >> 6) * (int64_t) (64 * Q4_IP_Q8_BYTES) + ((((t >> 4) + (int) (j >> 6)) & 7) << 10) + ((j & 63) << 4) + (t & 15);
+}
+static __host__ __device__ __forceinline__ int64_t q4_ipq8_u16_off(int64_t j, int u) {
+    return (j >> 6) * 544 + ((((u + (int) (j >> 6)) & 7) << 6) + (j & 63));
+}
+static __host__ __device__ __forceinline__ int64_t q4_ipq8_scale_off(int64_t j) {
+    return (j >> 6) * (int64_t) (64 * Q4_IP_Q8_BYTES) + 8192 + ((j & 63) << 3);
+}
+
+// Symmetric int8 pooled indexer keys: mirrors k_idx_pool (mean, RMS norm, M-RoPE), then quantizes per 128-dim block.
+__global__ void __launch_bounds__(128) k_qsa_pool_ip_q8(const __half * __restrict__ ik, const float * __restrict__ kn, uint8_t * __restrict__ ip,
+                                                        int j0, int P, int DI, float eps, RopeP rp, QInt<&Q4Step::poff> poff, int R, const int * pool_pos,
+                                                        QInt<&Q4Step::past> pb = 0, int nt = 0) {
+    if (nt) { const int p = pb.get(); j0 = p / P; if (j0 + (int) blockIdx.x >= (p + nt) / P) return; }
+    const int pos_off = poff.get();
+    __shared__ float sh[128 + 8];
+    const int j = j0 + blockIdx.x, t = threadIdx.x;
+    float m = 0.0f;
+    for (int r = 0; r < P; ++r) m += __half2float(ik[(((int64_t) j * P + r) % R) * DI + t]);
+    m *= 1.0f / (float) P;
+    float s = m * m;
+#pragma unroll
+    for (int o = 32; o > 0; o >>= 1) s += __shfl_xor(s, o, 64);
+    if (t % 64 == 0) sh[DI + t / 64] = s;
+    __syncthreads();
+    s = 0.0f;
+    for (int i = 0; i < DI / 64; ++i) s += sh[DI + i];
+    const float xn = rsqrtf(s / DI + eps) * m * kn[t];
+    sh[t] = xn;
+    __syncthreads();
+    float r = xn;
+    const int half = rp.n_dims / 2, p0 = j * P + pos_off;
+    if (t < rp.n_dims) {
+        const int i = t < half ? t : t - half;
+        const int p = q4_index_position(pool_pos ? pool_pos + 4 * j : nullptr, p0, i, rp);
+        const float theta = p * powf(rp.theta_scale, (float) i);
+        const float cs = cosf(theta), sn = sinf(theta);
+        const float x0 = sh[i], x1 = sh[i + half];
+        r = t < half ? x0 * cs - x1 * sn : x0 * sn + x1 * cs;
+    }
+    float amax = fabsf(r);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o, 64));
+    const __half hscale = __float2half(amax / 127.0f);
+    const float fscale = __half2float(hscale);
+    const float inv = fscale > 0.0f ? 1.0f / fscale : 0.0f;
+    const int8_t qv = (int8_t) fminf(fmaxf(rintf(r * inv), -127.0f), 127.0f);
+    ip[q4_ipq8_byte(j, t)] = (uint8_t) qv;
+    if ((t & 31) == 0) ((__half *) (ip + q4_ipq8_scale_off(j)))[t >> 5] = hscale;
+}
+
 // ---------------------------------------------------------------- host
 
 // The tensors uploaded as matrices. qwen4exp: ple_conv1d (F16 taps), the [n_embd, hc] norm gammas and the router (raw
@@ -2919,15 +3259,16 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) 
 Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o, const TsRankArg * peer_of) : f_(f), c_(qwen_slice(f, c0)), o_(o) {
     const bool kv_rotor_req = !o.kv_q8 && getenv("G9_KV") && !strcmp(getenv("G9_KV"), "rotor4");
     if (kv_rotor_req) {
-        if (c0.qwen4)
-            throw std::runtime_error("qwen35: G9_KV=rotor4 is not supported on Qwen4 (QSA block-pooled indexer / host-KV); "
-                                     "supported on Qwen3.8-27B (1-card and G9_TSPLIT). Use G9_KV=q8_0 or unset G9_KV for f16");
-        if (o.kv_host || qsa_kv_host_env())
-            throw std::runtime_error("qwen35: G9_KV=rotor4 cannot be combined with host KV (G9_KV_HOST=1)");
         if (c0.head_dim != 128 && c0.head_dim != 256)
             throw std::runtime_error("qwen35: G9_KV=rotor4 requires head_dim 128 or 256");
-        if (const char * rse_ = getenv("G9_RSPLIT"); rse_ && *rse_)
-            throw std::runtime_error("qwen35: G9_KV=rotor4 is not supported with G9_RSPLIT; use 1-card or G9_TSPLIT, or G9_KV=q8_0/f16");
+        if (c0.qwen4 && (c0.head_dim != 256 || !c0.n_head_kv || c0.n_head / c0.n_head_kv != 8))
+            throw std::runtime_error("qwen4: G9_KV=rotor4 requires head_dim 256 and GQA ratio 8");
+        if (!c0.qwen4 && (o.kv_host || qsa_kv_host_env()))
+            throw std::runtime_error("qwen35: G9_KV=rotor4 with host KV is only supported on Qwen4");
+        if (!c0.qwen4) {
+            if (const char * rse_ = getenv("G9_RSPLIT"); rse_ && *rse_)
+                throw std::runtime_error("qwen35: G9_KV=rotor4 is not supported with G9_RSPLIT on non-Qwen4; use 1-card or G9_TSPLIT");
+        }
     }
     const char * tse = getenv("G9_TSPLIT"), * rse = getenv("G9_RSPLIT");
     if (rse && *rse) {
@@ -3165,10 +3506,16 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
     if (kvq8_ && (c.head_dim != 256 || c.n_head / c.n_head_kv > 8)) throw std::runtime_error("qwen35: q8_0 KV needs head_dim 256, gqa <= 8");
     if (kv_rotor_ && (!c.n_head_kv || c.n_head % c.n_head_kv != 0)) throw std::runtime_error("qwen35: G9_KV=rotor4 requires n_head divisible by n_head_kv");
     kv_rb_ = kv_rotor_ ? (int64_t) kv_rotor_row_bytes(KvQuantType::ROTOR4, c.head_dim) : kvq8_ ? 16 + c.head_dim : 2 * c.head_dim;
-    const size_t kvr_win = kv_rotor_ ? (size_t) (kvr_p_.n_sink + kvr_p_.n_ring) * c.n_head_kv * hd * 2 : 0;
-    if (kv_rotor_ && !peer_of)
-        fprintf(stderr, "qwen35: G9_KV=rotor4 active (%lld B/row, %.2fx vs f16; fp16 window %d sink + %d recent / %d ring)\n",
-                (long long) kv_rb_, (2.0 * c.head_dim) / (double) kv_rb_, kvr_p_.n_sink, kvr_p_.n_recent, kvr_p_.n_ring);
+    const size_t kvr_win = kv_rotor_ ? (size_t) (c.qwen4 ? kvr_p_.n_sink : (kvr_p_.n_sink + kvr_p_.n_ring)) * c.n_head_kv * hd * 2 : 0;
+    if (kv_rotor_ && !peer_of) {
+        if (c.qwen4)
+            fprintf(stderr, "qwen4: G9_KV=rotor4 active (%lld B/row, %.2fx vs f16; %s%s, %d fp16 sink)\n",
+                    (long long) kv_rb_, (2.0 * c.head_dim) / (double) kv_rb_,
+                    (o.kv_host || qsa_kv_host_env()) ? "host-KV + VRAM cache" : "in-VRAM", rs_ ? ", rsplit" : "", kvr_p_.n_sink);
+        else
+            fprintf(stderr, "qwen35: G9_KV=rotor4 active (%lld B/row, %.2fx vs f16; fp16 window %d sink + %d recent / %d ring)\n",
+                    (long long) kv_rb_, (2.0 * c.head_dim) / (double) kv_rb_, kvr_p_.n_sink, kvr_p_.n_recent, kvr_p_.n_ring);
+    }
     const int nl = std::max(c.n_layer_all, c.n_layer + (drafter ? 1 : 0));
     if (o.reader && (!o.share || split_ || comm_)) throw std::runtime_error("qwen35: a reader shares another instance's weights on one card");
     const size_t kvr = o.reader ? 1 : qsa_kv_rows(c, o);   // a reader works on lent slots
@@ -3185,7 +3532,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
                  rs_ ? cut : std::function<TensorSlice(const TensorInfo &)>(), ts_rank_);
         kv_k_[c.n_layer].alloc(kvr * c.n_head_kv * kv_rb_);
         kv_v_[c.n_layer].alloc(kvr * c.n_head_kv * kv_rb_);
-        if (kv_rotor_) { kv_kf_[c.n_layer].alloc(kvr_win); kv_vf_[c.n_layer].alloc(kvr_win); }
+        if (kvr_win) { kv_kf_[c.n_layer].alloc(kvr_win); kv_vf_[c.n_layer].alloc(kvr_win); }
     }
     for (int il = 0; il < c.n_layer_all; ++il) {
         DevScope ds(owner(il));
@@ -3193,7 +3540,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
             if (il >= c.n_layer && (!o.load_mtp || drafter)) continue;   // drafter: its KV is allocated with mw_
             kv_k_[il].alloc(kvr * c.n_head_kv * kv_rb_);
             kv_v_[il].alloc(kvr * c.n_head_kv * kv_rb_);
-            if (kv_rotor_) { kv_kf_[il].alloc(kvr_win); kv_vf_[il].alloc(kvr_win); }
+            if (kvr_win) { kv_kf_[il].alloc(kvr_win); kv_vf_[il].alloc(kvr_win); }
         } else {
             ssm_[il].alloc((size_t) c.ssm_v_heads * c.ssm_state * c.ssm_state * 4);
             conv_[il].alloc((size_t) c.conv_dim() * (c.ssm_conv - 1) * 4 * 2);   // ping-pong halves (k_gdn_head; the old path uses half 0)
@@ -3512,7 +3859,7 @@ KvRotorCache Qwen35::kvr_cache(int il, int s) const {
     k.kf = (uint16_t *) (cur ? kv_kf_[il].p : park_[s].kv_kf[il].p);
     k.vf = (uint16_t *) (cur ? kv_vf_[il].p : park_[s].kv_vf[il].p);
     k.p = kvr_p_;
-    k.p.seed = il;
+    k.p.seed = kvr_seed(il);
     return k;
 }
 
@@ -3994,7 +4341,7 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
     const QwenConfig & c = c_;
     const int E = c.n_embd, hd = c.head_dim;
     const bool dg = q4g_on();   // a decode graph's pass: rows and positions from the device
-    const bool r8 = c.qwen4 && q4_r8_on() && !dg && nt >= 1 && nt <= 5 && nt <= mv_cols_ && !attn_old_ &&
+    const bool r8 = c.qwen4 && q4_r8_on() && !dg && !kv_rotor_ && !qsa_ip_q8_ && nt >= 1 && nt <= 5 && nt <= mv_cols_ && !attn_old_ &&
         !o_.reader && !split_ && !comm_ && !rs_ && !g_q4_slots && !kvh_ && E == Q4_E && hd == 256 &&
         c.n_head == 16 && c.n_head_kv == 2 && (!idx_on_ || (c.idx_dim == 128 && c.idx_pool == 4)) &&
         M(L(il, "attn_output.weight")).quant();
@@ -4027,6 +4374,34 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
     }();
     RopeP rp{powf(c.rope_base, -2.0f / c.rope_dims), c.rope_dims, {c.rope_sections[0], c.rope_sections[1], c.rope_sections[2], c.rope_sections[3]}};
     if (kv_rotor_) {
+        if (c.qwen4) {
+            const int nh = c.n_head, nkv = c.n_head_kv, G = nh / nkv;
+            const int R = qsa_W_ > 0 ? qsa_W_ : o_.n_ctx;
+            k_attn_prep<<<dim3(nh + nkv, nt), hd, (hd + 8) * 4, st_>>>(qg_.as<float>(), kk_.as<float>(), vv_.as<float>(),
+                Vv(L(il, "attn_q_norm.weight")), Vv(L(il, "attn_k_norm.weight")), q_.as<float>(), gate_.as<float>(),
+                (uint8_t *) kk_.as<float>(), nullptr, nh, nkv, hd, c.eps, rp,
+                dg ? 0 : pos4[0], dg ? 0 : pos4[1], dg ? 0 : pos4[2], dg ? 0 : pos4[3], 2, img_pos_,
+                QInt<&Q4Step::row>(0), q4g_v<&Q4Step::pos>());
+            uint16_t * kf = kv_kf_[il].as<uint16_t>(), * vf = kv_vf_[il].as<uint16_t>();
+            q4_rotor4_store(st_, kk_.as<float>(), vv_.as<float>(), (uint8_t *) kv_k_[il].p, (uint8_t *) kv_v_[il].p,
+                            kf, vf, kvr_p_.n_sink, nt, nkv, kvr_seed(il), kvr_p_.n_stage, q4g_v<&Q4Step::past>(0, pbase), R);
+            q4_rotor4_rot_q(st_, q_.as<float>(), nt * nh, G, nkv, kvr_seed(il), kvr_p_.n_stage);
+            for (int tk = 0; tk < nt; ++tk) {
+                const size_t qo = (size_t) tk * nh * hd;
+                const int n_kv_h = pbase + tk + 1;
+                const int CH = dg ? 32 : 32 * (((n_kv_h + 31) / 32 + attn_nch() - 1) / attn_nch());
+                const int nch = dg ? q4g_nch() : (n_kv_h + CH - 1) / CH;
+                const auto n_kv_arg = q4g_v<&Q4Step::past>(tk + 1, n_kv_h);
+                k_attn_split_rotor4<8><<<dim3(nkv, nch), 256, 0, st_>>>(q_.as<float>() + qo, (const uint8_t *) kv_k_[il].p,
+                    (const uint8_t *) kv_v_[il].p, kf, vf, kvr_p_.n_sink, attn_part_.as<float>(), n_kv_arg, nkv, CH, c.attn_scale, nh);
+                attn_combine_nogate(st_, attn_part_.as<float>(), ao_.as<float>() + qo, nch, nh);
+            }
+            q4_rotor4_unrot_gate(st_, ao_.as<float>(), gate_.as<float>(), can_q8 ? (block_q8_1 *) q8_.p : nullptr,
+                                 nt * nh, G, nkv, kvr_seed(il), kvr_p_.n_stage);
+            if (can_q8) q8_src_ = ao_.as<float>();
+            out_attn(il, nt);
+            return;
+        }
         k_attn_prep<<<dim3(c.n_head + c.n_head_kv, nt), hd, (hd + 8) * 4, st_>>>(qg_.as<float>(), kk_.as<float>(), vv_.as<float>(),
             Vv(L(il, "attn_q_norm.weight")), Vv(L(il, "attn_k_norm.weight")), q_.as<float>(), gate_.as<float>(),
             (uint8_t *) kk_.as<float>(), nullptr, c.n_head, c.n_head_kv, hd, c.eps, rp,
@@ -5146,6 +5521,26 @@ const float * Qwen35::decode_batch(const int * slots, const int32_t * toks, int 
         return r;
     }
     if (c_.qwen4) {
+        if (kv_rotor_ || qsa_ip_q8_) {
+            if (B < 1 || B > BMAX) throw std::runtime_error("qwen4: decode_batch 1..BMAX slots");
+            if (last_n_) throw std::runtime_error("qwen4: decode_batch between forward_n and commit");
+            for (int b = 0; b < B; ++b) {
+                if (slots[b] < 0 || slots[b] >= (int) park_.size()) throw std::runtime_error("qwen4: decode_batch: no such slot");
+                for (int j = 0; j < b; ++j) if (slots[j] == slots[b]) throw std::runtime_error("qwen4: decode_batch: a slot twice");
+            }
+            const int keep = slot_, V = c_.n_vocab, HW = c_.hcw();
+            for (int b = B - 1; b >= 0; --b) {
+                use_slot(slots[b]);
+                q4_decode(toks[b], nullptr, nullptr);
+                if (b > 0) {
+                    G9_CK(hipMemcpyAsync(logits_.as<float>() + (size_t) b * V, logits_.as<float>(), (size_t) V * 4, hipMemcpyDeviceToDevice, st_));
+                    G9_CK(hipMemcpyAsync(hbuf_.as<float>() + (size_t) b * HW, hbuf_.as<float>(), (size_t) HW * 4, hipMemcpyDeviceToDevice, st_));
+                }
+            }
+            use_slot(keep);
+            if (!comm_) exp_cache_step(B);
+            return logits_.as<float>();
+        }
         const float * r = q4_decode_batch(slots, toks, B);
         if (!comm_) exp_cache_step(B);
         return r;
@@ -5346,8 +5741,9 @@ std::vector<StateRegion> Qwen35::seq_regions(int n) {
     if (idx_on_) {
         const size_t DI = c_.idx_dim, P = c_.idx_pool;
         for (size_t il = 0; il < ik_.size(); ++il) if (ik_[il].p) r.push_back({ik_[il].p, (size_t) n * DI * 2});
-        // piece-major pooled keys (q4_ipo): whole groups of 64 blocks; the rows past n / P in the last one are rewritten before they are read
-        for (size_t il = 0; il < ip_.size(); ++il) if (ip_[il].p) r.push_back({ip_[il].p, std::min(q4_ip_rows((size_t) n / P) * DI * 2, ip_[il].n)});
+        // piece-major pooled keys (q4_ipo / q4_ipq8): whole groups of 64 blocks; the rows past n / P in the last one are rewritten before they are read
+        const size_t ip_rb = qsa_ip_q8_ ? Q4_IP_Q8_BYTES : DI * 2;
+        for (size_t il = 0; il < ip_.size(); ++il) if (ip_[il].p) r.push_back({ip_[il].p, std::min(q4_ip_rows((size_t) n / P) * ip_rb, ip_[il].n)});
     }
     return r;
 }
