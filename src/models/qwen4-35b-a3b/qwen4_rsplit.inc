@@ -483,7 +483,7 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, QInt<&Q4Step::gen>
     {
         constexpr bool pk_g = G9_PK16_FFN && TG != GGML_TYPE_Q8_0;
         __shared__ int yi[pk_g ? 1 : Q4_E / 32 * 9], ysum[pk_g ? 1 : Q4_E / 32], ys16[pk_g ? 1 : Q4_E / 16];
-        __shared__ alignas(16) uint32_t yr[pk_g ? Q4_E / 32 * YR : 1];
+        alignas(16) __shared__ uint32_t yr[pk_g ? Q4_E / 32 * YR : 1];
         __shared__ float rg[8][64], ru[8][64];
         __shared__ int lh[MR * 18];
         // more than one column: the routed rows z in expert order (ties by z), so the items of an expert that several
@@ -603,7 +603,7 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, QInt<&Q4Step::gen>
         constexpr int NB = FF / 32;
         constexpr bool pk_d = G9_PK16_FFN && TD != GGML_TYPE_Q8_0;
         __shared__ int yi[pk_d ? 1 : KX * NB * 9], ysum[pk_d ? 1 : KX * NB], ys16[pk_d ? 1 : KX * NB * 2];
-        __shared__ alignas(16) uint32_t yr[pk_d ? KX * NB * YR : 1];
+        alignas(16) __shared__ uint32_t yr[pk_d ? KX * NB * YR : 1];
         __shared__ float dn[8][64];
         __shared__ float lo[MR * 64], lo2[MR * 64];
         // dcol: every row group, K = this card's half of the hidden (q8_1 blocks bo .. bo + nbl of each row; shared expert
