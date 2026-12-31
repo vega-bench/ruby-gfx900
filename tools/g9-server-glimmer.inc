@@ -114,7 +114,12 @@ struct GlTreeCfg {
     int top_k = 3;           // G9_GL_TREE_K (1..4)
     int lk_max = 6;          // G9_GL_HYBRID_LK_N (1..14)
     GlTreeCfg() {
-        on = getenv("G9_GL_TREE") && atoi(getenv("G9_GL_TREE")) != 0;
+        const char * e = getenv("G9_GL_TREE");
+#ifdef G9_GFX900
+        on = !e || atoi(e) != 0;
+#else
+        on = e && atoi(e) != 0;
+#endif
         const char * hy = getenv("G9_GL_HYBRID_TREE");
         hybrid = on && (!hy || atoi(hy) != 0);
         if (const char * w = getenv("G9_GL_TREE_W"); w && *w) fixed_w = std::max(2, std::min(GlTreeSpec::MAX_NODES, atoi(w)));

@@ -1248,6 +1248,8 @@ bool gl_w4_use_glu() {
 }
 
 bool gl_w4_use_fast16() {
+    // Opt-in default 0: FLUSH_SB=2 + S=4 gives +9.0% W=16 verify (+11.0% with G9_GL_TREE=1, 0/160 token diffs),
+    // but differs by ~1 ULP from FLUSH_SB=1 decode() in bit-exact test_glimmer_state.
     static const bool on = getenv("G9_GL_W4_FAST16") && atoi(getenv("G9_GL_W4_FAST16")) != 0;
     return on && gl_w4_use_f16();
 }

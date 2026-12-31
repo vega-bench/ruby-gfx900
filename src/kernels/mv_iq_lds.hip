@@ -11,8 +11,8 @@
 //     0x80008000 IEEE-754 FP16 sign-flip masks (2 KiB / 4 KiB).
 //   - Inner loop: g9_nt_load weight stream -> 4-cycle LDS lookup -> 1-op v_xor_b32 sign flip -> v_pk_fma_f16
 //     across NT in {1, 2, 4, 8} columns (scalar activation loads in v4 mode -> ~36-48 VGPRs, 0 VGPR spills).
-#include "mv_iq_lds.h"
 #include "common.cuh"
+#include "mv_iq_lds.h"
 #include "device.h"
 #include "g9_dot.h"
 #include <hip/hip_fp16.h>
@@ -691,9 +691,16 @@ void mv_iq_lds_drop(hipStream_t s) {
 }
 
 // ---- public host dispatch -------------------------------------------------------------------------------------------
+static int iq_lds_mode() {
+    static const int m = [] {
+        const char * e = std::getenv("G9_MV_IQ_LDS");
+        return (e && *e) ? std::atoi(e) : 0;   // opt-in (1: win-only crossover nt>=4 && N>=4096 -> 1.33x-3.08x; 2: force all nt)
+    }();
+    return m;
+}
+
 bool mv_iq_lds_enabled() {
-    static const bool on = std::getenv("G9_MV_IQ_LDS") && std::atoi(std::getenv("G9_MV_IQ_LDS")) != 0;
-    return on;
+    return iq_lds_mode() != 0;
 }
 
 bool mv_iq_lds_ok(const DevMat & W, int nt, int ks) {
@@ -704,6 +711,12 @@ bool mv_iq_lds_ok(const DevMat & W, int nt, int ks) {
     if (nt < 1 || ks < 1) return false;
     if (L.row && ks > 1) return false;
     if (!L.row && L.rem > 1) return false;
+    // Verified MI25 crossover: base_v4 wins at nt=1..3; LDS-LUT packed-FP16 wins 1.33x-3.08x at nt >= 4 on wide matrices.
+    // G9_MV_IQ_LDS=2 forces all nt for testing.
+    if (iq_lds_mode() == 1) {
+        if (nt < 4) return false;
+        if (L.N < 4096 && nt < 8) return false;
+    }
     return true;
 }
 

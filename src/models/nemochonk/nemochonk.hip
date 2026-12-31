@@ -7118,9 +7118,17 @@ int NemoChonk::mtp_draft(int32_t tok, int depth, int32_t * out, float * lead) {
         rec_mqa(C, c_, lr, kr ? nullptr : C.mt_kc.as<__half>(), kr ? nullptr : C.mt_vc.as<__half>(), C.mt_ikc.as<__half>(), kr, var, true);
         add(C.tmp_embd.as<float>(), nullptr, x);
         norm(x, lr.ffn_norm, cur, C.q8_buf.p);
-        if (hbm_draft_cfg_.enabled && !M.gtt && exp_ && exp_->n_hbm[lr.m_idx] > 0 && exp_->n_hbm[lr.m_idx] < c_.n_expert) {
-            const int mtp_dk = (hbm_draft_cfg_.hbm_topk > 0) ? std::min(hbm_draft_cfg_.hbm_topk, c_.n_expert_used) : c_.n_expert_used;
-            rec_moe_hbm_draft(C, c_, lr, moe_bufs_1(C, true), mtp_dk, hbm_draft_cfg_.prune_thresh, nullptr);
+        static const bool mtp_hbm_default = [] {
+            const char * e = getenv("G9_NEMO_MTP_HBM");
+#ifdef G9_GFX900
+            return !e || atoi(e) != 0;
+#else
+            return e && atoi(e) != 0;
+#endif
+        }();
+        if ((hbm_draft_cfg_.enabled || mtp_hbm_default) && !M.gtt && exp_ && exp_->n_hbm[lr.m_idx] > 0 && exp_->n_hbm[lr.m_idx] < c_.n_expert) {
+            const int mtp_dk = (hbm_draft_cfg_.enabled && hbm_draft_cfg_.hbm_topk > 0) ? std::min(hbm_draft_cfg_.hbm_topk, c_.n_expert_used) : c_.n_expert_used;
+            rec_moe_hbm_draft(C, c_, lr, moe_bufs_1(C, true), mtp_dk, hbm_draft_cfg_.enabled ? hbm_draft_cfg_.prune_thresh : 0.0f, nullptr);
         } else {
             rec_moe(C, c_, lr, moe_bufs_1(C, true), 1);
         }
