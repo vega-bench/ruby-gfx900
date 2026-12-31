@@ -467,7 +467,7 @@ static void grammar_rollback() {
     TmpDir d;
     Text tx(write_vocab(d, "llama"));
     common_chat_params cp;
-    cp.grammar = "root ::= \"<tool_call>\" [a-c]+ \"</parameter>\" \"\\n\" \"</function>\" \"</tool_call>\"\n";
+    cp.grammar = "root ::= \"<tool_call>\" \"<parameter=a>\" [a-c]+ \"</parameter>\" \"\\n\" \"</function>\" \"</tool_call>\"\n";
     cp.grammar_lazy = true;
     common_grammar_trigger tr;
     tr.type = COMMON_GRAMMAR_TRIGGER_TYPE_WORD; tr.value = "<tool_call>";
@@ -476,7 +476,7 @@ static void grammar_rollback() {
     SamplerParams p;
     p.temp = 0; p.rep_pen = 1.2f;
     auto ids = [&](const std::string & s) { return tx.tokenize(s, false, true); };
-    const auto reply = ids("he</think>he<tool_call>abc</parameter>\n</function></tool_call>");
+    const auto reply = ids("he</think>he<tool_call><parameter=a>abc</parameter>\n</function></tool_call>");
     auto state = [&](const Sampler & s) {
         std::string m = s.constrained() ? "c" : "-";
         for (int t = 0; t < tx.n_vocab(); ++t) m += s.allowed(t) ? '1' : '0';
@@ -506,7 +506,7 @@ static void grammar_rollback() {
     }
     CHECK(bad == 0 && cases > 400, ("gmr.rollback at every place: " + std::to_string(cases) + " cases, " + std::to_string(bad) + " differ").c_str());
     // the grammar let go after a </parameter> line inside a value: undone, it is there again; kept, it stays off
-    const auto head = ids("he</think><tool_call>abc</parameter>\n");
+    const auto head = ids("he</think><tool_call><parameter=a>abc</parameter>\n");
     const int32_t a = ids("a")[0], b = ids("b")[0];
     for (int keep = 0; keep < 3; ++keep) {
         Sampler s(p, tx.n_vocab()), w(p, tx.n_vocab());
