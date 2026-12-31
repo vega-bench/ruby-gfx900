@@ -104,24 +104,7 @@ static __device__ __forceinline__ float block_sum(float v, float * sh) {
 __constant__ int g9_gdn_sig;
 static __device__ __forceinline__ float gdn_gate(float z) { return g9_gdn_sig ? 1.0f / (1.0f + expf(-z)) : z / (1.0f + expf(-z)); }
 
-// Nontemporal streaming global weight load (keeps L2 free for ssm_state, q8_ activations, and KV blocks on 4 MB Vega 10 L2).
-// Gated by !defined(G9_NO_NT_LOAD); activations, state, and LDS loads stay cached.
-template <typename T>
-static __device__ __forceinline__ T g9_nt_load(const __attribute__((address_space(1))) T * p) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(G9_NO_NT_LOAD)
-    return __builtin_nontemporal_load(p);
-#else
-    return *p;
-#endif
-}
-template <typename T>
-static __device__ __forceinline__ T g9_nt_load(const T * p) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(G9_NO_NT_LOAD)
-    return __builtin_nontemporal_load((const __attribute__((address_space(1))) T *) p);
-#else
-    return *p;
-#endif
-}
+// g9_nt_load comes from mv.h.
 // Unaligned (2-byte) 16-byte nontemporal load (e.g. Q8_0 34-byte row blocks at offset +2 / +18)
 typedef uint32_t g9_u4_a2 __attribute__((ext_vector_type(4), aligned(2)));
 static __device__ __forceinline__ g9_u4_a2 g9_nt_load_u4_a2(const uint8_t * p) {
