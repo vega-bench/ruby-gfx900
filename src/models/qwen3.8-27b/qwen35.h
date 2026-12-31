@@ -569,7 +569,7 @@ private:
     bool q4_attn(int il, const int pos4[4], int nt, int pbase, bool r8);  // false for a fully dense pass
     void qsa_init(const QwenOptions & o, size_t NB);
     void qsa_free();
-    void qsa_attn_q(int il, int qt0, int a, int n, bool r8 = false);
+    void qsa_attn_q(int il, int qt0, int a, int n, bool r8 = false, int pbase = 0, bool use_recent = false);
     void qsa_bench_depth(int n);
     bool kvh_get(int il, int a, int n);
     void kvh_reset();

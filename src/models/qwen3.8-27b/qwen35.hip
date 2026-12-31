@@ -2329,7 +2329,7 @@ static __device__ __forceinline__ void q4_kvr_inv_rotate(float * x, int j, int r
 __global__ void __launch_bounds__(256)
 k_q4_rotor4_store(const float * __restrict__ k, const float * __restrict__ v,
                   uint8_t * __restrict__ kc, uint8_t * __restrict__ vc,
-                  uint16_t * __restrict__ kf, uint16_t * __restrict__ vf, int n_sink,
+                  uint16_t * __restrict__ kf, uint16_t * __restrict__ vf, int n_sink, int n_ring,
                   int nt, int n_kvh, int seed, int n_stage, QInt<&Q4Step::past> past_base, int R) {
     constexpr int D = 256, RB = 144;
     const int64_t gl = (int64_t) blockIdx.x * 256 + threadIdx.x;
@@ -2342,11 +2342,12 @@ k_q4_rotor4_store(const float * __restrict__ k, const float * __restrict__ v,
     const float4 in = ((const float4 *) ((is_v ? v : k) + (size_t) kv * D))[j];
     float x[4] = {in.x, in.y, in.z, in.w};
     q4_kvr_rotate(x, j, kvr_rotor_of(j, kvh, seed), n_stage);
-    if (kf && lpos < n_sink) {
+    if (kf && (lpos < n_sink || n_ring > 0)) {
         const uint32_t h01 = (uint32_t) kvr_f2h(x[0]) | ((uint32_t) kvr_f2h(x[1]) << 16);
         const uint32_t h23 = (uint32_t) kvr_f2h(x[2]) | ((uint32_t) kvr_f2h(x[3]) << 16);
-        const size_t sr = (size_t) lpos * n_kvh + kvh;
-        ((uint2 *) ((is_v ? vf : kf) + sr * D))[j] = make_uint2(h01, h23);
+        uint16_t * wf = is_v ? vf : kf;
+        if (lpos < n_sink) ((uint2 *) (wf + ((size_t) lpos * n_kvh + kvh) * D))[j] = make_uint2(h01, h23);
+        if (n_ring > 0) ((uint2 *) (wf + ((size_t) (n_sink + (lpos % n_ring)) * n_kvh + kvh) * D))[j] = make_uint2(h01, h23);
     }
     float lo = x[0], hi = x[0];
 #pragma unroll
@@ -2422,7 +2423,7 @@ k_q4_rotor4_unrot_gate(float * __restrict__ ao, const float * __restrict__ gate,
 template <int G>
 __global__ void __launch_bounds__(256) k_attn_split_rotor4(const float * __restrict__ q, const uint8_t * __restrict__ K,
         const uint8_t * __restrict__ V, const uint16_t * __restrict__ kf_sink, const uint16_t * __restrict__ vf_sink,
-        int n_sink, float * __restrict__ part, QInt<&Q4Step::past> n_kv_arg, int n_head_kv,
+        int n_sink, int n_recent, int n_ring, float * __restrict__ part, QInt<&Q4Step::past> n_kv_arg, int n_head_kv,
         int CH, float scale, int n_head) {
     constexpr int HD = 256, RB = 144;
     const int n_kv = n_kv_arg.get();
@@ -2443,8 +2444,10 @@ __global__ void __launch_bounds__(256) k_attn_split_rotor4(const float * __restr
         float s[G];
 #pragma unroll
         for (int h = 0; h < G; ++h) s[h] = 0.0f;
-        if (kf_sink && pm_k < n_sink) {
-            const uint4 * k4 = (const uint4 *) (kf_sink + ((int64_t) pm_k * n_head_kv + kvh) * HD);
+        const int rcut = (n_ring > 0 && n_recent > 0) ? (n_kv - n_recent) : n_kv;
+        const int kwrow = !kf_sink ? -1 : (pm_k < n_sink ? pm_k : (pm_k >= rcut ? n_sink + (pm_k % n_ring) : -1));
+        if (kwrow >= 0) {
+            const uint4 * k4 = (const uint4 *) (kf_sink + ((int64_t) kwrow * n_head_kv + kvh) * HD);
             uint4 kw[4];
 #pragma unroll
             for (int u = 0; u < 4; ++u) kw[u] = k4[part8 + 8 * u];
@@ -2504,12 +2507,13 @@ __global__ void __launch_bounds__(256) k_attn_split_rotor4(const float * __restr
         __syncthreads();
 #pragma unroll
         for (int h = 0; h < G; ++h) acc[h] *= cr[h];
-        if (vf_sink && pb < n_sink) {
+        if (vf_sink && (pb < n_sink || (n_ring > 0 && n_recent > 0 && pb + 31 >= rcut))) {
             for (int k = 0; k < 32; ++k) {
                 const int pk = min(pb + k, p1 - 1);
+                const int vwrow = pk < n_sink ? pk : (pk >= rcut ? n_sink + (pk % n_ring) : -1);
                 float v;
-                if (pk < n_sink) {
-                    v = kvr_h2f(vf_sink[((int64_t) pk * n_head_kv + kvh) * HD + t]);
+                if (vwrow >= 0) {
+                    v = kvr_h2f(vf_sink[((int64_t) vwrow * n_head_kv + kvh) * HD + t]);
                 } else {
                     const uint8_t * vr = V + (int64_t) pk * rs + kvh * RB;
                     const uint32_t vh = ((const uint32_t *) (vr + 128))[vgrp];
@@ -2546,10 +2550,10 @@ __global__ void __launch_bounds__(256) k_attn_split_rotor4(const float * __restr
 }
 
 static void q4_rotor4_store(hipStream_t st, const float * k, const float * v, uint8_t * kc, uint8_t * vc,
-                            uint16_t * kf, uint16_t * vf, int n_sink,
+                            uint16_t * kf, uint16_t * vf, int n_sink, int n_ring,
                             int nt, int n_kvh, int seed, int n_stage, QInt<&Q4Step::past> past_base, int R) {
     const int grid = (int) (((int64_t) nt * n_kvh * 2 * 64 + 255) / 256);
-    k_q4_rotor4_store<<<grid, 256, 0, st>>>(k, v, kc, vc, kf, vf, n_sink, nt, n_kvh, seed, n_stage, past_base, R);
+    k_q4_rotor4_store<<<grid, 256, 0, st>>>(k, v, kc, vc, kf, vf, n_sink, n_ring, nt, n_kvh, seed, n_stage, past_base, R);
 }
 static void q4_rotor4_rot_q(hipStream_t st, float * q, int rows, int G, int n_kvh, int seed, int n_stage) {
     const int grid = (int) (((int64_t) rows * 64 + 255) / 256);
@@ -3506,12 +3510,12 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
     if (kvq8_ && (c.head_dim != 256 || c.n_head / c.n_head_kv > 8)) throw std::runtime_error("qwen35: q8_0 KV needs head_dim 256, gqa <= 8");
     if (kv_rotor_ && (!c.n_head_kv || c.n_head % c.n_head_kv != 0)) throw std::runtime_error("qwen35: G9_KV=rotor4 requires n_head divisible by n_head_kv");
     kv_rb_ = kv_rotor_ ? (int64_t) kv_rotor_row_bytes(KvQuantType::ROTOR4, c.head_dim) : kvq8_ ? 16 + c.head_dim : 2 * c.head_dim;
-    const size_t kvr_win = kv_rotor_ ? (size_t) (c.qwen4 ? kvr_p_.n_sink : (kvr_p_.n_sink + kvr_p_.n_ring)) * c.n_head_kv * hd * 2 : 0;
+    const size_t kvr_win = kv_rotor_ ? (size_t) (kvr_p_.n_sink + kvr_p_.n_ring) * c.n_head_kv * hd * 2 : 0;
     if (kv_rotor_ && !peer_of) {
         if (c.qwen4)
-            fprintf(stderr, "qwen4: G9_KV=rotor4 active (%lld B/row, %.2fx vs f16; %s%s, %d fp16 sink)\n",
+            fprintf(stderr, "qwen4: G9_KV=rotor4 active (%lld B/row, %.2fx vs f16; %s%s, fp16 window %d sink + %d recent / %d ring)\n",
                     (long long) kv_rb_, (2.0 * c.head_dim) / (double) kv_rb_,
-                    (o.kv_host || qsa_kv_host_env()) ? "host-KV + VRAM cache" : "in-VRAM", rs_ ? ", rsplit" : "", kvr_p_.n_sink);
+                    (o.kv_host || qsa_kv_host_env()) ? "host-KV + VRAM cache" : "in-VRAM", rs_ ? ", rsplit" : "", kvr_p_.n_sink, kvr_p_.n_recent, kvr_p_.n_ring);
         else
             fprintf(stderr, "qwen35: G9_KV=rotor4 active (%lld B/row, %.2fx vs f16; fp16 window %d sink + %d recent / %d ring)\n",
                     (long long) kv_rb_, (2.0 * c.head_dim) / (double) kv_rb_, kvr_p_.n_sink, kvr_p_.n_recent, kvr_p_.n_ring);
@@ -4383,18 +4387,24 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
                 dg ? 0 : pos4[0], dg ? 0 : pos4[1], dg ? 0 : pos4[2], dg ? 0 : pos4[3], 2, img_pos_,
                 QInt<&Q4Step::row>(0), q4g_v<&Q4Step::pos>());
             uint16_t * kf = kv_kf_[il].as<uint16_t>(), * vf = kv_vf_[il].as<uint16_t>();
-            q4_rotor4_store(st_, kk_.as<float>(), vv_.as<float>(), (uint8_t *) kv_k_[il].p, (uint8_t *) kv_v_[il].p,
-                            kf, vf, kvr_p_.n_sink, nt, nkv, kvr_seed(il), kvr_p_.n_stage, q4g_v<&Q4Step::past>(0, pbase), R);
             q4_rotor4_rot_q(st_, q_.as<float>(), nt * nh, G, nkv, kvr_seed(il), kvr_p_.n_stage);
-            for (int tk = 0; tk < nt; ++tk) {
-                const size_t qo = (size_t) tk * nh * hd;
-                const int n_kv_h = pbase + tk + 1;
-                const int CH = dg ? 32 : 32 * (((n_kv_h + 31) / 32 + attn_nch() - 1) / attn_nch());
-                const int nch = dg ? q4g_nch() : (n_kv_h + CH - 1) / CH;
-                const auto n_kv_arg = q4g_v<&Q4Step::past>(tk + 1, n_kv_h);
-                k_attn_split_rotor4<8><<<dim3(nkv, nch), 256, 0, st_>>>(q_.as<float>() + qo, (const uint8_t *) kv_k_[il].p,
-                    (const uint8_t *) kv_v_[il].p, kf, vf, kvr_p_.n_sink, attn_part_.as<float>(), n_kv_arg, nkv, CH, c.attn_scale, nh);
-                attn_combine_nogate(st_, attn_part_.as<float>(), ao_.as<float>() + qo, nch, nh);
+            const int step = std::max(1, kvr_p_.n_ring - kvr_p_.n_recent);
+            for (int t0 = 0; t0 < nt; t0 += step) {
+                const int nc = std::min(step, nt - t0);
+                q4_rotor4_store(st_, kk_.as<float>() + (size_t) t0 * nkv * hd, vv_.as<float>() + (size_t) t0 * nkv * hd,
+                                (uint8_t *) kv_k_[il].p, (uint8_t *) kv_v_[il].p, kf, vf, kvr_p_.n_sink, kvr_p_.n_ring,
+                                nc, nkv, kvr_seed(il), kvr_p_.n_stage, q4g_v<&Q4Step::past>(t0, pbase + t0), R);
+                for (int tk = t0; tk < t0 + nc; ++tk) {
+                    const size_t qo = (size_t) tk * nh * hd;
+                    const int n_kv_h = pbase + tk + 1;
+                    const int CH = dg ? 32 : 32 * (((n_kv_h + 31) / 32 + attn_nch() - 1) / attn_nch());
+                    const int nch = dg ? q4g_nch() : (n_kv_h + CH - 1) / CH;
+                    const auto n_kv_arg = q4g_v<&Q4Step::past>(tk + 1, n_kv_h);
+                    k_attn_split_rotor4<8><<<dim3(nkv, nch), 256, 0, st_>>>(q_.as<float>() + qo, (const uint8_t *) kv_k_[il].p,
+                        (const uint8_t *) kv_v_[il].p, kf, vf, kvr_p_.n_sink, kvr_p_.n_recent, kvr_p_.n_ring,
+                        attn_part_.as<float>(), n_kv_arg, nkv, CH, c.attn_scale, nh);
+                    attn_combine_nogate(st_, attn_part_.as<float>(), ao_.as<float>() + qo, nch, nh);
+                }
             }
             q4_rotor4_unrot_gate(st_, ao_.as<float>(), gate_.as<float>(), can_q8 ? (block_q8_1 *) q8_.p : nullptr,
                                  nt * nh, G, nkv, kvr_seed(il), kvr_p_.n_stage);
