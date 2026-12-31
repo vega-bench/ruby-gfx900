@@ -55,6 +55,99 @@ static int q4_hc_w() {
 // G9_HC_X=0: k_hcfn for 5 .. 8 columns a card (9 .. 16 a pass; wider passes then take the C-column launches)
 static bool q4_hc_x() { static const bool on = !getenv("G9_HC_X") || atoi(getenv("G9_HC_X")) != 0; return on && q4_hc_w() >= 4; }
 
+static const void * q4_hcx_kern(int n) {
+    switch (n) {
+        case 4: return (const void *) k_hcx<4>; case 5: return (const void *) k_hcx<5>; case 6: return (const void *) k_hcx<6>;
+        case 7: return (const void *) k_hcx<7>; case 8: return (const void *) k_hcx<8>; case 9: return (const void *) k_hcx<9>;
+        case 10: return (const void *) k_hcx<10>; case 11: return (const void *) k_hcx<11>; case 12: return (const void *) k_hcx<12>;
+        default: return nullptr;
+    }
+}
+static const void * q4_hcw_kern(int n) {
+    switch (n) {
+        case 1: return (const void *) k_hcw<1>; case 2: return (const void *) k_hcw<2>;
+        case 3: return (const void *) k_hcw<3>; case 4: return (const void *) k_hcw<4>;
+        default: return nullptr;
+    }
+}
+static const void * q4_hcfn_kern(int n) {
+    switch (n) {
+        case 2: return (const void *) k_hcfn<2>; case 3: return (const void *) k_hcfn<3>; case 4: return (const void *) k_hcfn<4>;
+        case 5: return (const void *) k_hcfn<5>; case 6: return (const void *) k_hcfn<6>; case 7: return (const void *) k_hcfn<7>;
+        case 8: return (const void *) k_hcfn<8>; case 9: return (const void *) k_hcfn<9>; case 10: return (const void *) k_hcfn<10>;
+        case 11: return (const void *) k_hcfn<11>; case 12: return (const void *) k_hcfn<12>; case 13: return (const void *) k_hcfn<13>;
+        case 14: return (const void *) k_hcfn<14>; case 15: return (const void *) k_hcfn<15>; case 16: return (const void *) k_hcfn<16>;
+        default: return nullptr;
+    }
+}
+static const void * q4_r6_kern(int nt, bool inject) {
+    if (!inject) return (const void *) k_q4_r6_hc<1, false>;
+    if (nt == 1) return (const void *) k_q4_r6_hc<1, true>;
+    if (nt == 2) return (const void *) k_q4_r6_hc<2, true>;
+    return (const void *) k_q4_r6_hc<3, true>;
+}
+
+// Residency-checked mixer plan for nt > 1 columns, shared by hc_pre and q4_body (G9_HC_OWN).
+static CoopHcPlan q4_hc_plan(int nt, bool rs, const TsComm * comm, int dev) {
+    const int cs = q4_hc_cs(), hcw = q4_hc_w();
+    const bool split_cs = cs >= 4 && nt >= cs && rs && comm && comm->n == 2;
+    const int n0 = split_cs ? (nt + 1) / 2 : nt;
+    const int n1 = split_cs ? nt - n0 : nt;
+    const int d0 = split_cs ? comm->dev[0] : dev;
+    const int d1 = split_cs ? comm->dev[1] : dev;
+    const bool x_ok = q4_hc_x() && split_cs && nt > 8 && n0 >= 4 && n0 <= 12 && n1 >= 4 && n1 <= 12 &&
+                      coop_max_resident(d0, q4_hcx_kern(n0), 512) >= 64 &&
+                      coop_max_resident(d1, q4_hcx_kern(n1), 512) >= 64;
+    const bool w0 = n0 >= 1 && n0 <= hcw && n0 <= 4 && (!split_cs || n1 <= 7) &&
+                    coop_max_resident(d0, q4_hcw_kern(n0), 512) >= 60;
+    const bool fn0 = n0 >= 2 && n0 <= 16 && coop_max_resident(d0, q4_hcfn_kern(n0), 256) >= 60;
+    const bool w1 = split_cs && n1 >= 1 && n1 <= hcw && n1 <= 4 && n0 <= 7 &&
+                    coop_max_resident(d1, q4_hcw_kern(n1), 512) >= 60;
+    const bool fn1 = split_cs && n1 >= 2 && n1 <= 16 && coop_max_resident(d1, q4_hcfn_kern(n1), 256) >= 60;
+    return coop_hc_plan(nt, split_cs, x_ok, w0, fn0, w1, fn1);
+}
+
+// Pre-populate the cooperative occupancy cache at model load so forward passes and HIP graph
+// captures never issue hipOccupancyMaxActiveBlocksPerMultiprocessor or hipSetDevice().
+void Qwen35::q4_coop_warmup() {
+    if (!c_.qwen4) return;
+    auto warm_dev = [](int dev) {
+        static const void * const kffn[] = {
+            (const void *) rs::k_ffn<GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>,
+            (const void *) rs::k_ffn<GGML_TYPE_Q4_K, GGML_TYPE_Q5_K>,
+            (const void *) rs::k_ffn<GGML_TYPE_Q4_K, GGML_TYPE_Q6_K>,
+            (const void *) rs::k_ffn<GGML_TYPE_Q5_K, GGML_TYPE_Q5_K>,
+            (const void *) rs::k_ffn<GGML_TYPE_Q5_K, GGML_TYPE_Q6_K>,
+            (const void *) rs::k_ffn<GGML_TYPE_Q6_K, GGML_TYPE_Q6_K>,
+        };
+        static const void * const kffm[] = {
+            (const void *) rs::k_ffm<GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, 1>, (const void *) rs::k_ffm<GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, 2>, (const void *) rs::k_ffm<GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, 3>,
+            (const void *) rs::k_ffm<GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, 1>, (const void *) rs::k_ffm<GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, 2>, (const void *) rs::k_ffm<GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, 3>,
+            (const void *) rs::k_ffm<GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, 1>, (const void *) rs::k_ffm<GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, 2>, (const void *) rs::k_ffm<GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, 3>,
+            (const void *) rs::k_ffm<GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, 1>, (const void *) rs::k_ffm<GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, 2>, (const void *) rs::k_ffm<GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, 3>,
+            (const void *) rs::k_ffm<GGML_TYPE_Q6_K, GGML_TYPE_Q6_K, 1>, (const void *) rs::k_ffm<GGML_TYPE_Q6_K, GGML_TYPE_Q6_K, 2>, (const void *) rs::k_ffm<GGML_TYPE_Q6_K, GGML_TYPE_Q6_K, 3>,
+        };
+        for (const void * k : kffn) (void) coop_max_resident(dev, k, rs::BT);
+        for (const void * k : kffm) (void) coop_max_resident(dev, k, rs::BT);
+        for (int n = 4; n <= 12; ++n) (void) coop_max_resident(dev, q4_hcx_kern(n), 512);
+        for (int n = 1; n <= 4; ++n) (void) coop_max_resident(dev, q4_hcw_kern(n), 512);
+        for (int n = 2; n <= 16; ++n) (void) coop_max_resident(dev, q4_hcfn_kern(n), 256);
+        (void) coop_max_resident(dev, (const void *) k_q4_hcf<3>, 256);
+        (void) coop_max_resident(dev, (const void *) k_q4_router_b, 256);
+        (void) coop_max_resident(dev, (const void *) k_q4_router_r5, 256);
+        (void) coop_max_resident(dev, q4_r6_kern(1, false), 256);
+        for (int n = 1; n <= 3; ++n) (void) coop_max_resident(dev, q4_r6_kern(n, true), 256);
+    };
+    if (comm_ && comm_->n == 2) {
+        warm_dev(comm_->dev[0]);
+        if (comm_->dev[1] != comm_->dev[0]) warm_dev(comm_->dev[1]);
+    } else if (!stages_.empty()) {
+        for (const auto & sg : stages_) if (sg) warm_dev(sg->dev);
+    } else {
+        warm_dev(coop_dev_);
+    }
+}
+
 void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const float * bo) {
     const QwenConfig & c = c_;
     const int E = c.n_embd, HW = c.hcw(), RK = c.hc_rank;
@@ -155,10 +248,20 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
         // Opt in on layer splits, keeping shared streams on the existing path.
         static const bool layer_hc = getenv("G9_LAYER_HC") && atoi(getenv("G9_LAYER_HC")) != 0;
         static const bool r6 = getenv("G9_R6_HC") && atoi(getenv("G9_R6_HC")) == 1;   // one card only (G9_R6_HC)
-        if (hf && !card_shared && nt == 1 && m == 3 && (split_ == 0 || layer_hc) && (!comm_ || rs_) && Wd.L.n_rg * 12 >= Q4_E / 64 && Wd.L.n_rg * 12 <= 60) {
-            if (r6 && split_ == 0 && !comm_ && !rs_ && !o_.reader && Wd.L.n_rg == (inject ? 5 : 4)) {
+        const int cdev = comm_ ? ts_dev_ : (split_ && stage_ >= 0 ? stages_[stage_]->dev : coop_dev_);
+        const bool r6_1_ok = r6 && split_ == 0 && !comm_ && !rs_ && !o_.reader && Wd.L.n_rg == (inject ? 5 : 4) &&
+                             coop_max_resident(cdev, q4_r6_kern(1, inject), 256) >= 33;
+        const bool hcw_1_ok = hcw >= 1 && inject && Wd.L.n_rg == 5 &&
+                              coop_max_resident(cdev, (const void *) k_hcw<1>, 512) >= 60;
+        const bool hcf_1_ok = coop_max_resident(cdev, (const void *) k_q4_hcf<3>, 256) >= (int) Wd.L.n_rg * 12;
+        const CoopHcPlan hc_plan = nt > 1 ? q4_hc_plan(nt, rs_, comm_, cdev) : CoopHcPlan{};
+        const bool r6_n_ok = nt > 1 && r6 && !comm_ && !rs_ && !o_.reader && nt <= 3 &&
+                             coop_max_resident(cdev, q4_r6_kern(nt, true), 256) >= 33;
+        if (hf && !card_shared && nt == 1 && m == 3 && (split_ == 0 || layer_hc) && (!comm_ || rs_) && Wd.L.n_rg * 12 >= Q4_E / 64 && Wd.L.n_rg * 12 <= 60 &&
+            (r6_1_ok || hcw_1_ok || hcf_1_ok)) {
+            if (r6_1_ok) {
                 q4_r6_hc(nt, Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, R, bo, io, inn, nw, hl, sc, c.eps, xo, qo, st_);
-            } else if (hcw >= 1 && inject && Wd.L.n_rg == 5) {
+            } else if (hcw_1_ok) {
                 run_w(1, 0, HcCs{});
                 hinj_p_ ^= 1;
                 q8_src_ = xn_.as<float>();
@@ -196,13 +299,13 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
                     fprintf(stderr, "hcf-ts dev %d, %llu calls (us: min/mean/max over blocks):%s\n", ts_dev_, h[7], l.c_str());
                 }
             }
-        } else if (const bool fnk = nt <= q4_hc_fn() && inject && !card_shared && (split_ == 0 || layer_hc) && (!comm_ || rs_) && Wd.L.n_rg == 5;
-                   q4_cols() && nt > 1 && m == 3 && q4_hc_b() && (nt <= 8 || (nt <= 16 && fnk) || (nt <= NMAX && fnk && q4_hc_x() && q4_hc_cs() >= 4 && nt >= q4_hc_cs() && rs_ && comm_))) {
+        } else if (const bool fnk = (hc_plan.ok || r6_n_ok) && nt <= q4_hc_fn() && inject && !card_shared && (split_ == 0 || layer_hc) && (!comm_ || rs_) && Wd.L.n_rg == 5;
+                   q4_cols() && nt > 1 && m == 3 && q4_hc_b() && (nt <= 8 || (nt <= 16 && fnk) || (nt <= NMAX && fnk && hc_plan.use_x))) {
             // q4-slotsmax: the down half for all B columns at once (k_hc_norm_b + k_hc_down_b, qwen4_slots.inc), then k_q4_hcup
             // (2 .. 8 columns; 9 .. NMAX: k_hcfn only, else the C-column launches below)
             block_q8_1 * yqd = (block_q8_1 *) hgate_.p;   // [nt][hc][E / 32] q8_1 (hgate_ is the unfused path's; not used here)
             if (fnk) {
-                if (r6 && !comm_ && !rs_ && !o_.reader && nt <= 3) {
+                if (r6_n_ok) {
                     q4_r6_hc(nt, Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, R, bo, io, inn, nw, hl, sc, c.eps, xo, qo, st_);
                     hinj_p_ ^= 1;
                     q8_src_ = xn_.as<float>();
@@ -228,7 +331,7 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
                     X.err = CM.derr[r] + 1; X.lim = CM.limit[r];
                 }
                 // both cards take the same kernel: k_hcx cuts the swap by blocks of half of a card's columns
-                if (q4_hc_x() && X.on && nt > 8) {
+                if (hc_plan.use_x) {
                     if (nt > 16 && X.on == 1 && bo) {   // no blocks left for the other card's combines
                         k_hc_post<<<dim3((E + 255) / 256, X.np), 256, 0, st_>>>(R + (size_t) X.p0 * HW, bo + (size_t) X.p0 * E, io + (size_t) X.p0 * Q4_HC, E, c.hc);
                         X.on = 2;
@@ -240,7 +343,7 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
                     q8_src_ = xn_.as<float>();
                     return;
                 }
-                if (nr <= hcw && nr <= 4 && X.np <= 7) {
+                if (hc_plan.w[X.on ? ts_rank_ : 0]) {
                     if (X.on) comm_->trace_pre(ts_rank_, st_, "k_hcw", comm_->seq2[ts_rank_], (size_t) nt);
                     run_w(nr, c0, X);
                     if (X.on) comm_->trace_post(ts_rank_, st_, "k_hcw", comm_->seq2[ts_rank_], (size_t) nt);
@@ -567,8 +670,10 @@ void Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode, bool lm) {
     // columns of R and of the blocks' outputs. So each exchange of a partial output carries the other card's columns one way and its own the
     // other (half of the bytes: TsComm::sum_own, k_ffm), and R's halves cross once before the final mixer. The same sums, bit for bit.
     static const bool own_on = !getenv("G9_HC_OWN") || atoi(getenv("G9_HC_OWN")) != 0;
+    const int cdev_body = comm_ ? ts_dev_ : (split_ && stage_ >= 0 ? stages_[stage_]->dev : coop_dev_);
+    const CoopHcPlan hp_body = nt > 1 ? q4_hc_plan(nt, rs_, comm_, cdev_body) : CoopHcPlan{};
     const bool own = own_on && mode == 1 && rs_ && comm_ && comm_->lbuf[0] && !dfl_ && !split_ && !card_shared && q4_hc_cs() >= 4 && nt >= q4_hc_cs() &&
-                     nt <= std::min(q4_hc_fn(), q4_hc_x() ? (int) NMAX : 16) && q4_cols() && q4_hc_b() && q4_hc_fuse() && q4_hc_dm() == 3 && !getenv("G9_HC_SLOW") &&
+                     nt <= std::min(q4_hc_fn(), hp_body.use_x ? (int) NMAX : 16) && hp_body.ok && q4_cols() && q4_hc_b() && q4_hc_fuse() && q4_hc_dm() == 3 && !getenv("G9_HC_SLOW") &&
                      rs_ko(c) && c.ple_layer >= 0;
     struct Own { bool & f; ~Own() { f = false; } } own_end{hc_own_};
     part(-nt);
@@ -911,9 +1016,11 @@ bool Qwen35::q4_moe(int il, int nt) {
         // decode_batch B > 1: k_q4_router_b reads the router weights once for all columns (G9_ROUTER_B=0: k_q4_router)
         static const bool rb = !getenv("G9_ROUTER_B") || atoi(getenv("G9_ROUTER_B")) != 0;
         const int nrb = (NE + (ws ? 1 : 0) + 3) / 4;
+        const int rdev = comm_ ? ts_dev_ : (split_ && stage_ >= 0 ? stages_[stage_]->dev : coop_dev_);
         static const bool r5 = getenv("G9_R5_ROUTER") && atoi(getenv("G9_R5_ROUTER")) == 1;
         if (r5 && NE == 256 && ws && !o_.reader && !split_ && !comm_ && !g_q4_slots &&
-                (nt == 1 || (nt > 1 && nt <= 8 && rb && q4_cols()))) {
+                (nt == 1 || (nt > 1 && nt <= 8 && rb && q4_cols())) &&
+                coop_max_resident(rdev, (const void *) k_q4_router_r5, 256) >= nt + 1) {
             static const bool check = getenv("G9_R5_CHECK") && atoi(getenv("G9_R5_CHECK")) == 1;
             static const int logged = fprintf(stderr, "qwen4: G9_R5_ROUTER=1 active (first layer %d, nt=%d, bit check=%d)\n",
                                               il, nt, (int) check);
@@ -922,7 +1029,8 @@ bool Qwen35::q4_moe(int il, int nt) {
             k_q4_router_r5<<<64 + nt, 256, 0, st_>>>(W, x, mlog_.as<float>(), c.expert_weights_scale, ws, ids, wts, sg, nt);
             if (check) q4_r5_check(W, x, mlog_.as<float>(), c.expert_weights_scale, ws, ids, wts, sg, msh_.as<int>(), il, nt, st_);
         }
-        else if (rb && !o_.reader && q4_cols() && nt > 1 && nt <= 8)
+        else if (rb && !o_.reader && q4_cols() && nt > 1 && nt <= 8 &&
+                 coop_max_resident(rdev, (const void *) k_q4_router_b, 256) >= nt + 1)
             k_q4_router_b<<<nrb + nt, 256, 0, st_>>>(Vv(L(il, "ffn_gate_inp.weight")), x, NE, mlog_.as<float>(), K, c.expert_weights_scale, ws,
                                                      ids, wts, sg, nrb, nt);
         else

@@ -281,6 +281,10 @@ if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests)
     add_executable(g9-wait-limit-test EXCLUDE_FROM_ALL tests/wait_limit.cpp)
     target_include_directories(g9-wait-limit-test PRIVATE src/core)
     set_target_properties(g9-wait-limit-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+    # CPU only: coop_grid.h cooperative grid-barrier sizing and mixer plan checks
+    add_executable(g9-coop-grid-test EXCLUDE_FROM_ALL tests/coop_grid.cpp)
+    target_include_directories(g9-coop-grid-test PRIVATE src/core)
+    set_target_properties(g9-coop-grid-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
     # Host-RAM stacked n-gram lookup drafter & load-aware DFlash-2 verify scaling (CPU only, no HIP)
     find_package(Threads REQUIRED)

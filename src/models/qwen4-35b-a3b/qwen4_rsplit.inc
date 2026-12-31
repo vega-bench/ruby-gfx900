@@ -101,7 +101,7 @@ __device__ __forceinline__ void xswap(const FfnArgs & A, int * src, int n, int c
     __syncthreads();
 }
 constexpr int CM = 24;   // most columns (Qwen35::NMAX)
-constexpr int MR = 14;   // most rounds (items a block) of a phase
+constexpr int MR = 24;   // most rounds (items a block) of a phase (up to G >= 36 for C = 24)
 static_assert(RS_G * 2048 <= (1 << 17) && (MR * 64 + 2) / 3 * 4 <= 2048 && (MR * 64 + 2) / 3 <= BT, "xswap: the tagged form");
 
 // v4_words, or with tl plain loads that stay in L2 (more than one column: the items of an expert that several columns
@@ -281,11 +281,11 @@ template <bool B16> static __device__ __forceinline__ void ffn_router_(const Ffn
 }
 static __device__ __forceinline__ void ffn_router(const FfnArgs & A, int C) { if (A.Wb) ffn_router_<true>(A, C); else ffn_router_<false>(A, C); }
 static __device__ __forceinline__ void ffn_route(const FfnArgs & A, int C) {
-    const int tid = threadIdx.x, wave = tid / 64, b = blockIdx.x;
-    // ---- route: block t picks column t's experts (k_q4_router's selection)
-    if (b < C) {
-        __shared__ float sh[12], pv[256];   // sh: 4 maxima, then g9_block_sum256's 8 (every wave writes one)
-        const int t = b, e = tid;
+    const int tid = threadIdx.x, wave = tid / 64, G = gridDim.x, b = blockIdx.x;
+    __shared__ float sh[12], pv[256];   // sh: 4 maxima, then g9_block_sum256's 8 (every wave writes one)
+    // ---- route: block b picks columns b, b + G, ... (k_q4_router's selection)
+    for (int t = b; t < C; t += G) {
+        const int e = tid;
         const float l = e < NE ? A.lg[t * NE + e] : -INFINITY;
         if (wave < 4) sh[wave] = g9_max64(l);   // block_max<256>
         g9_lsync();
@@ -314,6 +314,7 @@ static __device__ __forceinline__ void ffn_route(const FfnArgs & A, int C) {
             }
             if (e < KX) { A.ids[t * KX + e] = myid; A.wts[t * KX + e] = myw / fmaxf(s, 6.103515625e-5f) * A.scale; if (A.exp_hits) atomicAdd(A.exp_hits + myid, 1u); }
         }
+        if (t + G < C) g9_lsync();
     }
 }
 template <ggml_type TG, ggml_type TD>
@@ -425,7 +426,7 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, QInt<&Q4Step::gen>
         };
         RS_TS(4)
         put(r0);
-        if (A.two) { if (nr && !A.dcol) { xswap(A, lh, nr * 18, 256, seq, 12); put(nrg - r0); } ++seq; }   // dcol: the down needs only this card's half
+        if (A.two) { if (nr && !A.dcol) { xswap(A, lh, nr * 18, 512, seq, 12); put(nrg - r0); } ++seq; }   // dcol: the down needs only this card's half
         RS_TS(5)
     }
     gbar(A, gen++);
@@ -607,13 +608,13 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, QInt<&Q4Step::gen>
         if (dc) {   // the other card's partial of the same rows; own + other (commutative: both cards get the same floats)
             if (nr) {
                 for (int q = tid; q < nr * 64; q += BT) lo2[q] = lo[q];
-                xswap(A, (int *) lo, nr * 64, 1024, seq, 13);
+                xswap(A, (int *) lo, nr * 64, 2048, seq, 13);
                 for (int q = tid; q < nr * 64; q += BT) { const int i = b + (q / 64) * G; A.out[(size_t) it_t(i) * Q4_E + it_r(i) * 64 + q % 64] = lo2[q] + lo[q]; }
             }
             ++seq;
         } else {
             put(g0);
-            if (A.two) { if (nr) { xswap(A, (int *) lo, nr * 64, 1024, seq, 13); put(ng - g0); } ++seq; }
+            if (A.two) { if (nr) { xswap(A, (int *) lo, nr * 64, 2048, seq, 13); put(ng - g0); } ++seq; }
         }
         RS_TS(9)
         RS_TSW
@@ -1349,9 +1350,43 @@ bool Qwen35::q4_moe_rs(int il, int nt) {
         if (!tsb[r][nt]) { G9_CK(hipMalloc((void **) &tsb[r][nt], (64 * 16 + 1) * 8)); G9_CK(hipMemsetAsync(tsb[r][nt], 0, (64 * 16 + 1) * 8, st_)); }
         A.ts = tsb[r][nt];
     }
+    // Common resident grid size across both cards for k_ffn (constant for the lifetime of rs_bar_ so
+    // gbar's gen * gridDim.x never drifts). Cards with < 64 CUs (e.g. 56-CU MI25s) cannot keep all 64
+    // blocks of k_ffm/k_ffn resident at once; sizing k_ffn to the common resident count avoids grid-barrier deadlock.
+    static const auto rs_grid = [](const TsComm & CM) -> int {
+        static const void * const kffn_all[] = {
+            (const void *) rs::k_ffn<GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>,
+            (const void *) rs::k_ffn<GGML_TYPE_Q4_K, GGML_TYPE_Q5_K>,
+            (const void *) rs::k_ffn<GGML_TYPE_Q4_K, GGML_TYPE_Q6_K>,
+            (const void *) rs::k_ffn<GGML_TYPE_Q5_K, GGML_TYPE_Q5_K>,
+            (const void *) rs::k_ffn<GGML_TYPE_Q5_K, GGML_TYPE_Q6_K>,
+            (const void *) rs::k_ffn<GGML_TYPE_Q6_K, GGML_TYPE_Q6_K>,
+        };
+        int min_res = rs::RS_G;
+        for (int q = 0; q < 2; ++q)
+            for (const void * k : kffn_all)
+                min_res = std::min(min_res, coop_max_resident(CM.dev[q], k, rs::BT));
+        static const int req = getenv("G9_RS_G") ? atoi(getenv("G9_RS_G")) : 0;
+        bool clamped = false;
+        const int g = coop_rs_grid(min_res, rs::RS_G, req, &clamped);
+        static std::mutex log_mu;
+        static bool logged = false;
+        if (g > 0 && g < rs::RS_G) {
+            std::lock_guard<std::mutex> lk(log_mu);
+            if (!logged) {
+                logged = true;
+                fprintf(stderr, "g9: row split: using %d-block k_ffn (min resident blocks across cards %d,%d: %d%s; k_ffm requires %d)\n",
+                        g, CM.dev[0], CM.dev[1], min_res, clamped ? ", clamped from G9_RS_G" : "", rs::RS_G);
+            }
+        }
+        return g;
+    };
+    const int g = rs_grid(C);
+    if (g <= 0) throw std::runtime_error("row split: cannot determine resident grid size for k_ffn");
     // G9_RS_FFM=N: from N columns k_ffm (an expert several columns picked is read once), 0: k_ffn always. Same numbers.
+    // k_ffm hardcodes RS_G == 64 (2 blocks per row group + pair flags), so only use it when all 64 blocks are resident on both cards.
     static const int ffm = getenv("G9_RS_FFM") ? atoi(getenv("G9_RS_FFM")) : 1;
-    const bool use_ffm = ffm > 0 && nt >= ffm;
+    const bool use_ffm = ffm > 0 && nt >= ffm && g == rs::RS_G;
 #define G9_FFM_K(G_, D_) (nt == 1 ? rs::k_ffm<G_, D_, 1> : nt == 2 ? rs::k_ffm<G_, D_, 2> : rs::k_ffm<G_, D_, 3>)
     auto * kern2 = !fcol ? nullptr
                  : tg == GGML_TYPE_Q4_K && td == GGML_TYPE_Q5_K ? G9_FFM_K(GGML_TYPE_Q4_K, GGML_TYPE_Q5_K)
@@ -1360,8 +1395,11 @@ bool Qwen35::q4_moe_rs(int il, int nt) {
                  : tg == GGML_TYPE_Q5_K && td == GGML_TYPE_Q6_K ? G9_FFM_K(GGML_TYPE_Q5_K, GGML_TYPE_Q6_K)
                  : tg == GGML_TYPE_Q6_K && td == GGML_TYPE_Q6_K ? G9_FFM_K(GGML_TYPE_Q6_K, GGML_TYPE_Q6_K) : nullptr;
 #undef G9_FFM_K
+    const bool ffm_ok = kern2 && use_ffm && ts_dev_ < 16 &&
+                        coop_max_resident(C.dev[0], (const void *) kern2, rs::BT) >= rs::RS_G &&
+                        coop_max_resident(C.dev[1], (const void *) kern2, rs::BT) >= rs::RS_G;
     static float * fmb[16] = {};
-    if (kern2 && use_ffm && ts_dev_ < 16) {
+    if (ffm_ok) {
         constexpr size_t N = rs::CM, ny = N * 64 * rs::YR, nh = N * rs::KX * 8 * rs::YR, ns = N * 8 * rs::YR, nd = N * rs::KX * Q4_E, nsd = N * Q4_E;
         if (!fmb[ts_dev_]) G9_CK(hipMalloc((void **) &fmb[ts_dev_], (ny + nh + ns + nd + nsd) * 4));   // 2.1 MB
         rs::FfmBuf B;
@@ -1372,8 +1410,10 @@ bool Qwen35::q4_moe_rs(int il, int nt) {
         rs_gen_ += 2; C.seq2[r] += 1;
         C.trace_post(r, st_, "k_ffm", C.seq2[r], (size_t) nt, il);
     } else {
+    if (!coop_ffn_fits_mr(g, nt, fcol, rs::MR))
+        throw std::runtime_error("row split: k_ffn with " + std::to_string(g) + " blocks cannot fit " + std::to_string(nt) + " columns (MR=" + std::to_string(rs::MR) + ")");
     C.trace_pre(r, st_, "k_ffn", C.seq2[r] + 1, (size_t) nt, il);
-    kern<<<rs::RS_G, rs::BT, 0, st_>>>(A, nt, q4g_gen(rs_gen_ + 1), C.sq<&Q4Step::seq2>(r, C.seq2[r] + 1));
+    kern<<<g, rs::BT, 0, st_>>>(A, nt, q4g_gen(rs_gen_ + 1), C.sq<&Q4Step::seq2>(r, C.seq2[r] + 1));
     rs_gen_ += 3; C.seq2[r] += 2;
     C.trace_post(r, st_, "k_ffn", C.seq2[r], (size_t) nt, il);
     }

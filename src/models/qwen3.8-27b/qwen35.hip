@@ -14,6 +14,7 @@
 #include "g9_dot.h"
 #include "upload.h"
 #include "wait_limit.h"
+#include "coop_grid.h"
 #include "tsplit_cut.h"
 #include "comm_n.h"
 #include <hip/hip_fp16.h>
@@ -2916,6 +2917,8 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
     else G9_CK(hipStreamCreateWithFlags(&st_, hipStreamNonBlocking));
     wait_arm();   // a deadline for the kernels whose blocks wait for each other (wait_limit.h)
     for (auto & sg : stages_) { if (sg) { DevScope ds(sg->dev); wait_arm(); } }
+    G9_CK(hipGetDevice(&coop_dev_));
+    q4_coop_warmup();
     fuse_ = getenv("G9_NO_FUSE") == nullptr;
     emb_ = &f.at("token_embd.weight");
     const bool tied = f.find("output.weight") == nullptr;

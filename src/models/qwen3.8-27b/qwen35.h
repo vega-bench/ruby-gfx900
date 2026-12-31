@@ -244,6 +244,8 @@ private:
     bool rs_ = false;                      // row split (G9_RSPLIT; qwen4_rsplit.inc): block outputs are whole on both cards
     DevBuf rs_bar_;                        // its kernels' grid barrier counter, and the next arrival round
     unsigned rs_gen_ = 0;
+    int coop_dev_ = 0;                     // device for cooperative grid-barrier occupancy checks (single-card / stage home)
+    void q4_coop_warmup();                 // pre-warm cooperative occupancy cache at load (avoids HIP queries in graph capture)
     bool q4_moe_rs(int il, int nt);
     // decode graphs (qwen4_graph.inc)
     std::unique_ptr<Q4Graphs, Q4GraphsDel> q4g_;
