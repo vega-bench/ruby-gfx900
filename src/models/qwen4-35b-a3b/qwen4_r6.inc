@@ -173,7 +173,7 @@ __global__ void __launch_bounds__(256, 2) k_q4_r6_hc(const uint8_t * __restrict_
         for (int k = 0; k < Q4_HC; ++k) a += gs[wave][k][lane];
         a *= 1.0f / (float) Q4_HC;
         xo[wave * Q4_E + c] = a;
-        q8_1_store_f(a, qo + wave * (Q4_E / 32), c);
+        if (qo) q8_1_store_f(a, qo + wave * (Q4_E / 32), c);
     } else if (INJECT && wave == 3 && tile < NT && lane < Q4_HC) {
         // The idle fourth wave of tile t handles t's inject off the gate path.
         inj_new[tile * Q4_HC + lane] = q4_r6_lo(part + tile * NL + Q4_RK + lane, PS);
