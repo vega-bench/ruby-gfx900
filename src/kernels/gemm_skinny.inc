@@ -208,6 +208,292 @@ __global__ void __launch_bounds__(256) k_skinny_tile(const uint8_t * __restrict_
     }
 }
 
+#ifdef G9_GFX900
+namespace skinny_f16 {
+
+#define SK_GAS __attribute__((address_space(1)))
+typedef float sk_f4 __attribute__((ext_vector_type(4), aligned(4)));
+typedef uint32_t sk_u4 __attribute__((ext_vector_type(4)));
+
+static __device__ __forceinline__ float h16_f(uint32_t h) {
+    __half_raw r;
+    r.x = (uint16_t) h;
+    return __half2float(__half(r));
+}
+
+static __device__ __forceinline__ uint32_t h2_bcast(float f) {
+    return __builtin_bit_cast(uint32_t, __float2half2_rn(f));
+}
+
+static __device__ __forceinline__ uint32_t align2(uint32_t hi, uint32_t lo) {
+#ifdef __HIP_DEVICE_COMPILE__
+    return __builtin_amdgcn_alignbyte(hi, lo, 2);
+#else
+    return (lo >> 16) | (hi << 16);
+#endif
+}
+
+static __device__ __forceinline__ uint32_t pk_wt(uint32_t v, uint32_t bias, uint32_t sc, uint32_t add) {
+#ifdef __HIP_DEVICE_COMPILE__
+    asm("v_pk_add_f16 %0, %0, %1\n\tv_pk_fma_f16 %0, %0, %2, %3"
+        : "+&v"(v) : "s"(bias), "v"(sc), "v"(add));
+#else
+    (void) bias; (void) sc; (void) add;
+#endif
+    return v;
+}
+
+static __device__ __forceinline__ uint32_t pk_wt0(uint32_t v, uint32_t bias, uint32_t sc) {
+#ifdef __HIP_DEVICE_COMPILE__
+    asm("v_pk_add_f16 %0, %0, %1\n\tv_pk_mul_f16 %0, %0, %2"
+        : "+&v"(v) : "s"(bias), "v"(sc));
+#else
+    (void) bias; (void) sc;
+#endif
+    return v;
+}
+
+static __device__ __forceinline__ void pk_dot8(const uint32_t * w, uint4 x0, uint4 x1, uint32_t & acc) {
+#ifdef __HIP_DEVICE_COMPILE__
+    asm("v_pk_fma_f16 %0, %1, %9, %0\n\t"
+        "v_pk_fma_f16 %0, %2, %10, %0\n\t"
+        "v_pk_fma_f16 %0, %3, %11, %0\n\t"
+        "v_pk_fma_f16 %0, %4, %12, %0\n\t"
+        "v_pk_fma_f16 %0, %5, %13, %0\n\t"
+        "v_pk_fma_f16 %0, %6, %14, %0\n\t"
+        "v_pk_fma_f16 %0, %7, %15, %0\n\t"
+        "v_pk_fma_f16 %0, %8, %16, %0"
+        : "+&v"(acc)
+        : "v"(w[0]), "v"(w[1]), "v"(w[2]), "v"(w[3]), "v"(w[4]), "v"(w[5]), "v"(w[6]), "v"(w[7]),
+          "v"(x0.x), "v"(x0.y), "v"(x0.z), "v"(x0.w), "v"(x1.x), "v"(x1.y), "v"(x1.z), "v"(x1.w));
+#else
+    (void) w; (void) x0; (void) x1; (void) acc;
+#endif
+}
+
+template <ggml_type T>
+static __device__ __forceinline__ void decode_sub32(const uint32_t * wp, int sub, int q6_off, uint32_t (&w)[16]) {
+    if constexpr (T == GGML_TYPE_Q4_K) {
+        const float d = h16_f(wp[0] & 0xFFFFu), dm = h16_f(wp[0] >> 16);
+        const uint32_t s0 = wp[1], s1 = wp[2], s2 = wp[3];
+        uint32_t sc, m;
+        if (sub < 4) {
+            const int sh = 8 * sub;
+            sc = (s0 >> sh) & 63u;
+            m  = (s1 >> sh) & 63u;
+        } else {
+            const int sh = 8 * (sub - 4);
+            sc = ((s2 >> sh) & 15u) | (((s0 >> (sh + 6)) & 3u) << 4);
+            m  = ((s2 >> (sh + 4)) & 15u) | (((s1 >> (sh + 6)) & 3u) << 4);
+        }
+        const uint32_t ds = h2_bcast(d * (float) sc);
+        const uint32_t nm = h2_bcast(-(dm * (float) m));
+        const int c = sub >> 1, u = sub & 1;
+        const int qbase = 4 + 8 * c;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t v = (wp[qbase + i] >> (4 * u)) & 0x0F0F0F0Fu;
+            w[2 * i]     = pk_wt((v & 0x000F000Fu) | 0x64006400u, 0xE400E400u, ds, nm);
+            w[2 * i + 1] = pk_wt(((v >> 8) & 0x000F000Fu) | 0x64006400u, 0xE400E400u, ds, nm);
+        }
+    } else if constexpr (T == GGML_TYPE_Q6_K) {
+        const float d = h16_f(q6_off ? (wp[52] >> 16) : (wp[52] & 0xFFFFu));
+        const uint16_t sc2 = *(const uint16_t *) ((const uint8_t *) wp + q6_off + 192 + 2 * sub);
+        const uint32_t sa = h2_bcast(d * (float) (int) (int8_t) (sc2 & 0xFFu));
+        const uint32_t sb = h2_bcast(d * (float) (int) (int8_t) (sc2 >> 8));
+        const int n = sub >> 2, k = sub & 3;
+        const int ql_w = (64 * n + (k & 1) * 32) >> 2;
+        const int qh_w = (128 + 32 * n) >> 2;
+        const int ql_sh = (k >= 2) ? 4 : 0;
+        const int qh_sh = 2 * k;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t l = q6_off ? align2(wp[ql_w + i + 1], wp[ql_w + i]) : wp[ql_w + i];
+            const uint32_t h = q6_off ? align2(wp[qh_w + i + 1], wp[qh_w + i]) : wp[qh_w + i];
+            const uint32_t v = ((l >> ql_sh) & 0x0F0F0F0Fu) |
+                               ((qh_sh <= 4 ? (h << (4 - qh_sh)) : (h >> (qh_sh - 4))) & 0x30303030u);
+            const uint32_t sc_h2 = i < 4 ? sa : sb;
+            w[2 * i]     = pk_wt0((v & 0x00FF00FFu) | 0x64006400u, 0xE420E420u, sc_h2);
+            w[2 * i + 1] = pk_wt0(((v >> 8) & 0x00FF00FFu) | 0x64006400u, 0xE420E420u, sc_h2);
+        }
+    } else if constexpr (T == GGML_TYPE_Q8_0) {
+        const uint32_t * const cp = wp + (sub >> 1) * 17;
+        const int u = sub & 1;
+        const uint32_t d16 = u == 0 ? (cp[0] & 0xFFFFu) : (cp[8] >> 16);
+        const uint32_t dh2 = d16 | (d16 << 16);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t q4 = (u == 0 ? align2(cp[i + 1], cp[i]) : cp[9 + i]) ^ 0x80808080u;
+            w[2 * i]     = pk_wt0((q4 & 0x00FF00FFu) | 0x64006400u, 0xE480E480u, dh2);
+            w[2 * i + 1] = pk_wt0(((q4 >> 8) & 0x00FF00FFu) | 0x64006400u, 0xE480E480u, dh2);
+        }
+    }
+}
+
+// gfx900 packed-FP16 tiled skinny kernel for Q4_K, Q6_K, Q8_0 (K % 256 == 0).
+// Stages FP16 activations in even/odd (0,2),(1,3) pair order in LDS (halving LDS footprint),
+// decodes weights to __half2 registers, runs v_pk_fma_f16 (2 MACs/lane/clk), and flushes
+// each 32-weight sub-block to FP32 accumulators for tight numerical parity.
+template <ggml_type T, int Width, bool V4>
+__global__ void __launch_bounds__(256) k_skinny_tile_f16(const uint8_t * __restrict__ mat, DqP p,
+                                                         const float * __restrict__ x, int64_t ldx,
+                                                         float * __restrict__ out, int64_t ldo, int nt) {
+    constexpr int WSTRIDE = (T == GGML_TYPE_Q4_K) ? 37 : (T == GGML_TYPE_Q6_K) ? 55 : 69;
+    constexpr int rows = 64;
+    __shared__ uint32_t raw[WSTRIDE * rows];
+    __shared__ uint32_t activations[Width][128];
+
+    const int t = threadIdx.x;
+    const int wv = t >> 6, ln = t & 63;
+    const int r = wv * 16 + (t & 15);
+    const int lane = (t & 63) >> 4;
+    const int64_t row0 = (int64_t) blockIdx.x * rows;
+    const int64_t row = row0 + r;
+    float sums[Width] = {};
+
+    const int64_t nsb = p.K / 256;
+#pragma clang loop unroll(disable)
+    for (int64_t sb = 0; sb < nsb; ++sb) {
+        const int64_t k = sb * 256;
+        if constexpr (V4) {
+            if constexpr (T == GGML_TYPE_Q4_K) {
+                const uint8_t * const b = mat + (size_t) blockIdx.x * p.rg_bytes + (size_t) sb * 36 * 256;
+#pragma unroll
+                for (int q = wv; q < 9; q += 4) {
+                    const sk_u4 v = __builtin_nontemporal_load((const SK_GAS sk_u4 *) (b + (size_t) q * 1024) + ln);
+                    uint32_t * const dst = raw + ln * WSTRIDE + 4 * q;
+                    dst[0] = v.x; dst[1] = v.y; dst[2] = v.z; dst[3] = v.w;
+                }
+            } else if constexpr (T == GGML_TYPE_Q6_K) {
+                const int64_t v4_sb = sb >> 1;
+                const int h = (int) (sb & 1);
+                const uint8_t * const b = mat + (size_t) blockIdx.x * p.rg_bytes + (size_t) v4_sb * 105 * 256;
+                if (v4_sb < p.nsb_full) {
+                    if (h == 0) {
+#pragma unroll
+                        for (int q = wv; q <= 13; q += 4) {
+                            const sk_u4 v = __builtin_nontemporal_load((const SK_GAS sk_u4 *) (b + (size_t) q * 1024) + ln);
+                            uint32_t * const dst = raw + ln * WSTRIDE + 4 * q;
+                            dst[0] = v.x;
+                            if (4 * q + 1 < 53) dst[1] = v.y;
+                            if (4 * q + 2 < 53) dst[2] = v.z;
+                            if (4 * q + 3 < 53) dst[3] = v.w;
+                        }
+                    } else {
+#pragma unroll
+                        for (int q = 13 + wv; q < 26; q += 4) {
+                            const sk_u4 v = __builtin_nontemporal_load((const SK_GAS sk_u4 *) (b + (size_t) q * 1024) + ln);
+                            uint32_t * const dst = raw + ln * WSTRIDE + 4 * (q - 13);
+                            dst[0] = v.x; dst[1] = v.y; dst[2] = v.z; dst[3] = v.w;
+                        }
+                        if (wv == 0)
+                            raw[ln * WSTRIDE + 52] = __builtin_nontemporal_load((const SK_GAS uint32_t *) (b + (size_t) 26 * 1024) + ln);
+                    }
+                } else {
+#pragma clang loop unroll(disable)
+                    for (int w = wv; w < 53; w += 4) {
+                        raw[ln * WSTRIDE + w] = __builtin_nontemporal_load((const SK_GAS uint32_t *) (b + (size_t) w * 256) + ln);
+                    }
+                }
+            } else if constexpr (T == GGML_TYPE_Q8_0) {
+                const uint8_t * const b = mat + (size_t) blockIdx.x * p.rg_bytes + (size_t) (sb * 4 + wv) * 17 * 256;
+                uint32_t * const dst = raw + ln * WSTRIDE + wv * 17;
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const sk_u4 v = __builtin_nontemporal_load((const SK_GAS sk_u4 *) (b + (size_t) q * 1024) + ln);
+                    dst[4 * q + 0] = v.x; dst[4 * q + 1] = v.y; dst[4 * q + 2] = v.z; dst[4 * q + 3] = v.w;
+                }
+                dst[16] = __builtin_nontemporal_load((const SK_GAS uint32_t *) (b + 4096) + ln);
+            }
+        } else {
+            if constexpr (T == GGML_TYPE_Q4_K || T == GGML_TYPE_Q8_0) {
+                constexpr int BS = (T == GGML_TYPE_Q4_K) ? 144 : 272;
+                constexpr int NW = BS / 4;
+                for (int i = t; i < rows * NW; i += 256) {
+                    const int n = i / NW, word = i % NW;
+                    if (row0 + n < p.N) {
+                        raw[n * WSTRIDE + word] = __builtin_nontemporal_load(
+                            (const SK_GAS uint32_t *) (mat + (row0 + n) * p.row_bytes + (size_t) sb * BS) + word);
+                    }
+                }
+            } else if constexpr (T == GGML_TYPE_Q6_K) {
+                uint16_t * const shared = (uint16_t *) raw;
+                for (int i = t; i < rows * 105; i += 256) {
+                    const int n = i / 105, h = i % 105;
+                    if (row0 + n < p.N) {
+                        shared[n * WSTRIDE * 2 + h] = __builtin_nontemporal_load(
+                            (const SK_GAS uint16_t *) (mat + (row0 + n) * p.row_bytes + (size_t) sb * 210) + h);
+                    }
+                }
+            }
+        }
+
+        constexpr int x_iters = (Width + 3) / 4;
+#pragma unroll
+        for (int u = 0; u < x_iters; ++u) {
+            const int c = u * 4 + wv;
+            if (c < Width && c < nt) {
+                const sk_f4 v = *(const sk_f4 *) (x + (int64_t) c * ldx + k + 4 * ln);
+                activations[c][2 * ln]     = __builtin_bit_cast(uint32_t, __floats2half2_rn(v.x, v.z));
+                activations[c][2 * ln + 1] = __builtin_bit_cast(uint32_t, __floats2half2_rn(v.y, v.w));
+            }
+        }
+        g9_lsync();
+
+        if (row < p.N) {
+            const uint32_t * const wp = raw + r * WSTRIDE;
+            const int q6_off = (V4 && T == GGML_TYPE_Q6_K && (sb & 1)) ? 2 : 0;
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                const int sub = lane + half * 4;
+                uint32_t w[16];
+                decode_sub32<T>(wp, sub, q6_off, w);
+#pragma unroll
+                for (int c = 0; c < Width; ++c) {
+                    if (c < nt) {
+                        const uint4 * const xp = (const uint4 *) (activations[c] + sub * 16);
+                        uint32_t hacc = 0u;
+                        pk_dot8(w, xp[0], xp[1], hacc);
+                        pk_dot8(w + 8, xp[2], xp[3], hacc);
+                        const float2 f = __half22float2(__builtin_bit_cast(__half2, hacc));
+                        sums[c] += f.x + f.y;
+                    }
+                }
+            }
+        }
+        g9_lsync();
+    }
+
+#pragma unroll
+    for (int c = 0; c < Width; ++c) {
+        if (c < nt) {
+            sums[c] += __shfl_down(sums[c], 32, 64);
+            sums[c] += __shfl_down(sums[c], 16, 64);
+            if (lane == 0 && row < p.N) out[c * ldo + row] = sums[c];
+        }
+    }
+}
+
+static bool enabled() {
+    static const bool v = !getenv("G9_GEMM_SKINNY_F16") || strcmp(getenv("G9_GEMM_SKINNY_F16"), "0") != 0;
+    return v;
+}
+
+template <ggml_type T, bool V4>
+static bool supported(const V4Layout & L) {
+    if constexpr (T != GGML_TYPE_Q4_K && T != GGML_TYPE_Q6_K && T != GGML_TYPE_Q8_0) return false;
+    if (L.K % 256 != 0 || L.r4 || L.r11) return false;
+    if constexpr (!V4) return true;
+    else if constexpr (T == GGML_TYPE_Q4_K) return L.g == 1 && L.W == 36 && L.rem == 0;
+    else if constexpr (T == GGML_TYPE_Q6_K) return L.g == 2 && L.W == 105 && (L.rem == 0 || (L.rem == 1 && L.W_tail == 53));
+    else if constexpr (T == GGML_TYPE_Q8_0) return L.g == 2 && L.W == 17 && L.rem == 0;
+    else return false;
+}
+
+#undef SK_GAS
+} // namespace skinny_f16
+#endif
+
 #define G9_SKINNY_TYPES(C) \
     C(GGML_TYPE_IQ3_XXS) C(GGML_TYPE_IQ2_XXS) C(GGML_TYPE_IQ2_XS) C(GGML_TYPE_IQ2_S) \
     C(GGML_TYPE_IQ4_XS) C(GGML_TYPE_Q4_K) C(GGML_TYPE_Q6_K) C(GGML_TYPE_Q8_0)
@@ -264,6 +550,14 @@ static void launch_skinny(const DevMat & W, const float * x, int64_t ldx,
     const auto launch = [&](auto width) {
         if (route == SkinnyRoute::Tile) {
             const dim3 tiled_grid((unsigned) ((L.N + 63) / 64));
+#ifdef G9_GFX900
+            if constexpr (T == GGML_TYPE_Q4_K || T == GGML_TYPE_Q6_K || T == GGML_TYPE_Q8_0) {
+                if (skinny_f16::enabled() && skinny_f16::supported<T, V4>(L)) {
+                    skinny_f16::k_skinny_tile_f16<T, decltype(width)::value, V4><<<tiled_grid, 256, 0, st>>>(mat, p, x, ldx, out, ldo, nt);
+                    return;
+                }
+            }
+#endif
             k_skinny_tile<T, decltype(width)::value, V4><<<tiled_grid, 256, 0, st>>>(mat, p, x, ldx, out, ldo, nt);
             return;
         }

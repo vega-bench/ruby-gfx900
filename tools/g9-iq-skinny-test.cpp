@@ -158,7 +158,15 @@ bool run_case(const char * name, const V4Layout & layout, const uint8_t * raw, b
     const int64_t lane_depth = layout.K % 256 == 0 || !layout.row ? 4 : 64;
     const int64_t fma_depth = 32 * ((k / 32 + lane_depth - 1) / lane_depth);
     const double rounding = (fma_depth + 8) * unit_roundoff;
-    const double bound = rounding / (1 - rounding);
+    double bound = rounding / (1 - rounding);
+#ifdef G9_GFX900
+    const char * tile_env = getenv("G9_GEMM_SKINNY_TILE");
+    const char * f16_env = getenv("G9_GEMM_SKINNY_F16");
+    const bool skinny_f16 = layout.K % 256 == 0 && !layout.r4 && !layout.r11 &&
+        (layout.type == GGML_TYPE_Q4_K || layout.type == GGML_TYPE_Q6_K || layout.type == GGML_TYPE_Q8_0) &&
+        (!tile_env || strcmp(tile_env, "0") != 0) && (!f16_env || strcmp(f16_env, "0") != 0);
+    if (skinny_f16) bound = std::max(bound, 3e-3);
+#endif
     bool ok = true;
     for (int m = 1; m <= 16; ++m) {
         if (dp4a ? std::find(packed_widths.begin(), packed_widths.end(), m) == packed_widths.end()

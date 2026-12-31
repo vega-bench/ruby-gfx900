@@ -752,6 +752,8 @@ __global__ void __launch_bounds__(256) k_h2f_acc(const __half * __restrict__ x, 
     *y = add ? *y + v : v;
 }
 
+#include "gemm_f16_fused.inc"
+
 // ---- int8 weights (ruby): sub-block s (32 weights) of a ggml block -> q[32] (|q| <= 127), sc[2] (scale of weights
 // 0-15, 16-31), mn[2] (added constant, affine types). w = sc * q + mn is ggml's value (same scale formula).
 template <ggml_type T> struct DQ8;
@@ -1510,7 +1512,13 @@ Gemm::Gemm(hipStream_t s, bool own_queue) : st_(s) {
     h_ = h;
     prof_ = getenv("G9_GEMM_PROF") != nullptr;
     const char * skinny = getenv("G9_GEMM_SKINNY");
+#ifdef G9_GFX900
+    skinny_ = !skinny || !*skinny || strcmp(skinny, "0") != 0;
+#else
     skinny_ = skinny && !strcmp(skinny, "1");
+#endif
+    const char * fused = getenv("G9_GEMM_FUSED");
+    fused_ = fused && *fused && strcmp(fused, "0") != 0;
     pipe_ = getenv("G9_GEMM_SYNC") == nullptr && !prof_;
     {
 #ifdef G9_GFX900
@@ -1592,7 +1600,7 @@ void Gemm::prefetch(int i) {
     if (!pipe_ || i >= (int) sched_.size()) return;
     const int s = i & 1;
     const Grp & g = sched_[i];
-    if (g.q8v) return;   // read in place: nothing to dequantise; run_i8 prefetches i + 1 when it runs
+    if (g.q8v || g.fused) return;   // read in place: nothing to dequantise; caller prefetches i + 1 when it runs
     const size_t bytes = g.bytes();
     if (slot_[s].n < bytes) {   // grow: both streams idle first
         G9_CK(hipStreamSynchronize(st_)); G9_CK(hipStreamSynchronize(sdq_));
@@ -1775,6 +1783,30 @@ void Gemm::run_multi(const DevMat * const * W, int nw, const float * x, int64_t 
     if (f32out && nw > 1) throw std::runtime_error("gemm: G9_GEMM_OUT=f32 with a group");
     if (g.i8) { run_i8(g, x, ldx, out, nt); return; }
     if (xjoin) throw std::runtime_error("gemm: a split input needs the int8 path");
+    if (fused_) {
+        bool ok = true;
+        for (int j = 0; j < nw; ++j) ok = ok && fused_f16::supported_mat(W[j]->L);
+        if (ok) {
+            g.fused = true;
+            hipEvent_t e0 = nullptr, e2 = nullptr;
+            if (prof_) { G9_CK(hipEventCreate(&e0)); G9_CK(hipEventCreate(&e2)); G9_CK(hipEventRecord(e0, st_)); }
+            const int i = pos_++;
+            cur_.push_back(g);
+            if (pipe_ && !off_ && i < (int) sched_.size() && sched_[i] == g) prefetch(i + 1);
+            else if (!off_ && slot_pos_[i & 1] == i) { off_ = true; G9_CK(hipStreamSynchronize(sdq_)); slot_pos_[0] = slot_pos_[1] = -1; }
+            void * out_ptrs[4];
+            int64_t ldos[4];
+            for (int j = 0; j < nw; ++j) { out_ptrs[j] = out[j]; ldos[j] = W[j]->L.N; }
+            fused_f16::run<false>(W, nw, x, ldx, out_ptrs, ldos, nt, 0, st_);
+            if (prof_) {
+                G9_CK(hipEventRecord(e2, st_)); G9_CK(hipEventSynchronize(e2));
+                float t2; G9_CK(hipEventElapsedTime(&t2, e0, e2));
+                mm_ms += t2;
+                (void) hipEventDestroy(e0); (void) hipEventDestroy(e2);
+            }
+            return;
+        }
+    }
     grow(xh_, (size_t) nt * K * 2, st_);
     if (!f32out) grow(oh_, (size_t) nt * N * 2, st_);
     hipEvent_t e0 = nullptr, e1 = nullptr, e2 = nullptr;
@@ -1898,6 +1930,27 @@ void Gemm::run_multi_h(const DevMat * const * W, int nw, const void * x, void * 
         if (W[j]->L.K != W[0]->L.K) throw std::runtime_error("gemm: K differs in a group");
     }
     const int64_t N = g.N(), K = W[0]->L.K, ps = (int64_t) nt * N;
+    if (fused_) {
+        bool ok = true;
+        for (int j = 0; j < nw; ++j) ok = ok && fused_f16::supported_mat(W[j]->L);
+        if (ok) {
+            g.fused = true;
+            const int i = pos_++;
+            cur_.push_back(g);
+            if (pipe_ && !off_ && i < (int) sched_.size() && sched_[i] == g) prefetch(i + 1);
+            else if (!off_ && slot_pos_[i & 1] == i) { off_ = true; G9_CK(hipStreamSynchronize(sdq_)); slot_pos_[0] = slot_pos_[1] = -1; }
+            void * out_ptrs[4];
+            int64_t ldos[4];
+            int64_t col = 0;
+            for (int j = 0; j < nw; ++j) {
+                out_ptrs[j] = (__half *) out + col;
+                ldos[j] = N;
+                col += W[j]->L.N;
+            }
+            fused_f16::run<true>(W, nw, x, x_trans ? nt : K, out_ptrs, ldos, nt, x_trans ? 1 : 0, st_);
+            return;
+        }
+    }
     int slot = -1;
     const __half * wp = (const __half *) take(g, true, slot), * xh = (const __half *) x;
     const uint16_t ah = 0x3C00, bh = 0;
@@ -2153,11 +2206,11 @@ k_attn_fa2(const float * __restrict__ Q, const __half * __restrict__ K, const __
         uint4 vn;
 #pragma clang loop unroll(disable)
         for (int d0 = 0; d0 < HD; d0 += 32) {
-            __syncthreads();
+            g9_lsync();
             uint16_t * const kh = (uint16_t *) kvs + kc * 512 + kk;
             kh[0]   = (uint16_t) kn.x; kh[64]  = (uint16_t) (kn.x >> 16); kh[128] = (uint16_t) kn.y; kh[192] = (uint16_t) (kn.y >> 16);
             kh[256] = (uint16_t) kn.z; kh[320] = (uint16_t) (kn.z >> 16); kh[384] = (uint16_t) kn.w; kh[448] = (uint16_t) (kn.w >> 16);
-            __syncthreads();
+            g9_lsync();
             if (d0 + 32 < HD) kn = fk(k0, d0 + 32); else vn = fv(k0);
             const uint2 * const k2 = (const uint2 *) kvs + a;
 #pragma unroll
@@ -2202,9 +2255,9 @@ k_attn_fa2(const float * __restrict__ Q, const __half * __restrict__ K, const __
         uint32_t ov[8][4] = {};
 #pragma clang loop unroll(disable)
         for (int k = 0; k < BC; k += 8) {
-            __syncthreads();
+            g9_lsync();
             kvs[tid] = vn;
-            __syncthreads();
+            g9_lsync();
             if (k + 8 < BC) vn = fv(k0 + k + 8); else kn = fk(k0 + BC, 0);
 #pragma unroll
             for (int h = 0; h < 4; ++h) {
@@ -2243,8 +2296,11 @@ k_attn_fa2(const float * __restrict__ Q, const __half * __restrict__ K, const __
         }
     }
 }
-static bool pf_fa2() {   // G9_PF_FA2
-    static const bool v = getenv("G9_PF_FA2") && atoi(getenv("G9_PF_FA2")) != 0;
+static bool pf_fa2() {   // G9_PF_FA2 (default 1 on gfx900; G9_PF_FA2=0: off)
+    static const bool v = [] {
+        const char * e = getenv("G9_PF_FA2");
+        return !e || !*e || atoi(e) != 0;
+    }();
     return v;
 }
 #endif

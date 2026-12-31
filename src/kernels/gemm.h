@@ -54,9 +54,11 @@ public:
     std::function<void(const void * src, void * dst, int w, int n)> xjoin;   // n rows of w ints -> this half's places in n rows of 2 w
     int xj_kd = 0;
     static bool int8_path(const DevMat & W);
-    // Opt into the fused routes for reads of a few tokens (G9_GEMM_SKINNY=1, gemm_skinny.inc). force: any supported shape,
-    // for the measuring tool, also where it is not faster.
+    // Opt into the fused routes for reads of a few tokens (G9_GEMM_SKINNY, default 1 on gfx900; gemm_skinny.inc).
+    // force: any supported shape, for the measuring tool, also where it is not faster.
     void set_skinny(bool on, bool force = false) { skinny_ = on; skinny_force_ = on && force; }
+    // Opt into the fused dequant-in-register v_pk_fma_f16 prefill GEMM (G9_GEMM_FUSED, default 0; gemm_f16_fused.inc).
+    void set_fused(bool on) { fused_ = on; }
     void set_stream(hipStream_t s);   // the old one must be idle
     // causal attention of nt query tokens at positions pbase .. pbase + nt - 1 over an f16 KV cache (key row stride
     // n_head_kv * hd halves): ao[nt][n_head][hd] = softmax(scale q k^T) v * sigmoid(gate) (gate null: no gate); q / gate [nt][n_head][hd] fp32
@@ -71,9 +73,10 @@ private:
         bool v3 = false;               // int8 per-16 group on k_mmq3 (G9_GEMM_V3=0: off)
         int sp = 1;                    // int8: scales a 32-block
         bool q8v = false;              // int8: Q8_0 v4 weights read by k_mmq itself (no dequant, no slot)
+        bool fused = false;            // fused dequant-in-register v_pk_fma_f16 GEMM (no dequant, no slot)
         size_t bytes() const;          // slot bytes
         int64_t N() const { int64_t s = 0; for (int j = 0; j < n; ++j) s += w[j]->L.N; return s; }
-        bool operator==(const Grp & o) const { if (n != o.n) return false; for (int j = 0; j < n; ++j) if (w[j] != o.w[j]) return false; return true; }
+        bool operator==(const Grp & o) const { if (n != o.n || fused != o.fused) return false; for (int j = 0; j < n; ++j) if (w[j] != o.w[j]) return false; return true; }
     };
     void prefetch(int i);
     const void * take(const Grp & g, bool trans, int & slot);   // the next matmul's fp16 weights: prefetched (slot) or dequantised here (-1)
@@ -88,7 +91,8 @@ private:
     DevBuf qh_;                    // xjoin: this card's half of qx_
     bool skinny_force_ = false;
     unsigned long long skinny_dispatches_ = 0;
-    bool skinny_ = false;          // fused float GEMV/GEMM for small nt, G9_GEMM_SKINNY=1 (off by default)
+    bool skinny_ = false;          // fused float/f16 GEMV/GEMM for small nt, G9_GEMM_SKINNY (default 1 on gfx900)
+    bool fused_ = false;           // fused dequant-in-register v_pk_fma_f16 prefill GEMM, G9_GEMM_FUSED (default 0)
     DevBuf slot_[2];               // fp16 weights: prefetched (slot i & 1 for matmul i), or dequantised in place (slot 0)
     Grp slot_mat_[2];
     int slot_pos_[2] = {-1, -1};
