@@ -30,7 +30,7 @@ bool nemochonk_is_mat(const TensorInfo & t);
 
 struct NemoOptions {
     int n_ctx = 16384;
-    int n_ubatch = 128;
+    int n_ubatch = 512;
     // Speculative decoding. mtp_path: a GGUF holding the MTP block (mtp-NemoChonk-*.gguf, blk.<n_layer>); its token_embd and
     // output.weight are not loaded, the model's own are used. spec_max: the widest verify_n() (1 .. NEMO_SPEC_COLS); 0: none and
     // no memory for it; -1: NEMO_SPEC_COLS with an MTP block, else 0 (prompt lookup alone: set it)
@@ -135,6 +135,15 @@ private:
     int * h_xchg_err_ = nullptr;
     float * h_emb_pin_ = nullptr;
     float * h_pf_xchg_[2] = {nullptr, nullptr};   // [PF_SLOTS][n_ubatch * n_embd] pinned for batched cross-card sums
+    int * h_pf_flag_[2] = {nullptr, nullptr};     // [2][PF_XCHG_NB * 16] mapped flags for GPU-side lock-free prefill exchange
+    uint32_t pf_xchg_seq_ = 0;
+    bool pf_f16_ = true;                          // G9_NEMO_PF_F16: end-to-end fp16 prefill GEMMs
+    bool pf_x16_ = true;                          // G9_NEMO_PF_X16: fp16 cross-card exchange in prefill
+    bool pf_dev_xchg_ = true;                     // G9_NEMO_PF_DEV_XCHG: GPU-side lock-free fused prefill exchange
+    bool pf_moe_dev_ = true;                      // G9_NEMO_MOE_DEV: device-side MoE grouping
+    bool pf_stage_gtt_ = true;                    // G9_NEMO_PF_STAGE_GTT: device-side cold GTT staging in prefill
+    bool pf_gdp_ = true;                          // G9_NEMO_GDP_PF: tile-parallel GDP prefill
+    bool mqa_v2_ = true;                          // G9_NEMO_MQA_V2: v_pk_fma_f16 FA2 prefill + multi-head verify MQA
     mutable bool emb_busy_ = false;
     // Dynamic LFU ExpCache host state (shared across symmetric cards)
     struct ExpState;

@@ -54,6 +54,17 @@ struct Q4Step {
     int conv, pcp;          // the halves in use of the GDN conv windows and of the PLE conv history
     int hcb;                // host KV: blocks below are in host RAM
 };
+// per-column values on the device for Qwen4 decode_batch HIP graphs (qwen4_graph.inc, qwen4_batch.inc)
+struct Q4BStep {
+    int past[8];            // each column's slot n_past (KV row to write; dense n_kv = past + 1)
+    int row[8];             // KV ring row to write (sel ? past % qsa_W_ : past)
+    int pos[8];             // RoPE position (past + pos_off)
+    int poff[8];            // pos_off (for k_idx_pool_bg)
+    int conv[8];            // GDN conv half (past & 1)
+    int pcp[8];             // PLE conv history half (st_pcp)
+    int hcb[8];             // host KV flushed block count (hc_ / P)
+    int j0[8];              // completing pool block index ((past + 1) / P > past / P ? past / P : -1)
+};
 template <int Q4Step::*N> struct QInt;   // an argument that counts from field N (qwen35.hip)
 struct Q4Graphs;
 struct Q4GraphsDel { void operator()(Q4Graphs * p) const; };
@@ -114,7 +125,7 @@ public:
     // sums are those of one column, so a forward_n of any width still matches decode() bit for bit
     static constexpr int NMAX = 24;
     static constexpr int CMAX = 8;
-    static constexpr int VMAX = 6;                  // columns a verify_batch (2 slots x 3); the saved GDN rows hold this many
+    static constexpr int VMAX = NMAX;               // columns a verify_batch (up to NMAX across active slots); the saved GDN rows hold this many
     // feed n (1..NMAX) tokens at positions n_past .. n_past + n - 1 WITHOUT committing the recurrent state: logits
     // of every token (logits_n(i), device), the output-normed hidden of every token (h_n(i), device); KV rows are
     // written for all n. Per token the arithmetic is decode()'s, so the logits match decode() bit for bit.
@@ -203,11 +214,13 @@ public:
     // shrank for must be in use before the next reset(): what is still free then goes back to the experts.
     size_t exp_cache_shrink(size_t bytes_needed);
     size_t exp_cache_reclaim(size_t bytes_available);
-    // MTP verify for S slots in one pass (qwen4, one card): C tokens a slot (toks [S][C]), S * C <= VMAX columns. Column
-    // g C + i is slots[g]'s token i: logits_n() / h_n() of it are forward_n's. Then one commit_col a slot (a of its C
-    // tokens), in any order, before any other step.
+    // MTP verify for S slots in one pass (qwen4, one card or row split): C tokens a slot (toks [S][C]), or variable n[i]
+    // tokens for slot slots[i] (sum(n) <= NMAX). Column off + i is slots[g]'s token i: logits_n() / h_n() of it are
+    // forward_n's. Then one commit_col a slot (a of its tokens), in any order, before any other step.
     bool can_verify_batch(int S, int C) const;
+    bool can_verify_batch_n(int total, int max_c) const;
     void verify_batch(const int * slots, int S, const int32_t * toks, int C);
+    void verify_batch(const int * slots, const int * n, const int32_t * toks, int ns);
     void commit_col(int s, int col, int a);
     void drop_n();                         // after an error between forward_n and commit: forget the forward_n, on all ranks
     const float * prefill(const int32_t * toks, int n, bool mtp_pairs, float * all_logits = nullptr);
@@ -223,7 +236,10 @@ private:
     Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o, const TsRankArg * peer_of);
     std::unique_ptr<TsGroup> ts_;
     TsGroup * ts_home_ = nullptr;          // a rank past 0: rank 0's group (its worker threads run their calls; pf_yield)
-    bool pf_hand_ = false;                 // row split: the running fanned prefill meets rank 0's yield_fn between chunks (pf_yield)
+    Qwen35 * ts_root_ = nullptr;           // a rank past 0: rank 0's engine (mid-chunk pf_yield decision atomic)
+    bool pf_hand_ = false;                 // split: the running fanned prefill meets rank 0's yield_fn (pf_yield)
+    int pf_mid_t_ = 0;                     // split mid-chunk pf_yield step counter
+    std::atomic<int> pf_mid_dec_{0};       // rank 0 -> peer mid-chunk pf_yield decision ((t << 2) | act, INT_MAX on abort)
     TsComm * comm_ = nullptr;
     int ts_rank_ = 0, ts_dev_ = 0;
     std::shared_ptr<struct PartProf> parts_;   // G9_PARTS=1 (measurement only): where a Qwen4 pass's time goes, both cards of a row split too
@@ -250,6 +266,7 @@ private:
     // decode graphs (qwen4_graph.inc)
     std::unique_ptr<Q4Graphs, Q4GraphsDel> q4g_;
     bool q4g_begin(int mode, int n, int row);
+    bool q4g_begin_batch(const int * slots, int B);
     void q4g_end();
     template <class F> void q4g_run(F f);
     bool q4g_on() const;                                         // between q4g_begin and q4g_end of a pass with a graph form
@@ -294,7 +311,7 @@ private:
     void pf_split_edge();                  // pf_yield(false) on a split: G9_SPLIT_CANCEL's chunk-start handshake
     DevBuf yb_[5];                         // the rows the other slots' steps use meanwhile
     void layer_gdn(int il);
-    void layer_gdn_n(int il, int nt, const int * slots = nullptr, int C = 0);   // slots: nt / C of them, C columns each              // forward_n: no state write, saves k / v / gates for commit
+    void layer_gdn_n(int il, int nt, const int * seg_slots = nullptr, const int * seg_lens = nullptr, int nseg = 0);   // seg_slots: verify_batch per-slot segments
     void layer_gdn_pf(int il, int nt);             // prefill: the chunk's tokens, state committed
     void layer_attn(int il, const int pos4[4], int nt, int pbase);
     void layer_ffn(int il, int nt = 1);
@@ -308,6 +325,13 @@ private:
     std::vector<DevBuf> & st_conv(int s) { return s == slot_ ? conv_ : park_[s].conv; }
     int & st_np(int s) { return s == slot_ ? n_past_ : park_[s].n_past; }
     int & st_po(int s) { return s == slot_ ? pos_off_ : park_[s].pos_off; }
+    DevBuf & st_pconv(int s) { return s == slot_ ? pconv_ : park_[s].pconv; }
+    int & st_pcp(int s) { return s == slot_ ? pcp_ : park_[s].pcp; }
+    std::vector<DevBuf> & st_ik(int s) { return s == slot_ ? ik_ : park_[s].ik; }
+    std::vector<DevBuf> & st_ip(int s) { return s == slot_ ? ip_ : park_[s].ip; }
+    std::vector<DevBuf> & st_kmap(int s) { return s == slot_ ? kmap_ : park_[s].kmap; }
+    int & st_hc(int s) { return s == slot_ ? hc_ : park_[s].hc; }
+    DevBuf & st_pool_pos(int s) { return s == slot_ ? q4_pool_pos_ : park_[s].pool_pos; }
     int mv_cols_ = NMAX;                   // matvec (not GEMM) up to this many columns (decode_batch: BMAX)
     void mv(const std::string & name, const float * x, int64_t K, float * out, int nt = 1);   // quantise x (if needed) + matvec
     // several matrices on the same x; a prefill chunk runs them as one GEMM (G9_GEMM_NOFUSE=1: separately)
@@ -474,6 +498,11 @@ private:
     void q4_gdn_b(int il, const int * slots, int B);
     int vc_ = 1;                           // decode_batch's columns a slot (verify_batch: C, the slot repeated)
     int vc_last_ = 0;
+    int vseg_n_ = 0;                       // > 0: verify_batch pass with variable per-slot column counts
+    int vseg_slot_[BMAX] = {};
+    int vseg_col_[BMAX] = {};
+    int vseg_len_[BMAX] = {};
+    int vcol_off_[NMAX] = {};              // offset of column b within its slot (0 .. vseg_len_[g] - 1)
     std::vector<int32_t> vtoks_;
     std::map<std::pair<int, int>, DevBuf> vcl_;   // (slot, first column): its k_gdn_commit table
     void q4_attn_b(int il, const int * slots, int B);

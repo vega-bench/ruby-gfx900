@@ -83,16 +83,20 @@ __global__ void __launch_bounds__(512) k_rsg_head(const block_q8_1 * __restrict_
                 p += __uint_as_float(u << 16) * xf[j] + __uint_as_float(u & 0xFFFF0000u) * xf[j + 1];
             }
         } else if (i < nbE) {
+            typedef uint32_t rsg_u4 __attribute__((ext_vector_type(4), aligned(4)));
             const uint8_t * w = (t < 256 ? wa : wb) + (int64_t) h * rowb + (int64_t) i * 34;
             __half_raw hr; hr.x = *(const uint16_t *) w;
             const float d8_0 = __half2float(__half(hr));
+            const rsg_u4 w0 = *(const rsg_u4 *) (w + 2), w1 = *(const rsg_u4 *) (w + 18);
+            const rsg_u4 y0 = *(const rsg_u4 *) xq[i].qs, y1 = *(const rsg_u4 *) (xq[i].qs + 16);
             int sumi = 0;
 #pragma unroll
-            for (int k = 0; k < 8; ++k) sumi = g9_sdot4(*(const int *) (w + 2 + 4 * k), *(const int *) (xq[i].qs + 4 * k), sumi, false);
+            for (int k = 0; k < 4; ++k) sumi = g9_sdot4((int) w0[k], (int) y0[k], sumi, false);
+#pragma unroll
+            for (int k = 0; k < 4; ++k) sumi = g9_sdot4((int) w1[k], (int) y1[k], sumi, false);
             p = d8_0 * __low2float(xq[i].ds) * (float) sumi;
         }
-#pragma unroll
-        for (int o = 32; o > 0; o >>= 1) p += __shfl_xor(p, o, 64);
+        p = g9_sum64(p);
         if ((t & 63) == 0) rab[wv] = p;
     }
     // 2. conv + silu (the window written by the head's block 0 only); 3. l2norm's sums straight from the conv output (the values
@@ -110,12 +114,10 @@ __global__ void __launch_bounds__(512) k_rsg_head(const block_q8_1 * __restrict_
         }
     }
     {
-        float s = v * v;
-#pragma unroll
-        for (int o = 32; o > 0; o >>= 1) s += __shfl_xor(s, o, 64);
+        const float s = g9_sum64(v * v);
         if ((t & 63) == 0) rl[wv] = s;
     }
-    __syncthreads();
+    g9_lsync();
     if (t == 0 || t == 256) {
         float s = 0.0f;
         for (int w = t / 64; w < t / 64 + 4; ++w) s += rab[w];
@@ -130,9 +132,10 @@ __global__ void __launch_bounds__(512) k_rsg_head(const block_q8_1 * __restrict_
         const float r = (v * sc) * (1.0f / sqrtf((float) SV));
         if (t < SV) sq[t] = r; else sk[t - SV] = r;
     }
-    __syncthreads();
+    g9_lsync();
     // 4. the step on this block's columns: 16 lanes a column, 32 columns a pass (gdn_head_body's lanes, order and formulas)
     {
+        static_assert(LPC == 16, "k_rsg_head: g9_sum16 expects 16 lanes per column");
         const float eg = expf(gb[0]), be = gb[1];
         const int lc = t % LPC;
 #pragma unroll
@@ -144,14 +147,12 @@ __global__ void __launch_bounds__(512) k_rsg_head(const block_q8_1 * __restrict_
             for (int r = 0; r < RPL; ++r) m[r] = mm[pp][r];
 #pragma unroll
             for (int r = 0; r < RPL; ++r) kv += m[r] * sk[r * LPC + lc];
-#pragma unroll
-            for (int o = LPC / 2; o > 0; o >>= 1) kv += __shfl_xor(kv, o, 64);
+            kv = g9_sum16(kv);
             const float delta = (sv[col] - eg * kv) * be;
             float at = 0.0f;
 #pragma unroll
             for (int r = 0; r < RPL; ++r) { m[r] = eg * m[r] + sk[r * LPC + lc] * delta; at += m[r] * sq[r * LPC + lc]; }
-#pragma unroll
-            for (int o = LPC / 2; o > 0; o >>= 1) at += __shfl_xor(at, o, 64);
+            at = g9_sum16(at);
             if (lc == 0) __hip_atomic_store(sog + h * SV + col, at * scale, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
 #pragma unroll
             for (int r = 0; r < RPL; ++r) mm[pp][r] = m[r];   // stored after the count below
@@ -178,12 +179,11 @@ __global__ void __launch_bounds__(512) k_rsg_head(const block_q8_1 * __restrict_
     __syncthreads();
     // 5. gated rms norm + q8_1: gdn_head_body's step 5 (yf: k_gdn_pf_post's unpacked copy for ssm_out's mv9, column 0)
     {
+        static_assert(SV % 64 == 0, "k_rsg_head: g9_max32/g9_sum32 expect whole active waves");
         const float v = t < SV ? so[t] : 0.0f;
-        float s = v * v;
-#pragma unroll
-        for (int o = 32; o > 0; o >>= 1) s += __shfl_xor(s, o, 64);
+        const float s = g9_sum64(v * v);
         if ((t & 63) == 0) red[wv] = s;
-        __syncthreads();
+        g9_lsync();
         if (t < SV) {
             float ss = 0.0f;
             for (int i = 0; i < SV / 64; ++i) ss += red[i];
@@ -191,14 +191,10 @@ __global__ void __launch_bounds__(512) k_rsg_head(const block_q8_1 * __restrict_
             const float yi = (sc * v * nwt) * gdn_gate(zz);
             const int i = h * SV + t;
             y[i] = yi;
-            float amax = fabsf(yi);
-#pragma unroll
-            for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o, 32));
+            const float amax = g9_max32(fabsf(yi));
             const float d = amax / 127.0f;
             const int8_t q = amax == 0.0f ? 0 : roundf(yi / d);
-            int sum = q;
-#pragma unroll
-            for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor(sum, o, 32);
+            const int sum = g9_sum32(q);
             block_q8_1 * bq = yq + i / 32;
             bq->qs[i % 32] = q;
             const __half2 ds = make_half2(d, d * sum);

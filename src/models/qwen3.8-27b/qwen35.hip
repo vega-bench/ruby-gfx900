@@ -45,6 +45,7 @@ namespace g9 {
 
 // the card's values of the pass that a decode graph runs (qwen4_graph.inc), and a kernel's argument that counts from one of them
 __device__ Q4Step g_q4_step;
+__device__ Q4BStep g_q4_bstep;
 template <int Q4Step::*N> struct QInt : DInt {
     __host__ __device__ QInt(int v_ = 0) : DInt(v_) {}
     QInt(const DInt & d) : DInt(d) {}
@@ -441,10 +442,17 @@ __global__ void __launch_bounds__(512) k_gdn_head_b(GdnBTab tab, const block_q8_
         const uint8_t * __restrict__ wa, const uint8_t * __restrict__ wb, int nbE, int64_t rowb, const float * __restrict__ dt,
         const float * __restrict__ sa, const float * __restrict__ qkv, int64_t qs, const float * __restrict__ cw, int KC, int key_dim,
         const float * __restrict__ z, int64_t zs, const float * __restrict__ nw, float * __restrict__ y, int64_t ys, block_q8_1 * __restrict__ yq,
-        int Hk, float eps, float scale) {
+        int Hk, float eps, float scale, int64_t half = 0) {
     const int b = blockIdx.y;
+    const float * sin = tab.c[b].sin;
+    float * sout = tab.c[b].sout;
+    if (half > 0) {
+        const int p = dint_base(g_q4_bstep.conv[b]);
+        sin += p * half;
+        sout += (p ^ 1) * half;
+    }
     gdn_head_body<SV, BF, PF>(blockIdx.x, xq + (int64_t) b * nbE, xf + (int64_t) b * 32 * nbE, wa, wb, nbE, rowb, dt, sa, qkv + b * qs,
-        tab.c[b].sin, tab.c[b].sout, cw, KC, key_dim, tab.c[b].S, z + b * zs, nw, y + b * ys, yq + b * (ys / 32), Hk, eps, scale);
+        sin, sout, cw, KC, key_dim, tab.c[b].S, z + b * zs, nw, y + b * ys, yq + b * (ys / 32), Hk, eps, scale);
 }
 
 // k_gdn_head over nt (1..NMAX) tokens for forward_n (ruby): per token the same math in the same order; the state is
@@ -3286,7 +3294,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
             pm_ = std::min(pm_, ts_->ranks.back()->pm_);
         }
         ts_->peer = ts_->ranks[0].get();
-        for (auto & p : ts_->ranks) { p->pm_ = pm_; p->ts_home_ = ts_.get(); }   // all ranks must cut a prompt into the same chunks
+        for (auto & p : ts_->ranks) { p->pm_ = pm_; p->ts_home_ = ts_.get(); p->ts_root_ = this; }   // all ranks must cut a prompt into the same chunks
         // the merged GDN matvec decides once and writes a tune entry: do it before several threads read the table
         for (int il = 0; il < c.n_layer; ++il)
             if (c.is_recr[il]) {
@@ -4360,7 +4368,7 @@ void Qwen35::layer_moe(int il, int nt) {
     if (rs) { part(PFFN); comm_->join(ts_rank_, t_.as<float>() + eo, E, t_.p, E, Er, nt, st_); part(PJOIN); }
 }
 
-void Qwen35::layer_gdn_n(int il, int nt, const int * slots, int C) {
+void Qwen35::layer_gdn_n(int il, int nt, const int * seg_slots, const int * seg_lens, int nseg) {
     const QwenConfig & c = c_;
     const int E = c.n_embd, H = c.ssm_v_heads, Hk = c.ssm_k_heads, SV = c.ssm_state;
     int r = 0;
@@ -4394,14 +4402,14 @@ void Qwen35::layer_gdn_n(int il, int nt, const int * slots, int C) {
         throw std::runtime_error("qwen35: forward_n needs the fused GDN head (ROW alpha, beta)");
     const size_t half = (size_t) c.conv_dim() * (c.ssm_conv - 1);
     const int NM = std::max((int) NMAX, (int) VMAX);
-    if (nb && !slots) {
+    if (nb && !seg_slots) {
         auto * kb = (ff32 ? k_gdn_head_nb<128, 2, NMAX> : fbf ? k_gdn_head_nb<128, 1, NMAX> : k_gdn_head_nb<128, 0, NMAX>);
         kb<<<H, 512, 0, st_>>>(nt, (const block_q8_1 *) q8_.p, xn_.as<float>(), Wa.mat(0), Wb.mat(0), E / 32, (int64_t) Wa.L.row_bytes,
             Vv(L(il, "ssm_dt.bias")), Vv(L(il, "ssm_a")), qkvs, c.conv_dim(), conv_[il].as<float>() + (n_past_ & 1) * half,
             Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, c.key_dim(), ssm_[il].as<float>(), zp,
             Vv(L(il, "ssm_norm.weight")), gn_.as<float>(), (block_q8_1 *) q8b_.p, g, g + NM * Hk * SV, g + NM * (Hk * SV + H * SV),
             Hk, H, c.eps, 1.0f / sqrtf((float) SV), qst, zst);
-    } else if (static const int gc = getenv("G9_GDN_COLS") ? atoi(getenv("G9_GDN_COLS")) : 2; !slots && (c.qwen4 || !c.moe) && gc > 0 && nt >= gc && pm_ > 0) {
+    } else if (static const int gc = getenv("G9_GDN_COLS") ? atoi(getenv("G9_GDN_COLS")) : 2; !seg_slots && (c.qwen4 || !c.moe) && gc > 0 && nt >= gc && pm_ > 0) {
         // k_gdn_head_n's steps spread over more blocks, as a prompt chunk's: 1-3 a block a (head, token), the recurrence 8 blocks a
         // head, the norm a block a (head, token). Same sums; the state and the conv window stay for k_gdn_commit
         float * ks = g, * vs = g + NM * Hk * SV, * gs = g + NM * (Hk * SV + H * SV), * qs = gpf_.as<float>(), * so = qs + (size_t) nt * c.key_dim();
@@ -4425,15 +4433,18 @@ void Qwen35::layer_gdn_n(int il, int nt, const int * slots, int C) {
                                                          yf, lpb);
     } else {
     auto * kern = (ff32 ? k_gdn_head_n<128, 2> : fbf ? k_gdn_head_n<128, 1> : k_gdn_head_n<128, 0>);
-    for (int o = 0; o < nt; o += slots ? C : nt) {   // verify_batch: a launch a slot on its own state and columns
-        const int s = slots ? slots[o / C] : slot_;
+    const int nloop = seg_slots ? nseg : 1;
+    for (int g0 = 0, o = 0; g0 < nloop; ++g0) {   // verify_batch: a launch a slot on its own state and columns
+        const int s = seg_slots ? seg_slots[g0] : slot_;
+        const int cnt = seg_slots ? seg_lens[g0] : nt;
         const size_t SI = (size_t) H * SV;
-        kern<<<H, 512, 0, st_>>>(slots ? C : nt, (const block_q8_1 *) q8_.p + (size_t) o * (E / 32), xn_.as<float>() + (size_t) o * E, Wa.mat(0), Wb.mat(0),
+        kern<<<H, 512, 0, st_>>>(cnt, (const block_q8_1 *) q8_.p + (size_t) o * (E / 32), xn_.as<float>() + (size_t) o * E, Wa.mat(0), Wb.mat(0),
             E / 32, (int64_t) Wa.L.row_bytes, Vv(L(il, "ssm_dt.bias")), Vv(L(il, "ssm_a")), qkvs + o * qst, c.conv_dim(),
             st_conv(s)[il].as<float>() + (q4g_on() ? 0 : (st_np(s) & 1) * half), Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, c.key_dim(), st_ssm(s)[il].as<float>(),
             zp + o * zst, Vv(L(il, "ssm_norm.weight")), gn_.as<float>() + o * SI, (block_q8_1 *) q8b_.p + o * (SI / 32),
             g + (size_t) o * Hk * SV, g + NM * Hk * SV + o * SI, g + NM * (Hk * SV + H * SV) + (size_t) o * 2 * H,
             Hk, H, c.eps, 1.0f / sqrtf((float) SV), nullptr, qst, zst, q4g_v<&Q4Step::conv>(), q4g_on() ? (int64_t) half : 0);
+        o += cnt;
     }
     }
     out_gdn(il, nt);
@@ -4520,39 +4531,104 @@ void Qwen35::layer_gdn_pf(int il, int nt) {
 // n_past and the MTP hpend_ (both a slot's); pla_need_ is 0. Both ranks run the same calls in the same order, so their
 // exchanges (TsComm seq, the grid barriers' rounds) stay paired. Within a chunk (in_chunk) it does not yield: both ranks'
 // live rows would have to be set aside at a per-layer meeting of the two host threads.
-// Tensor split (!rs_, comm_): G9_SPLIT_CANCEL chunk-start handshake (pf_split_edge).
+// Row / tensor split (comm_, all ranks): when the fanned prefill() set pf_hand_ (rank 0 has a yield_fn), peers wait at
+// chunk boundaries in TsWorker::serve and execute any calls rank 0's yield_fn fans out (decode rounds, checkpoint saves,
+// shorter prompt reads) while rank 0 runs yield_fn with `inside` off, so TsComm sequence numbers stay paired across all
+// ranks and a throw (client disconnect) aborts all ranks cleanly without hanging on the next collective.
+// Mid-chunk (in_chunk, between two layers; G9_SPLIT_MID_YIELD default 1): rank 0 publishes a lock-free decision per layer
+// (0 continue with zero wait, 1 set aside live buffers and meet in TsWorker::serve, 2 abort).
+static bool split_mid_yield() {
+    static const bool v = !getenv("G9_SPLIT_MID_YIELD") || atoi(getenv("G9_SPLIT_MID_YIELD")) != 0;
+    return v;
+}
 void Qwen35::pf_yield(bool in_chunk) {
-    if (rs_ && comm_) {
-        if (in_chunk || !pf_hand_) return;
-        if (ts_rank_) {
-            if (!ts_home_->worker->serve()) throw std::runtime_error("row split: the prompt's read stopped on card 1");
+    auto run_aside = [&](auto && body) {
+        const size_t R = std::max<int>(NMAX, BMAX), E = c_.n_embd, HW = h_width();
+        DevBuf * live[5] = {&t_, c_.qwen4 ? &hres_ : &xres_[0], c_.qwen4 ? &hinj_ : &xres_[1], c_.qwen4 && pn_.n ? &pn_ : nullptr, dfl_ ? &dtap_ : nullptr};
+        const size_t need[5] = {R * E * 4, R * HW * 4, c_.qwen4 ? 2 * R * c_.hc * 4 : R * E * 4, R * HW * 4, dfl_ ? R * DFlash2::TW * 4 : 0};
+        for (int i = 0; i < 5; ++i) if (live[i] && !yb_[i].n) yb_[i].alloc(need[i]);
+        std::vector<int64_t> ple = ple_all_;
+        struct Aside {
+            Qwen35 & m; DevBuf ** live; std::vector<int64_t> & ple;
+            const int cur = m.cur_, inj = m.hinj_p_, pn = m.ple_n_, pb = m.ple_B_, pw = m.pla_need_;
+            void swap() { for (int i = 0; i < 5; ++i) if (live[i]) std::swap(*live[i], m.yb_[i]); }
+            Aside(Qwen35 & m_, DevBuf ** l, std::vector<int64_t> & p) : m(m_), live(l), ple(p) { swap(); m.cur_ = 0; m.hinj_p_ = 0; m.ple_n_ = m.ple_B_ = m.pla_need_ = 0; m.q8_src_ = nullptr; }
+            ~Aside() { swap(); m.cur_ = cur; m.hinj_p_ = inj; m.ple_n_ = pn; m.ple_B_ = pb; m.pla_need_ = pw; m.ple_all_ = ple; m.q8_src_ = nullptr; }
+        } aside(*this, live, ple);
+        body();
+    };
+    if (comm_) {
+        if (!pf_hand_) {
+            if (!in_chunk) pf_split_edge();
             return;
         }
-        TsGroup & g = *ts_;
-        if (!g.worker->arrive(g.job[0])) return;   // rank 1's read ended (it threw): no yield, as before
-        struct Back { TsGroup & g; bool ok = false; ~Back() { g.inside = true; g.worker->release(!ok); } } back{g};
-        g.inside = false;
-        if (yield_fn) yield_fn(false);
-        back.ok = true;
+        auto meet_rank0 = [&](bool mid) {
+            TsGroup & g = *ts_;
+            size_t arrived = 0;
+            for (; arrived < g.workers.size(); ++arrived)
+                if (!g.workers[arrived]->arrive(g.job[arrived])) break;
+            if (arrived < g.workers.size()) {
+                for (size_t k = 0; k < arrived; ++k) g.workers[k]->release(true);
+                throw std::runtime_error("split: card " + std::to_string(arrived + 2) + " stopped during prefill");
+            }
+            struct Back {
+                TsGroup & g; bool ok = false;
+                ~Back() {
+                    g.inside = true;
+                    for (auto & w : g.workers) w->release(!ok);
+                }
+            } back{g};
+            g.inside = false;
+            if (yield_fn) yield_fn(mid);
+            back.ok = true;
+        };
+        if (!in_chunk) {
+            if (ts_rank_) {
+                if (!ts_home_->workers[ts_rank_ - 1]->serve())
+                    throw std::runtime_error("split: the prompt's read stopped on card " + std::to_string(ts_rank_ + 1));
+                return;
+            }
+            meet_rank0(false);
+            return;
+        }
+        if (!split_mid_yield() || img_pos_) return;
+        const int t = ++pf_mid_t_;
+        if (ts_rank_) {
+            int d;
+            for (;;) {
+                d = ts_root_->pf_mid_dec_.load(std::memory_order_acquire);
+                if (d == INT_MAX) throw std::runtime_error("split: the prompt's read stopped mid-chunk on card " + std::to_string(ts_rank_ + 1));
+                if ((d >> 2) >= t) break;
+                std::this_thread::yield();
+            }
+            if ((d >> 2) > t) return;   // rank 0 only advanced past t when decision(t) was 0 (continue)
+            const int act = d & 3;
+            if (act == 0) return;
+            if (act == 2) throw std::runtime_error("split: the prompt's read stopped mid-chunk on card " + std::to_string(ts_rank_ + 1));
+            bool ok = false;
+            run_aside([&] { ok = ts_home_->workers[ts_rank_ - 1]->serve(); });
+            if (!ok) throw std::runtime_error("split: the prompt's read stopped mid-chunk on card " + std::to_string(ts_rank_ + 1));
+            return;
+        }
+        bool want = false;
+        try {
+            want = yield_want && yield_want();
+        } catch (...) {
+            pf_mid_dec_.store((t << 2) | 2, std::memory_order_release);
+            throw;
+        }
+        if (!want) {
+            pf_mid_dec_.store(t << 2, std::memory_order_release);
+            return;
+        }
+        pf_mid_dec_.store((t << 2) | 1, std::memory_order_release);
+        run_aside([&] { meet_rank0(true); });
         return;
     }
-    if (comm_) { if (!in_chunk) pf_split_edge(); return; }
     if (!yield_fn || ts_) return;
     if (!in_chunk) { yield_fn(false); return; }
     if (split_ || img_pos_ || !yield_want || !yield_want()) return;
-    const size_t R = std::max<int>(NMAX, BMAX), E = c_.n_embd, HW = h_width();
-    DevBuf * live[5] = {&t_, c_.qwen4 ? &hres_ : &xres_[0], c_.qwen4 ? &hinj_ : &xres_[1], c_.qwen4 && pn_.n ? &pn_ : nullptr, dfl_ ? &dtap_ : nullptr};
-    const size_t need[5] = {R * E * 4, R * HW * 4, c_.qwen4 ? 2 * R * c_.hc * 4 : R * E * 4, R * HW * 4, dfl_ ? R * DFlash2::TW * 4 : 0};
-    for (int i = 0; i < 5; ++i) if (live[i] && !yb_[i].n) yb_[i].alloc(need[i]);
-    std::vector<int64_t> ple = ple_all_;
-    struct Aside {
-        Qwen35 & m; DevBuf ** live; std::vector<int64_t> & ple;
-        const int cur = m.cur_, inj = m.hinj_p_, pn = m.ple_n_, pb = m.ple_B_, pw = m.pla_need_;
-        void swap() { for (int i = 0; i < 5; ++i) if (live[i]) std::swap(*live[i], m.yb_[i]); }
-        Aside(Qwen35 & m_, DevBuf ** l, std::vector<int64_t> & p) : m(m_), live(l), ple(p) { swap(); m.cur_ = 0; m.hinj_p_ = 0; m.ple_n_ = m.ple_B_ = m.pla_need_ = 0; m.q8_src_ = nullptr; }
-        ~Aside() { swap(); m.cur_ = cur; m.hinj_p_ = inj; m.ple_n_ = pn; m.ple_B_ = pb; m.pla_need_ = pw; m.ple_all_ = ple; m.q8_src_ = nullptr; }
-    } aside(*this, live, ple);
-    yield_fn(true);
+    run_aside([&] { yield_fn(true); });
 }
 
 // G9_SPLIT_CANCEL (default 1): on the row / tensor split, a prefill whose client left stops at the start of its next chunk,
@@ -4596,10 +4672,27 @@ void Qwen35::pf_split_edge() {
 const float * Qwen35::prefill(const int32_t * toks, int n, bool mtp_pairs, float * all_logits) {
     exp_elastic_fit(exp_elastic_keep(), false);   // before its buffers are made; does nothing on rank 1 or inside the fanned call
     struct Made { bool & v; const bool on; ~Made() { if (on && !std::uncaught_exceptions()) v = true; } } made{exp_pf_, pm_ > 0 && n >= pf_min_};
-    if (ts_fan()) {   // row split: both ranks meet between chunks for rank 0's yield_fn (pf_yield)
-        const bool hand = rs_ && yield_fn != nullptr;
+    if (ts_fan()) {   // row / tensor split: all ranks meet for rank 0's yield_fn (pf_yield)
+        const bool hand = yield_fn != nullptr;
+        const int prev_mt = pf_mid_t_;
+        const int prev_md = pf_mid_dec_.load(std::memory_order_relaxed);
+        if (hand) pf_mid_dec_.store(0, std::memory_order_relaxed);
+        struct RestoreMid {
+            Qwen35 & m; int pt, pd; bool on;
+            ~RestoreMid() { if (on) { m.pf_mid_t_ = pt; m.pf_mid_dec_.store(pd, std::memory_order_relaxed); } }
+        } rmid{*this, prev_mt, prev_md, hand};
         return ts_run([=](Qwen35 & r) {
-            struct Hand { bool & v; const bool old; Hand(bool & v_, bool h) : v(v_), old(v_) { v = h; } ~Hand() { v = old; } } hs(r.pf_hand_, hand);
+            struct Hand {
+                bool & v; const bool old;
+                int & mt; const int omt;
+                std::atomic<int> * dec;
+                int unc = std::uncaught_exceptions();
+                Hand(bool & v_, bool h, int & mt_, std::atomic<int> * d) : v(v_), old(v_), mt(mt_), omt(mt_), dec(d) { v = h; mt = 0; }
+                ~Hand() {
+                    if (dec && std::uncaught_exceptions() > unc) dec->store(INT_MAX, std::memory_order_release);
+                    v = old; mt = omt;
+                }
+            } hs(r.pf_hand_, hand, r.pf_mid_t_, (hand && !r.ts_rank_) ? &r.pf_mid_dec_ : nullptr);
             return r.prefill(toks, n, mtp_pairs, all_logits);
         });
     }
@@ -5092,8 +5185,13 @@ void Qwen35::seq_restored(int n) {
 }
 
 void Qwen35::commit_col(int s, int col, int a) {
+    if (ts_fan()) {
+        ts_run([=](Qwen35 & r) { r.commit_col(s, col, a); });
+        exp_cache_step(a);
+        return;
+    }
     const QwenConfig & c = c_;
-    if (a < 1 || a > vc_last_ || col + a > (int) vtoks_.size()) throw std::runtime_error("qwen35: commit_col");
+    if (a < 1 || col < 0 || col + a > (int) vtoks_.size()) throw std::runtime_error("qwen35: commit_col");
     use_slot(s);
     DevBuf & cl = vcl_[{s, col}];
     if (!cl.p) {

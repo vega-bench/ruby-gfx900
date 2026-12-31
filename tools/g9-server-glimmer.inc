@@ -172,6 +172,10 @@ static void gl_check_images(const std::vector<int32_t> & T, const GenReq & r, in
 // G9_GL_REUSE (1); 0: every prompt is read from its first token (tests/test_glimmer_slots.py: a reused prefix is read in other chunks, whose
 // last bits differ, so replies are compared from the same start)
 static bool gl_reuse() { static const bool on = !getenv("G9_GL_REUSE") || atoi(getenv("G9_GL_REUSE")) != 0; return on; }
+// G9_GL_CKPT_FORK (default 1): when a request diverges from a shared prefix (e.g. shared system prompt + tools across chats),
+// automatically save a 512-aligned fork checkpoint at the divergence boundary (when the store fits >= 2 checkpoints) so 3rd+
+// requests sharing that prefix skip redundant prefill. 0: off.
+static bool gl_ckpt_fork() { static const bool on = !getenv("G9_GL_CKPT_FORK") || atoi(getenv("G9_GL_CKPT_FORK")) != 0; return on; }
 
 class GlimmerEngine : public GenEngine {
 public:
@@ -275,13 +279,17 @@ public:
         std::vector<ImgKey> req;
         for (auto & im : r.imgs) req.push_back({im.at, im.nx, im.id});
         // prefix reuse: the shared prefix (image spans by identity), at most N - 1 (the last token is read again for its logits)
+        const size_t old_cur = cur_.size();
+        const bool old_ok = m.n_past() == (int) old_cur;
         size_t L = 0;
-        while (L < cur_.size() && L < T.size() && cur_[L] == T[L]) ++L;
+        while (L < old_cur && L < T.size() && cur_[L] == T[L]) ++L;
         L = std::min(L, img_agree(cur_imgs_, req, L));
         L = std::min(L, (size_t) N - 1);
         if (!r.imgs.empty()) L = uncut(L);
-        if (m.n_past() != (int) cur_.size()) L = 0;   // the state is not what cur_ says (an error before): start over
+        if (!old_ok) L = 0;   // the state is not what cur_ says (an error before): start over
         if (!gl_reuse()) L = 0;
+        const size_t L_orig = L;
+        const bool diverged = gl_reuse() && old_ok && L_orig < old_cur;
         if (arch_[0] && L < cur_.size()) archive(L);   // the rows past L are about to be rewritten
         const bool resumed = arch_[0] && r.imgs.empty() && gl_reuse() && resume(T, L);
         if (!resumed && (L != cur_.size() || m.n_past() != (int) cur_.size())) {
@@ -309,6 +317,25 @@ public:
         // restore() counts on it)
         if (ck_) ck_->drop_after(L);
         if (dft_ && dctx_.hi > (int) L) DFlash2Drafter::trim(dctx_, (int) L);
+        // G9_GL_CKPT_FORK: automatic shared-prefix fork checkpoint at divergence boundary (512-aligned when re-prefilling,
+        // or immediate snapshot at L when rewound live before SWA wrapped past L_orig)
+        size_t fork_cut = 0;
+        if (ck_ && gl_ckpt_fork() && !resumed && diverged && ck_->max_checkpoints() >= 2) {
+            size_t fc = L_orig & ~(size_t) 511;
+            if (!r.imgs.empty()) fc = uncut(fc);
+            if (L >= (size_t) ck_min_ && L == L_orig) {
+                const size_t want_cov = std::max((size_t) ck_min_, fc);
+                const size_t have_ck = ck_->longest(cur_, [&](const std::vector<int32_t> & p, const std::string & id) { return id == img_ident(req, p.size()); });
+                if (have_ck < want_cov) {
+                    m.set_tap_enabled(true);
+                    put_bounds();
+                    ck_->save(cur_, m.stream(), img_ident(req, L));
+                    fprintf(stderr, "g9-server: Muse Glimmer: fork checkpoint saved at %zu tokens\n", L);
+                }
+            } else if (fc >= (size_t) ck_min_ && fc > L && fc < (size_t) (N - 1)) {
+                fork_cut = fc;
+            }
+        }
         cur_imgs_.clear();
         for (auto & k : req) if ((size_t) k.at < L) cur_imgs_.push_back(k);
         ix_.sync(cur_);
@@ -370,8 +397,13 @@ public:
             };
             if (ck_ && N - 1 >= ck_min_ && (int) L < N - 1) {   // the last token on its own, behind the checkpoint
                 const int sys_cut = sys_checkpoint ? gl_sys_end(T, r.sys_end) : 0;
+                const int sc = sys_cut >= ck_min_ ? sys_cut : 0;
+                int fc = (int) fork_cut;
+                if (fc > 0 && ((sc > 0 && std::abs(fc - sc) < 512) || (N - 1 - fc) < 128)) fc = 0;
                 ck_->prefill(T, (int) L, m.stream(), feed, [&] { m.set_tap_enabled(true); put_bounds(); },
-                             [&](size_t n) { return img_ident(req, n); }, sys_cut >= ck_min_ ? sys_cut : 0, edit_checkpoint);
+                             [&](size_t n) { return img_ident(req, n); }, sc, edit_checkpoint, fc);
+                if (fc > (int) L && fc < N - 1)
+                    fprintf(stderr, "g9-server: Muse Glimmer: fork checkpoint saved at %d tokens (diverged at %zu)\n", fc, L_orig);
                 feed(N - 1, N);
             } else feed((int) L, N);
             m.set_tap_enabled(true);
@@ -657,8 +689,9 @@ private:
         size_t b[2] = {0, 0};
         for (int k = 0; k < 2; ++k) for (auto & x : part_[k]) b[k] += x.bytes;
         ck_ = std::make_unique<CheckpointStore>(all, getenv("G9_GL_CKPT_VRAM") ? std::max(0, atoi(getenv("G9_GL_CKPT_VRAM"))) : 0, ckpt_host_bytes());
-        fprintf(stderr, "g9-server: Muse Glimmer: %.0f MB a checkpoint%s%s\n", (b[0] + b[1]) / 1048576.0,
-                sys_checkpoint ? ", one where the system prompt ends" : "", edit_checkpoint ? ", one before the last message's end" : "");
+        fprintf(stderr, "g9-server: Muse Glimmer: %.0f MB a checkpoint%s%s%s\n", (b[0] + b[1]) / 1048576.0,
+                sys_checkpoint ? ", one where the system prompt ends" : "", edit_checkpoint ? ", one before the last message's end" : "",
+                (gl_ckpt_fork() && ck_->max_checkpoints() >= 2) ? ", automatic fork checkpoints" : "");
         if (chat_resume_mb > 0) {
             const int ranks = part_[1].empty() ? 1 : 2;
             for (int k = 0; k < ranks; ++k) arch_[k] = std::make_unique<ConvArchive>((chat_resume_mb << 20) / ranks, b[k]);
@@ -1121,11 +1154,19 @@ private:
         for (auto & im : r.imgs) req.push_back({im.at, im.nx, im.id});
         // the slot is this request's session's from here: before start() ends, cur is cut back to tokens of T (or reset)
         S.owner = r.session;
+        auto uncut = [&](size_t n) {
+            for (auto & im : r.imgs) if ((size_t) im.at < n && n < (size_t) (im.at + im.nx)) return (size_t) im.at;
+            return n;
+        };
+        const size_t old_cur = S.cur.size();
+        const bool old_ok = m.n_past() == (int) old_cur;
         size_t L = 0;
-        while (L < S.cur.size() && L < T.size() && S.cur[L] == T[L]) ++L;
+        while (L < old_cur && L < T.size() && S.cur[L] == T[L]) ++L;
         L = std::min({L, img_agree(S.cur_imgs, req, L), (size_t) N - 1});
-        for (auto & im : r.imgs) if ((size_t) im.at < L && L < (size_t) (im.at + im.nx)) L = im.at;   // a span is reused whole
-        if (m.n_past() != (int) S.cur.size() || !gl_reuse()) L = 0;
+        if (!r.imgs.empty()) L = uncut(L);   // a span is reused whole
+        if (!old_ok || !gl_reuse()) L = 0;
+        const size_t L_orig = L;
+        const bool diverged = gl_reuse() && old_ok && L_orig < old_cur;
         if (arch_[0] && L < S.cur.size()) archive(S, L);
         bool resumed = arch_[0] && r.imgs.empty() && gl_reuse() && resume(S, T, L);
         if (!resumed && gl_reuse()) resumed = borrow(s, T, r.session, L);
@@ -1143,6 +1184,24 @@ private:
         }
         if (S.ck) S.ck->drop_after(L);   // the rows past L are rewritten
         if (S.dctx.hi > (int) L) DFlash2Drafter::trim(S.dctx, (int) L);
+        // G9_GL_CKPT_FORK: automatic shared-prefix fork checkpoint at divergence boundary
+        size_t fork_cut = 0;
+        if (S.ck && gl_ckpt_fork() && !resumed && diverged && S.ck->max_checkpoints() >= 2) {
+            size_t fc = L_orig & ~(size_t) 511;
+            if (!r.imgs.empty()) fc = uncut(fc);
+            if (L >= (size_t) ck_min_ && L == L_orig) {
+                const size_t want_cov = std::max((size_t) ck_min_, fc);
+                const size_t have_ck = S.ck->longest(S.cur, [&](const std::vector<int32_t> & p, const std::string & id) { return id == img_ident(req, p.size()); });
+                if (have_ck < want_cov) {
+                    m.set_tap_enabled(true);
+                    put_bounds(S);
+                    S.ck->save(S.cur, m.stream(), img_ident(req, L));
+                    fprintf(stderr, "g9-server: Muse Glimmer: slot %d: fork checkpoint saved at %zu tokens\n", s, L);
+                }
+            } else if (fc >= (size_t) ck_min_ && fc > L && fc < (size_t) (N - 1)) {
+                fork_cut = fc;
+            }
+        }
         S.cur_imgs.clear();
         for (auto & k : req) if ((size_t) k.at < L) S.cur_imgs.push_back(k);
         S.ix.sync(S.cur);
@@ -1198,8 +1257,13 @@ private:
             };
             if (S.ck && N - 1 >= ck_min_ && from < N - 1) {   // the last token on its own, behind the checkpoint
                 const int sys_cut = sys_checkpoint ? gl_sys_end(T, r.sys_end) : 0;
+                const int sc = sys_cut >= ck_min_ ? sys_cut : 0;
+                int fc = (int) fork_cut;
+                if (fc > 0 && ((sc > 0 && std::abs(fc - sc) < 512) || (N - 1 - fc) < 128)) fc = 0;
                 S.ck->prefill(T, from, m.stream(), feed, [&] { m.set_tap_enabled(true); put_bounds(S); },
-                              [&](size_t n) { return img_ident(req, n); }, sys_cut >= ck_min_ ? sys_cut : 0, edit_checkpoint);
+                              [&](size_t n) { return img_ident(req, n); }, sc, edit_checkpoint, fc);
+                if (fc > from && fc < N - 1)
+                    fprintf(stderr, "g9-server: Muse Glimmer: slot %d: fork checkpoint saved at %d tokens (diverged at %zu)\n", s, fc, L_orig);
                 feed(N - 1, N);
             } else feed(from, N);
         } catch (const ReadGone &) {   // the client left while its prompt was read: what was read is kept
@@ -1586,9 +1650,10 @@ private:
             for (int k = 0; k < 2; ++k) { b[k] = 0; for (auto & x : S.part[k]) b[k] += x.bytes; }
         }
         use(0);
-        fprintf(stderr, "g9-server: Muse Glimmer: %.0f MB a checkpoint, room for %zu a slot (G9_CKPT_HOST_MB)%s%s\n", (b[0] + b[1]) / 1048576.0,
+        fprintf(stderr, "g9-server: Muse Glimmer: %.0f MB a checkpoint, room for %zu a slot (G9_CKPT_HOST_MB)%s%s%s\n", (b[0] + b[1]) / 1048576.0,
                 ckpt_host_bytes() / S_.size() / std::max<size_t>(1, b[0] + b[1]),
-                sys_checkpoint ? ", one where the system prompt ends" : "", edit_checkpoint ? ", one before the last message's end" : "");
+                sys_checkpoint ? ", one where the system prompt ends" : "", edit_checkpoint ? ", one before the last message's end" : "",
+                (gl_ckpt_fork() && S_[0].ck->max_checkpoints() >= 2) ? ", automatic fork checkpoints" : "");
         part_bytes_ = b[0];
         if (chat_resume_mb > 0) {   // one archive: any slot goes on with a conversation another one let go
             const int ranks = S_[0].part[1].empty() ? 1 : 2;

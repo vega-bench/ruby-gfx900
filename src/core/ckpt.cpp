@@ -192,11 +192,16 @@ size_t CheckpointStore::restore_longest(const std::vector<int32_t> & tokens, hip
 namespace g9 {
 
 size_t CheckpointStore::longest(const std::vector<int32_t> & tokens) const {
+    return longest(tokens, [](const std::vector<int32_t> &, const std::string & id) { return id.empty(); });
+}
+
+size_t CheckpointStore::longest(const std::vector<int32_t> & tokens,
+                                const std::function<bool(const std::vector<int32_t> &, const std::string &)> & accept) const {
     size_t best = 0;
     for (const auto & it : items_) {
         const auto & p = it.prefix;
-        if (!it.ident.empty() || p.size() > tokens.size() || p.size() <= best) continue;
-        if (std::equal(p.begin(), p.end(), tokens.begin())) best = p.size();
+        if (p.size() > tokens.size() || p.size() <= best) continue;
+        if (std::equal(p.begin(), p.end(), tokens.begin()) && accept(p, it.ident)) best = p.size();
     }
     return best;
 }

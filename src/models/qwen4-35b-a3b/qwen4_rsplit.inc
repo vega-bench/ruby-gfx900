@@ -123,6 +123,149 @@ static __device__ __forceinline__ void v4_words_tl(const uint8_t * __restrict__ 
 // by instruction fetch (the emulated sdot4 makes a K-quant superblock ~600 instructions). kq_sb_r is kq_sb for Q4_K / Q5_K
 // with the same arithmetic in the same order: the words are still loaded at once, but the 8 sub-blocks run 2 a trip through
 // one copy of the code, the next trip's qs words moved into place (24 v_mov a trip).
+// On gfx900 (!G9_HAS_DOT), k_ffn stages q8_1 blocks as YR-word packed-16 records (fm_rec, shared with k_ffm) in LDS and runs
+// v_pk_mad_u16 (kq_sb_r_pk / q6k_blk_r_pk / q8v4_dot_pk) — 100% bit-identical with smaller I-cache and fewer VALU ops.
+#if !G9_HAS_DOT && !defined(G9_NO_PK16_FFN)
+#define G9_PK16_FFN 1
+#else
+#define G9_PK16_FFN 0
+#endif
+constexpr int YR = 20;   // packed-16 activation record words (shared by k_ffn and k_ffm)
+// one q8_1 block s (9 words) as a record: words 0 .. 15 the bytes (0, 2), (1, 3) of each word as 16-bit pairs, 16 its scale
+// (float), 17 the byte sum, 18 / 19 what the dots of type T start from: Q5_K -16 (pair sums), Q6_K -32 (pair sums of each
+// 16 values), so a half's true sum stays in 16 bits (q - 16, q - 32 times +-127)
+template <ggml_type T> static __device__ __forceinline__ void fm_rec(const uint32_t (&s)[9], uint32_t * r) {
+    uint32_t v[16], h[2];
+#pragma unroll
+    for (int g = 0; g < 2; ++g) {
+        uint32_t a = 0u;
+#pragma unroll
+        for (int k = 4 * g; k < 4 * g + 4; ++k) { v[2 * k] = g9_sx_even(s[1 + k]); v[2 * k + 1] = g9_sx_odd(s[1 + k]); a = g9_pkadd(a, g9_pkadd(v[2 * k], v[2 * k + 1])); }
+        h[g] = a;
+    }
+    const uint32_t al = g9_pkadd(h[0], h[1]);
+    const g9_us2 c = T == GGML_TYPE_Q6_K ? (g9_us2) {32, 32} : (g9_us2) {16, 16};
+    auto neg = [&](uint32_t x) { return __builtin_bit_cast(uint32_t, (g9_us2) ((g9_us2) {0, 0} - __builtin_bit_cast(g9_us2, x) * c)); };
+    const uint32_t i0 = T == GGML_TYPE_Q5_K ? neg(al) : T == GGML_TYPE_Q6_K ? neg(h[0]) : 0u, i1 = T == GGML_TYPE_Q6_K ? neg(h[1]) : 0u;
+    uint4 * o = (uint4 *) r;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) o[k] = make_uint4(v[4 * k], v[4 * k + 1], v[4 * k + 2], v[4 * k + 3]);
+    o[4] = make_uint4(__float_as_uint(q8_h2f(s[0] & 0xFFFFu)), (uint32_t) g9_hadd16(al), i0, i1);
+}
+// packed-16 Q8_0 superblock dot against 2 YR-word LDS records (bit-identical to q8v4_dot)
+static __device__ __forceinline__ void q8v4_dot_pk(const uint32_t (&w)[17], const uint32_t * __restrict__ yr, float & acc) {
+    const uint32_t bias = g9_pkbias_s();
+    {
+        const float dw = q8_h2f(w[0] & 0xFFFFu), dy = __uint_as_float(yr[16]);
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            const uint32_t a0 = __builtin_amdgcn_alignbyte(w[2 * h + 1], w[2 * h], 2);
+            const uint32_t a1 = __builtin_amdgcn_alignbyte(w[2 * h + 2], w[2 * h + 1], 2);
+            const uint32_t p0 = g9_pkmadv(g9_sx_odd(a0), yr[4 * h + 1], g9_pkmadvs(g9_sx_even(a0), yr[4 * h], bias));
+            const uint32_t p1 = g9_pkmadv(g9_sx_odd(a1), yr[4 * h + 3], g9_pkmadvs(g9_sx_even(a1), yr[4 * h + 2], bias));
+            acc += dw * dy * (float) (int) g9_sad_u16(p0, g9_sad_u16(p1, 0xFFFE0000u));
+        }
+    }
+    {
+        const float dw = q8_h2f(w[8] >> 16), dy = __uint_as_float(yr[YR + 16]);
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            const uint32_t a0 = w[9 + 2 * h], a1 = w[10 + 2 * h];
+            const uint32_t p0 = g9_pkmadv(g9_sx_odd(a0), yr[YR + 4 * h + 1], g9_pkmadvs(g9_sx_even(a0), yr[YR + 4 * h], bias));
+            const uint32_t p1 = g9_pkmadv(g9_sx_odd(a1), yr[YR + 4 * h + 3], g9_pkmadvs(g9_sx_even(a1), yr[YR + 4 * h + 2], bias));
+            acc += dw * dy * (float) (int) g9_sad_u16(p0, g9_sad_u16(p1, 0xFFFE0000u));
+        }
+    }
+}
+// packed-16 kq_sb_r (Q4_K / Q5_K): streams 1 dword at a time (no e[8]/o[8] VGPR array) so VGPR count stays <= sdot4
+template <ggml_type T>
+static __device__ __forceinline__ void kq_sb_r_pk(const uint8_t * __restrict__ sb, int lane, const uint32_t * __restrict__ yr,
+                                                  float & acc, bool tl = false) {
+    constexpr bool q5 = T == GGML_TYPE_Q5_K;
+    constexpr int W = Q4K<T>::W, QS = q5 ? 12 : 4, SC = 4;
+    uint32_t w[W];
+    v4_words_tl<W>(sb, lane, w, tl);
+    const float d = q8_h2f(w[0] & 0xFFFFu), dmin = q8_h2f(w[0] >> 16);
+    uint32_t scp[2] = {0u, 0u}, mp[2] = {0u, 0u};
+#pragma unroll
+    for (int ib = 0; ib < 8; ++ib) {
+        uint32_t sc, m;
+        if (ib < 4) { sc = q4rd8(w, SC + ib) & 63; m = q4rd8(w, SC + ib + 4) & 63; }
+        else {
+            sc = (q4rd8(w, SC + ib + 4) & 0xF) | ((q4rd8(w, SC + ib - 4) >> 6) << 4);
+            m = (q4rd8(w, SC + ib + 4) >> 4) | ((q4rd8(w, SC + ib) >> 6) << 4);
+        }
+        scp[ib / 4] |= sc << (8 * (ib % 4)); mp[ib / 4] |= m << (8 * (ib % 4));
+    }
+    float sd = 0.0f, sm = 0.0f;
+#pragma unroll 1
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t scw = j < 2 ? scp[0] : scp[1], mw = j < 2 ? mp[0] : mp[1];
+#pragma unroll
+        for (int sub = 0; sub < 2; ++sub) {
+            const int ib = 2 * j + sub, sh = 16 * (j & 1) + 8 * sub;
+            const int sc = (int) ((scw >> sh) & 0xFFu), m = (int) ((mw >> sh) & 0xFFu);
+            const uint32_t * y = yr + ib * YR;
+            uint32_t a = q5 ? y[18] : 0u;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                uint32_t e, o;
+                if constexpr (q5) {
+                    const uint32_t q = ((w[QS + k] >> (4 * sub)) & 0x0F0F0F0Fu) | (((w[4 + k] >> ib) & 0x01010101u) << 4);
+                    e = q & 0x00FF00FFu; o = g9_pklshr(q, 8);
+                } else {
+                    e = (w[QS + k] >> (4 * sub)) & 0x000F000Fu;
+                    o = sub ? g9_pklshr(w[QS + k], 12) : (w[QS + k] >> 8) & 0x000F000Fu;
+                }
+                a = (!q5 && k == 0) ? g9_pkmulv(e, y[2 * k]) : g9_pkmadv(e, y[2 * k], a);
+                a = g9_pkmadv(o, y[2 * k + 1], a);
+            }
+            const int ys = (int) y[17], dot = g9_hadd16(a) + (q5 ? 16 * ys : 0);
+            const float d8 = __uint_as_float(y[16]);
+            sd += d8 * (float) __mul24(dot, sc);
+            sm += d8 * (float) __mul24(ys, m);
+        }
+#pragma unroll
+        for (int k = 0; k < 24; ++k) w[QS + k] = w[QS + 8 + k];
+    }
+    acc += d * sd - dmin * sm;
+}
+// packed-16 q6k_blk_r: streams 1 dword at a time (no e[8]/o[8] VGPR array), y[18+h] holds -32 * sum(y) per 16-value half
+static __device__ __forceinline__ float q6k_blk_r_pk(uint32_t (&w)[53], const uint32_t * __restrict__ yr) {
+    const float d = q8_h2f(w[52] & 0xFFFFu);
+    float sf = 0.0f;
+#pragma unroll 1
+    for (int j = 0; j < 4; ++j) {
+        const int ns = 4 * (j & 1);
+        const uint32_t scw = w[48];
+#pragma unroll
+        for (int s = 0; s < 2; ++s) {
+            const int ib = 2 * j + s;
+            const uint32_t * y = yr + ib * YR;
+            const float d8 = __uint_as_float(y[16]);
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                uint32_t a = y[18 + h];
+#pragma unroll
+                for (int k = 4 * h; k < 4 * h + 4; ++k) {
+                    const uint32_t q = ((w[8 * s + k] >> ns) & 0x0F0F0F0Fu) | (((w[32 + k] >> (ns + 2 * s)) & 0x03030303u) << 4);
+                    a = g9_pkmadv(q & 0x00FF00FFu, y[2 * k], a);
+                    a = g9_pkmadv(g9_pklshr(q, 8), y[2 * k + 1], a);
+                }
+                const int sc = (int) (int8_t) ((scw >> (8 * (2 * s + h))) & 0xFFu);
+                sf += d8 * (float) __mul24(g9_hadd16(a), sc);
+            }
+        }
+        w[48] = w[49]; w[49] = w[50]; w[50] = w[51];
+        if (j & 1) {
+#pragma unroll
+            for (int k = 0; k < 16; ++k) w[k] = w[16 + k];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) w[32 + k] = w[40 + k];
+        }
+    }
+    return d * sf;
+}
 template <ggml_type T>
 static __device__ __forceinline__ void kq_sb_r(const uint8_t * __restrict__ sb, int lane, const int * __restrict__ yb, const int * __restrict__ ysum,
                                                float & acc, bool tl = false) {
@@ -322,7 +465,7 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, QInt<&Q4Step::gen>
     unsigned gen = (unsigned) gen_.get();
     int seq = seq_.get();
     const int tid = threadIdx.x, wave = tid / 64, lane = tid % 64, G = gridDim.x, b = blockIdx.x;
-    const uint32_t cpf = g9_code_pf<28>(b * 64 + tid);
+    const uint32_t cpf = g9_code_pf<(G9_PK16_FFN && (TG != GGML_TYPE_Q8_0 || TD != GGML_TYPE_Q8_0)) ? 16 : 28>(b * 64 + tid);
     RS_TS0
     const unsigned tok = gen;   // this launch's flag value (gen grows by 3 a launch)
     ffn_router(A, C);
@@ -338,7 +481,9 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, QInt<&Q4Step::gen>
     const int nrg = A.two ? FF / 128 : FF / 64, r0 = A.two ? A.card * nrg : 0;
     const int nz = C * KX, nit = (nz + C) * nrg;
     {
-        __shared__ int yi[Q4_E / 32 * 9], ysum[Q4_E / 32], ys16[Q4_E / 16];
+        constexpr bool pk_g = G9_PK16_FFN && TG != GGML_TYPE_Q8_0;
+        __shared__ int yi[pk_g ? 1 : Q4_E / 32 * 9], ysum[pk_g ? 1 : Q4_E / 32], ys16[pk_g ? 1 : Q4_E / 16];
+        __shared__ alignas(16) uint32_t yr[pk_g ? Q4_E / 32 * YR : 1];
         __shared__ float rg[8][64], ru[8][64];
         __shared__ int lh[MR * 18];
         // more than one column: the routed rows z in expert order (ties by z), so the items of an expert that several
@@ -363,7 +508,22 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, QInt<&Q4Step::gen>
             const int z = zof(i / nrg), r = r0 + i % nrg;
             const bool shx = z >= nz;
             const int t = shx ? z - nz : z / KX;
-            if (t != lt) { __syncthreads(); q4_yload(A.y + (size_t) t * (Q4_E / 32), Q4_E / 32, yi, ysum, ys16); lt = t; }
+            if (t != lt) {
+                __syncthreads();
+                if constexpr (pk_g) {
+                    if (tid < Q4_E / 32) {
+                        uint32_t s[9];
+                        const uint32_t * src = (const uint32_t *) (A.y + (size_t) t * (Q4_E / 32) + tid);
+#pragma unroll
+                        for (int q = 0; q < 9; ++q) s[q] = src[q];
+                        fm_rec<TG>(s, yr + tid * YR);
+                    }
+                    __syncthreads();
+                } else {
+                    q4_yload(A.y + (size_t) t * (Q4_E / 32), Q4_E / 32, yi, ysum, ys16);
+                }
+                lt = t;
+            }
             if (nr == 0) { RS_TS(10) }
             float ag = 0.0f, au = 0.0f;
             if (wave < 8) {
@@ -376,7 +536,11 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, QInt<&Q4Step::gen>
                         const int sb = wave + 8 * q;
                         uint32_t wv[17], wx[17];
                         v4_words_tl<17>(wg + (size_t) sb * 17 * 256, lane, wv, tl); v4_words_tl<17>(wu + (size_t) sb * 17 * 256, lane, wx, tl);
-                        q8v4_dot(wv, yi + sb * 2 * 9, ag); q8v4_dot(wx, yi + sb * 2 * 9, au);
+                        if constexpr (pk_g) {
+                            q8v4_dot_pk(wv, yr + sb * 2 * YR, ag); q8v4_dot_pk(wx, yr + sb * 2 * YR, au);
+                        } else {
+                            q8v4_dot(wv, yi + sb * 2 * 9, ag); q8v4_dot(wx, yi + sb * 2 * 9, au);
+                        }
                     }
                 } else if constexpr (TG == GGML_TYPE_Q6_K) {   // a block of 256 columns a wave, summed over the waves as in k_ffm
                     static_assert(Q4_E / 256 == 8, "k_ffn: one Q6_K block a wave");
@@ -388,7 +552,9 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, QInt<&Q4Step::gen>
                         uint32_t w6[53];
                         q6k_half_words(m2 ? wu_b : wg_b, wave, lane, w6, tl);
                         q6k_half_shift(w6, wave);
-                        const float a = q6k_blk_r(w6, yi + wave * 8 * 9, ys16 + wave * 16);
+                        float a;
+                        if constexpr (pk_g) a = q6k_blk_r_pk(w6, yr + wave * 8 * YR);
+                        else                a = q6k_blk_r(w6, yi + wave * 8 * 9, ys16 + wave * 16);
                         if (m2) au = a; else ag = a;
                     }
                 } else if constexpr (TG != GGML_TYPE_Q8_0) {
@@ -400,7 +566,8 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, QInt<&Q4Step::gen>
 #pragma unroll 1   // gate then up through the same code (instruction fetch, see above); each sum as before
                         for (int m2 = 0; m2 < 2; ++m2) {
                             float a = m2 ? au : ag;
-                            kq_sb_r<TG>((m2 ? wu_b : wg_b) + (size_t) sb * W * 256, lane, yi + sb * 8 * GG * 9, ysum + sb * 8 * GG, a, tl);
+                            if constexpr (pk_g) kq_sb_r_pk<TG>((m2 ? wu_b : wg_b) + (size_t) sb * W * 256, lane, yr + sb * 8 * GG * YR, a, tl);
+                            else                kq_sb_r<TG>((m2 ? wu_b : wg_b) + (size_t) sb * W * 256, lane, yi + sb * 8 * GG * 9, ysum + sb * 8 * GG, a, tl);
                             if (m2) au = a; else ag = a;
                         }
                     }
@@ -434,7 +601,9 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, QInt<&Q4Step::gen>
     // ---- down: items (column, row group), a wave an expert + the shared one (k_q4_down's body)
     {
         constexpr int NB = FF / 32;
-        __shared__ int yi[KX * NB * 9], ysum[KX * NB], ys16[KX * NB * 2];
+        constexpr bool pk_d = G9_PK16_FFN && TD != GGML_TYPE_Q8_0;
+        __shared__ int yi[pk_d ? 1 : KX * NB * 9], ysum[pk_d ? 1 : KX * NB], ys16[pk_d ? 1 : KX * NB * 2];
+        __shared__ alignas(16) uint32_t yr[pk_d ? KX * NB * YR : 1];
         __shared__ float dn[8][64];
         __shared__ float lo[MR * 64], lo2[MR * 64];
         // dcol: every row group, K = this card's half of the hidden (q8_1 blocks bo .. bo + nbl of each row; shared expert
@@ -476,16 +645,28 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, QInt<&Q4Step::gen>
             const int t = it_t(i), r = g0 + it_r(i);
             if (t != lt) {
                 __syncthreads();
-                const int * s0 = (const int *) (A.hq + (size_t) t * KX * NB);
-                for (int q = tid; q < KX * nbl * 9; q += BT) { const int kk = q / (nbl * 9), j = q % (nbl * 9); yi[q] = s0[(kk * NB + bo) * 9 + j]; }
-                __syncthreads();
-                for (int q = tid; q < KX * nbl; q += BT) {
-                    int l0 = 0, h0 = 0;
+                if constexpr (pk_d) {
+                    if (tid < KX * nbl) {
+                        const int kk = tid / nbl, j = tid % nbl;
+                        const uint32_t * src = (const uint32_t *) (A.hq + (size_t) t * KX * NB + kk * NB + bo + j);
+                        uint32_t s[9];
 #pragma unroll
-                    for (int j = 0; j < 4; ++j) { l0 = g9_sdot4(0x01010101, yi[q * 9 + 1 + j], l0, false); h0 = g9_sdot4(0x01010101, yi[q * 9 + 5 + j], h0, false); }
-                    ysum[q] = l0 + h0; ys16[2 * q] = l0; ys16[2 * q + 1] = h0;
+                        for (int q = 0; q < 9; ++q) s[q] = src[q];
+                        fm_rec<TD>(s, yr + tid * YR);
+                    }
+                    __syncthreads();
+                } else {
+                    const int * s0 = (const int *) (A.hq + (size_t) t * KX * NB);
+                    for (int q = tid; q < KX * nbl * 9; q += BT) { const int kk = q / (nbl * 9), j = q % (nbl * 9); yi[q] = s0[(kk * NB + bo) * 9 + j]; }
+                    __syncthreads();
+                    for (int q = tid; q < KX * nbl; q += BT) {
+                        int l0 = 0, h0 = 0;
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) { l0 = g9_sdot4(0x01010101, yi[q * 9 + 1 + j], l0, false); h0 = g9_sdot4(0x01010101, yi[q * 9 + 5 + j], h0, false); }
+                        ysum[q] = l0 + h0; ys16[2 * q] = l0; ys16[2 * q + 1] = h0;
+                    }
+                    __syncthreads();
                 }
-                __syncthreads();
                 lt = t;
             }
             if (nr == 0) { RS_TS(14) }
@@ -537,11 +718,17 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, QInt<&Q4Step::gen>
                                 for (int q = 0; q < 53; ++q) w6[q] = __builtin_amdgcn_alignbyte(q < 52 ? w6[q + 1] : 0u, w6[q], 2);
                             }
                         }
-                        a += q6k_blk_r(w6, yb + bk * 8 * 9, ys16 + 2 * k * nbl + 16 * bk);
+                        if constexpr (pk_d) a += q6k_blk_r_pk(w6, yr + (k * nbl + bk * 8) * YR);
+                        else                a += q6k_blk_r(w6, yb + bk * 8 * 9, ys16 + 2 * k * nbl + 16 * bk);
                     }
                 } else {
+                    if constexpr (pk_d) {
 #pragma unroll 1
-                    for (int sb = 0; sb < nbl / 8; ++sb) kq_sb_r<TD>(base + (size_t) sb * W * 256, lane, yb + sb * 8 * 9, ysum + k * nbl + sb * 8, a, tld);
+                        for (int sb = 0; sb < nbl / 8; ++sb) kq_sb_r_pk<TD>(base + (size_t) sb * W * 256, lane, yr + (k * nbl + sb * 8) * YR, a, tld);
+                    } else {
+#pragma unroll 1
+                        for (int sb = 0; sb < nbl / 8; ++sb) kq_sb_r<TD>(base + (size_t) sb * W * 256, lane, yb + sb * 8 * 9, ysum + k * nbl + sb * 8, a, tld);
+                    }
                 }
             }
             dn[k][lane] = a;
@@ -637,7 +824,7 @@ constexpr int FFM_KB = 16;   // g9_code_pf: no more than the kernel's code
 #ifndef G9_FFM_TWO
 #define G9_FFM_TWO 1
 #endif
-constexpr int YR = 20, FMC = CM * KX + 16;   // record words; most chunks
+constexpr int FMC = CM * KX + 16;   // most chunks
 struct FfmBuf { uint32_t * yp, * hp, * sp; float * dn, * sd; };   // records of x [C][64], routed hidden [C KX][8], shared hidden [C][8]; down values [C KX][E], [C][E]
 typedef uint32_t fm_u16 __attribute__((ext_vector_type(16), aligned(4)));
 typedef uint32_t fm_u4 __attribute__((ext_vector_type(4), aligned(4)));
@@ -649,27 +836,6 @@ typedef uint32_t fm_u4 __attribute__((ext_vector_type(4), aligned(4)));
 #else
 #define FM_PIN(p)
 #endif
-// one q8_1 block s (9 words) as a record: words 0 .. 15 the bytes (0, 2), (1, 3) of each word as 16-bit pairs, 16 its scale
-// (float), 17 the byte sum, 18 / 19 what the dots of type T start from: Q5_K -16 (pair sums), Q6_K -32 (pair sums of each
-// 16 values), so a half's true sum stays in 16 bits (q - 16, q - 32 times +-127)
-template <ggml_type T> static __device__ __forceinline__ void fm_rec(const uint32_t (&s)[9], uint32_t * r) {
-    uint32_t v[16], h[2];
-#pragma unroll
-    for (int g = 0; g < 2; ++g) {
-        uint32_t a = 0u;
-#pragma unroll
-        for (int k = 4 * g; k < 4 * g + 4; ++k) { v[2 * k] = g9_sx_even(s[1 + k]); v[2 * k + 1] = g9_sx_odd(s[1 + k]); a = g9_pkadd(a, g9_pkadd(v[2 * k], v[2 * k + 1])); }
-        h[g] = a;
-    }
-    const uint32_t al = g9_pkadd(h[0], h[1]);
-    const g9_us2 c = T == GGML_TYPE_Q6_K ? (g9_us2) {32, 32} : (g9_us2) {16, 16};
-    auto neg = [&](uint32_t x) { return __builtin_bit_cast(uint32_t, (g9_us2) ((g9_us2) {0, 0} - __builtin_bit_cast(g9_us2, x) * c)); };
-    const uint32_t i0 = T == GGML_TYPE_Q5_K ? neg(al) : T == GGML_TYPE_Q6_K ? neg(h[0]) : 0u, i1 = T == GGML_TYPE_Q6_K ? neg(h[1]) : 0u;
-    uint4 * o = (uint4 *) r;
-#pragma unroll
-    for (int k = 0; k < 4; ++k) o[k] = make_uint4(v[4 * k], v[4 * k + 1], v[4 * k + 2], v[4 * k + 3]);
-    o[4] = make_uint4(__float_as_uint(q8_h2f(s[0] & 0xFFFFu)), (uint32_t) g9_hadd16(al), i0, i1);
-}
 // the records of block ib of each column of a chunk, in scalar registers (yr: wave-uniform; unused columns repeat column 0)
 #define FM_LOAD(ib) fm_u16 yy[FM]; fm_u4 yd[FM]; _Pragma("unroll") for (int c = 0; c < FM; ++c) { \
         const uint32_t * p_ = yr[c] + (ib) * YR; yy[c] = *(const Q4C fm_u16 *) p_; yd[c] = *(const Q4C fm_u4 *) (p_ + 16); }

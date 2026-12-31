@@ -32,6 +32,18 @@ __global__ void k_q4g_bcast(const float * __restrict__ e, float * __restrict__ R
     const float x = e[(int64_t) t * E + i];
     for (int s = 0; s < hc; ++s) R[((int64_t) t * hc + s) * E + i] = x;
 }
+// one launch for k_hc_bcast and the pass's Q4Step + Q4BStep (decode_batch graphs)
+__global__ void k_q4g_bcast_b(const float * __restrict__ e, float * __restrict__ R, int E, int hc, int * m9, Q4Step v, Q4BStep bv) {
+    const int i = blockIdx.x * 256 + threadIdx.x, t = blockIdx.y;
+    if (i == 0 && t == 0) { g_q4_step = v; g_q4_bstep = bv; if (m9) *m9 = v.m9; }
+    if (i >= E) return;
+    const float x = e[(int64_t) t * E + i];
+    for (int s = 0; s < hc; ++s) R[((int64_t) t * hc + s) * E + i] = x;
+}
+// load column b's host-KV flushed block boundary into g_q4_step.hcb before kvh_get inside a batched decode graph
+__global__ void k_q4g_set_hcb(int b) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) g_q4_step.hcb = g_q4_bstep.hcb[b];
+}
 __global__ void k_q4g_copy(const float4 * __restrict__ s, float4 * __restrict__ d, int n4) {
     for (int i = blockIdx.x * 256 + threadIdx.x; i < n4; i += gridDim.x * 256) d[i] = s[i];
 }
@@ -51,8 +63,10 @@ struct Q4Graphs {
     int dev = -1;           // g_q4_step and *m9 are the card's: one engine has them (own)
     std::map<uint64_t, Seg> segs;
     bool on = false;        // a pass with a graph form runs
+    bool batched = false;   // decode_batch graph (g_q4_bstep populated alongside g_q4_step)
     uint64_t key = 0;
     Q4Step v{};             // its values (the host's copy)
+    Q4BStep bv{};           // per-column values for decode_batch graphs
     int nch = 0, nblk = 0;  // the sizes its grids are made for: key chunks (dense), blocks (QSA)
     int ch = 0;             // Qwen3.8-27B (graph27.inc): the key chunk size of decode()'s attention, the pass's key's
     bool q27 = false;       // these are Qwen3.8-27B's graphs (graph27.inc)
@@ -150,13 +164,121 @@ bool Qwen35::q4g_begin(int mode, int n, int row) {
     C.dg[r] = true;
     C.q0[r][0] = C.seq[r]; C.q0[r][1] = C.seq2[r]; C.q0[r][2] = C.seq3[r];
     hinj_p_ = 0; q8_src_ = nullptr;   // a pass reads neither's old value
-    G.on = true; --G.plain;
+    G.on = true; G.batched = false; --G.plain;
+    return true;
+}
+
+// G9_Q4_BATCH_GRAPH (default 1 on gfx900, 0 elsewhere; 0 to A/B): HIP decode graphs for Qwen4 decode_batch (B = 2..8) on G9_RSPLIT
+static bool q4_batch_graph_on() {
+    static const bool on = [] {
+        if (const char * e = getenv("G9_Q4_BATCH_GRAPH")) return atoi(e) != 0;
+        int d = 0; hipDeviceProp_t pr; G9_CK(hipGetDevice(&d)); G9_CK(hipGetDeviceProperties(&pr, d));
+        return strncmp(pr.gcnArchName, "gfx900", 6) == 0;
+    }();
+    return on && q4_graph_cols() > 0;
+}
+
+// a decode_batch pass (mode 2) of B (2..BMAX) single-token columns on G9_RSPLIT
+bool Qwen35::q4g_begin_batch(const int * slots, int B) {
+    const QwenConfig & c = c_;
+    if (!q4_batch_graph_on() || B < 2 || B > BMAX || B > q4_graph_cols() || !rs_ || !comm_ || !c.qwen4 || vseg_n_ > 0 || vc_ != 1) return false;
+    if (!q4g_) q4g_.reset(new Q4Graphs);
+    Q4Graphs & G = *q4g_;
+    ++G.passes; ++G.plain;
+    if (G.dev < 0) {
+        if (ts_dev_ < 0 || ts_dev_ >= 16 || Q4Graphs::own[ts_dev_]) return false;
+        G.dev = ts_dev_; Q4Graphs::own[G.dev] = &G;
+#ifdef G9_GFX900
+        G.m9 = mv9_step(st_);
+#endif
+    }
+    auto is = [](const char * e, int def) { return !getenv(e) || atoi(getenv(e)) == def; };
+    static const bool env_ok = q4_cols() && is("G9_GDN_B", 1) && is("G9_ATTN_B", 1) && is("G9_QSA_B", 1) &&
+                               is("G9_IDX_B", 1) && is("G9_HC_B", 1) && is("G9_HC_FUSE", 1) && is("G9_HC_DM", 3) && !getenv("G9_HC_SLOW");
+    if (!env_ok || split_ || dfl_ || card_shared || img_pos_ || kvq8_ || attn_old_ || !fuse_ || prof_lm || pm_ <= 0 || !rs_ko(c) || !rs_fcol(c) ||
+        !comm_->lbuf[0] || c.n_head != 8 * c.n_head_kv || c.head_dim != 256 || c.idx_pool <= 0 || c.ple_layer < 0) return false;
+    const int P = c.idx_pool, lim = c.idx_topk + P - 1;
+    bool all_dense = true, all_sel = true, any_pool = false;
+    int max_end = 0, max_blk = 0;
+    unsigned non_id_mask = 0;
+    for (int b = 0; b < B; ++b) {
+        const int s = slots[b];
+        if (st_pool_pos(s).p) return false;
+        const int pb = st_np(s), end = pb + 1;
+        if (end > o_.n_ctx) return false;
+        const bool is_sel = qsa_on_ && end > lim;
+        if (is_sel) all_dense = false; else all_sel = false;
+        max_end = std::max(max_end, end);
+        max_blk = std::max(max_blk, end / P);
+        if (idx_on_ && end / P > pb / P) any_pool = true;
+        if (is_sel && kvh_ && !kvh_id(st_kmap(s))) non_id_mask |= (1u << b);
+    }
+    if (!all_dense && !all_sel) return false;   // mixed dense + QSA columns launch plainly
+    if (all_sel && kvh_ && qsa_S_ < qsa_kb_) return false;
+    int var = 0;
+    G.nch = G.nblk = 0;
+    if (all_sel) {
+        int nb = 256;
+        while (nb < max_blk) nb *= 2;
+        G.nblk = nb;
+        var = 256 + __builtin_ctz((unsigned) nb);
+        if (any_pool) var |= 1024;
+        var |= (int) (non_id_mask << 12);
+    } else {
+        G.nch = ((max_end + 31) / 32 + 15) / 16 * 16;
+        if (G.nch > std::min(attn_nch(), 80)) return false;
+        var = G.nch / 16;
+        if (any_pool) var |= 1024;
+    }
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&](uint64_t x) { h = (h ^ x) * 1099511628211ull; h ^= h >> 29; };
+    mix((uint64_t) 2 | ((uint64_t) B << 4) | ((uint64_t) var << 12));
+    mix((uintptr_t) st_); mix(ts_dev_ < 16 ? q4_rb_gen[ts_dev_] : 0);
+    for (const DevBuf * b : {&xn_, &q8_, &t_, &qkv_, &z_, &gn_, &qg_, &kk_, &vv_, &q_, &gate_, &ao_, &rsj_, &q8b_, &attn_part_, &gpf_, &gsv_, &qkvs_, &mlog_, &msel_, &mhq_,
+                             &hres_, &hxn_, &hli_, &hgate_, &hinj_, &kidx_, &qir_, &qiq_, &qsc_, &qsel_, &qpart_, &kneed_, &kst_, &kmiss_, &logits_, &hbuf_,
+                             &pemb_, &pkey_, &pval_, &pg_, &pn_, &rs_bar_}) mix((uintptr_t) b->p);
+    for (int b = 0; b < B; ++b) {
+        const int s = slots[b];
+        mix((uint64_t) s);
+        mix((uintptr_t) st_pconv(s).p);
+        for (const std::vector<DevBuf> * v : {&st_kv(s, false), &st_kv(s, true), &st_ssm(s), &st_conv(s), &st_ik(s), &st_ip(s), &st_kmap(s)})
+            for (const DevBuf & x : *v) if (x.p) { mix((uintptr_t) x.p); break; }
+    }
+    G.key = h;
+    if (G.segs.size() > 512) { G9_CK(hipStreamSynchronize(st_)); G.dg.invalidate(); G.segs.clear(); }
+    const int r = ts_rank_;
+    TsComm & C = *comm_;
+    Q4Step & v = G.v;
+    v = Q4Step{};
+    v.seq = (int) C.seq[r]; v.seq2 = (int) C.seq2[r]; v.seq3 = (int) C.seq3[r];
+    v.gen = (int) rs_gen_; v.kstep = kstep_; v.m9 = 0;
+    Q4BStep & bv = G.bv;
+    bv = Q4BStep{};
+    for (int b = 0; b < B; ++b) {
+        const int s = slots[b], pb = st_np(s), po = st_po(s);
+        bv.past[b] = pb;
+        bv.row[b] = all_sel ? pb % qsa_W_ : pb;
+        bv.pos[b] = pb + po;
+        bv.poff[b] = po;
+        bv.conv[b] = pb & 1;
+        bv.pcp[b] = st_pcp(s);
+        bv.hcb[b] = kvh_ ? st_hc(s) / P : 0;
+        bv.j0[b] = (pb + 1) / P > pb / P ? pb / P : -1;
+    }
+#ifdef G9_GFX900
+    v.m9 = (int) m9_.seq; m9_.rel = true; m9_.seq0 = m9_.seq; m9_.pre = 0;
+#endif
+    C.dg[r] = true;
+    C.q0[r][0] = C.seq[r]; C.q0[r][1] = C.seq2[r]; C.q0[r][2] = C.seq3[r];
+    hinj_p_ = 0; q8_src_ = nullptr;
+    G.on = true; G.batched = true; --G.plain;
     return true;
 }
 
 void Qwen35::q4g_end() {
     if (!q4g_on()) return;
     q4g_->on = false;
+    q4g_->batched = false;
     if (comm_) comm_->dg[ts_rank_] = false;   // (one card: Qwen3.8-27B, graph27.inc)
 #ifdef G9_GFX900
     m9_.rel = false;

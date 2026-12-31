@@ -69,26 +69,68 @@ public:
         for (const Layer & L : layers_) r.push_back(L.s.n_hbm);
         return r;
     }
-    size_t hbm_bytes() const { return active_hbm_bytes() + ptrs_buf_.n + hits_buf_.n; }
+    size_t hbm_bytes() const { return active_hbm_bytes() + ptrs_buf_.n + hits_buf_.n + stage_buf_.n + lookahead_buf_.n; }
     size_t active_hbm_bytes() const {   // allocated for experts now
         size_t n = hbm_slab_.n;
         for (const Layer & L : layers_) for (const DevBuf & b : L.bufs) n += b.n;
         return n;
     }
     bool elastic() const { return cfg_.elastic && active(); }
+    bool async_enabled() const { return cfg_.async_swap && copy_st_ != nullptr && stage_cap_ > 0; }
+    bool lookahead_enabled() const { return lookahead_cap_ > 0 && copy_st_ != nullptr; }
+    bool has_pending_swaps() const { return !pending_swaps_.empty(); }
     size_t gtt_bytes() const { return gtt_bytes_; }
     int total_hbm_experts() const { return tot_hbm_exps_; }
     int total_experts() const { return tot_exps_; }
+    int n_layers() const { return (int) layers_.size(); }
+    int layer_idx_at(int li) const { return (li >= 0 && li < (int) layers_.size()) ? layers_[(size_t) li].layer_idx : -1; }
+    int layer_num_experts(int layer_idx) const;
+    size_t layer_slot_bytes(int layer_idx) const;
+    bool is_hbm(int layer_idx, int expert_id) const;
+    bool is_cold(int layer_idx, int expert_id) const;
+    const uint8_t * gtt_host_ptr(int layer_idx, int expert_id, int mat = 0) const;
+    hipStream_t copy_stream() const { return copy_st_; }
+    uint64_t async_swap_count() const { return stat_async_swaps_; }
+    uint64_t lookahead_enqueued() const { return stat_la_enqueued_; }
+    uint64_t lookahead_bound() const { return stat_la_bound_; }
+    uint64_t lookahead_late() const { return stat_la_late_; }
 
     // Fixed HBM2 uint32_t[NE] atomic hit-counter array for model layer `layer_idx` (or nullptr if not cached).
     uint32_t * hits_ptr(int layer_idx) const;
 
     // Called between decode / verify steps on rank 0. Periodically reads hit counters, updates decaying LFU scores,
     // and executes the same HBM2 <-> GTT swaps on `*this` and on every peer (ranks 1 .. N - 1 of a row split, with a stream each).
+    // With G9_EXP_ASYNC=1 (default), streaming decode/verify steps overlap PCIe DMA on copy_st_ with the next decode step and
+    // commit pointer patches via hipStreamWaitEvent + k_exp_patch once DMA completes.
     // Throws std::runtime_error when `peers` are not N - 1 different loaded caches: the cards would part.
     void step_n(int n_tokens, hipStream_t st, const std::vector<ExpCache *> & peers, const std::vector<hipStream_t> & peer_sts);
     // step_n for one card, or two with an active `peer`
     void step(int n_tokens, hipStream_t st, ExpCache * peer = nullptr, hipStream_t peer_st = nullptr);
+
+    // Explicit non-blocking async swap control (graph-safe; multi-card lockstep):
+    // - step_async_n: like step_n, but always defers commit when async_enabled() so DMA overlaps with compute even for bulk n_tokens.
+    // - poll_async_swaps_n: non-blocking check; commits pending swaps across all ranks once every rank's DMA event completes.
+    // - flush_async_swaps_n: stream-ordered commit (hipStreamWaitEvent on st / peer_sts + D2D + k_exp_patch; no CPU stall).
+    void step_async_n(int n_tokens, hipStream_t st, const std::vector<ExpCache *> & peers, const std::vector<hipStream_t> & peer_sts);
+    bool poll_async_swaps_n(hipStream_t st, const std::vector<ExpCache *> & peers, const std::vector<hipStream_t> & peer_sts);
+    void flush_async_swaps_n(hipStream_t st, const std::vector<ExpCache *> & peers, const std::vector<hipStream_t> & peer_sts);
+    bool poll_async_swaps(hipStream_t st, ExpCache * peer = nullptr, hipStream_t peer_st = nullptr);
+    void flush_async_swaps(hipStream_t st, ExpCache * peer = nullptr, hipStream_t peer_st = nullptr);
+
+    // Routing Lookahead Prefetch Queue (G9_EXP_LOOKAHEAD=1, or enabled dynamically via enable_lookahead):
+    // Enqueues non-blocking H2D prefetches of cold experts onto copy_st_ into dedicated HBM2 ring slots, patching DevMat::exps
+    // before the target layer runs and restoring GTT pointers when the layer completes.
+    int enable_lookahead(int ring_slots = 0);
+    int prefetch_layer(int target_layer_idx, const int * expert_ids, int count);
+    int bind_prefetch(int target_layer_idx, hipStream_t compute_st, bool wait_for_dma = false);
+    void release_prefetch(int layer_idx, hipStream_t compute_st);
+    void flush_lookahead(hipStream_t compute_st);
+    int prefetch_layer_n(int target_layer_idx, const int * expert_ids, int count, const std::vector<ExpCache *> & peers);
+    int bind_prefetch_n(int target_layer_idx, hipStream_t st, const std::vector<ExpCache *> & peers,
+                        const std::vector<hipStream_t> & peer_sts, bool wait_for_dma = false);
+    void release_prefetch_n(int layer_idx, hipStream_t st, const std::vector<ExpCache *> & peers,
+                            const std::vector<hipStream_t> & peer_sts);
+    void flush_lookahead_n(hipStream_t st, const std::vector<ExpCache *> & peers, const std::vector<hipStream_t> & peer_sts);
 
     // Elastic HBM2 (G9_EXP_ELASTIC=1; else both do nothing and return 0). Call on rank 0 between steps, with all peers of a row
     // split: every card then moves the same experts and frees or allocates the same bytes. No other stream may be reading the
@@ -136,7 +178,38 @@ private:
         int cold_e;   // promoted expert currently in GTT
     };
 
+    struct PendingSwap {
+        int li = 0;
+        int hot_e = 0;
+        int cold_e = 0;
+        int hslot = 0;
+        int gslot = 0;
+        int sslot = 0;
+        int stage_idx = 0;
+        bool operator==(const PendingSwap & o) const {
+            return li == o.li && hot_e == o.hot_e && cold_e == o.cold_e &&
+                   hslot == o.hslot && gslot == o.gslot && sslot == o.sslot && stage_idx == o.stage_idx;
+        }
+    };
+
+    struct PrefetchSlot {
+        uint8_t * ptr = nullptr;           // HBM2 ring slot address
+        int li = -1;                       // target layer index in layers_ (-1 = free)
+        int expert = -1;                   // cold expert id (-1 = free)
+        bool in_flight = false;            // H2D copy enqueued on copy_st_
+        bool patched = false;              // d_ptrs currently points to ptr
+        bool has_done_ev = false;          // done_ev was recorded on compute_st
+        hipEvent_t dma_ev = nullptr;       // signaled on copy_st_ when H2D finishes
+        hipEvent_t done_ev = nullptr;      // signaled on compute_st when release_prefetch finishes
+    };
+
+    void step_impl(int n_tokens, hipStream_t st, const std::vector<ExpCache *> & peers,
+                   const std::vector<hipStream_t> & peer_sts, bool force_defer);
+    void ensure_copy_stream();
     void apply_swaps(const std::vector<SwapReq> & swaps, hipStream_t st);
+    size_t begin_async_swaps(const std::vector<SwapReq> & swaps, size_t start_idx, hipStream_t compute_st);
+    bool async_swaps_ready() const;
+    void commit_async_swaps(hipStream_t compute_st, bool count_stats);
     // reads and clears the hit counters into h_hits_, the scores and the statistics (the peers' are cleared: the same hits)
     void collect_hits(hipStream_t st, const std::vector<ExpCache *> & peers, const std::vector<hipStream_t> & peer_sts, float decay);
     // throw unless there is a stream a peer and every peer is another active cache / and the cards can be resized together
@@ -160,6 +233,17 @@ private:
     DevBuf hbm_slab_;                      // not elastic: every HBM2 slot
     DevBuf ptrs_buf_;
     DevBuf hits_buf_;
+    DevBuf stage_buf_;                     // async swap staging HBM2 slots
+    DevBuf lookahead_buf_;                 // lookahead prefetch ring HBM2 slots
+    size_t max_slot_bytes_ = 0;
+    int stage_cap_ = 0;
+    int lookahead_cap_ = 0;
+    hipStream_t copy_st_ = nullptr;        // dedicated non-blocking async DMA stream
+    hipEvent_t copy_ev_ = nullptr;         // signaled on copy_st_ when pending_swaps_ DMA finishes
+    hipEvent_t comp_ev_ = nullptr;         // signaled on compute_st before copy_st_ reuses slots
+    std::vector<PendingSwap> pending_swaps_;
+    std::vector<PrefetchSlot> prefetch_ring_;
+    int prefetch_cursor_ = 0;
     uint8_t * gtt_host_ = nullptr;         // host pointer to pinned mapped GTT slab
     uint8_t * gtt_dev_ = nullptr;          // GPU device pointer to the same GTT slab
     size_t gtt_bytes_ = 0;
@@ -169,11 +253,59 @@ private:
     uint64_t stat_lookups_ = 0;
     uint64_t stat_hits_ = 0;
     uint64_t stat_swaps_ = 0;
+    uint64_t stat_async_swaps_ = 0;
+    uint64_t stat_la_enqueued_ = 0;
+    uint64_t stat_la_bound_ = 0;
+    uint64_t stat_la_late_ = 0;
     double stat_promote_ms_ = 0.0;
     size_t hbm_limit_ = 0;                 // elastic: expert bytes reclaim_hbm may reach
     size_t stat_freed_ = 0, stat_reclaimed_ = 0;   // elastic: bytes in all
     double stat_elastic_ms_ = 0.0;
     std::vector<uint32_t> h_hits_;         // host scratch for reading d_hits
+};
+
+// High-level graph-safe routing lookahead controller pairing ExpCache with an online cross-layer Markov predictor.
+// Models can either call observe_and_prefetch() on layer l's active experts (zero extra weights) or enqueue_predicted()
+// from an auxiliary lightweight router.
+class ExpLookahead {
+public:
+    ExpLookahead() = default;
+
+    // Attach to a loaded ExpCache (and optional row-split peers). Automatically initializes the Markov transition table
+    // across all cached layers (zero VRAM).
+    void attach(ExpCache * cache, const std::vector<ExpCache *> & peers = {}, float decay = 0.96f);
+    bool active() const { return cache_ != nullptr && cache_->lookahead_enabled() && predictor_.active(); }
+
+    // Observe layer `cur_layer_idx`'s active experts, update P(e_l | e_{l-1}) in O(1), predict top `max_prefetch`
+    // cold experts for the next cached layer, and enqueue non-blocking H2D prefetches onto copy_st_.
+    int observe_and_prefetch(int cur_layer_idx, const int * active_ids, int k, int max_prefetch = 4);
+
+    // Enqueue explicit predicted expert IDs (e.g. from an auxiliary router) for `target_layer_idx`.
+    int enqueue_predicted(int target_layer_idx, const int * predicted_ids, int count);
+
+    // Bind prefetched experts into DevMat::exps before `layer_idx` runs, and release after it completes.
+    int bind(int layer_idx, hipStream_t st, const std::vector<hipStream_t> & peer_sts = {}, bool wait_for_dma = false);
+    void release(int layer_idx, hipStream_t st, const std::vector<hipStream_t> & peer_sts = {});
+    void reset_token();
+
+    const ExpTransitionPredictor & predictor() const { return predictor_; }
+    ExpTransitionPredictor & predictor() { return predictor_; }
+    uint64_t total_enqueued() const { return total_enqueued_; }
+    uint64_t total_bound() const { return total_bound_; }
+    uint64_t total_predicted_hits() const { return total_predicted_hits_; }
+
+private:
+    int map_layer(int layer_idx) const;
+
+    ExpCache * cache_ = nullptr;
+    std::vector<ExpCache *> peers_;
+    std::vector<int> layer_indices_;
+    ExpTransitionPredictor predictor_;
+    std::vector<int> last_pred_ids_;
+    int last_pred_li_ = -1;
+    uint64_t total_enqueued_ = 0;
+    uint64_t total_bound_ = 0;
+    uint64_t total_predicted_hits_ = 0;
 };
 
 // Estimate total HBM2 weight bytes for cached expert tensors (used by fit.cpp before loading).
