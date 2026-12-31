@@ -34,7 +34,9 @@ struct Mv9Job { const DevMat * W; float * out; int64_t os; int t0; };
 bool mv9_ok_q8(const DevMat & W);  // Q8_0, v4 layout, and mv_q8 adds its rows up in 8 partial sums (the same numbers)
 bool mv9_ok_bf(const DevMat & W);  // BF16, the same
 // nq Q8_0 matrices of one K on the q8_1 rows y (ys blocks apart) and nf BF16 matrices of one K on the fp32 rows x (xs floats
-// apart) in one launch; nq + nf <= MV9_JOBS. parts 2: a row group's 8 partial sums over two blocks (0: the default)
+// apart) in one launch; nq + nf <= MV9_JOBS. parts 2: a row group's 8 partial sums over two blocks (0: the default).
+// G9_MV9_PK16=1 (default 0): double-rate packed-FP16 (v_pk_fma_f16) path for wide Q8_0 launches (nt >= 6).
+bool mv9_pk16_on();
 void mv9(Mv9Buf & b, const Mv9Job * q, int nq, const void * y, int64_t ys, const Mv9Job * f, int nf, const float * x, int64_t xs, int nt,
          hipStream_t s, int parts = 0);
 

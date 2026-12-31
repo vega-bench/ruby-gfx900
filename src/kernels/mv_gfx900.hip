@@ -46,6 +46,29 @@ __global__ void __launch_bounds__(256) k_mv9_y(const q81 * __restrict__ y, int64
     }
 }
 
+// packed-FP16 activations for k_mv9_pk16 (G9_MV9_PK16=1, NT >= 6): lines of 16 dwords per 32-weight block:
+// 1 line (nt <= 16) or 2 lines (nt > 16) of FP32 scales (dy * 128.0f), then 1 line per column of 16 half2 pairs
+// in even/odd order: pair 2k = (q[4k], q[4k+2]) / 128, pair 2k+1 = (q[4k+1], q[4k+3]) / 128.
+// Exact power-of-2 pre-scaling (1/128) keeps every product <= 127 and every 16-term FP16 lane sum <= 2032 (zero FP16 overflow).
+static constexpr int mv9_pk16_lpb(int nt) { return (nt > 16 ? 2 : 1) + nt; }
+static constexpr int mv9_pk16_v0(int nt) { return nt > 16 ? 32 : 16; }
+
+__global__ void __launch_bounds__(256) k_mv9_y_h2(const q81 * __restrict__ y, int64_t ys, uint32_t * __restrict__ yl, int K, int nt) {
+    const int nb = K / 32, n = nb * nt * 8, lpb = mv9_pk16_lpb(nt), v0 = mv9_pk16_v0(nt);
+    for (int i = blockIdx.x * 256 + threadIdx.x; i < n; i += gridDim.x * 256) {
+        const int k = i & 7, t = (i >> 3) % nt, b = (i >> 3) / nt;
+        const q81 * q = y + t * ys + b;
+        uint32_t * const o = yl + (size_t) b * lpb * 16;
+        const int8_t * const qs = q->qs + 4 * k;
+        constexpr float inv128 = 1.0f / 128.0f;
+        uint32_t * const dst = o + v0 + 16 * t + 2 * k;
+        *(uint2 *) dst = make_uint2(
+            __builtin_bit_cast(uint32_t, __floats2half2_rn((float) qs[0] * inv128, (float) qs[2] * inv128)),
+            __builtin_bit_cast(uint32_t, __floats2half2_rn((float) qs[1] * inv128, (float) qs[3] * inv128)));
+        if (k == 0) ((float *) o)[t] = h2f9(q->ds & 0xFFFFu) * 128.0f;
+    }
+}
+
 // Scalar loads return in any order, so a wait for one is a wait for all that are out: take what was loaded before (the wait goes
 // here), and only then issue the next load. p comes out of the asm, so the loads from it cannot move above the wait.
 template <typename P, typename V> static __device__ __forceinline__ void sync_s(P & p, const V & v) {
@@ -69,6 +92,63 @@ template <int B> static __device__ __forceinline__ float sb2f(uint32_t w) {
 }
 template <int B, int I = 0> static __device__ __forceinline__ void cvt32(const uint32_t * w, float (&f)[32]) {   // the 32 weights from byte B on
     if constexpr (I < 32) { f[I] = sb2f<(B + I) % 4>(w[(B + I) / 4]); cvt32<B, I + 1>(w, f); }
+}
+
+// Unpack 32 int8 Q8_0 weights (starting at byte B = 2 or 4 in w[0..8]) directly to 16 half2 pairs
+// (even/odd: (w[4k], w[4k+2]) and (w[4k+1], w[4k+3])) using the exact FP16 0x6400 + 128 bias trick:
+// (w_i8 ^ 0x80) | 0x6400 = 1152 + w_i8, then v_pk_add_f16(..., -1152 = 0xE480) = exact half(w_i8).
+static __device__ __forceinline__ uint32_t mv9_pk_add16(uint32_t v, uint32_t bias) {
+#ifdef __HIP_DEVICE_COMPILE__
+    asm("v_pk_add_f16 %0, %0, %1" : "+v"(v) : "s"(bias));
+#else
+    (void) bias;
+#endif
+    return v;
+}
+template <int B>
+static __device__ __forceinline__ void cvt32_h2(const uint32_t (&w)[9], uint32_t (&h)[16], uint32_t c64, uint32_t c80, uint32_t neg1152) {
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        uint32_t u;
+        if constexpr (B == 2) {
+#ifdef __HIP_DEVICE_COMPILE__
+            u = __builtin_amdgcn_alignbyte(w[k + 1], w[k], 2);
+#else
+            u = (w[k] >> 16) | (w[k + 1] << 16);
+#endif
+        } else {
+            u = w[k + 1];
+        }
+        const uint32_t q4 = u ^ c80;
+#ifdef __HIP_DEVICE_COMPILE__
+        const uint32_t e = __builtin_amdgcn_perm(c64, q4, 0x04020400u);
+        const uint32_t o = __builtin_amdgcn_perm(c64, q4, 0x04030401u);
+#else
+        const uint32_t e = (q4 & 0x00FF00FFu) | 0x64006400u;
+        const uint32_t o = ((q4 >> 8) & 0x00FF00FFu) | 0x64006400u;
+#endif
+        h[2 * k]     = mv9_pk_add16(e, neg1152);
+        h[2 * k + 1] = mv9_pk_add16(o, neg1152);
+    }
+}
+
+// 16 packed FP16 dot pairs (32 weights) -> half2 accumulator (v_pk_mul_f16 + 15x v_pk_fma_f16, 2x ALU rate on gfx900)
+static __device__ __forceinline__ uint32_t mv9_pk_dot0(const uint32_t (&w)[16], const u32x16 & y) {
+    uint32_t h = 0u;
+#ifdef __HIP_DEVICE_COMPILE__
+#define G9_PK0 "v_pk_mul_f16 %0, %1, %9\n\tv_pk_fma_f16 %0, %2, %10, %0\n\tv_pk_fma_f16 %0, %3, %11, %0\n\tv_pk_fma_f16 %0, %4, %12, %0\n\t" \
+               "v_pk_fma_f16 %0, %5, %13, %0\n\tv_pk_fma_f16 %0, %6, %14, %0\n\tv_pk_fma_f16 %0, %7, %15, %0\n\tv_pk_fma_f16 %0, %8, %16, %0"
+#define G9_PK1 "v_pk_fma_f16 %0, %1, %9, %0\n\tv_pk_fma_f16 %0, %2, %10, %0\n\tv_pk_fma_f16 %0, %3, %11, %0\n\tv_pk_fma_f16 %0, %4, %12, %0\n\t" \
+               "v_pk_fma_f16 %0, %5, %13, %0\n\tv_pk_fma_f16 %0, %6, %14, %0\n\tv_pk_fma_f16 %0, %7, %15, %0\n\tv_pk_fma_f16 %0, %8, %16, %0"
+#define G9_PKI(o) "v"(w[o]), "v"(w[o + 1]), "v"(w[o + 2]), "v"(w[o + 3]), "v"(w[o + 4]), "v"(w[o + 5]), "v"(w[o + 6]), "v"(w[o + 7]), \
+                  "s"(y[o]), "s"(y[o + 1]), "s"(y[o + 2]), "s"(y[o + 3]), "s"(y[o + 4]), "s"(y[o + 5]), "s"(y[o + 6]), "s"(y[o + 7])
+    asm volatile(G9_PK0 : "=&v"(h) : G9_PKI(0));
+    asm volatile(G9_PK1 : "+&v"(h) : G9_PKI(8));
+#undef G9_PK0
+#undef G9_PK1
+#undef G9_PKI
+#endif
+    return h;
 }
 
 // s += d * sum_i f[i] * q[i] over 8 weights (f in vector, q in scalar registers): the sum of products is an integer below 2^24,
@@ -191,6 +271,63 @@ static __device__ __forceinline__ void mv9_q8_acc(const uint8_t * base, const CA
 #undef G9_LB
 }
 
+// Packed-FP16 Q8_0 accumulator for wide column counts (G9_MV9_PK16=1, NT = 6..24):
+// 16x v_pk_fma_f16 per 32-weight block per column, flushed to FP32 acc[t] every block (zero FP16 drift across K).
+// Peak VGPRs: 16 (w16) + 17 (superblock) + NT (acc) + ~8 <= 65 at NT=24 (0 spills at wpe=3).
+template <int NT>
+static __device__ __forceinline__ void mv9_q8_pk16_acc(const uint8_t * base, const CAS uint32_t * yl, int nsb, int wave, int lane, float (&acc)[NT]) {
+    constexpr int S = 8, LPB = mv9_pk16_lpb(NT), V0L = mv9_pk16_v0(NT) / 16;
+    u32x4 a0, a1, b0, b1; uint32_t b2;
+    const uint8_t * sb = base + (size_t) wave * (Q8W * 256);
+#define G9_LA(p) a0 = g9_nt_load((const GAS u32x4 *) (p) + lane); a1 = g9_nt_load((const GAS u32x4 *) ((p) + 1024) + lane)
+#define G9_LB(p) b0 = g9_nt_load((const GAS u32x4 *) ((p) + 2048) + lane); b1 = g9_nt_load((const GAS u32x4 *) ((p) + 3072) + lane); \
+                 b2 = g9_nt_load((const GAS uint32_t *) ((p) + 4096) + lane)
+    G9_LA(sb); G9_LB(sb);
+    const CAS u32x16 * q = (const CAS u32x16 *) yl + 2 * LPB * wave;
+    u32x16 n = q[V0L];
+    float dn = *(const CAS float *) q;
+    uint32_t c64 = 0x64646464u, c80 = 0x80808080u, neg1152 = 0xE480E480u;
+#ifdef __HIP_DEVICE_COMPILE__
+    asm volatile("v_mov_b32 %0, 0x64646464" : "=v"(c64));
+    asm volatile("" : "+s"(c80), "+s"(neg1152));
+#endif
+#pragma clang loop unroll(disable)
+    for (int j = wave; j < nsb; j += S) {
+        const uint8_t * sn = j + S < nsb ? base + (size_t) (j + S) * (Q8W * 256) : (const uint8_t *) yl;
+#pragma unroll
+        for (int b = 0; b < 2; ++b) {
+            uint32_t w16[16];
+            float dw;
+            if (b == 0) {
+                const uint32_t w[9] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w, b0.x};
+                cvt32_h2<2>(w, w16, c64, c80, neg1152);
+                dw = h2f9(w[0] & 0xFFFFu);
+                G9_LA(sn);
+            } else {
+                const uint32_t w[9] = {b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w, b2};
+                cvt32_h2<4>(w, w16, c64, c80, neg1152);
+                dw = h2f9(w[0] >> 16);
+                G9_LB(sn);
+            }
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                sync_s(q, n); sync_s(q, dn);
+                const u32x16 y = n;
+                const float d = vmul(dn, dw);
+                const int l = t + 1 < NT ? b * LPB : b == 0 ? LPB : 2 * LPB * S, u = t + 1 < NT ? t + 1 : 0;
+                dn = ((const CAS float *) (q + l))[u];
+                n = q[l + V0L + u];
+                const uint32_t h = mv9_pk_dot0(w16, y);
+                const float2 f2 = __half22float2(__builtin_bit_cast(__half2, h));
+                vadd(acc[t], vmulv(d, f2.x + f2.y));
+            }
+        }
+        q += 2 * LPB * S;
+    }
+#undef G9_LA
+#undef G9_LB
+}
+
 // BF16, superblocks of 64 weights (8 quads a lane)
 template <int NT>
 static __device__ __forceinline__ void mv9_bf_acc(const uint8_t * base, const CAS float * x, int64_t xs, int nsb, int wave, int lane, float (&acc)[NT]) {
@@ -243,6 +380,55 @@ __global__ void __launch_bounds__(64 * (8 / PARTS)) __attribute__((amdgpu_waves_
     for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
     if (i < A.nq) {
         if (wave < A.nsb) mv9_q8_acc<NT>(A.W[i] + (size_t) rg * A.rgb, (const CAS float *) A.yl, A.nsb, wave, lane, acc);
+    } else if (wave < A.nsbf) mv9_bf_acc<NT>(A.W[i] + (size_t) rg * A.rgbf, (const CAS float *) A.x, A.xs, A.nsbf, wave, lane, acc);
+#pragma unroll
+    for (int t = 0; t < NT; ++t) red[t][wv * 64 + lane] = acc[t];
+    if constexpr (SW > 1) __syncthreads();
+    if (wv == 0) {
+        const int row = rg * 64 + lane, N = A.N[i], t0 = A.t0[i];
+        float * const out = A.out[i];
+        const int64_t os = A.os[i];
+        int * const fl = A.flag + blockIdx.x * 16;
+        const int sq = (int) ((PARTS > 1 ? (uint32_t) A.seq.get(base) : 0u) * 8u + blockIdx.y);
+        if (PARTS > 1 && blockIdx.y > 0) {
+            if (lane == 0)
+                while (__hip_atomic_load(fl, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) != sq) __builtin_amdgcn_s_sleep(1);
+#ifdef __HIP_DEVICE_COMPILE__
+            asm volatile("" ::: "memory");
+#endif
+        }
+#pragma clang loop unroll(disable)
+        for (int t = t0; t < NT; ++t) {
+            float * const o = out + (t - t0) * os + row;
+            float s = PARTS > 1 && blockIdx.y > 0 && row < N ? *o : 0.0f;
+#pragma unroll
+            for (int v = 0; v < SW; ++v) s += red[t][v * 64 + lane];
+            if (row < N) *o = s;
+        }
+        if (PARTS > 1 && blockIdx.y + 1 < PARTS) {
+            __threadfence();
+            if (lane == 0) __hip_atomic_store(fl, sq + 1, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        }
+    }
+}
+
+// Double-rate packed-FP16 variant of k_mv9 for wide Q8_0 launches (G9_MV9_PK16=1, NT = 6..24).
+// Same split-K PARTS reduction and flag protocol as k_mv9 (HIP graph safe via g_mv9_step).
+template <int NT, int PARTS>
+__global__ void __launch_bounds__(64 * (8 / PARTS)) __attribute__((amdgpu_waves_per_eu(mv9_wpe(NT)))) k_mv9_pk16(Mv9A A) {
+    constexpr int SW = 8 / PARTS;
+    __shared__ float red[NT][SW * 64];
+    const int base = PARTS > 1 ? dint_base(g_mv9_step) : 0;
+    const int lane = threadIdx.x % 64, wv = __builtin_amdgcn_readfirstlane(threadIdx.x / 64), wave = blockIdx.y * SW + wv;
+    int i = 0;
+#pragma unroll
+    for (int z = 1; z < MV9_JOBS; ++z) i += (int) blockIdx.x >= A.rg0[z];
+    const int rg = blockIdx.x - A.rg0[i];
+    float acc[NT];
+#pragma unroll
+    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
+    if (i < A.nq) {
+        if (wave < A.nsb) mv9_q8_pk16_acc<NT>(A.W[i] + (size_t) rg * A.rgb, (const CAS uint32_t *) A.yl, A.nsb, wave, lane, acc);
     } else if (wave < A.nsbf) mv9_bf_acc<NT>(A.W[i] + (size_t) rg * A.rgbf, (const CAS float *) A.x, A.xs, A.nsbf, wave, lane, acc);
 #pragma unroll
     for (int t = 0; t < NT; ++t) red[t][wv * 64 + lane] = acc[t];
@@ -514,6 +700,11 @@ static int mv9_parts(int nq, int rg, int nsb) {
     return 1;
 }
 
+bool mv9_pk16_on() {
+    static const bool on = getenv("G9_MV9_PK16") && atoi(getenv("G9_MV9_PK16")) != 0;
+    return on;
+}
+
 void mv9(Mv9Buf & b, const Mv9Job * q, int nq, const void * y, int64_t ys, const Mv9Job * f, int nf, const float * x, int64_t xs, int nt,
          hipStream_t s, int parts) {
     if (nq + nf < 1 || nq + nf > MV9_JOBS || nt < 1 || nt > MV9_COLS) throw std::runtime_error("mv9: jobs");
@@ -529,11 +720,14 @@ void mv9(Mv9Buf & b, const Mv9Job * q, int nq, const void * y, int64_t ys, const
     for (int i = n; i <= MV9_JOBS; ++i) A.rg0[i] = rg;
     A.nq = nq; A.flag = b.fl.as<int>(); A.seq = b.next();
     const uint32_t pre = b.pre; b.pre = 0;   // good for one launch
+    const bool use_pk16 = mv9_pk16_on() && nq > 0 && nt >= 6;
     if (nq) {
         const V4Layout & L = q[0].W->L;
         const int K = (int) L.K;
         A.nsb = (int) L.nsb_full; A.rgb = L.rg_bytes; A.yl = b.yf.as<float>();
-        if (!pre || pre != Mv9Buf::tag(y, K, nt) || ys != K / 32)
+        if (use_pk16)
+            k_mv9_y_h2<<<std::min(64, ((K / 32) * nt * 8 + 255) / 256), 256, 0, s>>>((const q81 *) y, ys, b.yf.as<uint32_t>(), K, nt);
+        else if (!pre || pre != Mv9Buf::tag(y, K, nt) || ys != K / 32)
             k_mv9_y<<<std::min(64, (K * nt + 255) / 256), 256, 0, s>>>((const q81 *) y, ys, b.yf.as<float>(), K, nt);
     }
     if (nf) { const V4Layout & L = f[0].W->L; A.nsbf = (int) L.nsb_full; A.rgbf = L.rg_bytes; A.x = x; A.xs = xs; }
@@ -541,6 +735,17 @@ void mv9(Mv9Buf & b, const Mv9Job * q, int nq, const void * y, int64_t ys, const
     else parts = parts >= 8 ? 8 : parts >= 4 ? 4 : parts >= 2 ? 2 : 1;
     const dim3 g(rg, parts);
     const int tpb = 64 * (8 / parts);
+    if (use_pk16) {
+        switch (nt) {
+#define C(T) case T: \
+            if (parts == 1) k_mv9_pk16<T, 1><<<g, tpb, 0, s>>>(A); \
+            else if (parts == 2) k_mv9_pk16<T, 2><<<g, tpb, 0, s>>>(A); \
+            else if (parts == 4) k_mv9_pk16<T, 4><<<g, tpb, 0, s>>>(A); \
+            else k_mv9_pk16<T, 8><<<g, tpb, 0, s>>>(A); return;
+            C(6) C(7) C(8) C(9) C(10) C(11) C(12) C(13) C(14) C(15) C(16) C(17) C(18) C(19) C(20) C(21) C(22) C(23) C(24)
+#undef C
+        }
+    }
     switch (nt) {
 #define C(T) case T: \
         if (parts == 1) k_mv9<T, 1><<<g, tpb, 0, s>>>(A); \

@@ -8,6 +8,26 @@
 // and k_q4_down), with both exchanges inside: 64 blocks of 8 waves that pass grid barriers together, so all must be
 // resident at once (one block a CU; a block that cannot start would keep the others waiting: every wait has a deadline).
 
+// Opt-in dynamic MoE tail pruning threshold (G9_Q4_MOE_PRUNE, float default 0.0f):
+// when > 0.0f, drop routed experts past top-2 whose normalized softmax weight is below threshold and renormalize,
+// allowing k_ffm / k_ffm_1c / k_ffn to skip reading dropped tail experts' HBM2 weights completely.
+static float q4_moe_prune() {
+    static const float v = [] {
+        const char * e = getenv("G9_Q4_MOE_PRUNE");
+        if (!e || !*e) return 0.0f;
+        const float f = (float) atof(e);
+        return f > 0.0f ? f : 0.0f;
+    }();
+    return v;
+}
+// Opt-in cooperative fused Router + MoE dispatch (G9_Q4_FUSE_RFFM, default 0):
+// - single-card Qwen4: fuses k_q4_router_r5 -> k_q4_gu -> k_q4_down into 1 persistent 64-block launch (rs::k_ffm_1c)
+// - dual-card G9_RSPLIT=0,1: enables parallel 256-thread R5 rank-sort routing inside k_ffm
+static bool q4_fuse_rffm() {
+    static const bool on = getenv("G9_Q4_FUSE_RFFM") && atoi(getenv("G9_Q4_FUSE_RFFM")) != 0;
+    return on;
+}
+
 namespace rs {
 constexpr int RS_G = 64;   // blocks of k_ffn and k_ffm, every CU of an MI25 (one number: both count on the same barrier)
 constexpr int BT = 512, NE = 256, KX = 8, FF = 512, FS = TS_FS;
@@ -26,6 +46,9 @@ struct FfnArgs {
     const uint4 * Wb;                       // Wr's rows, then ws, as BF16 (k_bf16_pack; the published weights are BF16), null: they are not
     const uint8_t * const * Wg_p, * const * Wu_p, * const * Wd_p;   // ExpCache: per-expert base pointers (null: contiguous Wg/Wu/Wd)
     uint32_t * exp_hits;                    // ExpCache: [NE] atomic hit counters (null: off)
+    float prune;                            // G9_Q4_MOE_PRUNE (0.0f = off): tail expert pruning threshold (keep >= top-2)
+    int fuse_r5;                            // G9_Q4_FUSE_RFFM: parallel R5 256-thread rank-sort routing in k_ffm / k_ffm_1c
+    int ovl;                                // G9_RS_P2P_OVERLAP: routed-only k_ffm writing partial out (overlapped P2P + shared)
 };
 // phase timers, through LDS (a global load here would wait behind the weights in flight): tsl[15] is the last stamp
 #define RS_TS(ph) if (A.ts) { const uint32_t n_ = (uint32_t) wall_clock64(); if (threadIdx.x == 0) { tsl[ph] += n_ - tsl[15]; tsl[15] = n_; } }
@@ -538,7 +561,26 @@ static __device__ __forceinline__ void ffn_route(const FfnArgs & A, int C) {
                 if (e == k) { myid = bi; myw = m; }
                 s += m;
             }
-            if (e < KX) { A.ids[t * KX + e] = myid; A.wts[t * KX + e] = myw / fmaxf(s, 6.103515625e-5f) * A.scale; if (A.exp_hits) atomicAdd(A.exp_hits + myid, 1u); }
+            if (e < KX) {
+                if (A.prune > 0.0f) {
+                    const float inv_s = 1.0f / fmaxf(s, 6.103515625e-5f);
+                    float sk = 0.0f;
+                    bool keep_me = false;
+#pragma unroll
+                    for (int j = 0; j < KX; ++j) {
+                        const float wj = __shfl(myw, j, 64);
+                        const bool keep = j < 2 || (wj * inv_s) >= A.prune;
+                        if (keep) sk += wj;
+                        if (j == e) keep_me = keep;
+                    }
+                    A.ids[t * KX + e] = keep_me ? myid : -1;
+                    A.wts[t * KX + e] = keep_me ? (myw / fmaxf(sk, 6.103515625e-5f) * A.scale) : 0.0f;
+                    if (keep_me && A.exp_hits) atomicAdd(A.exp_hits + myid, 1u);
+                } else {
+                    A.ids[t * KX + e] = myid; A.wts[t * KX + e] = myw / fmaxf(s, 6.103515625e-5f) * A.scale;
+                    if (A.exp_hits) atomicAdd(A.exp_hits + myid, 1u);
+                }
+            }
         }
         if (t + G < C) g9_lsync();
     }
@@ -612,6 +654,7 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, QInt<&Q4Step::gen>
             if (wave < 8) {
                 if (TG == GGML_TYPE_Q8_0 || shx) {
                     const int eid = shx ? 0 : A.ids[z];
+                    if (shx || eid >= 0) {
                     const uint8_t * wg = shx ? A.Sg + (size_t) r * A.sgr : (A.Wg_p ? A.Wg_p[eid] + (size_t) (r - r0) * A.gr : A.Wg + (size_t) eid * A.gm + (size_t) r * A.gr);
                     const uint8_t * wu = shx ? A.Su + (size_t) r * A.sgr : (A.Wu_p ? A.Wu_p[eid] + (size_t) (r - r0) * A.gr : A.Wu + (size_t) eid * A.gm + (size_t) r * A.gr);
 #pragma unroll 1   // rolled: straight-line code that runs once a launch is bound by instruction fetch on gfx900
@@ -625,9 +668,11 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, QInt<&Q4Step::gen>
                             q8v4_dot(wv, yi + sb * 2 * 9, ag); q8v4_dot(wx, yi + sb * 2 * 9, au);
                         }
                     }
+                    }
                 } else if constexpr (TG == GGML_TYPE_Q6_K) {   // a block of 256 columns a wave, streamed in two halves (27 VGPRs)
                     static_assert(Q4_E / 256 == 8, "k_ffn: one Q6_K block a wave");
                     const int eid = __builtin_amdgcn_readfirstlane(A.ids[z]);
+                    if (eid >= 0) {
                     const uint8_t * wg_b = A.Wg_p ? A.Wg_p[eid] + (size_t) (r - r0) * A.gr : A.Wg + (size_t) eid * A.gm + (size_t) r * A.gr;
                     const uint8_t * wu_b = A.Wu_p ? A.Wu_p[eid] + (size_t) (r - r0) * A.gr : A.Wu + (size_t) eid * A.gm + (size_t) r * A.gr;
 #pragma unroll 1   // gate then up through the same code, as below
@@ -636,9 +681,11 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, QInt<&Q4Step::gen>
                             yr + (pk_g ? wave * 8 * YR : 0), yi + (pk_g ? 0 : wave * 8 * 9), ys16 + (pk_g ? 0 : wave * 16), tl);
                         if (m2) au = a; else ag = a;
                     }
+                    }
                 } else if constexpr (TG != GGML_TYPE_Q8_0) {
                     constexpr int W = Q4K<TG>::W, GG = Q4K<TG>::G;
                     const int eid = __builtin_amdgcn_readfirstlane(A.ids[z]);
+                    if (eid >= 0) {
                     const uint8_t * wg_b = A.Wg_p ? A.Wg_p[eid] + (size_t) (r - r0) * A.gr : A.Wg + (size_t) eid * A.gm + (size_t) r * A.gr;
                     const uint8_t * wu_b = A.Wu_p ? A.Wu_p[eid] + (size_t) (r - r0) * A.gr : A.Wu + (size_t) eid * A.gm + (size_t) r * A.gr;
                     for (int sb = wave; sb < Q4_E / (256 * GG); sb += 8) {
@@ -649,6 +696,7 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, QInt<&Q4Step::gen>
                             else                kq_sb_r<TG>((m2 ? wu_b : wg_b) + (size_t) sb * W * 256, lane, yi + sb * 8 * GG * 9, ysum + sb * 8 * GG, a, tl);
                             if (m2) au = a; else ag = a;
                         }
+                    }
                     }
                 }
                 rg[wave][lane] = ag; ru[wave][lane] = au;
@@ -753,6 +801,7 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, QInt<&Q4Step::gen>
             const int * yb = yi + k * nbl * 9;
             if (TD == GGML_TYPE_Q8_0) {
                 const int eid = __builtin_amdgcn_readfirstlane(A.ids[t * KX + k]);
+                if (eid >= 0) {
                 const uint8_t * base = A.Wd_p ? A.Wd_p[eid] + (size_t) (dc ? r : r - g0) * A.dr : A.Wd + (size_t) eid * A.dm + (size_t) r * A.dr;
 #pragma unroll 1
                 for (int sb = 0; sb < nbl / 2; sb += 2) {
@@ -760,9 +809,11 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, QInt<&Q4Step::gen>
                     v4_words_tl<17>(base + (size_t) sb * 17 * 256, lane, wv, tld); v4_words_tl<17>(base + (size_t) (sb + 1) * 17 * 256, lane, wx, tld);
                     q8v4_dot(wv, yb + sb * 2 * 9, a); q8v4_dot(wx, yb + (sb + 1) * 2 * 9, a);
                 }
+                }
             } else if constexpr (TD != GGML_TYPE_Q8_0) {
                 constexpr int W = Q4K<TD>::W;
                 const int eid = __builtin_amdgcn_readfirstlane(A.ids[t * KX + k]);
+                if (eid >= 0) {
                 const uint8_t * base = A.Wd_p ? A.Wd_p[eid] + (size_t) (dc ? r : r - g0) * A.dr : A.Wd + (size_t) eid * A.dm + (size_t) r * A.dr;
                 if constexpr (TD == GGML_TYPE_Q6_K) {
                     // dc: one ggml block a row (v4 tail layout). Else one v4 superblock (2 blocks, 105 words). Streamed in two 128-value halves (27 VGPRs, 0 spills).
@@ -783,6 +834,7 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, QInt<&Q4Step::gen>
 #pragma unroll 1
                         for (int sb = 0; sb < nbl / 8; ++sb) kq_sb_r<TD>(base + (size_t) sb * W * 256, lane, yb + sb * 8 * 9, ysum + k * nbl + sb * 8, a, tld);
                     }
+                }
                 }
             }
             dn[k][lane] = a;
@@ -861,7 +913,7 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, QInt<&Q4Step::gen>
         RS_TSW
         if (A.ts && b == 0 && tid == 0) {   // debug: distinct routed experts of this launch's columns (after the timed phases)
             int nd = 0;
-            for (int z = 0; z < C * KX; ++z) { bool f = true; for (int q = 0; q < z; ++q) if (A.ids[q] == A.ids[z]) { f = false; break; } nd += f; }
+            for (int z = 0; z < C * KX; ++z) { if (A.ids[z] < 0) continue; bool f = true; for (int q = 0; q < z; ++q) if (A.ids[q] == A.ids[z]) { f = false; break; } nd += f; }
             A.ts[64 * 16] += nd;
         }
     }
@@ -1031,7 +1083,11 @@ static __device__ __forceinline__ void gbar_wait(const FfnArgs & A, unsigned gen
         for (unsigned p = 0; (int) (__hip_atomic_load(A.bar, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) - gen * gridDim.x) < 0; ++p) {
             __builtin_amdgcn_s_sleep(1);
             if ((p & 63u) == 63u && ts_failed()) break;
-            if (A.lim && wall_clock64() - t0 > A.lim) { ts_trip_cnt(A.err); break; }
+            if (A.lim && wall_clock64() - t0 > A.lim) {
+                if (A.err) ts_trip_cnt(A.err);
+                else __hip_atomic_store(&g9_ts_fail, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                break;
+            }
         }
     }
     g9_lsync();
@@ -1047,7 +1103,95 @@ static __device__ __forceinline__ void flag_wait(const FfnArgs & A, int i, unsig
     for (unsigned p = 0; (int) (__hip_atomic_load(A.bar + i, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) - tok) < 0; ++p) {
         __builtin_amdgcn_s_sleep(1);
         if ((p & 63u) == 63u && ts_failed()) return;
-        if (A.lim && wall_clock64() - t0 > A.lim) { ts_trip_cnt(A.err); return; }
+        if (A.lim && wall_clock64() - t0 > A.lim) {
+            if (A.err) ts_trip_cnt(A.err);
+            else __hip_atomic_store(&g9_ts_fail, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            return;
+        }
+    }
+}
+
+// Parallel 256-thread R5 top-8 rank sort inside BT=512 blocks (2 columns per pass: threads 0..255 and 256..511),
+// with optional dynamic MoE tail pruning (A.prune > 0.0f, always keeping >= top-2 experts).
+// Bit-identical to k_q4_router_r5 when A.prune == 0.0f.
+static __device__ __forceinline__ void ffm_route_r5(const FfnArgs & A, int C, int (&lid)[CM * KX], float (&lwt)[CM * KX], float (&lsg)[CM]) {
+    __shared__ float sh[2][8], pv[2][256], cand[2][64], win[2][8];
+    __shared__ int cid[2][64], wid[2][8];
+    const int tid = threadIdx.x, g = tid >> 8, e = tid & 255, w4 = e >> 6, lane = e & 63;
+#pragma unroll 1
+    for (int t0 = 0; t0 < C; t0 += 2) {
+        const int t = t0 + g;
+        const bool act = t < C;
+        const float l = act ? A.lg[t * NE + e] : -INFINITY;
+        const float wmx = g9_max64(l);
+        if (lane == 0) sh[g][w4] = wmx;
+        g9_lsync();
+        const float mx = fmaxf(fmaxf(sh[g][0], sh[g][1]), fmaxf(sh[g][2], sh[g][3]));
+        const float ex = act ? expf(l - mx) : 0.0f;
+        const float wsum = g9_sum64(ex);
+        if (lane == 0) sh[g][4 + w4] = wsum;
+        g9_lsync();
+        float ps = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) ps += sh[g][4 + k];
+        const float p = act ? ex * (1.0f / ps) : 0.0f;
+        pv[g][e] = p;
+        g9_lsync();
+        if (act) {
+            const int base = e & ~31;
+            int r = 0;
+#pragma unroll
+            for (int j = 0; j < 32; ++j) {
+                const float v = pv[g][base + j];
+                r += (base + j < e) ? !(v < p) : v > p;
+            }
+            if (r < 8) {
+                const int i = (e >> 5) * 8 + r;
+                cand[g][i] = p;
+                cid[g][i] = e;
+            }
+        }
+        g9_lsync();
+        if (act) {
+            const int i = e >> 2, q = e & 3;
+            const float v = cand[g][i];
+            int rank = 0;
+#pragma unroll
+            for (int k = 0; k < 16; ++k) {
+                const int j = k * 4 + q;
+                const float other = cand[g][j];
+                rank += (j < i) ? !(other < v) : other > v;
+            }
+            rank += q4_dppi<0xB1>(rank);
+            rank += q4_dppi<0x4E>(rank);
+            if (q == 0 && rank < 8) { win[g][rank] = v; wid[g][rank] = cid[g][i]; }
+        }
+        g9_lsync();
+        if (act && e < KX) {
+            float s = 0.0f;
+#pragma unroll
+            for (int j = 0; j < KX; ++j) s += win[g][j];
+            if (A.prune > 0.0f) {
+                const float inv_s = 1.0f / fmaxf(s, 6.103515625e-5f);
+                float sk = 0.0f;
+                bool keep_me = false;
+#pragma unroll
+                for (int j = 0; j < KX; ++j) {
+                    const bool keep = j < 2 || (win[g][j] * inv_s) >= A.prune;
+                    if (keep) sk += win[g][j];
+                    if (j == e) keep_me = keep;
+                }
+                lid[t * KX + e] = keep_me ? wid[g][e] : -1;
+                lwt[t * KX + e] = keep_me ? (win[g][e] / fmaxf(sk, 6.103515625e-5f) * A.scale) : 0.0f;
+                if (keep_me && A.exp_hits && blockIdx.x == 0) atomicAdd(A.exp_hits + wid[g][e], 1u);
+            } else {
+                lid[t * KX + e] = wid[g][e];
+                lwt[t * KX + e] = win[g][e] / fmaxf(s, 6.103515625e-5f) * A.scale;
+                if (A.exp_hits && blockIdx.x == 0) atomicAdd(A.exp_hits + wid[g][e], 1u);
+            }
+            if (e == 0) lsg[t] = A.sg[t];
+        }
+        if (t0 + 2 < C) g9_lsync();
     }
 }
 // FM: columns a chunk. Phases: router, x records | barrier | every block picks all columns' experts and builds the same
@@ -1064,7 +1208,7 @@ __global__ void __launch_bounds__(BT) k_ffm(FfnArgs A, FfmBuf B, int C, QInt<&Q4
     const int sw = __builtin_amdgcn_readfirstlane(wave), gw = b * 8 + sw;   // this wave's numbers in scalar registers
     constexpr int WG = TG == GGML_TYPE_Q6_K ? 53 : Q4K<TG>::W, WD = TD == GGML_TYPE_Q6_K ? 53 : Q4K<TD>::W, WS = FF / 128 * 17, WM = WD > WS ? WD : WS;
     constexpr bool tl = FM > 2, two = G9_FFM_TWO && WG <= 36;   // tl: an expert may be in several chunks (plain loads); two: gate and up words held together
-    const int nz = C * KX, NS = (C + FM - 1) / FM, r0 = A.card * 4;   // NS: the shared expert's chunks, before the routed ones
+    const int nz = C * KX, NS_MAX = (C + FM - 1) / FM, NS = A.ovl ? 0 : NS_MAX, r0 = A.card * 4;   // NS: shared chunks before routed (0 when overlapped)
     const unsigned tok = gen;
     uint32_t bias;
 #if defined(__HIP_DEVICE_COMPILE__)
@@ -1087,7 +1231,7 @@ __global__ void __launch_bounds__(BT) k_ffm(FfnArgs A, FfmBuf B, int C, QInt<&Q4
     g9_code_pf_done(cpf);
     RS_TS(0)
     // the shared expert's gate + up: items 0 .. 4 NS - 1, the first of blocks b < 4 NS; step st: superblock sw + 8 (st / 2), gate (even) or up
-    const bool sh0 = b < 4 * NS;
+    const bool sh0 = !A.ovl && b < 4 * NS;
     auto lds = [&](int st, uint32_t (&w)[17]) { v4_words_tl<17>((st & 1 ? A.Su : A.Sg) + (size_t) (r0 + b % 4) * A.sgr + (size_t) (sw + 8 * (st / 2)) * 17 * 256, lane, w, tl); };
     uint32_t ws[17], wt[17];
     __threadfence();
@@ -1118,9 +1262,11 @@ __global__ void __launch_bounds__(BT) k_ffm(FfnArgs A, FfmBuf B, int C, QInt<&Q4
         }
     }
     RS_TS(14)
-    // ---- route: column t's experts on wave t % 8 of every block: ffn_route's sums and picks in its order, its 256 threads'
-    // values 4 a lane
+    // ---- route: G9_Q4_FUSE_RFFM uses parallel 256-thread R5 rank sort; default uses wave-per-column ffn_route
     __shared__ int lid[CM * KX]; __shared__ float lwt[CM * KX], lsg[CM];
+    if (A.fuse_r5) {
+        ffm_route_r5(A, C, lid, lwt, lsg);
+    } else {
 #pragma unroll 1
     for (int t = sw; t < C; t += 8) {
         static_assert(NE == 256, "k_ffm: 4 logits a lane");
@@ -1155,8 +1301,28 @@ __global__ void __launch_bounds__(BT) k_ffm(FfnArgs A, FfmBuf B, int C, QInt<&Q4
             if (lane == k) { myid = bi; myw = m; }
             s += m;
         }
-        if (lane < KX) { lid[t * KX + lane] = myid; lwt[t * KX + lane] = myw / fmaxf(s, 6.103515625e-5f) * A.scale; if (A.exp_hits && b == 0) atomicAdd(A.exp_hits + myid, 1u); }
+        if (lane < KX) {
+            if (A.prune > 0.0f) {
+                const float inv_s = 1.0f / fmaxf(s, 6.103515625e-5f);
+                float sk = 0.0f;
+                bool keep_me = false;
+#pragma unroll
+                for (int j = 0; j < KX; ++j) {
+                    const float wj = __shfl(myw, j, 64);
+                    const bool keep = j < 2 || (wj * inv_s) >= A.prune;
+                    if (keep) sk += wj;
+                    if (j == lane) keep_me = keep;
+                }
+                lid[t * KX + lane] = keep_me ? myid : -1;
+                lwt[t * KX + lane] = keep_me ? (myw / fmaxf(sk, 6.103515625e-5f) * A.scale) : 0.0f;
+                if (keep_me && A.exp_hits && b == 0) atomicAdd(A.exp_hits + myid, 1u);
+            } else {
+                lid[t * KX + lane] = myid; lwt[t * KX + lane] = myw / fmaxf(s, 6.103515625e-5f) * A.scale;
+                if (A.exp_hits && b == 0) atomicAdd(A.exp_hits + myid, 1u);
+            }
+        }
         if (lane == 0) lsg[t] = sgv;
+    }
     }
     RS_TS(2)
     // ---- the chunks, experts ascending, an expert's slots ascending (every block the same): ce expert, cn slots, cz the slots
@@ -1167,10 +1333,10 @@ __global__ void __launch_bounds__(BT) k_ffm(FfnArgs A, FfmBuf B, int C, QInt<&Q4
         __shared__ unsigned long long lv[16][4];
         for (int i = tid; i < 256 * EW; i += BT) em[0][i] = 0u;
         g9_lsync();
-        if (tid < nz) atomicOr(&em[lid[tid]][tid / 32], 1u << (tid % 32));
+        if (tid < nz) { const int e = lid[tid]; if (e >= 0) atomicOr(&em[e][tid / 32], 1u << (tid % 32)); }
         g9_lsync();
         if (sw < 4) {
-            const int L = NS;   // an expert holds at most C slots
+            const int L = NS_MAX;   // an expert holds at most C slots
             unsigned m[EW];
             int cnt = 0;
 #pragma unroll
@@ -1362,17 +1528,46 @@ __global__ void __launch_bounds__(BT) k_ffm(FfnArgs A, FfmBuf B, int C, QInt<&Q4
     // ---- the columns' sums for this row group, a column a wave; the other card's half of the hidden through xswap's protocol
     if (b % 2 < C) {
         static_assert(CM <= 2 * 2 * (BT / 64) && 2 * BT <= 1024, "k_ffm: two sums a wave");
-        const int row = rd * 64 + lane, o = (++seq & 1) * (1 << 17) + b * 1024 + tid;
+        const int row = rd * 64 + lane;
+        if (A.ovl) {
+            // G9_RS_P2P_OVERLAP=1: routed experts only -> write partial output to A.out; P2P all-reduce overlaps with shared expert.
+#pragma unroll
+            for (int h = 0; h < 2; ++h) if (const int t = pw + 16 * h; t < C) {
+                float a = 0.0f;
+                if (A.prune > 0.0f) {
+                    for (int k = 0; k < KX; ++k) {
+                        const float w = lwt[t * KX + k];
+                        if (w != 0.0f) a += w * B.dn[(size_t) (t * KX + k) * Q4_E + row];
+                    }
+                } else {
+                    float v[KX];
+#pragma unroll
+                    for (int k = 0; k < KX; ++k) v[k] = B.dn[(size_t) (t * KX + k) * Q4_E + row];
+#pragma unroll
+                    for (int k = 0; k < KX; ++k) a += lwt[t * KX + k] * v[k];
+                }
+                A.out[(size_t) t * Q4_E + row] = a;
+            }
+        } else {
+        const int o = (++seq & 1) * (1 << 17) + b * 1024 + tid;
         auto mc = [&](int t) { return !A.oc1 || (t >= A.oc0 && t < A.oc1); };   // column t is wanted here; under G9_HC_OWN the others only go out
         float own[2] = {0.0f, 0.0f};
 #pragma unroll
         for (int h = 0; h < 2; ++h) if (const int t = pw + 16 * h; t < C) {
-            float v[KX], a = 0.0f;
-#pragma unroll
-            for (int k = 0; k < KX; ++k) v[k] = B.dn[(size_t) (t * KX + k) * Q4_E + row];
+            float a = 0.0f;
             const float sv = B.sd[(size_t) t * Q4_E + row], sg = lsg[t];
+            if (A.prune > 0.0f) {
+                for (int k = 0; k < KX; ++k) {
+                    const float w = lwt[t * KX + k];
+                    if (w != 0.0f) a += w * B.dn[(size_t) (t * KX + k) * Q4_E + row];
+                }
+            } else {
+                float v[KX];
 #pragma unroll
-            for (int k = 0; k < KX; ++k) a += lwt[t * KX + k] * v[k];
+                for (int k = 0; k < KX; ++k) v[k] = B.dn[(size_t) (t * KX + k) * Q4_E + row];
+#pragma unroll
+                for (int k = 0; k < KX; ++k) a += lwt[t * KX + k] * v[k];
+            }
             a += sv * sg;
             own[h] = a;
             if (!mc(t) || !A.oc1) A.mine[o + h * BT] = __float_as_int(a);
@@ -1393,6 +1588,7 @@ __global__ void __launch_bounds__(BT) k_ffm(FfnArgs A, FfmBuf B, int C, QInt<&Q4
         __syncthreads(); __threadfence_system();
 #pragma unroll
         for (int h = 0; h < 2; ++h) if (const int t = pw + 16 * h; t < C && mc(t)) A.out[(size_t) t * Q4_E + row] = own[h] + __int_as_float(A.other[o + h * BT]);
+        }
     }
     RS_TS(9)
     RS_TSW
@@ -1403,6 +1599,350 @@ __global__ void __launch_bounds__(BT) k_ffm(FfnArgs A, FfmBuf B, int C, QInt<&Q4
     }
 #undef FM_CHUNK
 #undef FM_LOAD
+}
+
+// ---------------------------------------------------------------- k_ffm_1c: single-card 64-block cooperative fused Router + MoE (G9_Q4_FUSE_RFFM=1)
+// Fuses k_q4_router_r5 -> k_q4_gu -> k_q4_down into ONE 64-block cooperative launch (zero CP launch gaps, ~1-2 us L2 grid barrier).
+// Full FF=512 (8 gate/up row groups, 16 hidden q8_1 blocks); streams 1 down superblock at a time (peak VGPRs <= 71, 0 spills).
+// Supports BF16 router weights (A.Wb), ExpCache (Wg_p/Wu_p/Wd_p), and dynamic MoE tail pruning (A.prune).
+template <ggml_type TG, ggml_type TD, int FM>
+__global__ void __launch_bounds__(BT) k_ffm_1c(FfnArgs A, FfmBuf B, int C, QInt<&Q4Step::gen> gen_) {
+    unsigned gen = (unsigned) gen_.get();
+    const int tid = threadIdx.x, wave = tid / 64, lane = tid % 64, G = gridDim.x, b = blockIdx.x;
+    const uint32_t cpf = g9_code_pf<FM == 1 ? 20 : FM == 2 ? 23 : 27>(b * 64 + tid);
+    const int sw = __builtin_amdgcn_readfirstlane(wave), gw = b * 8 + sw;
+    constexpr int WG = TG == GGML_TYPE_Q6_K ? 53 : Q4K<TG>::W, WD = TD == GGML_TYPE_Q6_K ? 53 : Q4K<TD>::W;
+    constexpr bool tl = FM > 2, two = G9_FFM_TWO && WG <= 36;
+    const int nz = C * KX, NS = (C + FM - 1) / FM;
+    const unsigned tok = gen;
+    uint32_t bias;
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm("v_mov_b32 %0, 0x80008000" : "=v"(bias));
+#else
+    bias = 0x80008000u;
+#endif
+    ffn_router(A, C);
+    {
+        const int t = gw - (NE + 1);
+        if (t >= 0 && t < C) {
+            static_assert(Q4_E / 32 == 64, "k_ffm_1c: a q8_1 block of x a lane");
+            uint32_t s[9];
+            const uint32_t * src = (const uint32_t *) (A.y + (size_t) t * 64 + lane);
+#pragma unroll
+            for (int k = 0; k < 9; ++k) s[k] = src[k];
+            fm_rec<TG>(s, B.yp + ((size_t) t * 64 + lane) * YR);
+        }
+    }
+    g9_code_pf_done(cpf);
+    // Shared expert gate+up: 8 row groups per chunk (all FF=512 on 1 card), blocks b < 8 * NS
+    const bool sh0 = b < 8 * NS;
+    auto lds = [&](int st, uint32_t (&w)[17]) { v4_words_tl<17>((st & 1 ? A.Su : A.Sg) + (size_t) (b % 8) * A.sgr + (size_t) (sw + 8 * (st / 2)) * 17 * 256, lane, w, tl); };
+    uint32_t ws[17], wt[17];
+    __threadfence();
+    g9_lsync();
+    gbar_arrive(A);
+    if (sh0) { lds(0, ws); lds(1, wt); }
+    gbar_wait(A, gen++);
+    FM_PIN(B.yp)
+    float ag[FM], au[FM];
+#pragma unroll
+    for (int q = 0; q < FM; ++q) ag[q] = au[q] = 0.0f;
+    if (sh0) {
+        const int c0 = (b / 8) * FM, ns = C - c0 < FM ? C - c0 : FM;
+        const uint32_t * yr[FM];
+#pragma unroll
+        for (int q = 0; q < FM; ++q) yr[q] = B.yp + (size_t) (((c0 + (q < ns ? q : 0)) * 64 + sw * 2) * YR);
+#pragma unroll 1
+        for (int st = 0; st < 8; st += 2) {
+            fm_q8<FM>(ws, bias, yr, ns, ag);
+            lds(st < 6 ? st + 2 : st, ws);
+            fm_q8<FM>(wt, bias, yr, ns, au);
+            lds(st < 6 ? st + 3 : st + 1, wt);
+#pragma unroll
+            for (int q = 0; q < FM; ++q) yr[q] += 16 * YR;
+        }
+    }
+    // Parallel R5 256-thread top-8 routing + optional tail pruning
+    __shared__ int lid[CM * KX]; __shared__ float lwt[CM * KX], lsg[CM];
+    ffm_route_r5(A, C, lid, lwt, lsg);
+    // Group active routed slots into per-expert chunks of <= FM columns (pruned slots lid == -1 skipped)
+    __shared__ int ce[FMC], cn[FMC], cz[FMC * FM], ncs;
+    {
+        constexpr int EW = CM * KX / 32;
+        __shared__ unsigned em[256][EW];
+        __shared__ unsigned long long lv[16][4];
+        for (int i = tid; i < 256 * EW; i += BT) em[0][i] = 0u;
+        g9_lsync();
+        if (tid < nz) { const int e = lid[tid]; if (e >= 0) atomicOr(&em[e][tid / 32], 1u << (tid % 32)); }
+        g9_lsync();
+        if (sw < 4) {
+            const int L = NS;
+            unsigned m[EW];
+            int cnt = 0;
+#pragma unroll
+            for (int k = 0; k < EW; ++k) { m[k] = em[tid][k]; cnt += __popc(m[k]); }
+            int at = 0;
+            for (int l = 0; l < L; ++l) {
+                const unsigned long long bm = __ballot(cnt > l * FM);
+                if (lane == 0) lv[l][wave] = bm;
+                at += __mbcnt_hi((unsigned) (bm >> 32), __mbcnt_lo((unsigned) bm, 0));
+            }
+            g9_lsync();
+            int nc_ = 0;
+            for (int l = 0; l < L; ++l)
+#pragma unroll
+                for (int w2 = 0; w2 < 4; ++w2) { const int q = __popcll(lv[l][w2]); nc_ += q; if (w2 < wave) at += q; }
+            if (tid == 0) ncs = nc_;
+            int p = 0;
+#pragma unroll 1
+            for (int k = 0; k < EW; ++k)
+                for (unsigned rm = m[k]; rm; rm &= rm - 1u, ++p) {
+                    const int c = at + p / FM;
+                    cz[c * FM + p % FM] = 32 * k + __ffs((int) rm) - 1;
+                    if (p % FM == 0) { ce[c] = tid; cn[c] = cnt - p < FM ? cnt - p : FM; }
+                }
+        } else g9_lsync();
+        g9_lsync();
+    }
+    const int NC = NS + __builtin_amdgcn_readfirstlane(ncs);
+#define FM_CHUNK1(c) const bool shx = (c) < NS; int n, z[FM]; \
+        if (shx) { n = C - (c) * FM; if (n > FM) n = FM; _Pragma("unroll") for (int q = 0; q < FM; ++q) z[q] = (c) * FM + (q < n ? q : 0); } \
+        else { n = __builtin_amdgcn_readfirstlane(cn[(c) - NS]); \
+               _Pragma("unroll") for (int q = 0; q < FM; ++q) z[q] = __builtin_amdgcn_readfirstlane(cz[((c) - NS) * FM + (q < n ? q : 0)]); }
+    // Gate + Up + SwiGLU -> 16 q8_1 records per slot (FF=512 = 8 row groups)
+    const int N = NC * 8, rd = b / 2, pw = 2 * sw + b % 2;
+    {
+        __shared__ float rg[FM][8][64], ru[FM][8][64];
+        __shared__ int lh[FM * 18];
+        uint32_t wa[WG], wb[two ? WG : 1];
+        auto ldg = [&](int i) {
+            const int e = __builtin_amdgcn_readfirstlane(ce[i / 8 - NS]);
+            const int rq = i % 8;
+            if constexpr (TG == GGML_TYPE_Q6_K) q6k_half_words(A.Wg_p ? A.Wg_p[e] + (size_t) rq * A.gr : A.Wg + (size_t) e * A.gm + (size_t) rq * A.gr, sw, lane, wa, tl);
+            else {
+                const uint8_t * wg_b = (A.Wg_p ? A.Wg_p[e] + (size_t) rq * A.gr : A.Wg + (size_t) e * A.gm + (size_t) rq * A.gr) + (size_t) sw * WG * 256;
+                const uint8_t * wu_b = (A.Wu_p ? A.Wu_p[e] + (size_t) rq * A.gr : A.Wu + (size_t) e * A.gm + (size_t) rq * A.gr) + (size_t) sw * WG * 256;
+                v4_words_tl<WG>(wg_b, lane, wa, tl);
+                if constexpr (two) v4_words_tl<WG>(wu_b, lane, wb, tl);
+            }
+        };
+        if (!sh0 && b < N) ldg(b);
+#pragma unroll 1
+        for (int i = b; i < N; i += G) {
+            const int ci = i / 8, rq = i % 8;
+            FM_CHUNK1(ci)
+            const uint32_t * yr[FM];
+#pragma unroll
+            for (int q = 0; q < FM; ++q) yr[q] = B.yp + (size_t) ((z[q] / KX * 64 + sw * 8) * YR);
+            if (i != b) {
+#pragma unroll
+                for (int q = 0; q < FM; ++q) ag[q] = au[q] = 0.0f;
+            }
+            if (i != b || !sh0) {
+                static_assert((Q4K<TG>::G == 1 || TG == GGML_TYPE_Q6_K) && Q4_E / 256 == 8, "k_ffm_1c: one gate / up superblock a wave");
+#pragma unroll 1
+                for (int m2 = 0; m2 < 2; ++m2) {
+                    if constexpr (TG == GGML_TYPE_Q6_K) { q6k_half_shift(wa, sw); fm_q6<FM>(wa, yr, n, ag); }
+                    else fm_kq<TG, FM>(wa, yr, n, ag);
+#pragma unroll
+                    for (int q = 0; q < FM; ++q) { const float x_ = ag[q]; ag[q] = au[q]; au[q] = x_; }
+                    if (m2 == 0) {
+                        if constexpr (two) {
+#pragma unroll
+                            for (int k = 0; k < WG; ++k) wa[k] = wb[k];
+                        } else {
+                            const int e = __builtin_amdgcn_readfirstlane(ce[ci - NS]);
+                            const uint8_t * wu_b = A.Wu_p ? A.Wu_p[e] + (size_t) rq * A.gr : A.Wu + (size_t) e * A.gm + (size_t) rq * A.gr;
+                            if constexpr (TG == GGML_TYPE_Q6_K) q6k_half_words(wu_b, sw, lane, wa, tl);
+                            else v4_words_tl<WG>(wu_b + (size_t) sw * WG * 256, lane, wa, tl);
+                        }
+                    }
+                }
+            }
+            if (i + G < N) ldg(i + G);
+#pragma unroll
+            for (int q = 0; q < FM; ++q) if (q < n) { rg[q][wave][lane] = ag[q]; ru[q][wave][lane] = au[q]; }
+            g9_lsync();
+            if (sw < n) {
+                float g = 0.0f, u = 0.0f;
+#pragma unroll
+                for (int k = 0; k < 8; ++k) { g += rg[wave][k][lane]; u += ru[wave][k][lane]; }
+                q8_1_store_f((g / (1.0f + expf(-g))) * u, (block_q8_1 *) (lh + wave * 18), lane);
+            }
+            g9_lsync();
+            if (tid < 2 * n) {
+                uint32_t s[9];
+#pragma unroll
+                for (int k = 0; k < 9; ++k) s[k] = (uint32_t) lh[tid * 9 + k];
+                int zt = z[0];
+#pragma unroll
+                for (int q = 1; q < FM; ++q) if (tid / 2 == q) zt = z[q];
+                fm_rec<TD>(s, (shx ? B.sp : B.hp) + (size_t) ((zt * 16 + rq * 2 + tid % 2) * YR));
+            }
+            g9_lsync();
+        }
+    }
+    if (sw == 0) { __threadfence(); gbar_arrive(A); }
+    gbar_wait(A, gen++);
+    FM_PIN(B.hp) FM_PIN(B.sp)
+    // Down: 2 blocks per output row group rd = b / 2, streaming 1 superblock at a time (0 VGPR spills)
+    static_assert(RS_G == 2 * (Q4_E / 64), "k_ffm_1c: a pair of blocks a row group");
+#pragma unroll 1
+    for (int ci = pw; ci < NC; ci += 16) {
+        FM_CHUNK1(ci)
+        const uint32_t * yr[FM];
+        float a[FM];
+#pragma unroll
+        for (int q = 0; q < FM; ++q) { yr[q] = (shx ? B.sp : B.hp) + (size_t) (z[q] * 16 * YR); a[q] = 0.0f; }
+        if (shx) {
+            const uint8_t * base = A.Sd + (size_t) rd * A.sdr;
+#pragma unroll 1
+            for (int sb = 0; sb < FF / 64; ++sb) {
+                uint32_t w17[17];
+                v4_words_tl<17>(base + (size_t) sb * 17 * 256, lane, w17, tl);
+                fm_q8<FM>(w17, bias, yr, n, a);
+#pragma unroll
+                for (int q = 0; q < FM; ++q) yr[q] += 2 * YR;
+            }
+        } else {
+            const int e = __builtin_amdgcn_readfirstlane(ce[ci - NS]);
+            const uint8_t * base = (A.Wd_p ? A.Wd_p[e] : A.Wd + (size_t) e * A.dm) + (size_t) rd * A.dr;
+            if constexpr (TD == GGML_TYPE_Q6_K) {
+#pragma unroll 1
+                for (int bk = 0; bk < 2; ++bk) {
+                    uint32_t w53[53];
+                    q6k_half_words(base, bk, lane, w53, tl);
+                    q6k_half_shift(w53, bk);
+                    fm_q6<FM>(w53, yr, n, a);
+#pragma unroll
+                    for (int q = 0; q < FM; ++q) yr[q] += 8 * YR;
+                }
+            } else {
+#pragma unroll 1
+                for (int sb = 0; sb < FF / 256; ++sb) {
+                    uint32_t w[WD];
+                    v4_words_tl<WD>(base + (size_t) sb * WD * 256, lane, w, tl);
+                    fm_kq<TD, FM>(w, yr, n, a);
+#pragma unroll
+                    for (int q = 0; q < FM; ++q) yr[q] += 8 * YR;
+                }
+            }
+        }
+#pragma unroll
+        for (int q = 0; q < FM; ++q) if (q < n) (shx ? B.sd : B.dn)[(size_t) z[q] * Q4_E + rd * 64 + lane] = a[q];
+    }
+    __threadfence();
+    g9_lsync();
+    if (tid == 0) { flag_set(A, FLG_P + b, tok); flag_wait(A, FLG_P + (b ^ 1), tok); }
+    g9_lsync();
+    __builtin_amdgcn_buffer_wbinvl1();
+    if (b % 2 < C) {
+        const int row = rd * 64 + lane;
+#pragma unroll
+        for (int h = 0; h < 2; ++h) if (const int t = pw + 16 * h; t < C) {
+            float a = 0.0f;
+            const float sv = B.sd[(size_t) t * Q4_E + row], sg = lsg[t];
+            if (A.prune > 0.0f) {
+                for (int k = 0; k < KX; ++k) {
+                    const float w = lwt[t * KX + k];
+                    if (w != 0.0f) a += w * B.dn[(size_t) (t * KX + k) * Q4_E + row];
+                }
+            } else {
+                float v[KX];
+#pragma unroll
+                for (int k = 0; k < KX; ++k) v[k] = B.dn[(size_t) (t * KX + k) * Q4_E + row];
+#pragma unroll
+                for (int k = 0; k < KX; ++k) a += lwt[t * KX + k] * v[k];
+            }
+            A.out[(size_t) t * Q4_E + row] = a + sv * sg;
+        }
+    }
+#undef FM_CHUNK1
+}
+
+// ---------------------------------------------------------------- Standalone shared expert kernels for G9_RS_P2P_OVERLAP=1
+// Run on st_ concurrently with the routed experts' P2P all-reduce on the dedicated overlap stream (zero buffer aliasing,
+// bit-identical across both cards).
+__global__ void __launch_bounds__(512) k_sh_gu(const uint8_t * __restrict__ Sg, const uint8_t * __restrict__ Su, size_t sgr,
+        const block_q8_1 * __restrict__ y, block_q8_1 * __restrict__ shq, int t0) {
+    alignas(16) __shared__ uint32_t yr[G9_PK16_FFN ? Q4_E / 32 * YR : 1];
+    __shared__ int yi[G9_PK16_FFN ? 1 : Q4_E / 32 * 9];
+    __shared__ float rg[8][64], ru[8][64];
+    const int t = t0 + blockIdx.y, tid = threadIdx.x, wave = tid / 64, lane = tid % 64;
+    if constexpr (G9_PK16_FFN) {
+        if (tid < Q4_E / 32) {
+            uint32_t s[9];
+            const uint32_t * src = (const uint32_t *) (y + (int64_t) t * (Q4_E / 32) + tid);
+#pragma unroll
+            for (int k = 0; k < 9; ++k) s[k] = src[k];
+            fm_rec<GGML_TYPE_Q8_0>(s, yr + tid * YR);
+        }
+    } else {
+        const int * src = (const int *) (y + (int64_t) t * (Q4_E / 32));
+        for (int i = tid; i < (Q4_E / 32) * 9; i += 512) yi[i] = src[i];
+    }
+    __syncthreads();
+    const size_t off = (size_t) blockIdx.x * sgr;
+    float ag = 0.0f, au = 0.0f;
+#pragma unroll 1
+    for (int sb = wave; sb < Q4_E / 64; sb += 8) {
+        uint32_t wv[17];
+        q8v4_load(Sg + off + (size_t) sb * 17 * 256, lane, wv);
+        if constexpr (G9_PK16_FFN) q8v4_dot_pk(wv, yr + sb * 2 * YR, ag); else q8v4_dot(wv, yi + sb * 2 * 9, ag);
+        q8v4_load(Su + off + (size_t) sb * 17 * 256, lane, wv);
+        if constexpr (G9_PK16_FFN) q8v4_dot_pk(wv, yr + sb * 2 * YR, au); else q8v4_dot(wv, yi + sb * 2 * 9, au);
+    }
+    rg[wave][lane] = ag; ru[wave][lane] = au;
+    g9_lsync();
+    if (wave == 0) {
+        float g = 0.0f, u = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) { g += rg[k][lane]; u += ru[k][lane]; }
+        q8_1_store_f((g / (1.0f + expf(-g))) * u, shq + (int64_t) t * (FF / 32), blockIdx.x * 64 + lane);
+    }
+}
+
+__global__ void __launch_bounds__(512) k_sh_dn(const uint8_t * __restrict__ Sd, size_t sdr,
+        const block_q8_1 * __restrict__ shq, const float * __restrict__ sg, float * __restrict__ out, int t0) {
+    constexpr int NB = FF / 32;
+    alignas(16) __shared__ uint32_t yr[G9_PK16_FFN ? NB * YR : 1];
+    __shared__ int yi[G9_PK16_FFN ? 1 : NB * 9];
+    __shared__ float red[8][64];
+    const int t = t0 + blockIdx.y, tid = threadIdx.x, wave = tid / 64, lane = tid % 64;
+    if constexpr (G9_PK16_FFN) {
+        if (tid < NB) {
+            uint32_t s[9];
+            const uint32_t * src = (const uint32_t *) (shq + (int64_t) t * NB + tid);
+#pragma unroll
+            for (int k = 0; k < 9; ++k) s[k] = src[k];
+            fm_rec<GGML_TYPE_Q8_0>(s, yr + tid * YR);
+        }
+    } else {
+        const int * src = (const int *) (shq + (int64_t) t * NB);
+        for (int i = tid; i < NB * 9; i += 512) yi[i] = src[i];
+    }
+    uint32_t wv[17];
+    q8v4_load(Sd + (size_t) blockIdx.x * sdr + (size_t) wave * 17 * 256, lane, wv);
+    __syncthreads();
+    float a = 0.0f;
+    if constexpr (G9_PK16_FFN) q8v4_dot_pk(wv, yr + wave * 2 * YR, a);
+    else                       q8v4_dot(wv, yi + wave * 2 * 9, a);
+    red[wave][lane] = a;
+    g9_lsync();
+    if (wave == 0) {
+        float s = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) s += red[k][lane];
+        out[(size_t) t * Q4_E + blockIdx.x * 64 + lane] = s * sg[t];
+    }
+}
+
+__global__ void __launch_bounds__(256) k_sh_add(float * __restrict__ dst, const float * __restrict__ sh, int t0) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i >= Q4_E / 4) return;
+    const size_t off = (size_t) (t0 + blockIdx.y) * (Q4_E / 4) + i;
+    const float4 a = ((const float4 *) dst)[off], b = ((const float4 *) sh)[off];
+    ((float4 *) dst)[off] = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
 }
 } // namespace rs
 
@@ -1554,6 +2094,8 @@ bool Qwen35::q4_moe_rs(int il, int nt) {
     A.bar = rs_bar_.as<unsigned>(); A.card = r; A.two = 1;
     A.mine = C.rb[r][r]; A.other = C.rb[r][r ^ 1]; A.fm = C.rf[r][r]; A.fo = C.rf[r][r ^ 1]; A.err = C.derr[r] + 1; A.lim = C.limit[r];
     A.scale = c.expert_weights_scale;
+    A.prune = q4_moe_prune();
+    A.fuse_r5 = q4_fuse_rffm() ? 1 : 0;
     // G9_RS_TAG=1 (off by default on gfx900 until measured on dual-MI25; on by default upstream v2.2.3 on MI50)
     static const bool tag = getenv("G9_RS_TAG") && atoi(getenv("G9_RS_TAG")) != 0;
     if (tag) A.two |= rs::RS_TAG;
@@ -1627,11 +2169,34 @@ bool Qwen35::q4_moe_rs(int il, int nt) {
         if (!fmb[ts_dev_]) G9_CK(hipMalloc((void **) &fmb[ts_dev_], (ny + nh + ns + nd + nsd) * 4));   // 2.1 MB
         rs::FfmBuf B;
         B.yp = (uint32_t *) fmb[ts_dev_]; B.hp = B.yp + ny; B.sp = B.hp + nh; B.dn = (float *) (B.sp + ns); B.sd = B.dn + nd;
-        // one swap a call: seq2 + 1, so the two halves of the swap buffer still alternate (the other card may be reading the last)
-        C.trace_pre(r, st_, "k_ffm", C.seq2[r] + 1, (size_t) nt, il);
-        kern2<<<rs::RS_G, rs::BT, 0, st_>>>(A, B, nt, q4g_gen(rs_gen_ + 1), C.sq<&Q4Step::seq2>(r, C.seq2[r]));
-        rs_gen_ += 2; C.seq2[r] += 1;
-        C.trace_post(r, st_, "k_ffm", C.seq2[r], (size_t) nt, il);
+        RsP2pOvl * const ovl = (!A.ts && rs_p2p_overlap_on()) ? rs_p2p_ovl(&C) : nullptr;
+        if (ovl) {
+            // G9_RS_P2P_OVERLAP=1: routed-only k_ffm -> fork P2P all-reduce on ovl->st[r] overlapped with
+            // independent shared expert (k_sh_gu + k_sh_dn) on st_ -> join -> k_sh_add.
+            // HIP-graph-capturable via hipEventRecord / hipStreamWaitEvent; 100% bit-identical across ranks.
+            A.ovl = 1;
+            C.trace_pre(r, st_, "k_ffm_ovl", C.seq2[r], (size_t) nt, il);
+            kern2<<<rs::RS_G, rs::BT, 0, st_>>>(A, B, nt, q4g_gen(rs_gen_ + 1), C.sq<&Q4Step::seq2>(r, C.seq2[r]));
+            rs_gen_ += 2;
+            C.trace_post(r, st_, "k_ffm_ovl", C.seq2[r], (size_t) nt, il);
+            G9_CK(hipEventRecord(ovl->fork_ev[r], st_));
+            G9_CK(hipStreamWaitEvent(ovl->st[r], ovl->fork_ev[r], 0));
+            if (hc_own_) C.sum_own(r, t_.as<float>(), nt, E, ovl->st[r]);
+            else         C.sum(r, t_.as<float>(), (size_t) nt * E, ovl->st[r]);
+            G9_CK(hipEventRecord(ovl->join_ev[r], ovl->st[r]));
+            const int t0 = hc_own_ ? A.oc0 : 0;
+            const int nc = hc_own_ ? (A.oc1 - A.oc0) : nt;
+            rs::k_sh_gu<<<dim3(F / 64, nc), 512, 0, st_>>>(A.Sg, A.Su, A.sgr, A.y, A.shq, t0);
+            rs::k_sh_dn<<<dim3(E / 64, nc), 512, 0, st_>>>(A.Sd, A.sdr, A.shq, A.sg, msh_.as<float>(), t0);
+            G9_CK(hipStreamWaitEvent(st_, ovl->join_ev[r], 0));
+            rs::k_sh_add<<<dim3((E / 4 + 255) / 256, nc), 256, 0, st_>>>(t_.as<float>(), msh_.as<float>(), t0);
+        } else {
+            // one swap a call: seq2 + 1, so the two halves of the swap buffer still alternate (the other card may be reading the last)
+            C.trace_pre(r, st_, "k_ffm", C.seq2[r] + 1, (size_t) nt, il);
+            kern2<<<rs::RS_G, rs::BT, 0, st_>>>(A, B, nt, q4g_gen(rs_gen_ + 1), C.sq<&Q4Step::seq2>(r, C.seq2[r]));
+            rs_gen_ += 2; C.seq2[r] += 1;
+            C.trace_post(r, st_, "k_ffm", C.seq2[r], (size_t) nt, il);
+        }
     } else {
     if (!coop_ffn_fits_mr(g, nt, fcol, rs::MR))
         throw std::runtime_error("row split: k_ffn with " + std::to_string(g) + " blocks cannot fit " + std::to_string(nt) + " columns (MR=" + std::to_string(rs::MR) + ")");
