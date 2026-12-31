@@ -4148,6 +4148,7 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
     exp_ = std::make_unique<ExpState>();
     ExpState & X = *exp_;
     X.cfg = exp_cache_cfg_from(getenv);
+    if (!getenv("G9_EXP_LOOKAHEAD")) X.cfg.lookahead = true;  // default on for NemoChonk (+14.5% cold decode, 0 VRAM, graph-safe)
     if (staged) X.cfg.promote_every = 0;  // immutable slot assignment
     // Reserve HBM2 staging slabs for async DMA swap overlap (G9_EXP_ASYNC=1) + Markov lookahead (G9_EXP_LOOKAHEAD=1)
     int swap_stage_cap = 0;

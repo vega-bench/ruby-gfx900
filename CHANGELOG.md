@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.20 (`gfx900` / Vega 10 — HBM2/L2 Turbocharge: Glimmer Fused `gate+up+silu→w4y`, 0-Spill Qwen4 `k_ffn` + Fused `q8_1`, Qwen3.8-27B `rotor4` KV, NemoChonk +14.5% Markov Lookahead + AVX-512 `CpuExpTier`, and L2-Bypass NT + Small-`N` Split-K Matvecs)
+
+- **Muse Glimmer 1.5 fused `gate+up+SwiGLU → w4y` & nontemporal `gl_w4` (`src/models/muse-glimmer/{gl_w4.h,gl_w4.hip,glimmer.hip,tsplit.inc}`):**
+  - Added single-launch `k_gl_w4_f16_glu` (`G9_GL_W4_GLU=1` on `gfx900`): reads `w4y_` once for matching `gate`+`up` 64-row slices, applies exact `silu(g)*u` in registers, and packs `__half2` records directly into pre-allocated `fg_` for `ffn_down` (0 extra VRAM, eliminates 104 launches & ~17–265 MB/pass HBM2 R/W turnaround).
+  - Added nontemporal L2-bypass weight loads (`G9_GL_W4_NT=1`) across `k_gl_w4_f16`/`k_gl_w4_f16_glu`, extended `G9_GL_COMB_W4Y=1` direct `w4y` packing to mixed-quant layers, and added load-ahead preloads in `k_gl_ts_mix_row4`.
+  - **Dual-MI25 verified (`G9_TSPLIT=0,1`, 75 W cap):** `--check-n` **`0/176` diffs (`max |diff| = 0`)**, `test_glimmer_state` **PASSED (0 failures)**, paired A/B (`GLU=1 NT=1` vs `0, 0`): **+18.6% short prefill (`88.9 → 105.4 tok/s`)**, **+2.0% decode (`19.8 → 20.1 tok/s`)**, **0 output diffs**.
+- **Qwen4 0-spill `k_ffn`, fused `q8_1` emission, L2-bypass NT loads & Qwen3.8-27B `G9_KV=rotor4` (`src/models/qwen4-35b-a3b/qwen4_{rsplit,rsgdn,r5,r6,host}.inc`, `src/models/qwen3.8-27b/qwen35.{h,hip}`):**
+  - Eliminated `k_ffn`'s `304 B` VGPR scratch spill across all 6 `(TG, TD)` instantiations (`128 VGPR / 304 B spill` → **`104 VGPR / 0 B spill`**) via on-the-fly BF16 router unpack, two-half `Q6_K`/`Q4_K`/`Q5_K` streaming, and `readfirstlane` SGPR hoisting.
+  - Fused bit-exact `q8_1` emission (`G9_Q4_FUSE_Q8=1` on `gfx900`) into `k_q4_r6_hc`, `k_rsg_head`, `k_attn_combine`, `k_rmsnorm`, and `ffn_dense` (`k_ffn_pack8`), plus `g9_nt_load` streaming weight loads across `k_ffn`, `k_ffm`, `k_rsg_head`, and `k_q4_router_r5`.
+  - Wired opt-in `G9_KV=rotor4` (`kv_rotor.{h,hip}`, `144 B/row = 3.56×` vs FP16 + FP16 sink/recent window) into Qwen3.8-27B (1-card & `G9_TSPLIT`) with crisp fail-fast on unsupported Qwen4 QSA/host-KV.
+  - **Dual-MI25 verified (`G9_RSPLIT=0,1`, 75 W cap):** `--check-n` **`0/5` diffs** on both `G9_RS_FFM=0` (0-spill `k_ffn`) and default `k_ffm`, `dgraph_check`: **4 keys, 1,256 launches, 29,266 arg checks — 0 differ**, paired A/B (`FUSE_Q8=1` + split-K vs `0` + `SMALL_P=1`): **+2.1% decode (`81.0 → 82.7 tok/s`)**, **0 output diffs**.
+- **NemoChonk +14.5% Markov lookahead, runtime-dispatched AVX-512 `CpuExpTier`, NT MXFP4 & ~235 fused `q8_1` launches (`src/core/exp_offload_cpu.{h,cpp}`, `src/models/nemochonk/nemochonk.{h,hip}`):**
+  - Added runtime-dispatched **AVX-512F/BW/VL** MXFP4 kernel (`RUBY_PORTABLE=ON` safe; `10.59 GB/s` 1-col on Xeon W-2125 vs `9.32 GB/s` AVX2 and `0.90 GB/s` scalar) and wired concurrent GPU-HBM2 + Host CPU-DDR4 cold-expert execution (`G9_CPU_TIER=1`, opt-in default `0` for high-core/DDR5 hosts; `14.23 GB/s` verified end-to-end with identical output text on 4-core Xeon W-2125).
+  - Wired online cross-layer Markov lookahead (`ExpTransitionPredictor`, `G9_EXP_LOOKAHEAD=1` default on for NemoChonk, 0 VRAM, 100% HIP-graphed): **+14.5% faster cold decode (`23.5 → 26.9 tok/s`, `60.94% → 63.43%` HBM2 hit rate, `95/95` graph replays)** on dual MI25 (75 W cap).
+  - Added nontemporal MXFP4 weight loads (`k_nemo_mxfp4_*`, 0 spills) and fused bit-exact `nemo_q8_store32` into `k_nemo_hc_read`, `k_nemo_relu_sqr_clamp`, `k_nemo_xchg_rmsnorm`, and `k_nemo_rmsnorm_n` (~235 fewer `quantize_q8_1` launches/token).
+- **Core `gfx900` matvecs: L2-bypass `g9_nt_load`, small-`N` split-K & fused `q8_1` primitives (`src/kernels/{mv.h,mv.hip,mv_gfx900.hip,mv_row.inc,mv_fast.inc}`):**
+  - Added shared `g9_nt_load` (`__builtin_nontemporal_load` emitting `slc`/`glc` on `gfx900`, `-DG9_NO_NT_LOAD` toggle) across `mv_gfx900.hip`, `mv_row.inc`, `mv_fast.inc`, and `mv.hip` so streaming weights never evict hot activations/KV/SSM states from Vega 10's 4 MiB L2 cache.
+  - Extended `k_mv9` and `k_pk16` split-K to `PARTS ∈ {1, 2, 4, 8}` (`G9_MV9_SMALL_P`, `G9_MV_PK16_P`, independent of `nt` for 100% bit-identity; `k_mv9`: 82 VGPRs, 0 spills), hitting **`309.2 GB/s`** on small-`N` `5120×1024` `Q8_0` and **`384.9 GB/s`** on `Q5_K` at 75 W cap (`g9-mvtest` **48/48 PASS**).
+  - Added bit-exact DPP `q8_1_write32`, `rmsnorm_q8_1`, and `silu_mul_q8_1` primitives in `mv.{h,hip}`.
+
 ## v0.19 (`gfx900` / Vega 10 — NemoChonk 2.18× FP16 Prefill & Async ExpCache, Qwen4 1.86× Batched `verify_batch` & `decode_batch` Graphs, Packed-16 `mv_row`/`mv_fast`/`k_ffn`, Qwen3.8-27B Default Graphs + FA2, Glimmer `TB=3`/Fork Checkpoints & 13-TU Parallel `gemm` Split)
 
 - **NemoChonk-Nano-95B 2.16–2.18× prefill overhaul, VRAM reclaim & async DMA `ExpCache` swaps (`src/models/nemochonk/nemochonk.{h,hip}`):**

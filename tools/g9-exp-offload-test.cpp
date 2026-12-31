@@ -265,7 +265,7 @@ static void test_cfg_extensions() {
 // Test 2: CpuExpTier MXFP4 (MX4) accuracy, parity, union, mailbox & GB/s
 // ============================================================================
 static void test_cpu_mxfp4() {
-    printf("2. CpuExpTier MXFP4 (MX4 layout, SIMD=%s)\n", cpu_tier_simd_active() ? "AVX2+FMA" : "portable");
+    printf("2. CpuExpTier MXFP4 (MX4 layout, SIMD=%s)\n", cpu_tier_simd_name());
     std::mt19937 rng(42);
     const int K_in = 768, N_ff = 512, K_out = 768;
     const int n_exp = 6;
