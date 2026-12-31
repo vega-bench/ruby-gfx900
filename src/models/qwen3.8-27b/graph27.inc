@@ -34,12 +34,18 @@ __global__ void k_g27_step(Q4Step v, int * m9) {
     if (blockIdx.x == 0 && threadIdx.x == 0) { g_q4_step = v; if (m9) *m9 = v.m9; }
 }
 
-// G9_27B_GRAPH (default 0; 1: decode() of Qwen3.8-27B as graphs). G9_GRAPH=0 turns it off too
+// G9_27B_GRAPH (default 1 on gfx900, 0 elsewhere; 0 disables). G9_GRAPH=0 turns it off too
 static bool g27_graph_on() {
     static const bool on = [] {
-        if (!getenv("G9_27B_GRAPH") || atoi(getenv("G9_27B_GRAPH")) == 0 || !DGraphs::enabled()) return false;
+        const char * e = getenv("G9_27B_GRAPH");
+#ifdef G9_GFX900
+        const bool want = !e || !*e || atoi(e) != 0;
+#else
+        const bool want = e && atoi(e) != 0;
+#endif
+        if (!want || !DGraphs::enabled()) return false;
         static const char * dbg[] = {"G9_PARTS", "G9_ATTN_PERTOK", "G9_ATTN_PF_OLD", "G9_RS_TRACE"};   // results read or events recorded inside a pass
-        for (const char * e : dbg) if (getenv(e)) return false;
+        for (const char * d : dbg) if (getenv(d)) return false;
         return true;
     }();
     return on;

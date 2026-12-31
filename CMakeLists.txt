@@ -71,6 +71,14 @@ set(G9_GEMM_UNITS
     src/kernels/gemm.hip
     src/kernels/gemm_f16_fused.hip
     src/kernels/gemm_skinny.hip
+    src/kernels/gemm_skinny_iq3_xxs.hip
+    src/kernels/gemm_skinny_iq2_xxs.hip
+    src/kernels/gemm_skinny_iq2_xs.hip
+    src/kernels/gemm_skinny_iq2_s.hip
+    src/kernels/gemm_skinny_iq4_xs.hip
+    src/kernels/gemm_skinny_q4_k.hip
+    src/kernels/gemm_skinny_q6_k.hip
+    src/kernels/gemm_skinny_q8_0.hip
     src/kernels/gemm_mmqk_pk.hip
     src/kernels/gemm_i8.hip)
 list(APPEND G9_SOURCES ${G9_GEMM_UNITS})

@@ -164,6 +164,7 @@ private:
     // one step of all cards: rec's kernels, captured once a key and replayed (DGraphs), d_pos = pos
     void launch_step(uint64_t key, int pos, const std::function<void(NemoCard &)> & rec);
     void mtp_settle();
+    void finish_async_swaps(bool wait);
     void maybe_promote(int n_tok, bool force_stats = false, bool force_promo = false);
     void sync_all() const;
     void forward_chunk(const int32_t * tokens, int T, bool need_logits, float * all_logits);

@@ -3058,6 +3058,12 @@ struct NemoCard {
     DevBuf pf_stage_up, pf_stage_dn;             // [n_expert]: prefill device-staged expert pointer tables
     DevBuf stage_cnt;                            // [3] k_nemo_stage_cold's cnt
 
+    // Async DMA swap stream (G9_EXP_ASYNC=1): overlaps PCIe D2H/H2D expert swaps with decode/verify
+    hipStream_t copy_st = nullptr;
+    hipEvent_t copy_ev = nullptr, comp_ev = nullptr;
+    DevBuf swap_stage;                           // [swap_stage_cap][slab_bytes] HBM2 staging for H2D swaps
+    int swap_stage_cap = 0;
+
     // Mapped cross-card (null without the fused exchange) & pinned embedding device aliases
     float * d_xchg_mine = nullptr, * d_xchg_other = nullptr;
     int * d_flag_mine = nullptr, * d_flag_other = nullptr, * d_xchg_err = nullptr;
@@ -3068,6 +3074,10 @@ struct NemoCard {
         ScopedDev sd(dev);
         graphs.invalidate();
         gemm.reset();
+        if (copy_st) (void) hipStreamSynchronize(copy_st);
+        if (copy_ev) (void) hipEventDestroy(copy_ev);
+        if (comp_ev) (void) hipEventDestroy(comp_ev);
+        if (copy_st) (void) hipStreamDestroy(copy_st);
         if (ev_ids) (void) hipEventDestroy(ev_ids);
         if (st) (void) hipStreamDestroy(st);
         if (hbm_pool) (void) hipFree(hbm_pool);
@@ -3317,6 +3327,9 @@ struct NemoChonk::ExpState {
     std::vector<float> score;
     std::vector<uint32_t> seen;
     std::vector<uint32_t> h_hits;
+    struct PendingSwap { int m, cold_e, hot_e, h_slot, c_slot, sp_slot, stage_idx; };
+    std::vector<PendingSwap> pending_swaps;
+    bool swap_in_flight = false;
 
     bool saves() const { return !cfg.profile.empty() && cfg.profile_save; }
     void save() const {
@@ -3818,6 +3831,17 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
         C.argmax_i.alloc(64 * sizeof(int32_t));
 
         // Batched prefill scratch (allocated BEFORE hipMemGetInfo so ExpCache budget stays exact!)
+        if (r == 0) {
+            const bool f16_def = (!C.L.empty() && C.L[0].wq) ? !Gemm::int8_path(*C.L[0].wq) : gfx900_def;
+            pf_f16_ = env_on("G9_NEMO_PF_F16", f16_def);
+        }
+        const int U_f32 = pf_f16_ ? VX : U;
+        const int U_gdp = (pf_f16_ && pf_gdp_) ? VX : U;
+#ifdef G9_GFX900
+        const int U_mqa = (pf_f16_ && mqa_v2_ && !kv_low) ? std::max(VX, mtp_ ? MTP_COLS : 1) : U;
+#else
+        const int U_mqa = U;
+#endif
         const int dq_l = C.gdp_h_loc * c_.ssm_state;
         const int dk_l = dq_l * c_.ssm_householder;
         const int dv_l = C.gdp_inner_loc * c_.ssm_householder;
@@ -3826,18 +3850,18 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
         C.pf_cur.alloc((size_t) U * c_.n_embd * sizeof(float));
         C.pf_shortcut.alloc((size_t) U * c_.n_embd * sizeof(float));
         C.pf_tmp.alloc((size_t) U * c_.n_embd * sizeof(float));
-        C.pf_q.alloc((size_t) U * dq_l * sizeof(float));
-        C.pf_k.alloc((size_t) U * dk_l * sizeof(float));
-        C.pf_v.alloc((size_t) U * dv_l * sizeof(float));
+        C.pf_q.alloc((size_t) U_gdp * dq_l * sizeof(float));
+        C.pf_k.alloc((size_t) U_gdp * dk_l * sizeof(float));
+        C.pf_v.alloc((size_t) U_gdp * dv_l * sizeof(float));
         C.pf_mixed.alloc((size_t) U * C.conv_dim_loc * sizeof(float));
-        C.pf_gate.alloc((size_t) U * C.gdp_inner_loc * sizeof(float));
+        C.pf_gate.alloc((size_t) U_gdp * C.gdp_inner_loc * sizeof(float));
         C.pf_alpha.alloc((size_t) U * C.gdp_h_loc * sizeof(float));
         C.pf_beta.alloc((size_t) U * C.gdp_h_loc * c_.ssm_householder * sizeof(float));
         C.pf_gdp_out.alloc((size_t) U * C.gdp_inner_loc * sizeof(float));
-        C.pf_aq.alloc((size_t) U * C.attn_h_loc * c_.head_dim * sizeof(float));
-        C.pf_ak.alloc((size_t) U * c_.head_dim * sizeof(float));
-        C.pf_av.alloc((size_t) U * c_.head_dim * sizeof(float));
-        C.pf_aout.alloc((size_t) U * C.attn_h_loc * c_.head_dim * sizeof(float));
+        C.pf_aq.alloc((size_t) U_mqa * C.attn_h_loc * c_.head_dim * sizeof(float));
+        C.pf_ak.alloc((size_t) U_mqa * c_.head_dim * sizeof(float));
+        C.pf_av.alloc((size_t) U_mqa * c_.head_dim * sizeof(float));
+        C.pf_aout.alloc((size_t) U_mqa * C.attn_h_loc * c_.head_dim * sizeof(float));
         C.pf_ik.alloc((size_t) U * c_.idx_dim * sizeof(float));
         C.pf_qn.alloc((size_t) U * c_.n_embd * sizeof(float));
         C.pf_iq.alloc((size_t) U * c_.idx_heads * c_.idx_dim * sizeof(float));
@@ -3847,26 +3871,25 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
             C.pf_score_rows = std::max(1, (int) std::min<size_t>(std::min(16, U), ((size_t) 4 << 20) / ((size_t) o_.n_ctx * sizeof(float))));
             C.pf_scores.alloc((size_t) C.pf_score_rows * o_.n_ctx * sizeof(float));
         }
-        C.pf_dense_h.alloc((size_t) U * max_k * sizeof(float));
-        C.pf_rlogits.alloc((size_t) U * c_.n_expert * sizeof(float));
+        C.pf_dense_h.alloc((size_t) U_f32 * max_k * sizeof(float));
+        C.pf_rlogits.alloc((size_t) U_f32 * c_.n_expert * sizeof(float));
         C.pf_ids.alloc((size_t) U * c_.n_expert_used * sizeof(int));
         C.pf_wts.alloc((size_t) U * c_.n_expert_used * sizeof(float));
         C.pf_grps.alloc((size_t) (U * c_.n_expert_used + c_.n_expert) * sizeof(NemoExpGrp));
         C.pf_ngrp.alloc(16);
         C.pf_exp_cnt.alloc((size_t) c_.n_expert * sizeof(int));
-        C.pf_lat_in.alloc((size_t) U * c_.moe_latent * sizeof(float));
-        C.pf_moe_h.alloc((size_t) U * c_.n_expert_used * C.ff_loc * sizeof(float));
+        C.pf_lat_in.alloc((size_t) U_f32 * c_.moe_latent * sizeof(float));
+        C.pf_moe_h.alloc(pf_f16_
+            ? std::max((size_t) U * c_.n_expert_used * C.ff_loc * sizeof(__half),
+                       (size_t) VX * c_.n_expert_used * C.ff_loc * sizeof(float))
+            : (size_t) U * c_.n_expert_used * C.ff_loc * sizeof(float));
         C.pf_moe_part.alloc((size_t) U * c_.n_expert_used * c_.moe_latent * sizeof(float));
         C.pf_lat_sum.alloc((size_t) U * c_.moe_latent * sizeof(float));
-        C.pf_lat_norm.alloc((size_t) U * c_.moe_latent * sizeof(float));
-        C.pf_sh_h.alloc((size_t) U * C.ff_loc * sizeof(float));
-        C.pf_sh_out.alloc((size_t) U * c_.n_embd * sizeof(float));
-        C.pf_lat_up.alloc((size_t) U * c_.n_embd * sizeof(float));
+        C.pf_lat_norm.alloc((size_t) U_f32 * c_.moe_latent * sizeof(float));
+        C.pf_sh_h.alloc((size_t) U_f32 * C.ff_loc * sizeof(float));
+        C.pf_sh_out.alloc((size_t) U_f32 * c_.n_embd * sizeof(float));
+        C.pf_lat_up.alloc((size_t) U_f32 * c_.n_embd * sizeof(float));
 
-        if (r == 0) {
-            const bool f16_def = (!C.L.empty() && C.L[0].wq) ? !Gemm::int8_path(*C.L[0].wq) : gfx900_def;
-            pf_f16_ = env_on("G9_NEMO_PF_F16", f16_def);
-        }
         if (pf_f16_ || pf_x16_) {
             const int pf_out_w = std::max({
                 C.conv_dim_loc + C.gdp_inner_loc,
@@ -4022,6 +4045,15 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
     ExpState & X = *exp_;
     X.cfg = exp_cache_cfg_from(getenv);
     if (staged) X.cfg.promote_every = 0;  // immutable slot assignment
+    // Reserve HBM2 staging slabs for Track 5 async DMA swap overlap (G9_EXP_ASYNC=1)
+    int swap_stage_cap = 0;
+    if (!staged && X.cfg.async_swap && X.cfg.promote_every > 0 && std::min(hbm_budget, total_exp_b) < total_exp_b) {
+        const size_t want_sw = (size_t) std::max(1, std::min(X.cfg.max_swaps, 8));
+        if (want_sw * slab_b <= hbm_budget / 64) {
+            swap_stage_cap = (int) want_sw;
+            hbm_budget -= want_sw * slab_b;
+        }
+    }
     X.n_moe = n_moe;
     X.n_exp = c_.n_expert;
     X.layer_idx = card_[0]->moe_layer;
@@ -4113,6 +4145,13 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
             }
         }
         if (X.n_hot > 0) G9_CK(hipMalloc(&C.hbm_pool, X.n_hot * slab_b));
+        if (swap_stage_cap > 0 && X.n_hot > 0 && X.n_cold > 0) {
+            C.swap_stage_cap = swap_stage_cap;
+            C.swap_stage.alloc((size_t) swap_stage_cap * slab_b);
+            G9_CK(hipStreamCreateWithFlags(&C.copy_st, hipStreamNonBlocking));
+            G9_CK(hipEventCreateWithFlags(&C.copy_ev, hipEventDisableTiming));
+            G9_CK(hipEventCreateWithFlags(&C.comp_ev, hipEventDisableTiming));
+        }
         if (staged && gtt_slabs > 0) {
             C.cold_width = c_.n_expert;
             C.cold_slot = X.slot_of;
@@ -4258,6 +4297,8 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
 }
 
 NemoChonk::~NemoChonk() {
+    try { finish_async_swaps(true); }
+    catch (const std::exception & e) { fprintf(stderr, "nemochonk: async swap drain failed: %s\n", e.what()); }
     if (exp_ && (exp_->cfg.stats || exp_->saves())) {
         try {   // the last counts are still on the card, and reading them waits for the streams: that throws after an exchange timeout
             if (exp_->cfg.stats) print_stats();
@@ -4312,6 +4353,7 @@ void NemoChonk::no_verify(const char * what) const {
 }
 
 void NemoChonk::reset() {
+    finish_async_swaps(true);
     for (int r = 0; r < n_cards_; ++r) {
         ScopedDev sd(devs_[r]);
         G9_CK(hipStreamSynchronize(card_[r]->st));
@@ -4353,10 +4395,65 @@ void NemoChonk::reset() {
     }
 }
 
+void NemoChonk::finish_async_swaps(bool wait) {
+    if (!exp_ || !exp_->swap_in_flight) return;
+    if (!wait) {
+        for (int r = 0; r < n_cards_; ++r) {
+            ScopedDev sd(devs_[r]);
+            const hipError_t st = hipEventQuery(card_[r]->copy_ev);
+            if (st == hipErrorNotReady) return;
+            G9_CK(st);
+        }
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    const int n_exp = exp_->n_exp;
+    PatchBatch pb[G9_MAX_CARDS];
+    auto flush = [&](int r) {
+        if (pb[r].n == 0) return;
+        ScopedDev sd(devs_[r]);
+        k_nemo_patch_ptrs<<<1, 64, 0, card_[r]->st>>>(pb[r]);
+        pb[r].n = 0;
+    };
+    for (int r = 0; r < n_cards_; ++r) {
+        ScopedDev sd(devs_[r]);
+        NemoCard & C = *card_[r];
+        G9_CK(hipStreamWaitEvent(C.st, C.copy_ev, 0));
+    }
+    for (const auto & ps : exp_->pending_swaps) {
+        const size_t ic = (size_t) ps.m * n_exp + ps.cold_e;
+        const size_t ih = (size_t) ps.m * n_exp + ps.hot_e;
+        for (int r = 0; r < n_cards_; ++r) {
+            if (pb[r].n + 4 > 64) flush(r);
+            ScopedDev sd(devs_[r]);
+            NemoCard & C = *card_[r];
+            uint8_t * hbm_p = C.hbm_slot_ptr(ps.m, ps.h_slot);
+            const uint8_t * stg_p = C.swap_stage.as<const uint8_t>() + (size_t) ps.stage_idx * C.slab_bytes;
+            uint8_t * sp_d = C.gtt_slot_dev(ps.m, ps.sp_slot);
+            G9_CK(hipMemcpyAsync(hbm_p, stg_p, C.slab_bytes, hipMemcpyDeviceToDevice, C.st));
+            uint8_t ** up_tbl = C.d_up_ptrs.as<uint8_t *>() + (size_t) ps.m * n_exp;
+            uint8_t ** dn_tbl = C.d_dn_ptrs.as<uint8_t *>() + (size_t) ps.m * n_exp;
+            pb[r].items[pb[r].n++] = {up_tbl, ps.cold_e, hbm_p};
+            pb[r].items[pb[r].n++] = {dn_tbl, ps.cold_e, hbm_p + C.up_bytes};
+            pb[r].items[pb[r].n++] = {up_tbl, ps.hot_e, sp_d};
+            pb[r].items[pb[r].n++] = {dn_tbl, ps.hot_e, sp_d + C.up_bytes};
+        }
+        exp_->in_hbm[ic] = 1; exp_->slot_of[ic] = ps.h_slot;
+        exp_->in_hbm[ih] = 0; exp_->slot_of[ih] = ps.sp_slot;
+        exp_->spare_slot[ps.m] = ps.c_slot;
+        ++exp_->total_swaps;
+        ++exp_->swaps[ps.m];
+    }
+    for (int r = 0; r < n_cards_; ++r) flush(r);
+    exp_->pending_swaps.clear();
+    exp_->swap_in_flight = false;
+    exp_->swap_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
 // n_tok: tokens about to be committed (a decode step's one; commit_verify and short prefills count theirs in ExpState::tokens). A look at
 // the counters every promote_every tokens, however many a verify pass kept. force_stats: read them now, no swaps; force_promo: with swaps
 void NemoChonk::maybe_promote(int n_tok, bool force_stats, bool force_promo) {
     if (!exp_ || (exp_->n_cold == 0 && !exp_->cfg.stats && !exp_->saves())) return;   // nothing to swap, and nobody asks for the counts
+    finish_async_swaps(force_stats || force_promo);
     if (force_promo) exp_->tokens = 0;
     if (!force_stats && !force_promo) {
         exp_->tokens += n_tok;
@@ -4364,6 +4461,7 @@ void NemoChonk::maybe_promote(int n_tok, bool force_stats, bool force_promo) {
         if (exp_->tokens < iv) return;
         exp_->tokens %= iv;
     }
+    finish_async_swaps(true);
 
     const int n_moe = exp_->n_moe, n_exp = exp_->n_exp;
     sync_all();
@@ -4409,6 +4507,44 @@ void NemoChonk::maybe_promote(int n_tok, bool force_stats, bool force_promo) {
     }
     if (cands.empty()) return;
     std::stable_sort(cands.begin(), cands.end(), [](const Cand & a, const Cand & b) { return a.gain > b.gain; });
+
+    // Async two-phase DMA swap (G9_EXP_ASYNC=1): enqueue PCIe D2H/H2D on copy_st and return immediately.
+    // Restrict to <= 1 swap per layer per wave so spare_slot[m] is 100% disjoint from compute stream C.st.
+    if (!force_promo && exp_->cfg.async_swap && card_[0]->swap_stage_cap > 0) {
+        const auto t0 = std::chrono::steady_clock::now();
+        std::vector<uint8_t> layer_used((size_t) n_moe, 0);
+        const int cap = std::min(exp_->cfg.max_swaps, card_[0]->swap_stage_cap);
+        exp_->pending_swaps.clear();
+        for (const auto & ca : cands) {
+            if ((int) exp_->pending_swaps.size() >= cap) break;
+            if (layer_used[ca.m]) continue;
+            layer_used[ca.m] = 1;
+            const size_t ic = (size_t) ca.m * n_exp + ca.cold_e;
+            const size_t ih = (size_t) ca.m * n_exp + ca.hot_e;
+            const int idx = (int) exp_->pending_swaps.size();
+            exp_->pending_swaps.push_back({ca.m, ca.cold_e, ca.hot_e, exp_->slot_of[ih], exp_->slot_of[ic], exp_->spare_slot[ca.m], idx});
+        }
+        if (exp_->pending_swaps.empty()) return;
+        for (int r = 0; r < n_cards_; ++r) {
+            ScopedDev sd(devs_[r]);
+            NemoCard & C = *card_[r];
+            G9_CK(hipEventRecord(C.comp_ev, C.st));
+            G9_CK(hipStreamWaitEvent(C.copy_st, C.comp_ev, 0));
+            for (const auto & ps : exp_->pending_swaps) {
+                uint8_t * hbm_p = C.hbm_slot_ptr(ps.m, ps.h_slot);
+                uint8_t * sp_h  = C.gtt_slot_host(ps.m, ps.sp_slot);
+                uint8_t * c_h   = C.gtt_slot_host(ps.m, ps.c_slot);
+                uint8_t * stg_p = C.swap_stage.as<uint8_t>() + (size_t) ps.stage_idx * C.slab_bytes;
+                G9_CK(hipMemcpyAsync(sp_h, hbm_p, C.slab_bytes, hipMemcpyDeviceToHost, C.copy_st));
+                G9_CK(hipMemcpyAsync(stg_p, c_h, C.slab_bytes, hipMemcpyHostToDevice, C.copy_st));
+            }
+            G9_CK(hipEventRecord(C.copy_ev, C.copy_st));
+        }
+        exp_->swap_in_flight = true;
+        exp_->swap_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        return;
+    }
+
     const int n_sw = std::min((int) cands.size(), exp_->cfg.max_swaps);
 
     auto t0 = std::chrono::steady_clock::now();

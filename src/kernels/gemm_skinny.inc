@@ -1,4 +1,5 @@
-// Included by gemm.hip after the shared dequant decoders.
+// Included by gemm_skinny.hip (dispatch) and gemm_skinny_*.hip (one quant type per TU for parallel builds).
+#ifndef G9_SKINNY_DISPATCH_ONLY
 struct V4Bytes {
     const uint8_t * mat;
     const DqP & p;
@@ -73,7 +74,7 @@ __global__ void __launch_bounds__(256) k_skinny(const uint8_t * __restrict__ mat
 
 // R4 and IQ4_XS pack 32 values in 16 bytes. Adjacent K values go to
 // adjacent lanes so both the activation reads and nibble loads coalesce.
-template <int Width, bool IQ4 = false>
+template <ggml_type T, int Width, bool IQ4 = false>
 __global__ void __launch_bounds__(256) k_skinny_r4(const uint8_t * __restrict__ mat, DqP p,
                                                     const float * __restrict__ x, int64_t ldx,
                                                     float * __restrict__ out, int64_t ldo, int nt) {
@@ -493,11 +494,15 @@ static bool supported(const V4Layout & L) {
 #undef SK_GAS
 } // namespace skinny_f16
 #endif
+#endif // !G9_SKINNY_DISPATCH_ONLY
 
 #define G9_SKINNY_TYPES(C) \
     C(GGML_TYPE_IQ3_XXS) C(GGML_TYPE_IQ2_XXS) C(GGML_TYPE_IQ2_XS) C(GGML_TYPE_IQ2_S) \
     C(GGML_TYPE_IQ4_XS) C(GGML_TYPE_Q4_K) C(GGML_TYPE_Q6_K) C(GGML_TYPE_Q8_0)
 
+enum class SkinnyRoute { None, Direct, Tile };
+
+#ifndef G9_SKINNY_UNIT_TYPE
 static bool skinny_supported(const V4Layout & L, int64_t ldx, int nt) {
     if (nt < 1 || nt > 16 || L.N <= 0 || L.K <= 0 || ldx < L.K) return false;
     switch (L.type) {
@@ -507,8 +512,6 @@ static bool skinny_supported(const V4Layout & L, int64_t ldx, int nt) {
         default: return false;
     }
 }
-
-enum class SkinnyRoute { None, Direct, Tile };
 
 struct SkinnyRule {
     ggml_type type;
@@ -537,7 +540,9 @@ static SkinnyRoute skinny_route(const V4Layout & L, int64_t ldx, int nt, bool fo
     }
     return SkinnyRoute::None;
 }
+#endif // !G9_SKINNY_UNIT_TYPE
 
+#ifndef G9_SKINNY_DISPATCH_ONLY
 template <ggml_type T, bool V4>
 static void launch_skinny(const DevMat & W, const float * x, int64_t ldx,
                           float * out, int64_t ldo, int nt, SkinnyRoute route, hipStream_t st) {
@@ -562,9 +567,9 @@ static void launch_skinny(const DevMat & W, const float * x, int64_t ldx,
             return;
         }
         if constexpr (!V4 && T == GGML_TYPE_IQ4_XS) {
-            k_skinny_r4<decltype(width)::value, true><<<grid, 256, 0, st>>>(mat, p, x, ldx, out, ldo, nt);
+            k_skinny_r4<T, decltype(width)::value, true><<<grid, 256, 0, st>>>(mat, p, x, ldx, out, ldo, nt);
         } else {
-            if (L.r4) k_skinny_r4<decltype(width)::value><<<grid, 256, 0, st>>>(mat, p, x, ldx, out, ldo, nt);
+            if (L.r4) k_skinny_r4<T, decltype(width)::value><<<grid, 256, 0, st>>>(mat, p, x, ldx, out, ldo, nt);
             else k_skinny<T, decltype(width)::value, V4><<<grid, 256, 0, st>>>(mat, p, x, ldx, out, ldo, nt);
         }
     };
@@ -575,6 +580,16 @@ static void launch_skinny(const DevMat & W, const float * x, int64_t ldx,
     G9_CK(hipGetLastError());
 }
 
+#ifdef G9_SKINNY_UNIT_TYPE
+void G9_SKINNY_UNIT_FN(const DevMat & W, const float * x, int64_t ldx,
+                       float * out, int64_t ldo, int nt, GemmSkinnyRoute route, hipStream_t st) {
+    const SkinnyRoute r = route == GemmSkinnyRoute::Tile   ? SkinnyRoute::Tile
+                        : route == GemmSkinnyRoute::Direct ? SkinnyRoute::Direct
+                        : SkinnyRoute::None;
+    if (W.L.row) launch_skinny<G9_SKINNY_UNIT_TYPE, false>(W, x, ldx, out, ldo, nt, r, st);
+    else launch_skinny<G9_SKINNY_UNIT_TYPE, true>(W, x, ldx, out, ldo, nt, r, st);
+}
+#else
 static void run_skinny(const DevMat & W, const float * x, int64_t ldx,
                        float * out, int64_t ldo, int nt, SkinnyRoute route, hipStream_t st) {
     switch (W.L.type) {
@@ -587,5 +602,7 @@ static void run_skinny(const DevMat & W, const float * x, int64_t ldx,
         default: throw std::runtime_error("gemm: unsupported skinny quant type");
     }
 }
+#endif
+#endif // !G9_SKINNY_DISPATCH_ONLY
 
 #undef G9_SKINNY_TYPES
