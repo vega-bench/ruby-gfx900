@@ -697,25 +697,34 @@ static void write_synth_gguf(const std::string & path) {
 }
 
 struct GpuCard {
+    struct DevGuard {
+        int prev = 0;
+        explicit DevGuard(int d) { (void) hipGetDevice(&prev); if (prev != d) G9_CK(hipSetDevice(d)); }
+        ~DevGuard() { (void) hipSetDevice(prev); }
+    };
+    int dev = 0;
     Weights w;
     ExpCache ec;
     hipStream_t st = nullptr;
-    GpuCard() { G9_CK(hipStreamCreate(&st)); }
-    ~GpuCard() { (void) hipStreamDestroy(st); }
+    explicit GpuCard(int d = 0) : dev(d) { DevGuard g(dev); G9_CK(hipStreamCreate(&st)); }
+    ~GpuCard() { DevGuard g(dev); (void) hipStreamDestroy(st); }
 
     std::vector<const uint8_t *> table(int il, int m) const {
+        DevGuard g(dev);
         std::vector<const uint8_t *> t((size_t) G_NE);
         G9_CK(hipMemcpy(t.data(), (const void *) w.mat(g_tname(il, m)).exps, t.size() * sizeof(t[0]), hipMemcpyDeviceToHost));
         return t;
     }
 
     bool ptr_in_hbm(int il, int e) const {
+        DevGuard g(dev);
         hipMemoryType mt{};
         G9_CK(hipPointerGetAttribute(&mt, HIP_POINTER_ATTRIBUTE_MEMORY_TYPE, (hipDeviceptr_t) table(il, 0)[(size_t) e]));
         return mt == hipMemoryTypeDevice;
     }
 
     bool intact(const GGUFFile & f) const {
+        DevGuard g(dev);
         std::vector<uint8_t> want, got;
         for (int il = 0; il < G_NL; ++il) {
             for (int m = 0; m < 3; ++m) {
@@ -735,6 +744,7 @@ struct GpuCard {
     }
 
     void hit(int il, const std::vector<uint32_t> & h) {
+        DevGuard g(dev);
         G9_CK(hipMemcpy(ec.hits_ptr(il), h.data(), h.size() * sizeof(h[0]), hipMemcpyHostToDevice));
     }
 };
@@ -762,8 +772,9 @@ static void test_gpu_async_and_lookahead() {
 
     // 6a. Multi-card lockstep (2 ranks across available devices) with explicit non-blocking async swap overlap.
     {
-        GpuCard a, b;
         const int dev1 = nd > 1 ? 1 : 0;
+        GpuCard a(0), b(dev1);
+        G9_CK(hipSetDevice(0));
         a.ec.load_n(f, a.w, specs, nullptr, 0, 0, false, nullptr, {dev1}, 2);
         const std::vector<int> counts = a.ec.hbm_counts();
         G9_CK(hipSetDevice(dev1));
