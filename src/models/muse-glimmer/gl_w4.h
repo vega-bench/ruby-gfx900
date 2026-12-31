@@ -48,6 +48,8 @@ inline int gl_w4_ntl(int cw) { return cw == 1 ? 1 : (cw + 1) & ~1; }
 
 // true when k_gl_w4_f16 (packed v_pk_fma_f16, 16-dword half2 records) is active (G9_GL_W4_F16, default 1 on gfx900)
 bool gl_w4_use_f16();
+// true when fused gate + up + SwiGLU -> w4y_out (k_gl_w4_f16_glu) is enabled (G9_GL_W4_GLU, default 1 on gfx900)
+bool gl_w4_use_glu();
 // Q4_K, one matrix, whole 256-weight superblocks, in v4 with one block a superblock (g 1, W 36), or in ROW (ggml rows) while
 // gl_w4_use_f16() is off: k_gl_w4_f16 reads v4 only (gl_w4_mv_f32, and gl_w4_mv_y with fp16 records, throw on a ROW matrix)
 bool gl_w4_ok(const DevMat & W);
@@ -60,6 +62,11 @@ void gl_w4_mv(const DevMat * const * W, int nw, const void * xq, float * const *
 void gl_w4_mv_f32(const DevMat * const * W, int nw, const float * x, float * const * out, const int64_t * os, int nt, hipStream_t st, DevBuf & yl);
 // same, when yl already holds the pre-packed activation records for 1 <= nt <= GLW4_NT columns (skips packing launch)
 void gl_w4_mv_y(const DevMat * const * W, int nw, const uint32_t * ylg, float * const * out, const int64_t * os, int nt, hipStream_t st);
+// fused gate + up + SwiGLU -> half2 activation records ylg_out for 1 <= nt <= GLW4_NT columns (v4 Q4_K only, same K and N
+// with N % 32 == 0, ylg_in and ylg_out must not alias). Returns false if disabled or unsupported (caller falls back cleanly).
+bool gl_w4_mv_glu_f16(const DevMat & Wg, const DevMat & Wu, const uint32_t * ylg_in, uint32_t * ylg_out, int nt, hipStream_t st);
+// same, from contiguous fp32 columns x [nt][K] (packs x -> yl, then runs k_gl_w4_f16_glu -> ylg_out).
+bool gl_w4_mv_glu_f32(const DevMat & Wg, const DevMat & Wu, const float * x, uint32_t * ylg_out, int nt, hipStream_t st, DevBuf & yl);
 
 namespace glw4 {
 

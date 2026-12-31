@@ -2278,7 +2278,7 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
     q8_.alloc(T * q8_bytes(std::max({(int64_t) E, (int64_t) F, (int64_t) Hq * HD})));
     q_.alloc(T * Hq * HD * 4); g_.alloc(T * Hq * HD * 4); ao_.alloc(T * Hq * HD * 4);
     k_.alloc(T * Hkv * HD * 4); v_.alloc(T * Hkv * HD * 4);
-    fg_.alloc(T * F * 4); fu_.alloc(T * F * 4);
+    fg_.alloc(std::max((size_t) T * F * 4, gl_w4_rec_bytes(F, GLW4_NT))); fu_.alloc(T * F * 4);
     if (has_lm) logits_.alloc((size_t) NMAX * v_loc_ * 4);
     nchmax_ = env_int("G9_GL_NCH", tsplit() ? 256 : 128);
     part_.alloc((size_t) NMAX * Hq * nchmax_ * (HD + 2) * 4);
@@ -3128,11 +3128,14 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16, bool w4y_dir
     else k_gl_qk<<<dim3(Hq + Hkv, nt), HD, 0, st_>>>(q_.as<float>(), k_.as<float>(), v_.as<float>(), V(il, "attn_q_norm.weight"),
         V(il, "attn_k_norm.weight"), (__half *) Kc(il), (__half *) Vc(il), inv_freq, Hq, Hkv, c.eps, gd_p0(p0), swa ? gd_sb() : DInt(0), W_, swa ? 1 : 0, kvrow_);
     const bool pf = nt > NMAX;
-    if (lb) attn_lb(il, nt, p0, w4y_direct);
+    // G9_GL_COMB_W4Y (default 1): k_gl_comb / k_gl_attn write w4y_ directly for Wo (eliminates ao_ round-trip + k_gl_w4y)
+    static const bool comb_w4y = env_int("G9_GL_COMB_W4Y", 1) != 0;
+    const bool wo_w4y = comb_w4y && (w4y_direct || (!gemm && !pf && nt <= GLW4_NT && use_w4(Wo, nt) && (Hq * HD) % 32 == 0));
+    if (lb) attn_lb(il, nt, p0, wo_w4y);
     else if (pf) attn_pf(il, nt, p0);
-    else attn_dec(il, nt, p0, w4y_direct);   // also writes w4y_ directly (or q8_ of ao_)
+    else attn_dec(il, nt, p0, wo_w4y);   // also writes w4y_ directly (or q8_ of ao_)
     if (gemm) gemm_->run(Wo, ao_.as<float>(), (int64_t) Hq * HD, t_.as<float>(), E, nt);
-    else if (w4y_direct) {
+    else if (wo_w4y) {
         const DevMat * w1 = &Wo;
         float * o1 = t_.as<float>();
         const int64_t os1 = Wo.L.N;
@@ -3173,27 +3176,41 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16, bool w4y_dir
         k_gl_silu_mul<<<(n + 255) / 256, 256, 0, st_>>>(fg_.as<float>(), fu_.as<float>(), fg_.as<float>(), n);
         gemm_->run(Wfd, fg_.as<float>(), F, t_.as<float>(), E, nt);
     } else if (w4y_direct) {
-        const DevMat * W[2] = {&Wfg, &Wfu};
-        float * out[2] = {fg_.as<float>(), fu_.as<float>()};
-        const int64_t os[2] = {Wfg.L.N, Wfu.L.N};
-        gl_w4_mv_y(W, 2, w4y_.as<uint32_t>(), out, os, nt, st_);
-        const dim3 sg((unsigned) ((F / 4 + 255) / 256), (unsigned) nt);
         const bool w4f16 = gl_w4_use_f16();
-        if (w4f16) {
-            if (glu) k_gl_silu_w4y<true, true><<<sg, 256, 0, st_>>>(fg_.as<float>(), fu_.as<float>(), w4y_.as<uint32_t>(), F, nt, gl_w4_ntl(nt));
-            else     k_gl_silu_w4y<false, true><<<sg, 256, 0, st_>>>(fg_.as<float>(), fu_.as<float>(), w4y_.as<uint32_t>(), F, nt, gl_w4_ntl(nt));
+        // Reuse fg_ as non-aliasing w4y_out (fixed pre-allocated buffer, >= gl_w4_rec_bytes(F, GLW4_NT), 0 extra VRAM, graph-safe)
+        if (w4f16 && !glu && gl_w4_mv_glu_f16(Wfg, Wfu, w4y_.as<uint32_t>(), fg_.as<uint32_t>(), nt, st_)) {
+            const DevMat * w1 = &Wfd;
+            float * o1 = t_.as<float>();
+            const int64_t os1 = Wfd.L.N;
+            gl_w4_mv_y(&w1, 1, fg_.as<uint32_t>(), &o1, &os1, nt, st_);
         } else {
-            if (glu) k_gl_silu_w4y<true, false><<<sg, 256, 0, st_>>>(fg_.as<float>(), fu_.as<float>(), w4y_.as<uint32_t>(), F, nt, gl_w4_ntl(nt));
-            else     k_gl_silu_w4y<false, false><<<sg, 256, 0, st_>>>(fg_.as<float>(), fu_.as<float>(), w4y_.as<uint32_t>(), F, nt, gl_w4_ntl(nt));
+            const DevMat * W[2] = {&Wfg, &Wfu};
+            float * out[2] = {fg_.as<float>(), fu_.as<float>()};
+            const int64_t os[2] = {Wfg.L.N, Wfu.L.N};
+            gl_w4_mv_y(W, 2, w4y_.as<uint32_t>(), out, os, nt, st_);
+            const dim3 sg((unsigned) ((F / 4 + 255) / 256), (unsigned) nt);
+            if (w4f16) {
+                if (glu) k_gl_silu_w4y<true, true><<<sg, 256, 0, st_>>>(fg_.as<float>(), fu_.as<float>(), w4y_.as<uint32_t>(), F, nt, gl_w4_ntl(nt));
+                else     k_gl_silu_w4y<false, true><<<sg, 256, 0, st_>>>(fg_.as<float>(), fu_.as<float>(), w4y_.as<uint32_t>(), F, nt, gl_w4_ntl(nt));
+            } else {
+                if (glu) k_gl_silu_w4y<true, false><<<sg, 256, 0, st_>>>(fg_.as<float>(), fu_.as<float>(), w4y_.as<uint32_t>(), F, nt, gl_w4_ntl(nt));
+                else     k_gl_silu_w4y<false, false><<<sg, 256, 0, st_>>>(fg_.as<float>(), fu_.as<float>(), w4y_.as<uint32_t>(), F, nt, gl_w4_ntl(nt));
+            }
+            const DevMat * w1 = &Wfd;
+            float * o1 = t_.as<float>();
+            const int64_t os1 = Wfd.L.N;
+            gl_w4_mv_y(&w1, 1, w4y_.as<uint32_t>(), &o1, &os1, nt, st_);
         }
-        const DevMat * w1 = &Wfd;
-        float * o1 = t_.as<float>();
-        const int64_t os1 = Wfd.L.N;
-        gl_w4_mv_y(&w1, 1, w4y_.as<uint32_t>(), &o1, &os1, nt, st_);
     } else {
         const bool w4gu = use_w4(Wfg, nt) && gl_w4_ok(Wfu) && Wfu.L.K == Wfg.L.K;
         const bool w4f16 = gl_w4_use_f16();
-        if (nt == 1 && glu && !w4gu && mv_q8_glu(Wfu, Wfg, q8_.p, fg_.as<float>(), st_)) {   // decode: gate + up + SwiGLU in one kernel
+        if (w4gu && w4f16 && !glu && use_w4(Wfd, nt) && nt <= GLW4_NT
+                && gl_w4_mv_glu_f32(Wfg, Wfu, xn_.as<float>(), fg_.as<uint32_t>(), nt, st_, w4y_)) {
+            const DevMat * w1 = &Wfd;
+            float * o1 = t_.as<float>();
+            const int64_t os1 = Wfd.L.N;
+            gl_w4_mv_y(&w1, 1, fg_.as<uint32_t>(), &o1, &os1, nt, st_);
+        } else if (nt == 1 && glu && !w4gu && mv_q8_glu(Wfu, Wfg, q8_.p, fg_.as<float>(), st_)) {   // decode: gate + up + SwiGLU in one kernel
             mv(Wfd, fg_.as<float>(), nullptr, t_.as<float>(), nt);
         } else {
             if (w4gu) {

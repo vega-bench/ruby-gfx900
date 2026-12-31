@@ -175,18 +175,25 @@ __global__ void __launch_bounds__(MBS) k_gl_ts_mix_row4(
             s += a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w;
         }
     }
+    const float4 * xi4 = (const float4 *) xi + ro4;
+    const float4 * wp4 = (const float4 *) wp;
+    float4 xib[4], wpb[4];
+    // Preload xi4/wp4 ahead of the first block reduction (g9_lsync leaves global loads in flight across barriers)
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int i4 = tid + j * MBS;
+        if (i4 < n4) { xib[j] = xi4[i4]; wpb[j] = wp4[i4]; }
+    }
     s = gl_block_sum<MBS>(s, sh);
     const float r1 = rsqrtf(s / n + eps1);
 
-    const float4 * xi4 = (const float4 *) xi + ro4;
     float4 * xo4 = (float4 *) xo + ro4;
-    const float4 * wp4 = (const float4 *) wp;
     float s2 = 0.0f;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const int i4 = tid + j * MBS;
         if (i4 < n4) {
-            const float4 x = xi4[i4], w = wp4[i4];
+            const float4 x = xib[j], w = wpb[j];
             const float4 v = make_float4(x.x + (buf[j].x * r1) * w.x, x.y + (buf[j].y * r1) * w.y,
                                          x.z + (buf[j].z * r1) * w.z, x.w + (buf[j].w * r1) * w.w);
             buf[j] = v;
@@ -194,17 +201,24 @@ __global__ void __launch_bounds__(MBS) k_gl_ts_mix_row4(
             s2 += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
         }
     }
+    const float4 * wn4 = (const float4 *) wn;
+    float4 wnb[4];
+    // Preload wn4 ahead of the second block reduction (xib/wpb are dead: 32 VGPRs live across barrier)
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int i4 = tid + j * MBS;
+        if (i4 < n4) wnb[j] = wn4[i4];
+    }
     s2 = gl_block_sum<MBS>(s2, sh);
     const float r2 = rsqrtf(s2 / n + eps2);
 
-    const float4 * wn4 = (const float4 *) wn;
     float4 * yf4 = (OUT_MODE == 0 || OUT_MODE == 2) ? (float4 *) yv + ro4 : nullptr;
     if constexpr (OUT_MODE == 2) yq += (int64_t) tk * (n >> 5);
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const int i4 = tid + j * MBS;
         if (i4 < n4) {
-            const float4 w = wn4[i4];
+            const float4 w = wnb[j];
             const float4 yi = make_float4((buf[j].x * r2) * w.x, (buf[j].y * r2) * w.y,
                                           (buf[j].z * r2) * w.z, (buf[j].w * r2) * w.w);
             if constexpr (OUT_MODE == 0 || OUT_MODE == 2) {
