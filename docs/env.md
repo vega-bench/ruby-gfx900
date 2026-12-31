@@ -416,6 +416,27 @@ Two and more: every split takes 2 to 8 cards. See [multi-gpu.md](multi-gpu.md). 
 | `G9_CCACHE` | 1 | build.sh: compile through ccache when the image has it (ruby-dev does); 0: off. Objects are keyed on paths relative to `G9_MOUNT`, so worktrees and fresh checkouts share them (a warm rebuild of a fresh checkout: 14 s instead of ~14 min). Binaries differ from a no-ccache build only in embedded source-path strings (relative); the GPU code is byte-identical. |
 | `G9_CCACHE_DIR` | `~/.cache/ruby-ccache` | The cache directory (`G9_CCACHE_SIZE`, default 20G, caps it). |
 
+## Wave 21 / v0.21 (`gfx900` Mold-Breaker Controls)
+
+| Variable | Default | What it does | When to change | Status |
+|---|---|---|---|---|
+| `G9_GL_TREE` | `1` on `gfx900`, else `0` | Muse Glimmer 1.5 (`g9-server`): HIP-graph-safe 16-node token-tree speculative verification (`verify_tree` + multi-card `commit_tree` KV compaction, 0 diffs vs plain decode; `+23%` tokens/pass at `W=16, K=3`). | `0` for linear DFlash-2 A/B. | default |
+| `G9_GL_HYBRID_TREE` | `1` (when `G9_GL_TREE=1`) | Injects deferred `LookupIndex`/`NgramStack`/`RepoNgramIndex` drafts as Branch B inside the same DFlash-2 verify tree when they diverge. | `0` to disable lookup branch merging. | default |
+| `G9_GL_TREE_W` | `0` (adaptive `{8,12,16}`) | Fixed max tree node budget (`2..16`) for Glimmer token-tree verification. | Fixed-width A/B sweeps (`8`, `12`, `16`). | tuning |
+| `G9_GL_TREE_K` | `3` | Top-K branching factor per lattice node (`1..4`). | Tuning branching vs depth. | tuning |
+| `G9_GL_HYBRID_LK_N` | `6` | Max new tree nodes reserved for hybrid lookup Branch B (`1..14`). | Tuning coding-agent edit trees. | tuning |
+| `G9_DFL_TSPLIT` | `1` (alias of `G9_DFL_TS`) | Two-card tensor-split DFlash-2 with fused `gl_w4_mv_glu_f16` FFN and overlapped rank-0 `selector_hidden` (`-35.7%` draft latency). | `0` for 1-card DFlash-2 A/B. | default |
+| `G9_GL_W4_FAST16` | `0` (opt-in) | Wide-verify (`W=12..16`) `k_gl_w4_f16`/`k_gl_w4_f16_glu` `FLUSH_SB=2` + `S=4, PARTS=2` optimization (`+9.0%` `W=16`, `+11.0%` with `G9_GL_TREE=1`, `0/160` token diffs; ~1 ULP vs `FLUSH_SB=1` in bit-exact `test_glimmer_state`). | `1` for maximum Glimmer speed where bit-exact ULP parity isn't required. | opt-in |
+| `G9_MV9_PK16` | `0` (opt-in) | Double-rate `v_pk_fma_f16` `k_mv9_pk16` for wide `Q8_0` matvecs (`NT=6..24`, 0 VGPR spills; `+34–43%` `Q8_0` wide, `+6.0–6.2%` Qwen4 `W=8..16` verify, `0` verify token diffs; ~`5e-7` NMSE vs FP32 `k_mv9`). | `1` for faster wide verify / edits / `verify_batch`. | opt-in |
+| `G9_MV_IQ_LDS` | `0` (opt-in) | Native `gfx900` LDS-LUT packed-FP16 `IQ3_XXS` & `IQ2_S` matvecs (`1`: win-only crossover `nt >= 4 && N >= 4096` -> `1.33×–3.08×` faster; `2`: force all `nt`). | `1` on `IQ3_XXS`/`IQ2_S` models with MTP/verify. | opt-in |
+| `G9_NEMO_MTP_HBM` | `1` on `gfx900`, else `0` | NemoChonk `blk.40` MTP-3 runs HBM2-only MoE drafting (`0` extra VRAM, `0` diffs, `+7.1%` cold MTP-3 / `-16.6%` draft ms). | `0` to allow GTT expert reads inside MTP-3. | default |
+| `G9_NEMO_HBM_DRAFT` | `0` (opt-in) | NemoChonk full HBM2-only self-speculation burst (`G9_NEMO_HBM_DRAFT_K=6`, `G9_NEMO_HBM_TOPK=0`, `G9_NEMO_ORACLE_PREFETCH=1`, `G9_NEMO_ORACLE_SLOTS=48`) verified by exact `verify_n` (`0` diffs, `+15.9%` cold plain). | `1` on PCIe-starved / low-VRAM NemoChonk runs without MTP. | opt-in |
+| `G9_NEMO_PRUNE_THRESH` | `0.0` (opt-in) | Dynamic MoE tail pruning threshold for NemoChonk (drops routed experts past slot 0 with normalized weight `< thresh`; `0.08` gives `+12.7%` cold plain, or lossless inside `G9_NEMO_HBM_DRAFT=1`). | Near-lossless turbo or inside HBM2 self-draft. | opt-in |
+| `G9_Q4_FUSE_RFFM` | `0` (opt-in) | Qwen4 64-block cooperative Router+MoE (`k_ffm_1c` on 1 card; parallel R5 router in `k_ffm` on 2 cards; bit-identical). | Single-card Qwen4 A/B. | opt-in |
+| `G9_RS_P2P_OVERLAP` | `0` (opt-in) | Qwen4 `G9_RSPLIT=0,1` async P2P/shared-expert stream overlap (bit-identical; slower on current 48-layer dual-MI25 due to event overhead). | A/B only. | experimental |
+| `G9_Q4_MOE_PRUNE` | `0.0` (opt-in) | Dynamic MoE tail pruning threshold for Qwen4 past top-2 (`0.05` matched greedy hash bit-for-bit on dual-MI25). | Near-lossless turbo decode. | opt-in |
+| `G9_REPO_INDEX` | unset (off) | Directory path for zero-VRAM host-RAM whole-repo rolling-hash + suffix-automaton index (`RepoNgramIndex`, `< 0.5 µs` lookup, `~12 MiB` per 1M tokens) wired into `NgramStack` across all `g9-server` engines. Tunables: `G9_REPO_INDEX_MAX_TOKENS` (`4000000`), `G9_REPO_INDEX_MAX_FILE_KB` (`256`), `G9_REPO_INDEX_MIN_MATCH` (`4`), `G9_REPO_INDEX_SAM_TOKENS` (`65536`). | Set to workspace root for coding-agent acceleration on untouched repo files. | opt-in |
+
 ## Kept only for A/B tests
 
 These select an older or alternative path that measured slower or equal. They stay so a regression can be bisected without a rebuild:

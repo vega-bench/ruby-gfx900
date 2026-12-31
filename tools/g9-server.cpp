@@ -507,15 +507,16 @@ static PrefillGauge g_pf;
 static std::shared_ptr<RepoNgramIndex> g9_build_repo_index(const Text & tx) {
     const std::string dir = RepoNgramIndex::env_dir();
     if (dir.empty()) return nullptr;
-    auto idx = std::make_shared<RepoNgramIndex>(RepoNgramIndex::from_env());
+    auto idx = std::make_shared<RepoNgramIndex>(RepoNgramIndex::Config::from_env());
     const auto t0 = std::chrono::steady_clock::now();
     const size_t nfiles = idx->index_directory(dir, [&](const std::string & content, std::vector<int32_t> & out) {
         out = tx.tokenize(content, false, false);
     });
     idx->freeze();
+    const auto st = idx->stats();
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     fprintf(stderr, "g9-server: G9_REPO_INDEX=%s indexed %zu files (%zu tokens, %.1f MiB host RAM) in %.0f ms\n",
-            dir.c_str(), nfiles, idx->n_tokens(), idx->approx_bytes() / (1024.0 * 1024.0), ms);
+            dir.c_str(), nfiles, st.tokens_indexed, st.memory_bytes / (1024.0 * 1024.0), ms);
     return idx;
 }
 
