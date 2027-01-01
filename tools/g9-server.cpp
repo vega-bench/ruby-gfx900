@@ -53,6 +53,7 @@
 #include "flint_spec.h"
 #include "nemochonk.h"
 #include "gemma4.h"
+#include "cascade.h"
 #include "text.h"
 #include "ckpt.h"
 #include "base_cache.h"
@@ -544,6 +545,52 @@ private:
 };
 static PrefillGauge g_pf;
 
+// GET /metrics (Prometheus text). llama.cpp's metric names where one exists, so dashboards made for llama-server
+// work; ruby_* otherwise. Token and time counters grow when a request finishes; Wave 26 speculation / paged-KV
+// counters are atomic so every engine updates them lock-free.
+struct Metrics {
+    std::mutex mu;
+    uint64_t req_ok = 0, req_err = 0, n_prompt = 0, n_reused = 0, n_gen = 0;
+    double t_prompt = 0, t_gen = 0;
+    std::atomic<int> inflight{0};
+    std::atomic<uint64_t> grammar_jump_tokens{0};
+    std::atomic<uint64_t> grammar_filter_trimmed{0};
+    std::atomic<uint64_t> tree_verify_cycles{0};
+    std::atomic<uint64_t> tree_alt_recoveries{0};
+    std::atomic<uint64_t> paged_kv_prefix_tokens{0};
+};
+static Metrics g_met;
+
+static inline void g9_met_record_grammar(const g9_grammar_stats & before, const g9_grammar_stats & after) {
+    if (after.jump_tokens > before.jump_tokens)
+        g_met.grammar_jump_tokens.fetch_add((uint64_t) (after.jump_tokens - before.jump_tokens), std::memory_order_relaxed);
+    if (after.filter_trimmed > before.filter_trimmed)
+        g_met.grammar_filter_trimmed.fetch_add((uint64_t) (after.filter_trimmed - before.filter_trimmed), std::memory_order_relaxed);
+}
+
+// Compact a Q4TreeSpec by removing grammar-disallowed subtrees (preserving DFS preorder).
+static inline int g9_q4_tree_filter_grammar(const Sampler & smp, Q4TreeSpec & tree, g9_grammar_stats & gstats) {
+    if (!tree.valid() || tree.n <= 1 || !smp.constrained()) return 0;
+    bool keep[Q4TreeSpec::MAX_NODES] = {};
+    const g9_grammar_stats gs0 = gstats;
+    const int trimmed = g9_grammar_filter_tree_mask(smp, tree.n, tree.tokens, tree.parent, keep, &gstats);
+    g9_met_record_grammar(gs0, gstats);
+    if (trimmed <= 0) return 0;
+    Q4TreeSpec next;
+    next.init_root(tree.tokens[0]);
+    int remap[Q4TreeSpec::MAX_NODES];
+    std::fill(remap, remap + Q4TreeSpec::MAX_NODES, -1);
+    remap[0] = 0;
+    for (int i = 1; i < tree.n; ++i) {
+        if (!keep[i]) continue;
+        const int p = remap[tree.parent[i]];
+        if (p < 0) continue;
+        remap[i] = next.add_node(tree.tokens[i], p);
+    }
+    if (next.finalize()) tree = next;
+    return trimmed;
+}
+
 // Optional process-wide whole-repo zero-VRAM n-gram / suffix-automaton index (G9_REPO_INDEX=<dir>).
 // Built once per engine startup using the model's own tokenizer, frozen for lock-free reads, and attached
 // to every NgramStack as the final fallback behind LookupTrail / NgramModPool / NgramMapK4v.
@@ -579,6 +626,11 @@ public:
         m_ = std::make_unique<Qwen35>(f_, mc_.qwen, o);
         if (mtp_d_ > 0 && !m_->has_mtp()) { fprintf(stderr, "g9-server: no MTP head: --mtp off\n"); mtp_d_ = 0; }
         if (draft_vocab > 0) m_->mtp_vocab = draft_vocab;   // the draft lm_head scores only ids 0 .. N - 1 (the verify is exact)
+        if (mc_.qwen.qwen4 && q4_tree_env_.enabled) {
+            fprintf(stderr, "g9-server: Qwen4 token-tree speculation enabled (G9_Q4_TREE=1, W=%d, K=%d%s)\n",
+                    q4_tree_env_.width > 0 ? q4_tree_env_.width : 12, q4_tree_env_.branch_k,
+                    q4_hybrid_tree_ ? ", G9_Q4_HYBRID_TREE=1" : "");
+        }
         S_.resize(n_slots);
         if (copies() && mtp_d_ > 0) {   // what one slot read or wrote, all draft from
             const auto pools = std::make_shared<NgramPools>();
@@ -844,6 +896,7 @@ private:
             fprintf(stderr, "; %ld %s: %.1f columns, lookup %.3f, head %.2f, verify %.2f, accept + commit + emit %.2f ms", p.n,
                     r ? "lookup runs" : "MTP cycles", (double) p.cols / p.n, p.t[0] / p.n, p.t[1] / p.n, p.t[2] / p.n, p.t[3] / p.n);
         fprintf(stderr, "\n");
+        S.gstats.log("g9-server");
         pf_steps_ = pf_cols_ = 0; pf_dec_ = pf_pick_ = pf_emit_ = 0;
         pf_mtp_[0] = pf_mtp_[1] = MtpProf();
         publish(j, "", true);
@@ -1121,6 +1174,7 @@ private:
             if (j.r.grammar) S.smp->set_tool_grammar(*tx, *j.r.grammar);
         }
         S.bl_ok = mtp_d_ > 0;
+        S.gstats = g9_grammar_stats();
         S.ctl = SpecCtl();
         S.copy[0] = S.copy[1] = CopyCtl::Reply();
         static const bool lk_on = !getenv("G9_LOOKUP") || atoi(getenv("G9_LOOKUP")) != 0;
@@ -1300,6 +1354,17 @@ private:
             }
         }
         const auto p1 = clk::now();
+        // Save raw lookup candidates before MTP draft-0 agreement filtering so Qwen4 G9_Q4_HYBRID_TREE=1 can
+        // verify MTP (Branch A) and disagreeing Lookup (Branch B) together in a single verify_tree() call.
+        int raw_lk_n = 0;
+        int32_t raw_lk[Qwen35::NMAX] = {};
+        if (ng > 0 && m.n_past() + ng + 1 < n_ctx_) {
+            raw_lk_n = std::min(ng, (int) Q4TreeSpec::MAX_NODES - 1);
+            std::copy(nd.begin(), nd.begin() + raw_lk_n, raw_lk);
+        } else if (lb >= 0 && lc > 0) {
+            raw_lk_n = std::min(lc, (int) Q4TreeSpec::MAX_NODES - 1);
+            std::copy(nd.begin(), nd.begin() + raw_lk_n, raw_lk);
+        }
         if (ng > 0 && m.n_past() + ng + 1 >= n_ctx_) ng = 0;
         const bool d0 = ng == 0 || ctl.mtp_first();
         m.mtp_vocab = ctl.draft_vocab();
@@ -1317,10 +1382,37 @@ private:
             more = draft(lgd, k);
             dd += more > 0;
         }
-        // Wave 24 Track B: optional grammar jump-forward / draft filtering (opt-in G9_GRAMMAR_JUMP / G9_GRAMMAR_FILTER)
+        // Wave 26 Track F: Qwen4 opt-in 2-branch Hybrid Token-Tree (MTP Branch A + disagreeing Lookup Branch B).
+        if (m.cfg().qwen4 && q4_tree_env_.enabled && q4_hybrid_tree_ && S_.size() == 1 &&
+            ng == 0 && dd >= 1 && raw_lk_n > 0 && md0 >= 0 && raw_lk[0] != md0) {
+            const int max_w = std::min(q4_tree_env_.width > 0 ? q4_tree_env_.width : 12,
+                                       std::min((int) Q4TreeSpec::MAX_NODES, n_ctx_ - 2 - m.n_past()));
+            if (max_w >= dd + 2) {
+                const int b_len = std::min(raw_lk_n, max_w - 1 - dd);
+                Q4TreeSpec tree = Q4TreeSpec::build_hybrid(S.y, d.data(), dd, raw_lk, b_len, max_w);
+                if (g9_grammar_spec_enabled() && S.smp && S.smp->constrained())
+                    g9_q4_tree_filter_grammar(*S.smp, tree, S.gstats);
+                if (tree.valid() && tree.n >= 2 && !tree.is_linear()) {
+                    const auto lt1 = clk::now();
+                    m.verify_tree(tree);
+                    const auto p3 = verified();
+                    const long acc0 = out.accepted;
+                    settle_tree(s, tree, d.data(), dd, md0, 0);
+                    if (prof_) pf_mtp_[0].add(tree.n, MtpProf::ms(lt0, p1), MtpProf::ms(p0, lt0) + MtpProf::ms(p1, lt1), MtpProf::ms(lt1, p3), MtpProf::ms(p3, clk::now()));
+                    const double lms = std::chrono::duration<double, std::milli>(clk::now() - lt0).count();
+                    trace(S, 0, lb, tree.n - 1, std::chrono::duration<double, std::milli>(lt1 - lt0).count(), lms, (int) (out.accepted - acc0), ld);
+                    return;
+                }
+            }
+        }
+        // Wave 24 Track B + Wave 26 Track F: optional grammar jump-forward / draft filtering
         if (g9_grammar_spec_enabled() && S.smp && S.smp->constrained()) {
             const int cap = std::min(Dmax, n_ctx_ - 2 - m.n_past());
-            if (cap > 0) dd = g9_grammar_augment_drafts(*S.smp, d.data(), dd, cap, &S.gstats);
+            if (cap > 0) {
+                const g9_grammar_stats gs0 = S.gstats;
+                dd = g9_grammar_augment_drafts(*S.smp, d.data(), dd, cap, &S.gstats);
+                g9_met_record_grammar(gs0, S.gstats);
+            }
         }
         const int D = dd;   // drafts this cycle
         const auto lt1 = clk::now();
@@ -1355,12 +1447,107 @@ private:
         Slot & S = S_[s];
         Qwen35 & m = *m_;
         constexpr int P = DflCtl::P;
-        make_room({s}, P + 1);   // MTP pairs to the slot's own rows
+        const int need_room = (m.cfg().qwen4 && q4_tree_env_.enabled) ? std::max(P + 1, (int) Q4TreeSpec::MAX_NODES) : (P + 1);
+        make_room({s}, need_room);   // MTP pairs to the slot's own rows
         own(S);
         m.use_slot(s);
         const auto t0 = clk::now();
-        std::vector<int32_t> d(P + 1), nd(P + 1), in(P + 2);
-        float conf[P];
+        std::vector<int32_t> d(Q4TreeSpec::MAX_NODES), nd(Q4TreeSpec::MAX_NODES), in(Q4TreeSpec::MAX_NODES + 1);
+        float conf[P] = {};
+        // Forced-span grammar jump before burning a DFlash-2 draft pass (G9_GRAMMAR_JUMP=1).
+        if (g9_grammar_spec_enabled() && S.smp && S.smp->constrained()) {
+            const int cap = std::min((int) Q4TreeSpec::MAX_NODES - 1, n_ctx_ - 2 - m.n_past());
+            const g9_grammar_stats gs0 = S.gstats;
+            const int gj = g9_grammar_try_jump(*S.smp, d.data(), cap, 2, &S.gstats);
+            g9_met_record_grammar(gs0, S.gstats);
+            if (gj >= 2) {
+                in[0] = S.y;
+                for (int k = 0; k < gj; ++k) in[k + 1] = d[k];
+                m.forward_n(in.data(), gj + 1);
+                S.keep_pairs = true;
+                struct R { bool & b; ~R() { b = false; } } r{S.keep_pairs};
+                R by{S.dfl_now};
+                S.dfl_now = true;
+                settle(s, d, gj, d[0], 0, -1);
+                return;
+            }
+        }
+        // Wave 26 Track F: Qwen4 opt-in DFlash-2 top-K + optional Lookup/NgramStack Hybrid Token-Tree (G9_Q4_TREE=1).
+        if (m.cfg().qwen4 && q4_tree_env_.enabled && S_.size() == 1) {
+            const int max_w = std::min(q4_tree_env_.width > 0 ? q4_tree_env_.width : 12,
+                                       std::min((int) Q4TreeSpec::MAX_NODES, n_ctx_ - 2 - m.n_past()));
+            if (max_w >= 4) {
+                const int K = q4_tree_env_.branch_k;
+                int32_t ids[P * 4] = {};
+                float probs[P * 4] = {};
+                m.dfl_draft_tree(s, S.y, K, ids, probs, S.ctl.draft_vocab());
+                const auto t1 = clk::now();
+                std::vector<std::vector<TreeCand>> pos_cands((size_t) P);
+                for (int r = 0; r < P; ++r) {
+                    d[r] = ids[r * K];
+                    conf[r] = probs[r * K];
+                    pos_cands[(size_t) r].reserve((size_t) K);
+                    for (int k = 0; k < K; ++k) pos_cands[(size_t) r].push_back({ids[r * K + k], probs[r * K + k]});
+                }
+                TokenTree tt = build_optimal_tree(S.y, pos_cands, max_w);
+                static const bool lk = !getenv("G9_DFLASH_LOOKUP") || atoi(getenv("G9_DFLASH_LOOKUP")) != 0;
+                if (q4_hybrid_tree_ && lk) {
+                    const int nh = (int) S.cur.size() + 1;
+                    int lc = 0;
+                    int lk_n = S.ctl.lookup([&](int i) { return i < nh - 1 ? S.cur[i] : S.y; }, nh, nd.data(), max_w - 1);
+                    if (lk_n <= 0) {
+                        const int len = lk_find(S, nh, nd.data(), max_w - 1, lc);
+                        if (len > 0 && lc > 0) lk_n = lc;
+                    }
+                    if (lk_n > 0) (void) merge_hybrid_branch(tt, nd.data(), lk_n, max_w, 0.85f);
+                }
+                Q4TreeSpec tree = Q4TreeSpec::from_token_tree_clamped(tt, max_w);
+                if (g9_grammar_spec_enabled() && S.smp && S.smp->constrained())
+                    g9_q4_tree_filter_grammar(*S.smp, tree, S.gstats);
+                if (tree.valid() && tree.n >= 2 && !tree.is_linear()) {
+                    m.verify_tree(tree);
+                    S.keep_pairs = true;
+                    struct R { bool & b; ~R() { b = false; } } r{S.keep_pairs};
+                    const long acc0 = S.job->out.accepted;
+                    R by{S.dfl_now};
+                    S.dfl_now = true;
+                    settle_tree(s, tree, d.data(), P, d[0], 0);
+                    const int a = (int) (S.job->out.accepted - acc0);
+                    auto ms = [](clk::time_point a, clk::time_point b) { return (float) std::chrono::duration<double, std::milli>(b - a).count(); };
+                    S.dc.time(tree.n, ms(t0, t1), ms(t1, clk::now()));
+                    S.dc.seen(conf, std::min(P, tree.max_depth()), a);
+                    return;
+                }
+                // Tree collapsed to linear or single node: fall through to exact linear verify with rank-0 spine.
+                int w = tree.valid() && tree.n >= 2 ? (tree.n - 1) : S.dc.pick(conf);
+                if (tree.valid() && tree.n >= 2) {
+                    for (int k = 0; k < w; ++k) d[k] = tree.tokens[k + 1];
+                }
+                if (g9_grammar_spec_enabled() && S.smp && S.smp->constrained()) {
+                    const int cap = std::min(P, n_ctx_ - 2 - m.n_past());
+                    if (cap > 0) {
+                        const g9_grammar_stats gs0 = S.gstats;
+                        w = g9_grammar_augment_drafts(*S.smp, d.data(), w, cap, &S.gstats);
+                        g9_met_record_grammar(gs0, S.gstats);
+                    }
+                }
+                const int32_t d0 = w > 0 ? d[0] : -1;
+                in[0] = S.y;
+                for (int k = 0; k < w; ++k) in[k + 1] = d[k];
+                m.forward_n(in.data(), w + 1);
+                S.keep_pairs = true;
+                struct R { bool & b; ~R() { b = false; } } r{S.keep_pairs};
+                const long acc0 = S.job->out.accepted;
+                R by{S.dfl_now};
+                S.dfl_now = true;
+                settle(s, d, w, d0, 0, -1);
+                const int a = (int) (S.job->out.accepted - acc0);
+                auto ms = [](clk::time_point a, clk::time_point b) { return (float) std::chrono::duration<double, std::milli>(b - a).count(); };
+                S.dc.time(w + 1, ms(t0, t1), ms(t1, clk::now()));
+                S.dc.seen(conf, std::min(P, w), a);
+                return;
+            }
+        }
         m.dfl_draft(&s, &S.y, 1, d.data(), conf, S.ctl.draft_vocab());
         const auto t1 = clk::now();
         int w = S.dc.pick(conf), ng = 0;
@@ -1371,10 +1558,14 @@ private:
             ng = S.ctl.take(ng, nd.data(), d[0]);
             if (ng > w) { std::copy(nd.begin(), nd.begin() + ng, d.begin()); w = ng; } else ng = 0;
         }
-        // Wave 24 Track B: optional grammar jump-forward / draft filtering in DFlash2 path
+        // Wave 24 Track B + Wave 26 Track F: optional grammar jump-forward / draft filtering in DFlash2 path
         if (g9_grammar_spec_enabled() && S.smp && S.smp->constrained()) {
             const int cap = std::min(P, n_ctx_ - 2 - m.n_past());
-            if (cap > 0) w = g9_grammar_augment_drafts(*S.smp, d.data(), w, cap, &S.gstats);
+            if (cap > 0) {
+                const g9_grammar_stats gs0 = S.gstats;
+                w = g9_grammar_augment_drafts(*S.smp, d.data(), w, cap, &S.gstats);
+                g9_met_record_grammar(gs0, S.gstats);
+            }
         }
         const int32_t d0 = d[0];
         in[0] = S.y;
@@ -1390,6 +1581,109 @@ private:
         auto ms = [](clk::time_point a, clk::time_point b) { return (float) std::chrono::duration<double, std::milli>(b - a).count(); };
         S.dc.time(w + 1, ms(t0, t1), ms(t1, clk::now()));
         if (!ng) S.dc.seen(conf, w, a);
+    }
+    // Wave 26 Track F: lossless greedy & sampled path resolution + commit_tree() for Qwen4 G9_Q4_TREE=1.
+    // Preserves bit-identical sampling, thinking-budget rollback, DFlash-2 tap feed (inside commit_tree),
+    // non-contiguous MTP hidden-state gathering, and SpecCtl/LookupTrail accounting.
+    void settle_tree(int s, const Q4TreeSpec & tree, const int32_t * primary, int primary_n, int32_t md0, int ng) {
+        Slot & S = S_[s];
+        GenOut & out = S.job->out;
+        SpecCtl & ctl = S.ctl;
+        Qwen35 & m = *m_;
+        const int V = m.n_vocab();
+        const float * const L0 = m.logits_n(0);
+        int acc_nodes[Q4TreeSpec::MAX_NODES] = {};
+        int32_t acc_toks[Q4TreeSpec::MAX_NODES] = {};
+        acc_nodes[0] = 0;
+        acc_toks[0] = tree.tokens[0];
+        int a = 0;
+        int32_t nxt = -1;
+        const Job & jb = *S.job;
+        const bool may_wrap = jb.think_budget > 0 &&
+                              (jb.in_think || std::find(tree.tokens + 1, tree.tokens + tree.n, jb.r.think_start) != tree.tokens + tree.n);
+        if (may_wrap) S.smp->checkpoint();
+        if (S.mode == 1) {
+            std::vector<int32_t> ys((size_t) tree.n);
+            std::vector<float> vs((size_t) tree.n);
+            m.topk_rows(L0, V, tree.n, 1, ys.data(), vs.data());
+            int u = 0;
+            for (;;) {
+                const int32_t t = constrain(S, ys[(size_t) u], L0 + (size_t) u * V);
+                S.smp->accept(t);
+                const int child = tree.find_child(u, t);
+                if (child < 0) { nxt = t; break; }
+                ++a;
+                acc_nodes[a] = child;
+                acc_toks[a] = t;
+                u = child;
+            }
+        } else {
+            Rows R = fetch(S, L0, tree.n, tree.tokens + 1, tree.n - 1);
+            int u = 0;
+            for (;;) {
+                const int32_t t = draw(S, R, u);
+                S.smp->accept(t);
+                const int child = tree.find_child(u, t);
+                if (child < 0) { nxt = t; break; }
+                ++a;
+                acc_nodes[a] = child;
+                acc_toks[a] = t;
+                u = child;
+            }
+        }
+        const int acc = a;
+        for (int k = 0; k < acc; ++k) {
+            if (!emit(S, acc_toks[k + 1], L0 + (size_t) acc_nodes[k] * V)) {
+                a = k;
+                nxt = acc_toks[k + 1];
+                break;
+            }
+        }
+        if (!S.done) emit(S, nxt, L0 + (size_t) acc_nodes[a] * V);
+        if (may_wrap) S.smp->rollback(a + 1);
+        m.commit_tree(tree, acc_nodes, a + 1);   // compacts KV/QSA/GDN/PLE and runs dfl_feed_tree()
+        g_met.tree_verify_cycles.fetch_add(1, std::memory_order_relaxed);
+        bool alt_hit = false;
+        for (int k = 0; k < a; ++k) {
+            if (!primary || k >= primary_n || acc_toks[k + 1] != primary[k]) { alt_hit = true; break; }
+        }
+        if (alt_hit) g_met.tree_alt_recoveries.fetch_add(1, std::memory_order_relaxed);
+        ctl.seen(md0, md0 >= 0 && (a > 0 ? acc_toks[1] : nxt) == md0, ng, acc);
+        for (int k = 0; k < a; ++k) ctl.tok(acc_toks[k + 1]);
+        ctl.tok(nxt);
+        S.cur.push_back(S.y);
+        for (int k = 0; k < a; ++k) S.cur.push_back(acc_toks[k + 1]);
+        if (S.learn) S.stack.observe_tokens(&S.cur[S.cur.size() - (size_t) a - 1], a + 1);
+        if (!S.keep_pairs) S.mtp_n = sched_ ? S.cur.size() - a : S.cur.size();
+        ++out.cycles; out.accepted += acc;
+        GenOut::Drafts & by = out.by[ng > 0 ? 1 : S.dfl_now ? 2 : 0];
+        ++by.cycles; by.tokens += tree.n - 1; by.kept += acc;
+        S.y = nxt;
+        const size_t HW = (size_t) m.h_width();
+        bool contiguous = true;
+        for (int k = 0; k <= a; ++k) if (acc_nodes[k] != k) { contiguous = false; break; }
+        if (S.keep_pairs) {
+            const size_t base = S.pt.size();
+            if (contiguous) {
+                G9_CK(hipMemcpyAsync(S.hb.as<float>() + base * HW, m.h_n(0), (size_t) (a + 1) * HW * 4, hipMemcpyDeviceToDevice, m.stream()));
+            } else {
+                for (int k = 0; k <= a; ++k)
+                    G9_CK(hipMemcpyAsync(S.hb.as<float>() + (base + (size_t) k) * HW, m.h_n(acc_nodes[k]), HW * 4, hipMemcpyDeviceToDevice, m.stream()));
+            }
+            for (int k = 0; k < a; ++k) S.pt.push_back(acc_toks[k + 1]);
+            S.pt.push_back(nxt);
+            return;
+        }
+        if (contiguous) {
+            S.ph = m.h_n(0); S.in_model = true;
+        } else {
+            for (int k = 0; k <= a; ++k)
+                G9_CK(hipMemcpyAsync(S.hb.as<float>() + (size_t) k * HW, m.h_n(acc_nodes[k]), HW * 4, hipMemcpyDeviceToDevice, m.stream()));
+            S.ph = S.hb.as<float>(); S.in_model = false;
+        }
+        S.pt.clear();
+        for (int k = 0; k < a; ++k) S.pt.push_back(acc_toks[k + 1]);
+        S.pt.push_back(nxt);
     }
     // after the verify of y, d[0 .. D): how many drafts hold, the next token, the commit. col: verify_batch's first column
     // of the slot (-1: a forward_n)
@@ -2168,6 +2462,8 @@ private:
     int pf_steps_ = 0, pf_cols_ = 0;
     double pf_dec_ = 0, pf_pick_ = 0, pf_emit_ = 0;
     int pf_off_ = 0;                       // this engine's first slot in /metrics (--cards: an Engine a card)
+    Q4TreeEnv q4_tree_env_ = Q4TreeEnv::from_env();   // Wave 26 Track F: G9_Q4_TREE=1 (default 0)
+    bool q4_hybrid_tree_ = q4_tree_env_.enabled && (!getenv("G9_Q4_HYBRID_TREE") || atoi(getenv("G9_Q4_HYBRID_TREE")) != 0);
     std::mutex qm_;
     std::condition_variable qcv_;
     std::deque<std::shared_ptr<Job>> q_;
@@ -2263,6 +2559,10 @@ static std::vector<int> split_cards(Arch a) {
         int nd = 0;
         G9_CK(hipGetDeviceCount(&nd));
         return fit_nemo_devs(nd);
+    }
+    if (a == Arch::NEMOTRON) {
+        if (const char * e = set("G9_SPLIT")) return parse_pipeline_spec(e, 0, true).devs;
+        return {};
     }
     if (a != Arch::QWEN35 && a != Arch::GLIMMER) return {};
     if (const char * e = set("G9_TSPLIT")) return parse_card_list("G9_TSPLIT", e, 0, true);
@@ -2839,12 +3139,31 @@ public:
                 return true;
             };
             int32_t y = max_new > 0 ? pick() : 0;
+            g9_grammar_stats gstats;
+            const bool allow_spec = r.logprobs < 0 &&
+                                    g9_grammar_allow_spec(r.grammar != nullptr, r.grammar ? r.grammar->grammar_lazy : true);
             for (bool more = max_new > 0; more;) {
                 if (!emit(y)) break;
                 const int room = std::min(max_new - out.n_gen, n_ctx_ - (int) cur_.size() - 8);
+                const int max_d = allow_spec && room > 1 ? std::min(room - 1, Gemma4::few - 1) : 0;
                 int32_t col[Gemma4::few];
                 col[0] = y;
-                const int nd = room > 1 ? drafts_.propose(m, cur_, y, room - 1, depth_, gap_, col + 1) : 0;
+                int nd = 0;
+                bool from_grammar = false;
+                if (max_d >= 2 && g9_grammar_spec_enabled() && smp.constrained()) {
+                    const g9_grammar_stats gs0 = gstats;
+                    nd = g9_grammar_try_jump(smp, col + 1, max_d, 2, &gstats);
+                    g9_met_record_grammar(gs0, gstats);
+                    if (nd >= 2) from_grammar = true;
+                }
+                if (nd == 0 && max_d >= 1) {
+                    nd = drafts_.propose(m, cur_, y, max_d, depth_, gap_, col + 1);
+                    if (g9_grammar_spec_enabled() && smp.constrained()) {
+                        const g9_grammar_stats gs0 = gstats;
+                        nd = g9_grammar_augment_drafts(smp, col + 1, nd, max_d, &gstats, &from_grammar);
+                        g9_met_record_grammar(gs0, gstats);
+                    }
+                }
                 const int n = 1 + nd;
                 m.check(col, n);
                 const int K = r.grammar || r.logprobs >= 0 ? 0 : smp.topk_needed();
@@ -2862,13 +3181,14 @@ public:
                     if (!(more = emit(y))) break;
                 }
                 m.keep(i + 1);
-                drafts_.result(nd, i);
+                if (!from_grammar) drafts_.result(nd, i);
                 cur_.insert(cur_.end(), col, col + i + 1);
                 ++out.cycles;
                 out.accepted += i;
-                auto & by = out.by[drafts_.from_text ? 1 : 0];
+                auto & by = out.by[from_grammar ? 0 : (drafts_.from_text ? 1 : 0)];
                 ++by.cycles; by.tokens += nd; by.kept += i;
             }
+            gstats.log("g9-server: Gemma 4");
             out.t_gen = std::chrono::duration<double>(clk::now() - t1).count();
         } catch (const ReadGone &) {
             m.reset(); cur_.clear(); cur_imgs_.clear();
@@ -3385,11 +3705,23 @@ public:
                 t[0] = y;
                 Drafts d;
                 if (const int room = spec ? std::min(m.spec_max(), max_new - out.n_gen) - 1 : 0; room > 0) {
-                    d = draft(alt, t, room, run);
-                    if (g9_grammar_spec_enabled() && smp.constrained()) {
-                        bool from_g = false;
-                        d.n = g9_grammar_augment_drafts(smp, t + 1, d.n, room, &gstats, &from_g);
-                        if (from_g) { d.lookup = false; d.bucket = -1; }
+                    // Wave 26 Track F: forced-span grammar jump (>= 2 tokens) skips HBM2/MTP/lookup draft passes completely.
+                    bool jumped = false;
+                    if (room >= 2 && g9_grammar_spec_enabled() && smp.constrained()) {
+                        const g9_grammar_stats gs0 = gstats;
+                        const int gj = g9_grammar_try_jump(smp, t + 1, room, 2, &gstats);
+                        g9_met_record_grammar(gs0, gstats);
+                        if (gj >= 2) { d.n = gj; d.lookup = false; d.bucket = -1; jumped = true; }
+                    }
+                    if (!jumped) {
+                        d = draft(alt, t, room, run);
+                        if (g9_grammar_spec_enabled() && smp.constrained()) {
+                            bool from_g = false;
+                            const g9_grammar_stats gs0 = gstats;
+                            d.n = g9_grammar_augment_drafts(smp, t + 1, d.n, room, &gstats, &from_g);
+                            g9_met_record_grammar(gs0, gstats);
+                            if (from_g) { d.lookup = false; d.bucket = -1; }
+                        }
                     }
                 }
                 const int pos = m.n_past();
@@ -3451,18 +3783,20 @@ private:
                 if (lkc_.pick(d.bucket)) { d.n = c; d.lookup = true; return d; }
             }
         }
-        // Wave 24 Track D: opt-in HBM2-only self-speculation / compound HBM2-MTP3 burst in server mode
-        if (m_->hbm_mtp_enabled() && m_->has_mtp() && m_->n_past() > 0) {
+        // Wave 24 Track D + Wave 26 Track F: opt-in HBM2-only self-speculation / compound HBM2-MTP3 burst in server mode
+        if (m_->hbm_mtp_enabled()) {
+            const int k_want = std::min(room, std::max(1, m_->hbm_draft_cfg().draft_k));
             std::vector<int32_t> hb;
-            const int got = m_->draft_hbm_mtp_burst(t[0], room, hb);
+            const int got = m_->draft_hbm_mtp_burst(t[0], k_want, hb);
             if (got > 0) {
                 for (int i = 0; i < got; ++i) t[i + 1] = hb[i];
                 d.n = got;
                 return d;
             }
         } else if (m_->hbm_draft_enabled()) {
+            const int k_want = std::min(room, std::max(1, m_->hbm_draft_cfg().draft_k));
             std::vector<int32_t> hb;
-            const int got = m_->draft_hbm_burst(t[0], room, hb);
+            const int got = m_->draft_hbm_burst(t[0], k_want, hb);
             if (got > 0) {
                 for (int i = 0; i < got; ++i) t[i + 1] = hb[i];
                 d.n = got;
@@ -3969,17 +4303,9 @@ private:
     std::thread th_;
 };
 
+#include "g9-server-solo.inc"      // Cascade-3 30B-A3B: SoloEngine (verify_n + NgramStack/G9_REPO_INDEX + grammar jump/filter)
 #include "g9-server-glimmer.inc"   // Muse Glimmer 1.5: GlimmerEngine (DFlash-2 + lookup drafts), GlimmerSlots (--slots N), GlimmerImages (--mmproj)
 
-// GET /metrics (Prometheus text). llama.cpp's metric names where one exists, so dashboards made for llama-server
-// work; ruby_* otherwise. Token and time counters grow when a request finishes.
-struct Metrics {
-    std::mutex mu;
-    uint64_t req_ok = 0, req_err = 0, n_prompt = 0, n_reused = 0, n_gen = 0;
-    double t_prompt = 0, t_gen = 0;
-    std::atomic<int> inflight{0};
-};
-static Metrics g_met;
 static GenOut gen_counted(GenEngine & eng, const std::vector<int32_t> & T, const GenReq & r,
                           const std::function<bool(const std::string &, bool)> & on_text) {
     struct In { In() { g9guard::beat(); ++g_met.inflight; } ~In() { --g_met.inflight; } } in;
@@ -4234,6 +4560,7 @@ int main(int argc, char ** argv) {
     static_assert(std::atomic<bool>::is_always_lock_free);
     static std::atomic<bool> stopping{false};
     bool staged_nemo = false;
+    bool cascade = false;
     Arch arch = Arch::QWEN35;
     KvQuantType gl_kv = KvQuantType::F16;
     Replicas rep;                         // --cards
@@ -4246,6 +4573,7 @@ int main(int argc, char ** argv) {
         ff.open(argv[1]);
         const ModelConfig mc = load_config(ff);
         arch = mc.arch;
+        cascade = Cascade::matches(mc);
         tool_checkpoint = arch == Arch::QWEN35 && !mc.qwen.moe && !mc.qwen.qwen4 &&
                           getenv("G9_TOOL_CHECKPOINT") && std::string(getenv("G9_TOOL_CHECKPOINT")) == "1";
         small_schema_room = arch == Arch::QWEN35 && !mc.qwen.moe && mc.qwen.n_embd == 2560 && mc.qwen.n_layer == 32;
@@ -4253,10 +4581,17 @@ int main(int argc, char ** argv) {
         vision_prefix = !mmproj.empty() && !sys_checkpoint && !getenv("G9_SYS_CHECKPOINT") && !edit_checkpoint &&
                         n_slots == 1 && dflash_path.empty() && arch == Arch::QWEN35 && !mc.qwen.moe && !mc.qwen.qwen4 &&
                         mc.qwen.n_layer == 32 && (mc.qwen.n_embd == 2560 || mc.qwen.n_embd == 4096);
-        if (arch != Arch::QWEN35 && arch != Arch::INKLING && arch != Arch::GLIMMER && arch != Arch::FLINT && arch != Arch::NEMOCHONK && arch != Arch::GEMMA4) throw std::runtime_error("unsupported architecture");
-        if (base_mb > 0 && arch != Arch::QWEN35) { fprintf(stderr, "g9-server: --base-cache: Qwen single-card models only, not used\n"); base_mb = 0; }
+        if (arch != Arch::QWEN35 && arch != Arch::INKLING && arch != Arch::GLIMMER && arch != Arch::FLINT && arch != Arch::NEMOCHONK && arch != Arch::GEMMA4 && !cascade) throw std::runtime_error("unsupported architecture");
+        if (base_mb > 0 && arch == Arch::GLIMMER && gl_env_kv_paged()) {
+            sys_checkpoint = true;
+            fprintf(stderr, "g9-server: --base-cache + G9_GL_KV_PAGED=1: enabling 64-aligned system-prompt checkpoints for CoW paged KV reuse\n");
+            base_mb = 0;
+        } else if (base_mb > 0 && arch != Arch::QWEN35) {
+            fprintf(stderr, "g9-server: --base-cache: Qwen single-card models only (or Muse Glimmer with G9_GL_KV_PAGED=1), not used\n");
+            base_mb = 0;
+        }
         if (base_mb > 0) { sys_checkpoint = true; base_key = base_prompt_key(argv[1], dflash_path, mtp_file, kv_q8); }
-        if (kv_arg == "rotor4" && arch != Arch::NEMOCHONK && arch != Arch::GLIMMER) fprintf(stderr, "g9-server: --kv rotor4 is NemoChonk / Muse Glimmer only: ignored\n");
+        if (kv_arg == "rotor4" && arch != Arch::NEMOCHONK && arch != Arch::GLIMMER && !cascade) fprintf(stderr, "g9-server: --kv rotor4 is NemoChonk / Muse Glimmer / Cascade-3 only: ignored\n");
         if (kv_arg == "f16-q8_0" && arch != Arch::GLIMMER) fprintf(stderr, "g9-server: --kv f16-q8_0 is Muse Glimmer only: ignored\n");
         // --cards: Qwen takes a list of single cards; every model that can be split takes groups of several ('0,1;2,3')
         if (!cards_arg.empty() && (arch == Arch::QWEN35 || ((arch == Arch::GLIMMER || arch == Arch::NEMOCHONK) && cards_arg.find(';') != std::string::npos))) {
@@ -4339,6 +4674,18 @@ int main(int argc, char ** argv) {
             });
             mtp_d = dflash_path.empty() ? 0 : dfl_n_max;   // the log line's "mtp": DFlash-2 drafts a cycle
         }
+        if (cascade) {
+            ink_dev = ink_card(cards_arg);
+            if (ink_dev) G9_CK(hipSetDevice(ink_dev));
+            if (n_slots > 1) fprintf(stderr, "g9-server: Cascade-3: one slot\n");
+            n_slots = 1;
+            if (!mmproj.empty()) throw std::runtime_error("Cascade-3 takes text only: not with --mmproj");
+            if (mtp_d > 0 || (!mtp_file.empty() && mtp_file != "none")) fprintf(stderr, "g9-server: Cascade-3: no MTP head: --mtp off\n");
+            mtp_d = 0; mtp_file.clear();
+            if (!kv_arg.empty() && (kv_arg == "f16" || kv_arg == "q8_0" || kv_arg == "rotor4"))
+                setenv("G9_KV", kv_arg.c_str(), 0);
+            n_ctx = fit_ctx(Cascade::fit(ff, mc), std::min(n_ctx, mc.qwen.n_ctx_train), ctx_given, 1, argv[1]);
+        }
         if (arch == Arch::GEMMA4) {
             ink_dev = ink_card(cards_arg);
             if (ink_dev) G9_CK(hipSetDevice(ink_dev));
@@ -4388,10 +4735,15 @@ int main(int argc, char ** argv) {
                 mtp_gap = ms.gap;
                 joint_on = gap_arg < 0 && !getenv("G9_MTP_GAP") && DraftStop::joint();   // else the gap, if any
                 if (mtp_d > 0) nemo.mtp_path = hd.path;
-                if (mtp_d > 0 || NemoEngine::lookup_on()) nemo.spec_max = NEMO_SPEC_COLS;
+                const bool hbm_spec = (getenv("G9_NEMO_HBM_DRAFT") && atoi(getenv("G9_NEMO_HBM_DRAFT")) != 0) ||
+                                      (getenv("G9_NEMO_HBM_MTP") && atoi(getenv("G9_NEMO_HBM_MTP")) != 0);
+                if (mtp_d > 0 || NemoEngine::lookup_on() || hbm_spec) nemo.spec_max = NEMO_SPEC_COLS;
             }
-            fprintf(stderr, "g9-server: NemoChonk: %s KV cache, drafts: %s\n", fit_nemo_kv_name(nemo.kv),
-                    !nemo.spec_max ? "off" : !mtp_d ? "copies only" : NemoEngine::lookup_on() ? "copies, else the MTP block's" : "the MTP block's");
+            const bool hbm_mtp_env = getenv("G9_NEMO_HBM_MTP") && atoi(getenv("G9_NEMO_HBM_MTP")) != 0;
+            const bool hbm_dr_env = getenv("G9_NEMO_HBM_DRAFT") && atoi(getenv("G9_NEMO_HBM_DRAFT")) != 0;
+            fprintf(stderr, "g9-server: NemoChonk: %s KV cache, drafts: %s%s\n", fit_nemo_kv_name(nemo.kv),
+                    !nemo.spec_max ? "off" : !mtp_d ? (hbm_dr_env ? "HBM2 self-spec" : "copies only") : NemoEngine::lookup_on() ? "copies, else the MTP block's" : "the MTP block's",
+                    hbm_mtp_env ? " (G9_NEMO_HBM_MTP=1 compound HBM2+MTP3)" : hbm_dr_env ? " (G9_NEMO_HBM_DRAFT=1)" : "");
             if (!ctx_given) n_ctx = NemoOptions().n_ctx;
             fit_replicas([&](size_t) { n_ctx = fit_nemo_ctx(ff, mc.nemo, fit_nemo_ubatch(), n_ctx, ctx_given, argv[1], nemo); });
         }
@@ -4458,6 +4810,7 @@ int main(int argc, char ** argv) {
         else if (arch == Arch::INKLING && n_slots > 1) engp = std::make_unique<InkSlots>(argv[1], n_ctx, kv_q8, n_slots, ink_dev);
         else if (arch == Arch::INKLING) engp = std::make_unique<InkEngine>(argv[1], n_ctx, kv_q8, ink_dev);
         else if (arch == Arch::FLINT) engp = std::make_unique<FlintEngine>(argv[1], n_ctx, ink_dev);
+        else if (cascade) engp = std::make_unique<SoloEngine>(argv[1], n_ctx, ink_dev);
         else if (arch == Arch::GEMMA4) engp = std::make_unique<Gemma4Engine>(argv[1], n_ctx, ink_dev, mtp_file, mtp_d, mtp_gap);
         else if (arch == Arch::NEMOCHONK) engp = std::make_unique<NemoEngine>(argv[1], n_ctx, nemo, mtp_d);
         else engp = std::make_unique<Engine>(argv[1], n_ctx, mtp_d, mtp_file, kv_q8, n_slots, bmax, rep.groups.empty() ? 0 : rep.groups[0][0]);
@@ -4494,8 +4847,8 @@ int main(int argc, char ** argv) {
         strftime(b, sizeof b, "%Y-%m-%d", &lt);
         glim_date = getenv("G9_GL_DATE") ? getenv("G9_GL_DATE") : b;
     }
-    const std::string arch_name = arch == Arch::INKLING ? "inkling" : glim ? "muse-glimmer" : arch == Arch::FLINT ? "flint" : arch == Arch::NEMOCHONK ? "nemochonk" : arch == Arch::GEMMA4 ? "gemma4" : "qwen35";
-    g9diag::Diag diag({argv[1], alias, arch_name, glim ? fit_glimmer_kv_name(gl_kv) : arch == Arch::NEMOCHONK ? fit_nemo_kv_name(nemo.kv) : kv_q8 ? "q8_0" : "f16", mmproj, n_ctx, eng.n_slots(), mtp_d,
+    const std::string arch_name = cascade ? "nemotron_h_moe" : arch == Arch::INKLING ? "inkling" : glim ? "muse-glimmer" : arch == Arch::FLINT ? "flint" : arch == Arch::NEMOCHONK ? "nemochonk" : arch == Arch::GEMMA4 ? "gemma4" : "qwen35";
+    g9diag::Diag diag({argv[1], alias, arch_name, cascade ? cascade_kv_name(cascade_kv_env()) : glim ? fit_glimmer_kv_name(gl_kv) : arch == Arch::NEMOCHONK ? fit_nemo_kv_name(nemo.kv) : kv_q8 ? "q8_0" : "f16", mmproj, n_ctx, eng.n_slots(), mtp_d,
                        eng.kv_host(), think_default});
     diag.start([] { return g_met.inflight.load() > 0; });
     const int64_t model_bytes = file_size(argv[1]);
@@ -4632,6 +4985,13 @@ int main(int argc, char ** argv) {
             put("ruby_requests_total", "counter", "Finished requests.", (double) m.req_ok);
             put("ruby_request_errors_total", "counter", "Requests that ended with an error.", (double) m.req_err);
         }
+        g9_append_wave26_metrics(
+            s,
+            g_met.grammar_jump_tokens.load(std::memory_order_relaxed),
+            g_met.grammar_filter_trimmed.load(std::memory_order_relaxed),
+            g_met.tree_verify_cycles.load(std::memory_order_relaxed),
+            g_met.tree_alt_recoveries.load(std::memory_order_relaxed),
+            g_met.paged_kv_prefix_tokens.load(std::memory_order_relaxed));
         const int inf = g_met.inflight.load();
         put("llamacpp:requests_processing", "gauge", "Requests running.", std::min(inf, eng.n_slots()));
         put("llamacpp:requests_deferred", "gauge", "Requests waiting for a slot.", std::max(0, inf - eng.n_slots()));
