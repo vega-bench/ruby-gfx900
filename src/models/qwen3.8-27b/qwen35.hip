@@ -4042,7 +4042,15 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
     q4_coop_warmup();
     fuse_ = getenv("G9_NO_FUSE") == nullptr;
     emb_ = &f.at("token_embd.weight");
-    const bool tied = f.find("output.weight") == nullptr;
+    const TensorInfo * out_t = f.find("output.weight");
+    const bool tied = out_t == nullptr;
+    ts_lm_ = comm_ && !rs_ && !tied && ts_lm_on() && ts_lm_div(c0.n_vocab, comm_->n) && out_t->ne[1] == c0.n_vocab;
+    v_loc_ = ts_lm_ ? c0.n_vocab / comm_->n : c0.n_vocab;
+    v_off_ = ts_lm_ ? (int64_t) ts_rank_ * v_loc_ : 0;
+    if (ts_lm_ && ts_rank_ == 0) {
+        if (comm_->many) for (int r = 1; r < comm_->n; ++r) comm_->many->open_channel(r, 0);
+        fprintf(stderr, "g9: tensor split: output.weight sharded across %d cards (%lld rows/card, G9_TS_LM=1)\n", comm_->n, (long long) v_loc_);
+    }
     const int n_trunk = c.n_layer;
     // --mtp-file: the MTP block from another GGUF; it replaces a built-in one (the trunk's blk.<n_layer> is then not loaded)
     const bool ext_head = o.load_mtp && c.has_mtp && !o.mtp_path.empty();
@@ -4124,7 +4132,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
     if (o.share) w_.share(o.share->w_);
     else w_.load(f, is_mat,
         [&](const TensorInfo & t) {
-            if (ts_rank_ > 0 && !rs_ && (t.name == "output.weight" || t.name == "token_embd.weight")) return true;   // the head: rank 0
+            if (ts_rank_ > 0 && !rs_ && (t.name == "token_embd.weight" || (t.name == "output.weight" && !ts_lm_))) return true;   // the head: rank 0 unless sharded (G9_TS_LM)
             if (t.name == "token_embd.weight") return !tied;
             if (clef_head(t)) return true;
             if (t.name == "per_layer_token_embd.weight") return true;   // qwen4exp n-gram table: host mmap (a split model's file 2)
@@ -4308,7 +4316,8 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
         mrow_.alloc(((size_t) 7 * mrows_max_ + NB * K + 4) * 4);   // + 4 counts (k_moe_group)   // row -> token, slot -> row, 3 item lists (<= 2 mrows_max_ ints each)
         moe_check_ = getenv("G9_MOE_CHECK") != nullptr;
     }
-    logits_.alloc(std::max<size_t>(NM, BMAX) * c.n_vocab * 4);
+    const size_t log_cols = (ts_lm_ && ts_rank_ > 0) ? (size_t) v_loc_ : (size_t) c.n_vocab;
+    logits_.alloc(std::max<size_t>(NM, BMAX) * log_cols * 4);
     const size_t HW = c.qwen4 ? c.hcw() : E;   // an MTP h row
     hbuf_.alloc(NB * HW * 4);
     if (pm_ > 0) gpf_.alloc((size_t) pm_ * (2 * c.key_dim() + 2 * c.ssm_v_heads * c.ssm_state + 2 * c.ssm_v_heads) * 4);   // GDN prefill q k v g out
@@ -4322,7 +4331,11 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
     mtp_on_ = (o.load_mtp && c.has_mtp) || drafter;
     if (mtp_on_) fprintf(stderr, "qwen35: MTP head: %s%s\n", drafter ? o.mtp_path.c_str() : "built-in",
                          ext_head ? " (a separate file; the built-in head is not loaded)" : "");
-    if (mtp_on_) { mtpe_.alloc(NB * E * 4); cat_.alloc(NB * (c.qwen4 ? c.hc : 1) * 2 * E * 4); mtph_.alloc(HW * 4); mtplog_.alloc((size_t) c.n_vocab * 4); }
+    if (mtp_on_) { mtpe_.alloc(NB * E * 4); cat_.alloc(NB * (c.qwen4 ? c.hc : 1) * 2 * E * 4); mtph_.alloc(HW * 4); mtplog_.alloc(log_cols * 4); }
+#ifdef G9_GFX900
+    m9_.pk16_auto = !c.moe && !c.qwen4 && mtp_on_;
+    for (auto & sg : stages_) if (sg) sg->m9.pk16_auto = m9_.pk16_auto;
+#endif
     hpend_.alloc(HW * 4); hcat_.alloc(NB * HW * 4);
     tkv_.alloc(((size_t) ((c.n_vocab + 4095) / 4096) + 1) * 512 * 4); tki_.alloc(((size_t) ((c.n_vocab + 4095) / 4096) + 1) * 512 * 4);
     const bool direct_tk = !getenv("G9_DIRECT_COMBO") || atoi(getenv("G9_DIRECT_COMBO"));
@@ -4793,12 +4806,26 @@ void Qwen35::mvm(std::initializer_list<std::pair<std::string, float *>> mo, cons
         ++n;
     }
     if (!ok) {
-        Pk16Job pj[4]; int np = 0; bool pk[4] = {};
+        Pk16Job pj[4]; int np = 0; bool done[4] = {};
         if (nt <= mv_cols_)
-            for (int i = 0; i < n; ++i) if (pk16_use(c_, o_, rs_, *W[i])) { pj[np++] = Pk16Job{W[i], out[i], W[i]->L.N}; pk[i] = true; }
+            for (int i = 0; i < n; ++i) if (pk16_use(c_, o_, rs_, *W[i])) { pj[np++] = Pk16Job{W[i], out[i], W[i]->L.N}; done[i] = true; }
         if (np) q35_pk16_mv(pj, np, x, K, nt, st_);
+#ifdef G9_GFX900
+        if (nt <= mv_cols_) {
+            Mv9Job qj[4]; int nq = 0, qidx[4] = {}; int64_t rg_tot = 0;
+            for (int i = 0; i < n; ++i)
+                if (!done[i] && mv9_q8_on(*W[i], nt) && rg_tot + W[i]->L.n_rg <= 4096) {
+                    qj[nq] = Mv9Job{W[i], out[i], W[i]->L.N, 0}; qidx[nq++] = i; rg_tot += W[i]->L.n_rg;
+                }
+            if (nq >= 2) {
+                if (q8_src_ != x) { quantize_q8_1(x, q8_.p, K, nt, st_); q8_src_ = x; }
+                mv9(m9_, qj, nq, q8_.p, K / QK8, nullptr, 0, nullptr, 0, nt, st_);
+                for (int i = 0; i < nq; ++i) done[qidx[i]] = true;
+            }
+        }
+#endif
         int i = 0;
-        for (auto & p : mo) { if (i >= 4 || !pk[i]) mv(p.first, x, K, p.second, nt); ++i; }
+        for (auto & p : mo) { if (i >= 4 || !done[i]) mv(p.first, x, K, p.second, nt); ++i; }
         return;
     }
     gemm_->run_multi(W, n, x, K, out, nt);
@@ -4806,6 +4833,7 @@ void Qwen35::mvm(std::initializer_list<std::pair<std::string, float *>> mo, cons
 
 void Qwen35::mv(const std::string & name, const float * x, int64_t K, float * out, int nt) {
     if (rs_ && (name == "output.weight" || name == "token_embd.weight")) { rs_lm(x, out, nt); return; }
+    if (ts_lm_ && name == "output.weight") { ts_lm_head(x, out, nt); return; }
     if (ts_rank_ > 0 && (name == "output.weight" || name == "token_embd.weight")) return;
     const DevMat & W = M(name);
     if (W.L.K != K) throw std::runtime_error("qwen35: " + name + " K mismatch");
@@ -6066,7 +6094,7 @@ const float * Qwen35::prefill(const int32_t * toks, int n, bool mtp_pairs, float
                 G9_CK(hipMemcpyAsync(hpend_.p, h_n(k - 1), (size_t) E * 4, hipMemcpyDeviceToDevice, st_));
                 mtp(hcat_.as<float>(), toks + s, k, p0, false);
             }
-            if (s + k == n && k > 1) G9_CK(hipMemcpyAsync(logits_.p, logits_n(k - 1), (size_t) V * 4, hipMemcpyDeviceToDevice, st_));
+            if (s + k == n && k > 1 && (!ts_lm_ || ts_rank_ == 0)) G9_CK(hipMemcpyAsync(logits_.p, logits_n(k - 1), (size_t) V * 4, hipMemcpyDeviceToDevice, st_));
             s += k;
         }
         last_n_ = 0;
@@ -6748,8 +6776,10 @@ const float * Qwen35::mtp(const float * h, const int32_t * toks, int n, int pos0
     norm_q8(t_.as<float>(), Vv(nx + "shared_head_norm.weight"), n);
     const float * hl = xn_.as<float>() + (size_t) (n - 1) * E;
     G9_CK(hipMemcpyAsync(mtph_.p, hl, (size_t) E * 4, hipMemcpyDeviceToDevice, st_));
-    if (!want_logits || (ts_rank_ && !rs_)) return nullptr;
+    if (!want_logits) return nullptr;
     if (rs_) return rs_draft_head(hl);
+    if (ts_lm_) return ts_draft_head(hl);
+    if (ts_rank_) return nullptr;
     if (prof_lm) G9_CK(hipEventRecord(prof_lm, st_));
     const bool tied = f_.find("output.weight") == nullptr;
     return draft_head(M(tied ? "token_embd.weight" : "output.weight"), hl);
@@ -6770,6 +6800,66 @@ const float * Qwen35::draft_head(const DevMat & Wo, const float * x) {
     if (q8_src_ != x) { quantize_q8_1(x, q8_.p, E, 1, st_); q8_src_ = x; }
     mvq(Wr, mtplog_.as<float>());
     return mtplog_.as<float>();
+}
+
+void Qwen35::ts_lm_head(const float * x, float * out, int nt) {
+    const DevMat & W = M("output.weight");
+    const int64_t K = W.L.K, V = c_.n_vocab;
+    if (W.L.N != v_loc_) throw std::runtime_error("tensor split: output.weight shape mismatch");
+    const int64_t os = ts_rank_ == 0 ? V : v_loc_;
+    if (nt > mv_cols_) {
+        for (int r = 0; r < nt; r += NMAX)
+            ts_lm_head(x + (size_t) r * K, out + (size_t) r * os, std::min(NMAX, nt - r));
+        return;
+    }
+    if (pk16_use(c_, o_, rs_, W)) {
+        const Pk16Job j{&W, out, os};
+        q35_pk16_mv(&j, 1, x, K, nt, st_);
+    } else
+#ifdef G9_GFX900
+    if ((mv9_mask() & 8) && nt >= 3 && nt != 4 && nt <= MV9_COLS && mv9_ok_bf(W)) {
+        const Mv9Job j{&W, out, os, 0};
+        mv9(m9_, nullptr, 0, nullptr, 0, &j, 1, x, K, nt, st_);
+    } else
+#endif
+    if (!W.quant()) {
+        mv_f32(W, 0, x, K, out, os, nt, st_);
+    } else {
+        if (q8_src_ != x) { quantize_q8_1(x, q8_.p, K, nt, st_); q8_src_ = x; }
+        if (nt == 1) mvq(W, out);
+        else mvq8n(W, q8_.p, K / QK8, out, os, nt);
+    }
+    comm_->gather_lm(ts_rank_, out, V, out, v_loc_, nt, st_);
+}
+
+const float * Qwen35::ts_draft_head(const float * x) {
+    if (prof_lm && ts_rank_ == 0) G9_CK(hipEventRecord(prof_lm, st_));
+    const DevMat & Wo = M("output.weight");
+    if (mtp_vocab > 0 && mtp_vocab <= v_loc_) {
+        if (ts_rank_ > 0) return nullptr;
+        return draft_head(Wo, x);
+    }
+    if (mtp_vocab > v_loc_ && mtp_vocab < c_.n_vocab && comm_->n == 2) {
+        const int64_t rem = mtp_vocab - v_loc_;
+        const int64_t n1 = Wo.L.row ? rem : std::min<int64_t>((rem + 63) / 64 * 64, v_loc_);
+        DevMat Wr = Wo;
+        if (ts_rank_ == 1) {
+            Wr.L.N = n1;
+            if (!Wr.L.row) Wr.L.n_rg = (Wr.L.N + 63) / 64;
+        }
+        const int64_t E = Wr.L.K;
+        if (!Wr.quant()) mv_f32(Wr, 0, x, E, mtplog_.as<float>(), Wr.L.N, 1, st_);
+        else {
+            if (q8_src_ != x) { quantize_q8_1(x, q8_.p, E, 1, st_); q8_src_ = x; }
+            mvq(Wr, mtplog_.as<float>());
+        }
+        comm_->gather_lm(ts_rank_, mtplog_.as<float>(), c_.n_vocab, mtplog_.as<float>(), n1, 1, st_, v_loc_);
+        mtp_nlog_ = (int) (v_loc_ + n1);
+        return ts_rank_ == 0 ? mtplog_.as<float>() : nullptr;
+    }
+    ts_lm_head(x, mtplog_.as<float>(), 1);
+    mtp_nlog_ = c_.n_vocab;
+    return ts_rank_ == 0 ? mtplog_.as<float>() : nullptr;
 }
 
 // top-K, two passes of the same kernel: blocks of 1024 threads x P values held in registers, K rounds of a block

@@ -700,9 +700,12 @@ static int mv9_parts(int nq, int rg, int nsb) {
     return 1;
 }
 
-bool mv9_pk16_on() {
-    static const bool on = getenv("G9_MV9_PK16") && atoi(getenv("G9_MV9_PK16")) != 0;
-    return on;
+bool mv9_pk16_on(bool auto_on) {
+    static const int env = [] {
+        const char * e = getenv("G9_MV9_PK16");
+        return (e && *e) ? (atoi(e) != 0 ? 1 : 0) : -1;
+    }();
+    return env < 0 ? auto_on : env != 0;
 }
 
 void mv9(Mv9Buf & b, const Mv9Job * q, int nq, const void * y, int64_t ys, const Mv9Job * f, int nf, const float * x, int64_t xs, int nt,
@@ -720,7 +723,7 @@ void mv9(Mv9Buf & b, const Mv9Job * q, int nq, const void * y, int64_t ys, const
     for (int i = n; i <= MV9_JOBS; ++i) A.rg0[i] = rg;
     A.nq = nq; A.flag = b.fl.as<int>(); A.seq = b.next();
     const uint32_t pre = b.pre; b.pre = 0;   // good for one launch
-    const bool use_pk16 = mv9_pk16_on() && nq > 0 && nt >= 6;
+    const bool use_pk16 = mv9_pk16_on(b.pk16_auto) && nq > 0 && nt >= 6;
     if (nq) {
         const V4Layout & L = q[0].W->L;
         const int K = (int) L.K;
@@ -1018,11 +1021,20 @@ bool pk16_relayout(DevMat & W, DevBuf & tmp, hipStream_t s) {
     if (!pk16_type(W)) return false;
     if (!W.L.row) return pk16_ok(W);
     V4Layout L = v4_layout(W.L.type, W.L.K, W.L.N, 1);
-    if (L.rem || L.bytes != W.L.bytes) return false;
+    // Exact 1-to-1 per-row-group byte-range identity (64 * row_bytes == rg_bytes) lets us stream in <= 16 MiB chunks in place.
+    if (L.rem || L.bytes != W.L.bytes || L.rg_bytes != (size_t) 64 * W.L.row_bytes) return false;
     L.cut = W.L.cut;
-    if (tmp.n < L.bytes) { G9_CK(hipStreamSynchronize(s)); tmp.alloc(L.bytes); }
-    k_pk_relayout<<<(unsigned) L.n_rg, 256, 0, s>>>(W.mat(0), tmp.as<uint8_t>(), W.L.row_bytes, L.rg_bytes, L.W, (int) L.nsb_full);
-    G9_CK(hipMemcpyAsync((void *) W.d, tmp.p, L.bytes, hipMemcpyDeviceToDevice, s));
+    const int64_t chunk_rgs = pk16_relayout_chunk_rgs(L.rg_bytes, L.n_rg);
+    if (chunk_rgs <= 0) return false;
+    const size_t need = (size_t) chunk_rgs * L.rg_bytes;
+    if (tmp.n < need) { G9_CK(hipStreamSynchronize(s)); tmp.alloc(need); }
+    for (int64_t rg0 = 0; rg0 < L.n_rg; rg0 += chunk_rgs) {
+        const int64_t n = std::min(chunk_rgs, L.n_rg - rg0);
+        const size_t off = (size_t) rg0 * L.rg_bytes;
+        const size_t bytes = (size_t) n * L.rg_bytes;
+        k_pk_relayout<<<(unsigned) n, 256, 0, s>>>(W.mat(0) + off, tmp.as<uint8_t>(), W.L.row_bytes, L.rg_bytes, L.W, (int) L.nsb_full);
+        G9_CK(hipMemcpyAsync((void *) (W.d + off), tmp.p, bytes, hipMemcpyDeviceToDevice, s));
+    }
     G9_CK(hipStreamSynchronize(s));
     W.L = L;
     return true;

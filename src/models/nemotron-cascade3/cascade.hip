@@ -1,7 +1,9 @@
 #include "cascade.h"
 #include "comm_n.h"
 #include "dgraph.h"
+#include "g9_dot.h"
 #include "gemm.h"
+#include "kv_rotor.h"
 #include "model.h"
 #include "planner.h"
 #include "upload.h"
@@ -15,6 +17,11 @@
 #include <type_traits>
 
 namespace g9 {
+
+static_assert(cascade_kv_row_bytes(CascadeKvType::F16) == kv_rotor_row_bytes(KvQuantType::F16, CASCADE_HEAD_DIM));
+static_assert(cascade_kv_row_bytes(CascadeKvType::Q8_0) == kv_rotor_row_bytes(KvQuantType::Q8_0, CASCADE_HEAD_DIM));
+static_assert(cascade_kv_row_bytes(CascadeKvType::ROTOR4) == kv_rotor_row_bytes(KvQuantType::ROTOR4, CASCADE_HEAD_DIM));
+
 namespace {
 
 struct DevRestore {
@@ -376,6 +383,398 @@ __global__ void save(__half *dst, const float *src, int batch, const int *pos) {
     dst[size_t(blockIdx.y) * 512 + i] = __half(src[(i / 256 * batch + blockIdx.y) * 256 + i % 256]);
 }
 
+// ---- Low-bit rotated KV cache kernels (G9_KV=rotor4 / q8_0), reusing kv_rotor.h primitives (D=128, n_kvh=2, GQA=16).
+// Zero register spill on gfx900, 100% HIP-graph-safe (reads *base on device), and bit-identical across
+// decode (batch=1), verify_n (batch=1..16), and prefill (sub-batched <= 32).
+
+__constant__ KvRotorTab g_c3_kvr_tab = kv_rotor_make_tab();
+
+__device__ __forceinline__ float c3_kvr_exp(float x) {
+    constexpr float LOG2E = 1.4426950408889634f;
+#if defined(__HIP_DEVICE_COMPILE__) && __HIP_DEVICE_COMPILE__
+    return __builtin_amdgcn_exp2f(x * LOG2E);
+#else
+    return exp2f(x * LOG2E);
+#endif
+}
+
+__device__ __forceinline__ void c3_kvr_keep(uint32_t &a, uint32_t &b) {
+#if defined(__HIP_DEVICE_COMPILE__) && __HIP_DEVICE_COMPILE__
+    asm("" : "+v"(a), "+v"(b));
+#else
+    (void)a;
+    (void)b;
+#endif
+}
+
+// SO(4) + butterfly Walsh-Hadamard rotation for D = 128 (32 tuples of 4 dims in a 32-lane aligned half-wave).
+__device__ __forceinline__ void c3_kvr_butterfly(float *x, int j, int s) {
+    const bool up = (j >> s) & 1;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float o = __shfl_xor(x[i], 1 << s, 64);
+        x[i] = up ? (o - x[i]) : (x[i] + o);
+    }
+}
+
+__device__ __forceinline__ void c3_kvr_rotate(float *x, int j, int rot, int n_stage) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    if (n_stage < 0)
+        return;
+    const float in[4] = {x[0], x[1], x[2], x[3]};
+    kvr_so4(g_c3_kvr_tab.m[rot], in, x);
+#pragma unroll
+    for (int s = 0; s < 5; ++s)
+        if (s < n_stage)
+            c3_kvr_butterfly(x, j, s);
+    const float sc = kvr_stage_scale(n_stage);
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+        x[i] *= sc;
+}
+
+__device__ __forceinline__ void c3_kvr_inv_rotate(float *x, int j, int rot, int n_stage) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    if (n_stage < 0)
+        return;
+#pragma unroll
+    for (int s = 4; s >= 0; --s)
+        if (s < n_stage)
+            c3_kvr_butterfly(x, j, s);
+    const float sc = kvr_stage_scale(n_stage);
+    const float in[4] = {x[0] * sc, x[1] * sc, x[2] * sc, x[3] * sc};
+    kvr_so4_t(g_c3_kvr_tab.m[rot], in, x);
+}
+
+// Load and unpack 8 contiguous dims (8*l .. 8*l+7) of a D=128 K or V row for lane l in [0..15].
+template <KvQuantType TY>
+__device__ __forceinline__ void c3_kvr_load_open(const uint8_t *row_ptr, int l, float (&f8)[8], float &s, float &z) {
+    if constexpr (TY == KvQuantType::F16) {
+        const uint4 u = ((const uint4 *)row_ptr)[l];
+        const uint32_t w[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            f8[2 * i] = kvr_h2f((uint16_t)w[i]);
+            f8[2 * i + 1] = kvr_h2f((uint16_t)(w[i] >> 16));
+        }
+        s = 1.0f;
+        z = 0.0f;
+    } else if constexpr (TY == KvQuantType::ROTOR4) {
+        const uint32_t w0 = ((const uint32_t *)row_ptr)[l];
+        const uint32_t hdr = ((const uint32_t *)(row_ptr + 64))[l >> 3];
+        uint32_t a = w0 & 0x0F0F0F0Fu;
+        uint32_t b = (w0 >> 4) & 0x0F0F0F0Fu;
+        c3_kvr_keep(a, b);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            f8[2 * i] = (float)((a >> (8 * i)) & 255u);
+            f8[2 * i + 1] = (float)((b >> (8 * i)) & 255u);
+        }
+        s = kvr_h2f((uint16_t)hdr);
+        z = kvr_h2f((uint16_t)(hdr >> 16));
+    } else {
+        // KvQuantType::Q8_0
+        const uint2 u = ((const uint2 *)row_ptr)[l];
+        const uint32_t hdr = ((const uint32_t *)(row_ptr + 128))[l >> 3];
+        uint32_t a = u.x ^ 0x80808080u;
+        uint32_t b = u.y ^ 0x80808080u;
+        c3_kvr_keep(a, b);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            f8[i] = (float)((a >> (8 * i)) & 255u);
+            f8[i + 4] = (float)((b >> (8 * i)) & 255u);
+        }
+        s = kvr_h2f((uint16_t)hdr);
+        z = -128.0f * s;
+    }
+}
+
+// Rotate, write FP16 window row (sink + recent ring), and quantize/write-through low-bit K & V rows.
+// Grid: dim3(nb), Block: 128 threads = 2 waves (4 rows of 32 tuples = K h0, K h1, V h0, V h1).
+// Caller sub-batches nb <= CASCADE_KV_SUBBATCH (32) <= CASCADE_KV_RING (96) so every ring write is race-free.
+template <KvQuantType TY>
+__global__ void __launch_bounds__(128)
+save_kv_lowbit(uint8_t *__restrict__ kq, uint8_t *__restrict__ vq, uint16_t *__restrict__ kf,
+               uint16_t *__restrict__ vf, const float *__restrict__ src, int batch, int t0,
+               const int *__restrict__ base, int seed, int n_stage) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    constexpr size_t RB = kv_rotor_row_bytes(TY, CASCADE_HEAD_DIM);
+    const int t = t0 + int(blockIdx.x);
+    const int pos = *base + t;
+    const int row_in_tok = int(threadIdx.x) >> 5; // 0..3
+    const int is_v = row_in_tok >> 1;             // 0 (K) or 1 (V)
+    const int kvh = row_in_tok & 1;               // 0 or 1
+    const int j = int(threadIdx.x) & 31;          // tuple 0..31 -> dims 4*j..4*j+3
+
+    const float4 in =
+        ((const float4 *)(src + (size_t(is_v) * size_t(batch) + size_t(t)) * 256u + size_t(kvh) * 128u))[j];
+    float x[4] = {in.x, in.y, in.z, in.w};
+    c3_kvr_rotate(x, j, kvr_rotor_of(j, kvh, seed), n_stage);
+
+    const uint32_t h01 = (uint32_t)kvr_f2h(x[0]) | ((uint32_t)kvr_f2h(x[1]) << 16);
+    const uint32_t h23 = (uint32_t)kvr_f2h(x[2]) | ((uint32_t)kvr_f2h(x[3]) << 16);
+
+    const size_t wrow = size_t(kvr_win_row(pos, CASCADE_KV_SINK, CASCADE_KV_RING)) * 2u + size_t(kvh);
+    ((uint2 *)((is_v ? vf : kf) + wrow * 128u))[j] = make_uint2(h01, h23);
+
+    float lo = x[0], hi = x[0];
+#pragma unroll
+    for (int i = 1; i < 4; ++i) {
+        lo = x[i] < lo ? x[i] : lo;
+        hi = x[i] > hi ? x[i] : hi;
+    }
+#pragma unroll
+    for (int o = 1; o < 16; o <<= 1) {
+        const float l = __shfl_xor(lo, o, 64);
+        const float h = __shfl_xor(hi, o, 64);
+        lo = l < lo ? l : lo;
+        hi = h > hi ? h : hi;
+    }
+    const KvrQ q = kvr_fit(TY, lo, hi);
+    uint32_t *w = (uint32_t *)((is_v ? vq : kq) + (size_t(pos) * 2u + size_t(kvh)) * RB);
+    if constexpr (TY == KvQuantType::ROTOR4) {
+        const uint32_t c = kvr_code4(x[0], q) | (kvr_code4(x[1], q) << 4) | (kvr_code4(x[2], q) << 8) |
+                           (kvr_code4(x[3], q) << 12);
+        const uint32_t c1 = __shfl_xor(c, 1, 64);
+        if (!(j & 1))
+            w[j >> 1] = c | (c1 << 16);
+        if (!(j & 15))
+            w[16 + (j >> 4)] = q.hdr;
+    } else {
+        w[j] = ((uint32_t)kvr_code8(x[0], q) & 255u) | (((uint32_t)kvr_code8(x[1], q) & 255u) << 8) |
+               (((uint32_t)kvr_code8(x[2], q) & 255u) << 16) | (((uint32_t)kvr_code8(x[3], q) & 255u) << 24);
+        if (!(j & 15))
+            w[32 + (j >> 4)] = q.hdr;
+    }
+}
+
+// Low-bit rotated online-softmax attention for Cascade-3 (D=128, n_q=32, n_kvh=2, GQA=16, no RoPE).
+// Grid: dim3(32, nb), Block: 512 threads = 8 waves x 4 sub-waves of 16 lanes (32 parallel key streams/head).
+// Key partition depends ONLY on absolute position `pos = *base + t`, guaranteeing bit-exact parity across
+// decode (batch=1, HIP-graphed), verify_n (batch=1..16), and prefill (sub-batched <= 32).
+template <KvQuantType TY>
+__global__ void __launch_bounds__(512)
+attention_lowbit(float *__restrict__ out, const float *__restrict__ q, const uint8_t *__restrict__ kq,
+                 const uint8_t *__restrict__ vq, const uint16_t *__restrict__ kf, const uint16_t *__restrict__ vf,
+                 int t0, const int *__restrict__ base, int seed, int n_stage) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    constexpr size_t RB = kv_rotor_row_bytes(TY, CASCADE_HEAD_DIM);
+    constexpr float SCALE = 0.08838834765f; // 1 / sqrt(128), matches f16 attention
+    constexpr float NONE_M = -3e30f;
+
+    __shared__ float sq[CASCADE_HEAD_DIM];
+    __shared__ float partial_o[8][CASCADE_HEAD_DIM];
+    __shared__ float partial_m[8];
+    __shared__ float partial_l[8];
+
+    const int t = t0 + int(blockIdx.y);
+    const int pos = *base + t;
+    const int n = pos + 1;
+    const int h = int(blockIdx.x);
+    const int kvh = h / CASCADE_GQA;
+    const int tid = int(threadIdx.x);
+    const int wave = tid >> 6;           // 0..7
+    const int lane = tid & 63;           // 0..63
+    const int sub = lane >> 4;           // 0..3 (4 keys per wave)
+    const int l = lane & 15;             // 0..15 (8 dims per lane: 8*l .. 8*l+7)
+    const int sw_id = (wave << 2) + sub; // 0..31
+
+    // 1. Rotate Q in wave 0 (all 64 lanes active for shuffles; lanes 0..31 load/store).
+    if (wave == 0) {
+        const int j = lane & 31;
+        float x[4] = {0.f, 0.f, 0.f, 0.f};
+        if (lane < 32) {
+            const float4 qv = ((const float4 *)(q + size_t(t) * 4096u + size_t(h) * 128u))[j];
+            x[0] = qv.x;
+            x[1] = qv.y;
+            x[2] = qv.z;
+            x[3] = qv.w;
+        }
+        c3_kvr_rotate(x, j, kvr_rotor_of(j, kvh, seed), n_stage);
+        if (lane < 32) {
+            ((float4 *)sq)[j] = make_float4(x[0], x[1], x[2], x[3]);
+        }
+    }
+    __syncthreads();
+
+    float qr[8];
+    float qs = 0.f;
+    {
+        const float4 *qp = (const float4 *)sq + (l << 1);
+        const float4 qa = qp[0], qb = qp[1];
+        qr[0] = qa.x * SCALE;
+        qr[1] = qa.y * SCALE;
+        qr[2] = qa.z * SCALE;
+        qr[3] = qa.w * SCALE;
+        qr[4] = qb.x * SCALE;
+        qr[5] = qb.y * SCALE;
+        qr[6] = qb.z * SCALE;
+        qr[7] = qb.w * SCALE;
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+            qs += qr[i];
+    }
+
+    float m = NONE_M;
+    float l_sum = 0.f;
+    float z_acc = 0.f;
+    float o[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    const int sink = min(CASCADE_KV_SINK, n);
+    const int rec = max(sink, n - CASCADE_KV_RECENT);
+
+    auto accum_lowbit = [&](int key_pos) {
+        const size_t row_off = (size_t(key_pos) * 2u + size_t(kvh)) * RB;
+        float kf8[8], ks, kz;
+        c3_kvr_load_open<TY>(kq + row_off, l, kf8, ks, kz);
+
+        float dot = qr[0] * kf8[0];
+#pragma unroll
+        for (int i = 1; i < 8; ++i)
+            dot = fmaf(qr[i], kf8[i], dot);
+        dot = fmaf(ks, dot, kz * qs);
+        const float sc = g9_sum16(dot);
+
+        if (l_sum == 0.f || sc > m) {
+            const float a = l_sum > 0.f ? c3_kvr_exp(m - sc) : 0.f;
+            m = sc;
+            l_sum *= a;
+            z_acc *= a;
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+                o[i] *= a;
+        }
+        const float w = c3_kvr_exp(sc - m);
+        l_sum += w;
+
+        float vf8[8], vs, vz;
+        c3_kvr_load_open<TY>(vq + row_off, l, vf8, vs, vz);
+        const float ws = w * vs;
+        z_acc = fmaf(w, vz, z_acc);
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+            o[i] = fmaf(ws, vf8[i], o[i]);
+    };
+
+    auto accum_f16 = [&](int key_pos) {
+        const size_t wrow = size_t(kvr_win_row(key_pos, CASCADE_KV_SINK, CASCADE_KV_RING)) * 2u + size_t(kvh);
+        float kf8[8], ks, kz;
+        c3_kvr_load_open<KvQuantType::F16>((const uint8_t *)(kf + wrow * 128u), l, kf8, ks, kz);
+
+        float dot = qr[0] * kf8[0];
+#pragma unroll
+        for (int i = 1; i < 8; ++i)
+            dot = fmaf(qr[i], kf8[i], dot);
+        const float sc = g9_sum16(dot);
+
+        if (l_sum == 0.f || sc > m) {
+            const float a = l_sum > 0.f ? c3_kvr_exp(m - sc) : 0.f;
+            m = sc;
+            l_sum *= a;
+            z_acc *= a;
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+                o[i] *= a;
+        }
+        const float w = c3_kvr_exp(sc - m);
+        l_sum += w;
+
+        float vf8[8], vs, vz;
+        c3_kvr_load_open<KvQuantType::F16>((const uint8_t *)(vf + wrow * 128u), l, vf8, vs, vz);
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+            o[i] = fmaf(w, vf8[i], o[i]);
+    };
+
+    // 2. Scan low-bit keys [sink, rec) across 32 parallel sub-waves.
+#pragma clang loop unroll(disable)
+    for (int j = sink + sw_id; j < rec; j += 32) {
+        accum_lowbit(j);
+    }
+
+    // 3. Scan FP16 window keys [0, sink) U [rec, n) across 32 parallel sub-waves.
+    const int nf = sink + (n - rec);
+#pragma clang loop unroll(disable)
+    for (int f = sw_id; f < nf; f += 32) {
+        const int key_pos = (f < sink) ? f : (rec + (f - sink));
+        accum_f16(key_pos);
+    }
+
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+        o[i] += z_acc;
+
+    // 4. Merge 4 sub-waves within each wave (all 64 lanes active).
+#pragma unroll
+    for (int off = 16; off < 64; off <<= 1) {
+        const float m_o = __shfl_xor(m, off, 64);
+        const float l_o = __shfl_xor(l_sum, off, 64);
+        const float m_new = (l_sum > 0.f && l_o > 0.f) ? fmaxf(m, m_o) : (l_o > 0.f ? m_o : m);
+        const float a = l_sum > 0.f ? c3_kvr_exp(m - m_new) : 0.f;
+        const float b_w = l_o > 0.f ? c3_kvr_exp(m_o - m_new) : 0.f;
+        m = m_new;
+        l_sum = l_sum * a + l_o * b_w;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float oo = __shfl_xor(o[i], off, 64);
+            o[i] = o[i] * a + oo * b_w;
+        }
+    }
+
+    if (lane < 16) {
+        float4 *po = (float4 *)partial_o[wave] + (lane << 1);
+        po[0] = make_float4(o[0], o[1], o[2], o[3]);
+        po[1] = make_float4(o[4], o[5], o[6], o[7]);
+    }
+    if (lane == 0) {
+        partial_m[wave] = m;
+        partial_l[wave] = l_sum;
+    }
+    __syncthreads();
+
+    // 5. Merge 8 waves & inverse-rotate R^T in wave 0 (all 64 lanes active for shuffles; lanes 0..31 write out).
+    if (wave == 0) {
+        float mx = NONE_M;
+        for (int w = 0; w < 8; ++w) {
+            if (partial_l[w] > 0.f)
+                mx = fmaxf(mx, partial_m[w]);
+        }
+        const int j = lane & 31;
+        float acc[4] = {0.f, 0.f, 0.f, 0.f};
+        float sum_l = 0.f;
+        if (lane < 32) {
+            for (int w = 0; w < 8; ++w) {
+                if (partial_l[w] > 0.f) {
+                    const float wt = c3_kvr_exp(partial_m[w] - mx);
+                    sum_l = fmaf(partial_l[w], wt, sum_l);
+                    const float4 pv = ((const float4 *)partial_o[w])[j];
+                    acc[0] = fmaf(wt, pv.x, acc[0]);
+                    acc[1] = fmaf(wt, pv.y, acc[1]);
+                    acc[2] = fmaf(wt, pv.z, acc[2]);
+                    acc[3] = fmaf(wt, pv.w, acc[3]);
+                }
+            }
+            const float inv = sum_l > 0.f ? 1.f / sum_l : 0.f;
+            acc[0] *= inv;
+            acc[1] *= inv;
+            acc[2] *= inv;
+            acc[3] *= inv;
+        }
+        c3_kvr_inv_rotate(acc, j, kvr_rotor_of(j, kvh, seed), n_stage);
+        if (lane < 32) {
+            ((float4 *)(out + size_t(t) * 4096u + size_t(h) * 128u))[j] = make_float4(acc[0], acc[1], acc[2], acc[3]);
+        }
+    }
+}
+
 // Bit-exact argmax over each row of verify_logits [K][vocab], matching std::max_element (lowest index wins ties).
 // Writes -1 if any entry in the row is nonfinite.
 __global__ void verify_argmax_kernel(const float *logits, int32_t *out_ids, int vocab) {
@@ -431,7 +830,8 @@ __global__ void verify_argmax_kernel(const float *logits, int32_t *out_ids, int 
 constexpr size_t recurrent = CASCADE_SSM_RECURRENT_FLOATS;
 
 size_t validate_breakdown(const GGUFFile &f, const ModelConfig &mc, std::vector<const TensorInfo *> &tensors,
-                          std::vector<CascadeLayerCost> &layer_costs, uint64_t &embed_bytes, uint64_t &head_bytes) {
+                          std::vector<CascadeLayerCost> &layer_costs, uint64_t &embed_bytes, uint64_t &head_bytes,
+                          bool host_embd = cascade_host_embd_env(), CascadeKvType kv_type = cascade_kv_env()) {
     const auto &c = mc.qwen;
     tensors.clear();
     layer_costs.assign(CASCADE_N_LAYER, CascadeLayerCost{});
@@ -489,15 +889,18 @@ size_t validate_breakdown(const GGUFFile &f, const ModelConfig &mc, std::vector<
 
     head_bytes += require_bytes("output.weight", 2688, 131072, 1);
     head_bytes += require_bytes("output_norm.weight", 2688, 1, 1, GGML_TYPE_F32);
-    embed_bytes += require_bytes("token_embd.weight", 2688, 131072, 1);
+    const uint64_t raw_embed_bytes = require_bytes("token_embd.weight", 2688, 131072, 1);
+    // When G9_CASCADE_HOST_EMBD=1 (default), token_embd.weight lives in zero-copy pinned host RAM (0 VRAM).
+    embed_bytes = host_embd ? 0ull : raw_embed_bytes;
 
+    const uint64_t attn_kv_tok = cascade_kv_per_tok(kv_type);
     uint64_t total_bytes = embed_bytes + head_bytes;
     for (int i = 0; i < CASCADE_N_LAYER; i++) {
         const char kind = CASCADE_LAYER_PATTERN[i];
         auto &lc = layer_costs[i];
         lc.kind = kind;
         lc.state_bytes = kind == 'S' ? CASCADE_SSM_LAYER_BYTES : 0;
-        lc.kv_per_tok = kind == 'A' ? CASCADE_ATTN_KV_PER_TOK : 0;
+        lc.kv_per_tok = kind == 'A' ? attn_kv_tok : 0;
         std::string p = "blk." + std::to_string(i) + ".";
         if (kind == 'S') {
             lc.weight_bytes += require_bytes(p + "attn_norm.weight", 2688, 1, 1, GGML_TYPE_F32);
@@ -557,17 +960,12 @@ void query_devs_mem(const std::vector<int> &devs, std::vector<uint64_t> &free_b,
 
 CascadeSplitPlan resolve_split_plan(const GGUFFile &f, const ModelConfig &mc, int want_ctx, bool query_gpu,
                                     bool *auto_selected = nullptr) {
+    CascadePlanOpts opts =
+        cascade_plan_opts_from_env(want_ctx, mc.qwen.n_ctx_train > 0 ? mc.qwen.n_ctx_train : 1048576);
     std::vector<const TensorInfo *> tensors;
     std::vector<CascadeLayerCost> layer_costs;
     uint64_t embed_bytes = 0, head_bytes = 0;
-    validate_breakdown(f, mc, tensors, layer_costs, embed_bytes, head_bytes);
-
-    CascadePlanOpts opts;
-    opts.want_ctx = want_ctx;
-    opts.ctx_cap = mc.qwen.n_ctx_train > 0 ? mc.qwen.n_ctx_train : 1048576;
-    opts.scratch_bytes = CASCADE_SCRATCH_BYTES;
-    opts.reserve_bytes = CASCADE_RESERVE_BYTES;
-    opts.spec_buffers = true;
+    validate_breakdown(f, mc, tensors, layer_costs, embed_bytes, head_bytes, opts.host_embd, opts.kv_type);
 
     if (auto_selected)
         *auto_selected = false;
@@ -624,27 +1022,35 @@ CascadeSplitPlan resolve_split_plan(const GGUFFile &f, const ModelConfig &mc, in
 std::string format_plan_summary(const CascadeSplitPlan &plan, int ctx) {
     std::ostringstream o;
     o.precision(3);
+    const char *kvn = cascade_kv_name(plan.kv_type);
     if (plan.stages.size() == 1) {
         const auto &st = plan.stages[0];
-        const size_t kv_bytes = size_t(ctx) * st.kv_per_tok;
+        const size_t kv_bytes = size_t(ctx) * st.kv_per_tok + size_t(st.kv_window_bytes);
         const size_t tot = st.weights + st.state_bytes + st.state_bak_bytes + kv_bytes + st.scratch;
-        o << "Cascade memory plan (card " << st.dev << "): weights " << st.weights / 1e9 << " GB, ctx " << ctx
-          << " KV " << kv_bytes / 1e9 << " GB, state " << st.state_bytes / 1e6 << " MB (+snapshot "
-          << st.state_bak_bytes / 1e6 << " MB), scratch " << st.scratch / 1e6 << " MB = " << tot / 1e9 << " GB";
+        o << "Cascade memory plan (card " << st.dev << ", kv=" << kvn
+          << (plan.host_embd ? ", host_embd" : "") << (plan.host_state_bak ? ", host_bak" : "")
+          << ", chunk=" << plan.eff_chunk << ", reserve=" << (st.reserve >> 20) << " MiB): weights "
+          << st.weights / 1e9 << " GB, ctx " << ctx << " KV " << kv_bytes / 1e9 << " GB, state "
+          << st.state_bytes / 1e6 << " MB (+snapshot " << st.state_bak_bytes / 1e6 << " MB), scratch "
+          << st.scratch / 1e6 << " MB = " << tot / 1e9 << " GB";
         return o.str();
     }
     o << "Cascade pipeline split (" << plan.stages.size() << " stages, cuts";
     for (size_t i = 0; i < plan.cuts.size(); ++i)
         o << (i ? "," : " ") << plan.cuts[i];
-    o << (plan.explicit_cuts ? " explicit" : " auto-balanced") << "):\n";
+    o << (plan.explicit_cuts ? " explicit" : " auto-balanced") << ", kv=" << kvn
+      << (plan.host_embd ? ", host_embd" : "") << (plan.host_state_bak ? ", host_bak" : "")
+      << ", chunk=" << plan.eff_chunk << ", reserve=" << (plan.stages[0].reserve >> 20) << " MiB):\n";
     for (const auto &st : plan.stages) {
-        const size_t kv_bytes = size_t(ctx) * st.kv_per_tok;
+        const size_t kv_bytes = size_t(ctx) * st.kv_per_tok + size_t(st.kv_window_bytes);
         const size_t tot = st.weights + st.state_bytes + st.state_bak_bytes + kv_bytes + st.scratch;
         o << "  stage " << st.stage << " (card " << st.dev << "): layers [" << st.lo << ", " << st.hi << ") "
           << "(" << st.n_ssm << "S/" << st.n_attn << "A/" << st.n_moe << "E"
-          << (st.has_embed ? "+embed" : "") << (st.has_head ? "+head" : "") << "), "
+          << (st.has_embed ? (st.host_embed ? "+host_embed" : "+embed") : "")
+          << (st.has_head ? "+head" : "") << "), "
           << "weights " << st.weights / 1e9 << " GB, KV " << kv_bytes / 1e6 << " MB, state "
-          << st.state_bytes / 1e6 << "x2 MB, total " << tot / 1e9 << " / " << st.free_bytes / 1e9 << " GB free";
+          << st.state_bytes / 1e6 << (st.host_state_bak ? " MB (+host_bak)" : "x2 MB") << ", total "
+          << tot / 1e9 << " / " << st.free_bytes / 1e9 << " GB free";
         if (st.stage + 1 < int(plan.stages.size()))
             o << "\n";
     }
@@ -678,11 +1084,16 @@ struct Cascade::Engine {
         Layer layers[CASCADE_N_LAYER]{};
         Weights weights;
         DevBuf embedding;
+        void *embedding_host = nullptr;      // pinned mapped host token_embd.weight when G9_CASCADE_HOST_EMBD=1
+        const float *embedding_dev = nullptr; // GPU-addressable pointer (VRAM or zero-copy mapped host)
         DevBuf input;
         DevBuf work;
         DevBuf state;
         DevBuf state_bak;
+        void *state_bak_host = nullptr;      // pinned host state_bak when G9_CASCADE_HOST_BAK=1
         DevBuf kv;
+        size_t kv_layer_bytes = 0;
+        size_t kv_q_half_bytes = 0;
         DevBuf d_seq;
         DevBuf verify_logits;
         DevBuf verify_argmax_buf;
@@ -700,6 +1111,11 @@ struct Cascade::Engine {
     std::unique_ptr<CommN> comm;
     uint32_t comm_seq = 0;
     int type = 0;
+    CascadeKvType kv_type = CascadeKvType::F16;
+    bool host_embd = true;
+    bool host_state_bak = false;
+    int eff_chunk = CASCADE_CHUNK;
+    size_t scratch_bytes_alloc = CASCADE_SCRATCH_BYTES;
     bool wide = false, even = false, mixed = false;
 
     Engine(const GGUFFile &f, const CascadeSplitPlan &split_plan, int ctx) : plan(split_plan) {
@@ -708,6 +1124,11 @@ struct Cascade::Engine {
         // The mixed Q5_0/Q5_1 family needs separate affine offsets. Uniform
         // Q5_1 keeps the shared packed kernels, which have lower KLD there.
         type = emb.type;
+        kv_type = plan.kv_type;
+        host_embd = plan.host_embd;
+        host_state_bak = plan.host_state_bak;
+        eff_chunk = std::max(CASCADE_SPEC_MAX, std::min(CASCADE_CHUNK, plan.eff_chunk));
+        scratch_bytes_alloc = cascade_scratch_bytes(eff_chunk);
         mixed = type == GGML_TYPE_Q5_0;
         even = type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q5_1 || type == GGML_TYPE_IQ4_NL;
         // Wide GEMM is opt-in: its activation arithmetic differs from the
@@ -733,18 +1154,54 @@ struct Cascade::Engine {
                 st.has_head = sp.has_head;
 
                 G9_CK(hipSetDevice(st.dev));
-                st.work.alloc(CASCADE_SCRATCH_BYTES);
+                st.work.alloc(scratch_bytes_alloc);
                 if (st.n_ssm > 0) {
                     const size_t sb = size_t(st.n_ssm) * CASCADE_SSM_LAYER_BYTES;
                     st.state.alloc(sb);
-                    st.state_bak.alloc(sb);
+                    if (host_state_bak) {
+                        G9_CK(hipHostMalloc(&st.state_bak_host, sb, hipHostMallocPortable));
+                    } else {
+                        st.state_bak.alloc(sb);
+                    }
                 }
-                if (st.n_attn > 0)
-                    st.kv.alloc(size_t(ctx) * size_t(st.n_attn) * CASCADE_ATTN_KV_PER_TOK);
+                if (st.n_attn > 0) {
+                    if (kv_type == CascadeKvType::F16) {
+                        st.kv_q_half_bytes = 0;
+                        st.kv_layer_bytes = size_t(ctx) * CASCADE_ATTN_KV_PER_TOK;
+                    } else {
+                        st.kv_q_half_bytes =
+                            cascade_align256(size_t(ctx) * size_t(CASCADE_N_KV_HEAD) * cascade_kv_row_bytes(kv_type));
+                        st.kv_layer_bytes = 2u * st.kv_q_half_bytes + cascade_kv_window_bytes(kv_type);
+                    }
+                    st.kv.alloc(size_t(st.n_attn) * st.kv_layer_bytes);
+                }
                 if (st.has_embed) {
-                    st.embedding.alloc(emb.nbytes);
-                    upload_pageable(st.embedding.p, f.data(emb), emb.nbytes, nullptr);
-                    st.input.alloc(size_t(CASCADE_CHUNK) * 4);
+                    if (host_embd) {
+                        unsigned hflags = hipHostMallocMapped | hipHostMallocPortable;
+#ifdef hipHostMallocNonCoherent
+                        hflags |= hipHostMallocNonCoherent;
+#endif
+                        void *hp = nullptr;
+                        hipError_t he = hipHostMalloc(&hp, emb.nbytes, hflags);
+#ifdef hipHostMallocNonCoherent
+                        if (he != hipSuccess)
+                            he = hipHostMalloc(&hp, emb.nbytes, hipHostMallocMapped | hipHostMallocPortable);
+#endif
+                        G9_CK(he);
+                        std::memcpy(hp, f.data(emb), emb.nbytes);
+                        void *dp = nullptr;
+                        G9_CK(hipHostGetDevicePointer(&dp, hp, 0));
+                        st.embedding_host = hp;
+                        st.embedding_dev = static_cast<const float *>(dp);
+                        fprintf(stderr,
+                                "Cascade: token_embd.weight zero-copy pinned host (%.1f MiB VRAM saved on card %d)\n",
+                                double(emb.nbytes) / (1024.0 * 1024.0), st.dev);
+                    } else {
+                        st.embedding.alloc(emb.nbytes);
+                        upload_pageable(st.embedding.p, f.data(emb), emb.nbytes, nullptr);
+                        st.embedding_dev = st.embedding.as<const float>();
+                    }
+                    st.input.alloc(size_t(eff_chunk) * 4u);
                 }
                 if (st.has_head) {
                     st.verify_logits.alloc(CASCADE_VERIFY_LOGITS_BYTES);
@@ -817,7 +1274,7 @@ struct Cascade::Engine {
             }
 
             if (S > 1) {
-                comm = std::make_unique<CommN>(plan.devs, size_t(CASCADE_CHUNK) * CASCADE_N_EMBD);
+                comm = std::make_unique<CommN>(plan.devs, size_t(eff_chunk) * CASCADE_N_EMBD);
                 for (int s = 0; s < S - 1; ++s)
                     comm->open_channel(s, s + 1);
                 fprintf(stderr, "Cascade: CommN pipeline transport ready (%s, graph_safe=%d)\n",
@@ -868,10 +1325,19 @@ struct Cascade::Engine {
             stp->verify_logits.release();
             stp->d_seq.release();
             stp->kv.release();
+            if (stp->state_bak_host) {
+                (void)hipHostFree(stp->state_bak_host);
+                stp->state_bak_host = nullptr;
+            }
             stp->state_bak.release();
             stp->state.release();
             stp->work.release();
             stp->input.release();
+            if (stp->embedding_host) {
+                (void)hipHostFree(stp->embedding_host);
+                stp->embedding_host = nullptr;
+            }
+            stp->embedding_dev = nullptr;
             stp->embedding.release();
         }
         stages.clear();
@@ -919,6 +1385,14 @@ void Cascade::reset() {
         G9_CK(hipSetDevice(stp->dev));
         if (stp->state.n > 0)
             G9_CK(hipMemsetAsync(stp->state.p, 0, stp->state.n, stp->stream));
+        if (engine->kv_type != CascadeKvType::F16 && stp->n_attn > 0) {
+            const size_t win_bytes = cascade_kv_window_bytes(engine->kv_type);
+            for (int i = 0; i < stp->n_attn; ++i) {
+                uint8_t *win_ptr =
+                    stp->kv.as<uint8_t>() + size_t(i) * stp->kv_layer_bytes + 2u * stp->kv_q_half_bytes;
+                G9_CK(hipMemsetAsync(win_ptr, 0, win_bytes, stp->stream));
+            }
+        }
     }
 }
 
@@ -954,6 +1428,14 @@ int64_t Cascade::graph_replays() const {
     return total;
 }
 
+CascadeKvType Cascade::kv_type() const { return engine->kv_type; }
+
+bool Cascade::host_embed() const { return engine->host_embd; }
+
+bool Cascade::host_state_bak() const { return engine->host_state_bak; }
+
+int Cascade::eff_chunk() const { return engine->eff_chunk; }
+
 std::vector<StateRegion> Cascade::state_regions() const {
     std::vector<StateRegion> out;
     for (size_t s = 0; s < engine->stages.size(); ++s) {
@@ -972,14 +1454,22 @@ std::vector<char> Cascade::snapshot_state() const {
     spec_.ensure_idle("snapshot_state");
     DevRestore dev_guard;
     engine->sync_all();
-    const size_t rowBytes = spec_.history.size() * CASCADE_ATTN_KV_PER_TOK;
+    const size_t n_tok = spec_.history.size();
+    const bool lowbit = engine->kv_type != CascadeKvType::F16;
+    const size_t q_half_live = lowbit ? n_tok * size_t(CASCADE_N_KV_HEAD) * cascade_kv_row_bytes(engine->kv_type) : 0u;
+    const int sink = lowbit ? std::min<int>(CASCADE_KV_SINK, int(n_tok)) : 0;
+    const int rec = lowbit ? std::max<int>(sink, int(n_tok) - CASCADE_KV_RECENT) : 0;
+    const int n_live_win = lowbit ? (sink + (int(n_tok) - rec)) : 0;
+    constexpr size_t win_row_bytes = size_t(CASCADE_N_KV_HEAD) * size_t(CASCADE_HEAD_DIM) * 2u; // 512 B per half
+    const size_t per_attn_bytes =
+        lowbit ? (2u * q_half_live + 2u * size_t(n_live_win) * win_row_bytes) : (n_tok * CASCADE_ATTN_KV_PER_TOK);
     size_t total_state = 0;
     size_t total_attn = 0;
     for (const auto &stp : engine->stages) {
         total_state += stp->state.n;
         total_attn += size_t(stp->n_attn);
     }
-    std::vector<char> bytes(total_state + total_attn * rowBytes + size_t(CASCADE_N_VOCAB) * sizeof(float));
+    std::vector<char> bytes(total_state + total_attn * per_attn_bytes + size_t(CASCADE_N_VOCAB) * sizeof(float));
     char *p = bytes.data();
     for (const auto &stp : engine->stages) {
         if (stp->state.n == 0)
@@ -988,14 +1478,42 @@ std::vector<char> Cascade::snapshot_state() const {
         G9_CK(hipMemcpy(p, stp->state.p, stp->state.n, hipMemcpyDeviceToHost));
         p += stp->state.n;
     }
+    std::vector<char> win_tmp;
+    if (lowbit && n_live_win > 0)
+        win_tmp.resize(cascade_kv_window_bytes(engine->kv_type));
     for (const auto &stp : engine->stages) {
-        if (stp->n_attn == 0 || rowBytes == 0)
+        if (stp->n_attn == 0 || per_attn_bytes == 0)
             continue;
         G9_CK(hipSetDevice(stp->dev));
         for (int i = 0; i < stp->n_attn; ++i) {
-            G9_CK(hipMemcpy(p, stp->kv.as<char>() + size_t(i) * size_t(capacity) * CASCADE_ATTN_KV_PER_TOK, rowBytes,
-                            hipMemcpyDeviceToHost));
-            p += rowBytes;
+            if (!lowbit) {
+                G9_CK(hipMemcpy(p, stp->kv.as<char>() + size_t(i) * size_t(capacity) * CASCADE_ATTN_KV_PER_TOK,
+                                per_attn_bytes, hipMemcpyDeviceToHost));
+                p += per_attn_bytes;
+            } else {
+                const char *layer_base = stp->kv.as<char>() + size_t(i) * stp->kv_layer_bytes;
+                if (q_half_live > 0) {
+                    G9_CK(hipMemcpy(p, layer_base, q_half_live, hipMemcpyDeviceToHost));
+                    p += q_half_live;
+                    G9_CK(hipMemcpy(p, layer_base + stp->kv_q_half_bytes, q_half_live, hipMemcpyDeviceToHost));
+                    p += q_half_live;
+                }
+                if (n_live_win > 0) {
+                    const size_t wh = cascade_kv_win_half_bytes();
+                    G9_CK(hipMemcpy(win_tmp.data(), layer_base + 2u * stp->kv_q_half_bytes, 2u * wh,
+                                    hipMemcpyDeviceToHost));
+                    // Copy only live sink [0..sink) and recent [rec..n_tok) rows so stale speculative ring slots are excluded.
+                    for (int half = 0; half < 2; ++half) {
+                        const char *src_h = win_tmp.data() + size_t(half) * wh;
+                        for (int f = 0; f < n_live_win; ++f) {
+                            const int key_pos = f < sink ? f : rec + (f - sink);
+                            const int wrow = kvr_win_row(key_pos, CASCADE_KV_SINK, CASCADE_KV_RING);
+                            std::memcpy(p, src_h + size_t(wrow) * win_row_bytes, win_row_bytes);
+                            p += win_row_bytes;
+                        }
+                    }
+                }
+            }
         }
     }
     const auto &last = *engine->stages.back();
@@ -1024,7 +1542,7 @@ FitCards Cascade::fit_cards(const GGUFFile &f, const ModelConfig &mc, bool card)
         p.weights = size_t(st.weights);
         p.per_token = size_t(st.kv_per_tok);
         p.per_slot = size_t(st.state_bytes);
-        p.fixed = size_t(st.state_bak_bytes + st.scratch + st.reserve);
+        p.fixed = size_t(st.state_bak_bytes + st.kv_window_bytes + st.scratch + st.reserve);
         p.free = size_t(st.free_bytes);
         p.total = size_t(st.total_bytes);
 
@@ -1088,8 +1606,12 @@ void Cascade::read(const int32_t *tokens, int n, bool logits) {
     for (int i = 0; i < n; i++)
         if (tokens[i] < 0 || tokens[i] >= n_vocab())
             throw std::out_of_range("Cascade token");
-    forward(tokens, n, logits, /*all_logits=*/false, /*allow_wide=*/engine->wide);
-    spec_.push_history(tokens, n);
+    const int step = engine->eff_chunk;
+    for (int off = 0; off < n; off += step) {
+        const int take = std::min(step, n - off);
+        forward(tokens + off, take, logits && (off + take == n), /*all_logits=*/false, /*allow_wide=*/engine->wide);
+        spec_.push_history(tokens + off, take);
+    }
 }
 
 void Cascade::rewind(size_t pos) {
@@ -1110,12 +1632,13 @@ bool Cascade::prefill(const std::vector<int32_t> &tokens, const std::function<bo
     for (auto t : tokens)
         if (t < 0 || t >= n_vocab())
             throw std::out_of_range("Cascade token");
-    for (size_t i = 0; i < tokens.size(); i += chunk) {
+    const int step = engine->eff_chunk;
+    for (size_t i = 0; i < tokens.size(); i += size_t(step)) {
         if (cancelled && cancelled()) {
             reset();
             return false;
         }
-        int n = int(std::min<size_t>(chunk, tokens.size() - i));
+        int n = int(std::min<size_t>(size_t(step), tokens.size() - i));
         forward(tokens.data() + i, n, i + size_t(n) == tokens.size(), /*all_logits=*/false,
                 /*allow_wide=*/engine->wide);
         spec_.push_history(tokens.data() + i, n);
@@ -1154,12 +1677,18 @@ void Cascade::verify_n(const int32_t *tokens, int K) {
     spec_.begin_verify(tokens, K);
     try {
         DevRestore dev_guard;
-        // Snapshot SSM/conv recurrent states via fast HBM2 D2D copy (~50 us / card on MI25).
+        // Snapshot SSM/conv recurrent states (HBM2 D2D ~50 us, or pinned host D2H < 2 ms when G9_CASCADE_HOST_BAK=1).
         for (auto &stp : engine->stages) {
             if (stp->state.n == 0)
                 continue;
             G9_CK(hipSetDevice(stp->dev));
-            G9_CK(hipMemcpyAsync(stp->state_bak.p, stp->state.p, stp->state.n, hipMemcpyDeviceToDevice, stp->stream));
+            if (stp->state_bak_host) {
+                G9_CK(hipMemcpyAsync(stp->state_bak_host, stp->state.p, stp->state.n, hipMemcpyDeviceToHost,
+                                     stp->stream));
+            } else {
+                G9_CK(hipMemcpyAsync(stp->state_bak.p, stp->state.p, stp->state.n, hipMemcpyDeviceToDevice,
+                                     stp->stream));
+            }
         }
         // Always disable wide GEMM so verify_n matches sequential decode() bit-for-bit across all K = 1..16.
         forward(tokens, K, /*output=*/true, /*all_logits=*/true, /*allow_wide=*/false);
@@ -1231,7 +1760,13 @@ void Cascade::commit_verify(int n_accept) {
             if (stp->state.n == 0)
                 continue;
             G9_CK(hipSetDevice(stp->dev));
-            G9_CK(hipMemcpyAsync(stp->state.p, stp->state_bak.p, stp->state.n, hipMemcpyDeviceToDevice, stp->stream));
+            if (stp->state_bak_host) {
+                G9_CK(hipMemcpyAsync(stp->state.p, stp->state_bak_host, stp->state.n, hipMemcpyHostToDevice,
+                                     stp->stream));
+            } else {
+                G9_CK(hipMemcpyAsync(stp->state.p, stp->state_bak.p, stp->state.n, hipMemcpyDeviceToDevice,
+                                     stp->stream));
+            }
         }
         if (act.replay_n > 0) {
             // Replay tokens[0..n_accept-1] from pos0 (without computing lm_head; exact logits are already in verify_logits).
@@ -1285,16 +1820,14 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output, bool all_lo
         auto run = [&] {
             // Each expert wastes at most seven rows when both item widths are
             // powers of two <= 8. Only real rows appear in the inverse map.
-            constexpr int padded = chunk * 6 + 128 * 7;
-            auto logits = st.work.as<float>(), x = logits + 131072, y = x + chunk * 2688, z = y + chunk * 2688,
-                 a = z + chunk * 2688, b = a + chunk * 10304, c = b + padded * 1856, qbuf = c + padded * 2688,
-                 tmp = qbuf + chunk * 4096, scores = tmp + padded * 756;
-            int *ids = (int *)(scores + 6 * chunk), *perm = ids + 6 * chunk, *src = perm + 6 * chunk,
-                *used = src + padded;
+            const int C = e.eff_chunk;
+            const int padded = C * 6 + 128 * 7;
+            auto logits = st.work.as<float>(), x = logits + 131072, y = x + C * 2688, z = y + C * 2688,
+                 a = z + C * 2688, b = a + C * 10304, c = b + padded * 1856, qbuf = c + padded * 2688,
+                 tmp = qbuf + C * 4096, scores = tmp + padded * 756;
+            int *ids = (int *)(scores + 6 * C), *perm = ids + 6 * C, *src = perm + 6 * C, *used = src + padded;
             auto iu = reinterpret_cast<int2 *>(used + 2), idn = iu + padded;
-            static_assert((131072 + chunk * (3 * 2688 + 10304 + 4096 + 18) + padded * (1856 + 2688 + 756 + 5) + 2) *
-                              4 <=
-                          scratch_bytes);
+            static_assert(cascade_scratch_min_bytes(CASCADE_CHUNK) <= scratch_bytes);
             const int *base = st.step.pos();
             auto quant = [&](float *in, float *out, int cols, int rows, bool relu = false) {
                 int count = cols * rows;
@@ -1332,7 +1865,7 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output, bool all_lo
                 st.gemm->begin();
 
             if (st.has_embed) {
-                embed<<<dim3(42, batch), 64, 0, stream>>>(x, st.embedding.as<float>(), e.type,
+                embed<<<dim3(42, batch), 64, 0, stream>>>(x, st.embedding_dev, e.type,
                                                           batch == 1 ? st.step.tok() : st.input.as<int>());
             } else {
                 e.comm->recv_f32(s - 1, s, stream, x, batch * CASCADE_N_EMBD, use_graph ? 0u : seq,
@@ -1341,6 +1874,7 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output, bool all_lo
 
             auto ssm_st = st.state.as<float>();
             auto cache = st.kv.as<__half>();
+            int attn_idx = 0;
             for (int li = st.lo; li < st.hi; ++li) {
                 auto &l = st.layers[li];
                 norm<<<batch, 64, 0, stream>>>(y, x, l.norm, 2688);
@@ -1366,10 +1900,36 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output, bool all_lo
                             dense(l.v, b + 256 * batch, y, batch, true);
                         }
                     }
-                    save<<<dim3(8, batch), 64, 0, stream>>>(cache, b, batch, base);
-                    attention<<<dim3(32, batch), 512, 0, stream>>>(c, a, cache, base);
+                    if (e.kv_type == CascadeKvType::F16) {
+                        save<<<dim3(8, batch), 64, 0, stream>>>(cache, b, batch, base);
+                        attention<<<dim3(32, batch), 512, 0, stream>>>(c, a, cache, base);
+                        cache += size_t(capacity) * 512;
+                    } else {
+                        uint8_t *layer_base = st.kv.as<uint8_t>() + size_t(attn_idx) * st.kv_layer_bytes;
+                        uint8_t *kq = layer_base;
+                        uint8_t *vq = layer_base + st.kv_q_half_bytes;
+                        uint16_t *kf = reinterpret_cast<uint16_t *>(vq + st.kv_q_half_bytes);
+                        uint16_t *vf =
+                            reinterpret_cast<uint16_t *>(reinterpret_cast<uint8_t *>(kf) + cascade_kv_win_half_bytes());
+                        const int seed = li;
+                        const int n_stage = CASCADE_KV_ROTOR_STAGES;
+                        for (int t0 = 0; t0 < batch; t0 += CASCADE_KV_SUBBATCH) {
+                            const int nb = std::min(CASCADE_KV_SUBBATCH, batch - t0);
+                            if (e.kv_type == CascadeKvType::ROTOR4) {
+                                save_kv_lowbit<KvQuantType::ROTOR4><<<dim3(nb), 128, 0, stream>>>(
+                                    kq, vq, kf, vf, b, batch, t0, base, seed, n_stage);
+                                attention_lowbit<KvQuantType::ROTOR4><<<dim3(32, nb), 512, 0, stream>>>(
+                                    c, a, kq, vq, kf, vf, t0, base, seed, n_stage);
+                            } else {
+                                save_kv_lowbit<KvQuantType::Q8_0><<<dim3(nb), 128, 0, stream>>>(
+                                    kq, vq, kf, vf, b, batch, t0, base, seed, n_stage);
+                                attention_lowbit<KvQuantType::Q8_0><<<dim3(32, nb), 512, 0, stream>>>(
+                                    c, a, kq, vq, kf, vf, t0, base, seed, n_stage);
+                            }
+                        }
+                        ++attn_idx;
+                    }
                     dense(l.out, z, c, batch);
-                    cache += size_t(capacity) * 512;
                 } else {
                     router<<<dim3(128, batch), 64, 0, stream>>>(a, y, l.router);
                     route<<<batch, 64, 0, stream>>>(a, l.correction, ids, scores);
