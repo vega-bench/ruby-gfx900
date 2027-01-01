@@ -259,14 +259,26 @@ public:
             dctx_.reset();
             if (dft_->tsplit()) m_->set_tap_both(true);
             m_->set_tap_layers(std::vector<int>(dft_->taps(), dft_->taps() + dfl2::NTAP));
+            pearl_ctl_.init_from_env();
+            if ((pearl_ctl_.on || pearl_ctl_.async_feed) && dft_->pearl_supported()) {
+                dft_->pearl_init();
+                pearl_ready_ = true;
+            }
             if (dft_->tsplit())
-                m_->set_on_tap_rank([this](int r, const float * rows, int n, int pos0) { if (!defer_tap_) dft_->ingest_rank(r, dctx_, rows, n, pos0); });
+                m_->set_on_tap_rank([this](int r, const float * rows, int n, int pos0) {
+                    if (pearl_tap_n_ > 0) dft_->pre_ingest_rank(r, dctx_, rows, std::min(n, pearl_tap_n_), pos0);
+                    else if (!defer_tap_) dft_->ingest_rank(r, dctx_, rows, n, pos0);
+                });
             else
-                m_->on_tap = [this](const float * rows, int n, int pos0) { if (!defer_tap_) dft_->ingest(dctx_, rows, n, pos0); };
-            fprintf(stderr, "g9-server: Muse Glimmer: DFlash-2 drafter %s (%.2f GB on home card, up to %d drafts a cycle%s, taps %d/%d/%d/%d/%d%s%s)\n",
+                m_->on_tap = [this](const float * rows, int n, int pos0) {
+                    if (pearl_tap_n_ > 0) dft_->pre_ingest(dctx_, rows, std::min(n, pearl_tap_n_), pos0);
+                    else if (!defer_tap_) dft_->ingest(dctx_, rows, n, pos0);
+                };
+            fprintf(stderr, "g9-server: Muse Glimmer: DFlash-2 drafter %s (%.2f GB on home card, up to %d drafts a cycle%s, taps %d/%d/%d/%d/%d%s%s%s)\n",
                     dflash.c_str(), dft_->weight_bytes() / 1e9, op.n_max, ctl_.on ? " (adaptive)" : "", dft_->taps()[0], dft_->taps()[1], dft_->taps()[2], dft_->taps()[3], dft_->taps()[4],
                     dft_->tsplit() ? ", tensor-split" : "",
-                    tree_cfg_.on ? (tree_cfg_.hybrid ? ", token-tree+hybrid" : ", token-tree") : "");
+                    tree_cfg_.on ? (tree_cfg_.hybrid ? ", token-tree+hybrid" : ", token-tree") : "",
+                    pearl_ready_ ? (pearl_ctl_.on ? ", PEARL" : ", async-feed") : "");
         }
         init_ckpt();
         live_.n_ctx.store(n_ctx_, std::memory_order_relaxed);
@@ -428,6 +440,16 @@ public:
             // T[a .. e) into the state, committed, in chunks; a chunk with image rows goes in as embedding rows.
             // Skip DFlash-2 tap copies & ingest for chunks that will leave the CAP-row ring before the prompt ends.
             struct TapGuard { Glimmer & m; bool & d; ~TapGuard() { m.set_tap_enabled(true); d = false; } } tap_guard{m, defer_tap_};
+            struct PearlGuard {
+                DFlash2Drafter * dft;
+                int & tap_n;
+                dfl2::PearlController & ctl;
+                ~PearlGuard() {
+                    tap_n = 0;
+                    if (dft && dft->pearl_active()) { try { dft->pre_draft_discard(); } catch (...) {} }
+                    ctl.discard();
+                }
+            } pearl_guard{dft_.get(), pearl_tap_n_, pearl_ctl_};
             std::vector<float> rows;
             auto feed = [&](int a, int e) {
                 const int ch = m.pchunk();
@@ -567,19 +589,22 @@ public:
                 int room = 0, nd = 0, src = 0, ask = 0;   // src: 1 lookup, 2 DFlash-2; ask: drafts asked of DFlash-2
                 int lk_len = 0, lk_c = 0;        // the lookup's match on offer (0: none); its drafts (in lkd) when DFlash-2 goes first
                 bool pool = false;               // ... is the n-gram tables'
-                bool dfl_ok = false, queued = false;   // DFlash-2 can draft; its draft is on the stream (draft_finish is due)
+                bool dfl_ok = false, queued = false, pearl_hit = false;   // DFlash-2 can draft; its draft is on the stream (or PEARL hit)
                 clk::time_point t0, tq;          // the cycle's start, the draft's
             } cy;
             GlDraftLen dlen;
             GlDraftWorth dworth;
             const bool use_dlen = ctl_.on && GlDraftLen::enabled();
             const bool use_dworth = ctl_.on && GlDraftWorth::enabled();
+            const bool use_pearl = use_dfl && pearl_ready_ && (pearl_ctl_.on || pearl_ctl_.async_feed);
+            pearl_ctl_.reset_reply();
             // the lookup's drafts (in d), else DFlash-2's queued: the cards draft while the host sends the last pass's text
             auto plan = [&] {
                 cy = Cycle();
                 cy.t0 = clk::now();
                 cy.room = std::min({Glimmer::NMAX - 1, max_new - out.n_gen, n_ctx_ - m.n_past() - 2});
                 cy.dfl_ok = use_dfl && cy.room > 0 && dctx_.hi == m.n_past();
+                const bool have_pearl_hit = use_pearl && pearl_ctl_.state == dfl2::PearlController::State::HitReady && dft_->has_pre_draft();
                 if (spec >= 1 && cy.room > 0 && lk_on) {
                     const int nh = (int) cur_.size() + 1, nmax = std::min(cy.room, lk_n);
                     auto h = [&](int i) { return i < nh - 1 ? cur_[i] : pend; };
@@ -597,12 +622,24 @@ public:
                     }
                     if (len > 0 && c > 0) {
                         cy.lk_len = len;
-                        if (!cy.dfl_ok || gate_.take(len)) { cy.nd = c; cy.src = 1; }
+                        if (!cy.dfl_ok || (!have_pearl_hit && gate_.take(len))) { cy.nd = c; cy.src = 1; }
                         else { cy.lk_c = c; std::copy(d, d + c, lkd); }   // DFlash-2 goes first; these if it drafts nothing
                     }
                 }
-                if (cy.nd > 0 || !use_dfl || cy.room <= 0) return;
+                if (cy.nd > 0 || !use_dfl || cy.room <= 0) {
+                    if (have_pearl_hit) { dft_->pre_draft_discard(); pearl_ctl_.discard(); }
+                    return;
+                }
                 if (cy.dfl_ok) {
+                    if (have_pearl_hit) {
+                        // PEARL hit: pre-draft for (pend, m.n_past()) is ALREADY running/finished on pearl_st_ (~0 ms draft latency!).
+                        cy.ask = pearl_ctl_.pred_ask;
+                        cy.tq = clk::now();
+                        cy.queued = true;
+                        cy.pearl_hit = true;
+                        pearl_ctl_.consume_hit();
+                        return;
+                    }
                     if (use_dworth && !dworth.draft()) return;
                     const int most = gl_most_drafts(ctl_, cy.room);
                     cy.ask = use_dlen ? std::min(most, dlen.next()) : most;
@@ -611,15 +648,19 @@ public:
                     cy.tq = clk::now();
                     dft_->draft_queue(dctx_, pend, m.n_past(), cy.ask);
                     cy.queued = true;
-                } else if (!warned) {
-                    warned = true;
-                    fprintf(stderr, "g9-server: Muse Glimmer: the drafter holds positions to %d, the state %d: no DFlash-2 drafts this reply\n", dctx_.hi, m.n_past());
+                } else {
+                    if (have_pearl_hit) { dft_->pre_draft_discard(); pearl_ctl_.discard(); }
+                    if (!warned) {
+                        warned = true;
+                        fprintf(stderr, "g9-server: Muse Glimmer: the drafter holds positions to %d, the state %d: no DFlash-2 drafts this reply\n", dctx_.hi, m.n_past());
+                    }
                 }
             };
             bool live = take(pend);
             // the reasoning reached its budget at pend: pend, the closing sentence and the next header go into the state together
             // (their taps to DFlash-2, as a prompt's), and the next token is drawn behind them. No room for that: the reply goes on
             auto close_think = [&] {
+                if (dft_ && dft_->pearl_active()) { dft_->pre_draft_discard(); pearl_ctl_.discard(); }
                 const int k = (int) r.gl_wrap.size(), left = max_new - out.n_gen - k;
                 tb.clear();
                 if (left < 1) return;
@@ -649,7 +690,7 @@ public:
                 dfl2::TreeBuildResult tres{};
                 bool use_tree = false;
                 if (cy.queued) {   // also when the client has left: nothing of this reply stays on the stream
-                    nd = dft_->draft_finish(d, conf);
+                    nd = cy.pearl_hit ? dft_->pre_draft_finish(d, conf) : dft_->draft_finish(d, conf);
                     t_draft = ms(cy.tq, clk::now());
                     if (tree_cfg_.on) {
                         tres = gl_build_draft_tree(tree_cfg_, ctl_, *dft_, pend, cy.room, cy.lk_c > 0 ? lkd : nullptr, cy.lk_c, tree);
@@ -675,36 +716,122 @@ public:
                     in[0] = pend;
                     for (int k = 0; k < nd; ++k) in[1 + k] = d[k];
                 }
+                // Wave 24 Track E: arm PEARL tail-overlap tap ingestion + speculative next-block pre-drafting before verify.
+                bool pearl_armed = false;
+                bool pearl_do_predraft = false;
+                int pearl_pos0 = m.n_past();
+                int pearl_pred_pos = 0;
+                int pearl_pred_ask = 0;
+                int32_t pearl_pred_next = -1;
+                DFlash2Ctx::Bounds pearl_orig_bounds{};
+                if (use_pearl && dctx_.hi == m.n_past() && (use_tree || nd > 0)) {
+                    dft_->alloc_ctx(dctx_);
+                    pearl_orig_bounds = dctx_.bounds();
+                    float pred_prob = 0.0f;
+                    int pred_depth = 0;
+                    if (src == 2) {
+                        pred_depth = dfl2::predict_pearl_continuation(dft_->lattice(), dft_->lattice_rows(),
+                            use_tree ? &tree : nullptr, nd, d, ctl_.cal, pearl_pred_next, pred_prob);
+                    } else {
+                        pred_depth = nd;
+                    }
+                    // For full-length linear chains (nd == lattice_rows), check 1-token prompt lookup continuation.
+                    if (pearl_pred_next < 0 && !use_tree && nd > 0 && lk_on) {
+                        const int cur_sz = (int) cur_.size();
+                        const int nh_p = cur_sz + 1 + nd;
+                        auto hp = [&](int i) {
+                            if (i < cur_sz) return cur_[i];
+                            if (i == cur_sz) return pend;
+                            return d[i - cur_sz - 1];
+                        };
+                        int32_t nxt1[2] = {};
+                        int c1 = 0, at1 = -1;
+                        if (LookupCtl::find_ix(ix_, true, hp, nh_p, nxt1, 1, c1, at1) > 0 && c1 >= 1 && nxt1[0] >= 0) {
+                            pearl_pred_next = nxt1[0];
+                            pred_prob = 0.85f;
+                        }
+                    }
+                    const int max_tap_n = use_tree ? tree.n_nodes : (1 + nd);
+                    pred_depth = std::max(0, std::min(pred_depth, max_tap_n - 1));
+                    pearl_pred_pos = pearl_pos0 + 1 + pred_depth;
+                    const int next_room = std::min({Glimmer::NMAX - 1, max_new - out.n_gen - (1 + pred_depth), n_ctx_ - pearl_pred_pos - 2});
+                    const bool has_pred = pearl_pred_next >= 0 && !ends(pearl_pred_next) && next_room > 0;
+                    pearl_do_predraft = pearl_ctl_.should_pre_draft(has_pred, pred_prob);
+                    if (pearl_do_predraft) {
+                        const int most_next = gl_most_drafts(ctl_, next_room);
+                        pearl_pred_ask = use_dlen ? std::min(most_next, dlen.next()) : most_next;
+                        if (tree_cfg_.on && tree_cfg_.fixed_w > 1)
+                            pearl_pred_ask = std::min({next_room, dfl2::P, std::max(pearl_pred_ask, tree_cfg_.fixed_w - 1)});
+                    }
+                    pearl_tap_n_ = 1 + pred_depth;
+                    pearl_ctl_.begin_cycle(pearl_pos0, pred_depth, pearl_pred_next, pearl_do_predraft, pearl_pred_ask);
+                    pearl_armed = true;
+                }
                 const auto tv = clk::now();
                 int32_t next;
                 int a = 0;
+                bool path_contiguous = true;
                 if (use_tree) {
                     defer_tap_ = true;
                     m.verify_tree(tree, m.n_past());
+                    pearl_tap_n_ = 0;
+                    if (pearl_armed) {
+                        if (!dft_->pearl_ingest_ready()) { pearl_ctl_.discard(); pearl_armed = false; pearl_do_predraft = false; }
+                        else if (pearl_do_predraft) dft_->pre_draft_start(dctx_, pearl_pred_next, pearl_pred_pos, pearl_pred_ask);
+                    }
                     rows_in(tree.n_nodes);
                     int acc_nodes[GlTreeSpec::MAX_NODES];
                     a = gl_tree_verify(tree, draw, [&](int32_t y) { return ends(y) || tb.due(); }, acc_nodes, in.data(), next);
+                    for (int j = 1; j <= a; ++j) if (acc_nodes[j] != j) { path_contiguous = false; break; }
+                    if (pearl_armed) dft_->pre_ingest_wait_on(m.stream(), m.peer_stream());
                     m.commit_tree(tree, acc_nodes, 1 + a, m.n_past());
-                    if (use_dfl) dft_->ingest(dctx_, m.tap_buffer(), 1 + a, m.tap_pos0());
                     ++n_tree; tree_nodes_sum += tree.n_nodes; tree_acc_sum += a;
                     if (tres.lk_added > 0) ++tree_hyb_inj;
-                    for (int j = 1; j <= a; ++j) if (acc_nodes[j] != j) { ++tree_branch_hits; break; }
+                    if (!path_contiguous) ++tree_branch_hits;
                 } else {
                     if (nd == 0) {
                         defer_tap_ = !use_dfl;
                         m.decode(pend);
                     } else {
-                        defer_tap_ = true;   // ingest only the 1 + a accepted rows after verify
+                        defer_tap_ = true;   // ingest only the 1 + a accepted rows after verify (or overlapped via PEARL)
                         m.forward_n(in.data(), 1 + nd);
+                    }
+                    pearl_tap_n_ = 0;
+                    if (pearl_armed) {
+                        if (!dft_->pearl_ingest_ready()) { pearl_ctl_.discard(); pearl_armed = false; pearl_do_predraft = false; }
+                        else if (pearl_do_predraft) dft_->pre_draft_start(dctx_, pearl_pred_next, pearl_pred_pos, pearl_pred_ask);
                     }
                     // verify: drafts 0 .. a - 1 equal the tokens drawn from the rows before them. A stop token is never one of them: it
                     // is `next`, which ends the reply outside the state, as in a plain decode; so is the token that reaches the budget
                     rows_in(1 + nd);
                     a = gl::verify_drafts(in.data() + 1, nd, draw, [&](int32_t y) { return ends(y) || tb.due(); }, next);
                     if (nd > 0) {
+                        if (pearl_armed) dft_->pre_ingest_wait_on(m.stream(), m.peer_stream());
                         m.commit(1 + a);
+                    }
+                }
+                if (pearl_armed) {
+                    const bool can_use_next = !ends(next) && !tb.due() && (out.n_gen + a + 1 < max_new);
+                    const auto pout = pearl_ctl_.resolve_verify(path_contiguous, a, next, can_use_next, (double) ctl_.td);
+                    if (pout == dfl2::PearlController::Outcome::Hit) {
+                        // PEARL HIT: dctx_ already holds [pearl_pos0 .. pearl_pos0 + a] and pre-draft is live on pearl_st_!
+                    } else if (pout == dfl2::PearlController::Outcome::IngestHitOnly) {
+                        if (dft_->has_pre_draft()) dft_->pre_draft_discard();
+                        else dft_->pre_ingest_finish();
+                        const int target_hi = pearl_pos0 + 1 + a;
+                        dctx_.hi = target_hi;
+                        dctx_.lo = std::max(pearl_orig_bounds.lo, target_hi - dfl2::CAP);
+                        if (dft_->tsplit()) {
+                            dctx_.hi1 = target_hi;
+                            dctx_.lo1 = std::max(pearl_orig_bounds.lo1, target_hi - dfl2::CAP);
+                        }
+                    } else {
+                        dft_->pre_draft_discard();
+                        dctx_.set_bounds(pearl_orig_bounds);
                         if (use_dfl) dft_->ingest(dctx_, m.tap_buffer(), 1 + a, m.tap_pos0());
                     }
+                } else if (use_dfl && (use_tree || nd > 0)) {
+                    dft_->ingest(dctx_, m.tap_buffer(), 1 + a, m.tap_pos0());
                 }
                 const auto te = clk::now();
                 cur_.insert(cur_.end(), in.begin(), in.begin() + 1 + a);
@@ -717,11 +844,15 @@ public:
                 dfl_ms += t_draft;
                 const double t_ver = ms(tv, te);
                 if (src == 2) {
-                    ctl_.observe((float) t_draft, (float) t_ver, nd, a, conf);
+                    ctl_.observe(cy.pearl_hit ? 0.0f : (float) t_draft, (float) t_ver, nd, a, conf);
                     if (use_dlen) dlen.seen(cy.ask, a);
                     if (use_dworth) dworth.observe_draft(a, t_draft, t_ver, ctl_.tv(0) * 0.85, true);
                 } else if (src == 0 && use_dworth) {
                     dworth.observe_plain(t_ver);
+                }
+                if (use_pearl && (use_tree || nd > 0)) {
+                    const int max_d = use_tree ? tree.max_depth() : nd;
+                    pearl_ctl_.observe_verify(max_d, a, max_d > 0 && a >= max_d);
                 }
                 if (cy.dfl_ok && cy.lk_len > 0 && (src == 1 || src == 2)) gate_.seen(cy.lk_len, src == 1, nd, a, ms(cy.t0, clk::now()));
                 for (int j = 0; j < a && live; ++j) live = take(in[1 + j]);
@@ -738,6 +869,11 @@ public:
             if (n_tree > 0)
                 fprintf(stderr, "g9-server: Muse Glimmer token-tree: %ld cycles, avg %.1f nodes, avg %.2f accepted drafts, %ld off-spine branch hits, %ld hybrid lookup injections\n",
                         n_tree, (double) tree_nodes_sum / n_tree, (double) tree_acc_sum / n_tree, tree_branch_hits, tree_hyb_inj);
+            if (pearl_ctl_.pearl_attempts > 0 || pearl_ctl_.pearl_ingest_hits > 0)
+                fprintf(stderr, "g9-server: Muse Glimmer PEARL: %ld attempts, %ld hits (%.1f%% hit rate), %ld ingest hits, saved %.1f ms (skipped: %ld cool, %ld low-acc)\n",
+                        pearl_ctl_.pearl_attempts, pearl_ctl_.pearl_hits, 100.0 * pearl_ctl_.hit_rate(),
+                        pearl_ctl_.pearl_ingest_hits, pearl_ctl_.saved_ms,
+                        pearl_ctl_.pearl_skipped_cool, pearl_ctl_.pearl_skipped_low_acc);
             if (n_dfl > 0 && ctl_.on)
                 fprintf(stderr, "g9-server: Muse Glimmer DFlash-2 passes by drafts verified: 3: %ld, 5: %ld, 7: %ld, 11: %ld, 15: %ld; verify %.1f / %.1f / %.1f / %.1f / %.1f ms, "
                                 "draft %.1f ms, confidence x %.2f\n", ctl_.picked[0], ctl_.picked[1], ctl_.picked[2], ctl_.picked[3], ctl_.picked[4],
@@ -762,6 +898,9 @@ public:
 
 private:
     void reset_state() {
+        pearl_tap_n_ = 0;
+        if (dft_ && dft_->pearl_active()) { try { dft_->pre_draft_discard(); } catch (...) {} }
+        pearl_ctl_.discard();
         try { m_->reset(); } catch (...) {}
         cur_.clear(); cur_imgs_.clear(); ix_.clear();
         if (dft_) dctx_.reset();
@@ -880,6 +1019,9 @@ private:
     GlLookGate gate_;               // lookup vs DFlash-2
     GlDflCtl ctl_;                  // how many of DFlash-2's drafts to verify (its times hold for the process)
     GlTreeCfg tree_cfg_;            // G9_GL_TREE / G9_GL_HYBRID_TREE
+    dfl2::PearlController pearl_ctl_;   // Wave 24 Track E: G9_DFL_PEARL / G9_DFL_PEARL_THRESH
+    bool pearl_ready_ = false;
+    int pearl_tap_n_ = 0;
     std::vector<StateRegion> part_[2];   // a checkpoint's regions, by card
     size_t part_bytes_ = 0;              // ... of card 0
     DevBuf bounds_;                      // DFlash2Ctx::Bounds, as a region

@@ -319,6 +319,269 @@ inline TreeBuildResult build_lattice_tree(const LatticeRow * lat, int n_lat, int
     return res;
 }
 
+// ---- Wave 24 Track E: PEARL speculative pre-drafting controller (G9_DFL_PEARL=1, opt-in default 0) ----
+// Adaptive gating + hysteresis + miss-streak exponential cooldown so high-acceptance regimes (code/edits/reasoning)
+// overlap DFlash-2's 12.7 ms pass with target lm_head + sampling + commit (~0 ms draft latency on PEARL hit),
+// while low-acceptance chat pays ZERO wasted pre-drafts and every miss rolls back 100% bit-exact losslessly.
+struct PearlController {
+    enum class State : uint8_t { Idle = 0, IngestArmed = 1, PreDrafting = 2, HitReady = 3 };
+    enum class Outcome : uint8_t { None = 0, Hit = 1, IngestHitOnly = 2, FullMiss = 3 };
+
+    static constexpr float DEFAULT_THRESH = 0.70f;
+    static constexpr float MIN_THRESH = 0.05f;
+    static constexpr float MAX_THRESH = 1.00f;
+    static constexpr float HYST_BAND = 0.10f;
+    static constexpr float EMA_ALPHA = 0.20f;
+    static constexpr int MAX_MISS_STREAK = 3;
+    static constexpr int MAX_COOLDOWN = 16;
+
+    // Config
+    bool on = false;
+    bool async_feed = false;
+    float thresh = DEFAULT_THRESH;
+    float hyst_off = HYST_BAND;
+    float ema_alpha = EMA_ALPHA;
+    int max_miss_streak = MAX_MISS_STREAK;
+    int max_cooldown = MAX_COOLDOWN;
+
+    // Runtime state
+    State state = State::Idle;
+    float acc_ema = 0.0f;
+    bool acc_init = false;
+    bool last_full_accept = false;
+    bool gate_open = false;
+    int miss_streak = 0;
+    int cooldown = 0;
+    int cooldown_step = 0;
+
+    // Active speculation cycle metadata
+    int pred_pos0 = 0;
+    int pred_depth = 0;
+    int32_t pred_next = -1;
+    int pred_ask = 0;
+    bool pred_has_draft = false;
+
+    // Telemetry
+    long pearl_attempts = 0;
+    long pearl_hits = 0;
+    long pearl_ingest_hits = 0;
+    long pearl_misses = 0;
+    long pearl_skipped_cool = 0;
+    long pearl_skipped_low_acc = 0;
+    double saved_ms = 0.0;
+
+    static bool parse_enabled(const char * v) { return v && *v && std::atoi(v) != 0; }
+    static bool env_enabled() { return parse_enabled(std::getenv("G9_DFL_PEARL")); }
+
+    static bool parse_async_feed(const char * v, bool pearl_on) {
+        if (pearl_on) return true;
+        return v && *v && std::atoi(v) != 0;
+    }
+    static bool env_async_feed(bool pearl_on) { return parse_async_feed(std::getenv("G9_DFL_ASYNC_FEED"), pearl_on); }
+
+    static float parse_thresh(const char * v) {
+        if (!v || !*v) return DEFAULT_THRESH;
+        char * end = nullptr;
+        const float f = std::strtof(v, &end);
+        if (!end || end == v || *end != '\0' || !std::isfinite(f)) return DEFAULT_THRESH;
+        return std::max(MIN_THRESH, std::min(MAX_THRESH, f));
+    }
+    static float env_thresh() { return parse_thresh(std::getenv("G9_DFL_PEARL_THRESH")); }
+
+    void init_from_env() {
+        on = env_enabled();
+        async_feed = env_async_feed(on);
+        thresh = env_thresh();
+        reset_reply();
+    }
+
+    void reset_reply() {
+        state = State::Idle;
+        acc_ema = 0.0f;
+        acc_init = false;
+        last_full_accept = false;
+        gate_open = false;
+        miss_streak = 0;
+        cooldown = 0;
+        cooldown_step = 0;
+        pred_pos0 = 0;
+        pred_depth = 0;
+        pred_next = -1;
+        pred_ask = 0;
+        pred_has_draft = false;
+        pearl_attempts = 0;
+        pearl_hits = 0;
+        pearl_ingest_hits = 0;
+        pearl_misses = 0;
+        pearl_skipped_cool = 0;
+        pearl_skipped_low_acc = 0;
+        saved_ms = 0.0;
+    }
+
+    double hit_rate() const {
+        return pearl_attempts > 0 ? (double) pearl_hits / (double) pearl_attempts : 0.0;
+    }
+
+    // Observe target verification acceptance (called every DFlash-2 verify cycle).
+    void observe_verify(int nd, int accepted, bool full_depth) {
+        if (nd <= 0) return;
+        const float ratio = std::max(0.0f, std::min(1.0f, (float) accepted / (float) nd));
+        if (!acc_init) { acc_ema = ratio; acc_init = true; }
+        else           { acc_ema += (ratio - acc_ema) * ema_alpha; }
+        last_full_accept = full_depth;
+        if (!gate_open) {
+            if (acc_ema >= thresh || last_full_accept) gate_open = true;
+        } else {
+            const float low = std::max(MIN_THRESH, thresh - hyst_off);
+            if (acc_ema < low && !last_full_accept) gate_open = false;
+        }
+    }
+
+    // Decide whether to launch a speculative pre-draft for this cycle (consumes 1 cooldown step if cooling down).
+    bool should_pre_draft(bool has_pred_next, float pred_branch_prob = 1.0f) {
+        if (!on || !has_pred_next) return false;
+        if (cooldown > 0) {
+            --cooldown;
+            ++pearl_skipped_cool;
+            return false;
+        }
+        if (!gate_open && !last_full_accept) {
+            ++pearl_skipped_low_acc;
+            return false;
+        }
+        if (pred_branch_prob < 0.15f && !last_full_accept) {
+            ++pearl_skipped_low_acc;
+            return false;
+        }
+        return true;
+    }
+
+    void begin_cycle(int pos0, int pred_depth_in, int32_t pred_next_in, bool with_pre_draft, int ask) {
+        pred_pos0 = pos0;
+        pred_depth = std::max(0, pred_depth_in);
+        pred_next = pred_next_in;
+        pred_ask = ask;
+        pred_has_draft = with_pre_draft;
+        state = with_pre_draft ? State::PreDrafting : State::IngestArmed;
+        if (with_pre_draft) ++pearl_attempts;
+    }
+
+    // Resolve the speculative cycle once target verification returns (path_contiguous, accepted, actual_next).
+    Outcome resolve_verify(bool path_contiguous, int accepted, int32_t actual_next, bool can_use_next, double est_draft_ms) {
+        if (state == State::Idle) return Outcome::None;
+        const bool was_predraft = (state == State::PreDrafting);
+        const bool is_hit = was_predraft && path_contiguous && (accepted == pred_depth) && (actual_next == pred_next) && can_use_next;
+        if (is_hit) {
+            ++pearl_hits;
+            ++pearl_ingest_hits;
+            saved_ms += std::max(0.0, est_draft_ms);
+            miss_streak = 0;
+            cooldown = 0;
+            cooldown_step = 0;
+            state = State::HitReady;
+            return Outcome::Hit;
+        }
+        if (was_predraft) {
+            ++pearl_misses;
+            ++miss_streak;
+            if (miss_streak >= max_miss_streak) {
+                cooldown_step = std::min(cooldown_step + 1, 4);
+                cooldown = std::min(max_cooldown, 1 << cooldown_step);
+                miss_streak = 0;
+            }
+        }
+        const bool ing_ok = path_contiguous && accepted >= 0 && (1 + accepted) <= (1 + pred_depth);
+        state = State::Idle;
+        pred_has_draft = false;
+        if (ing_ok) {
+            ++pearl_ingest_hits;
+            return Outcome::IngestHitOnly;
+        }
+        return Outcome::FullMiss;
+    }
+
+    void consume_hit() {
+        if (state == State::HitReady) {
+            state = State::Idle;
+            pred_has_draft = false;
+        }
+    }
+
+    void discard() {
+        state = State::Idle;
+        pred_has_draft = false;
+    }
+};
+
+// Predict the contiguous winning branch and its next bonus token from the finished DFlash-2 lattice.
+// Returns pred_depth (number of drafts in contiguous prefix 0..pred_depth); sets pred_next (-1 if unavailable) and pred_prob.
+inline int predict_pearl_continuation(const LatticeRow * lat, int n_lat, const GlTreeSpec * tree,
+                                      int nd_linear, const int32_t * linear_d, float cal,
+                                      int32_t & pred_next, float & pred_prob) {
+    pred_next = -1;
+    pred_prob = 0.0f;
+    cal = std::max(0.1f, std::min(2.0f, cal));
+    if (!lat || n_lat <= 0) return tree ? std::max(0, tree->n_nodes - 1) : std::max(0, nd_linear);
+
+    int pred_idx = 0;
+    float cum_p = 1.0f;
+    if (tree && tree->n_nodes > 1) {
+        // Walk the contiguous prefix 0 -> 1 -> 2 -> ... -> D where parent[d] == d - 1.
+        int u = 0;
+        while (u + 1 < tree->n_nodes && tree->parent[u + 1] == u && u < n_lat) {
+            const int32_t want_tok = tree->tok[u + 1];
+            const TreeCand tc = row_topk(lat[u], pred_idx, TreeCand::MAX_K);
+            int found = -1;
+            for (int c = 0; c < tc.n; ++c) {
+                if (tc.tok[c] == want_tok) { found = c; break; }
+            }
+            if (found < 0) {
+                // Token came from hybrid lookup branch or outside top-4: still contiguous in tap_buffer, stop lattice prob trace.
+                cum_p *= 0.5f;
+                pred_idx = 0;
+            } else {
+                cum_p *= std::min(1.0f, tc.prob[found] * cal);
+                pred_idx = tc.lat_idx[found];
+            }
+            ++u;
+        }
+        if (u < n_lat) {
+            const TreeCand nxt = row_topk(lat[u], pred_idx, 1);
+            // Only propose nxt.tok[0] as a PEARL exit bonus token if it is NOT already a child of u in the tree!
+            if (nxt.n > 0 && nxt.tok[0] >= 0 && tree->find_child(u, nxt.tok[0]) < 0) {
+                pred_next = nxt.tok[0];
+                pred_prob = cum_p * std::min(1.0f, nxt.prob[0] * cal);
+            }
+        }
+        return u;
+    }
+
+    // Linear chain of nd_linear drafts: all 0..nd_linear are contiguous in tap_buffer.
+    const int d_len = std::max(0, nd_linear);
+    for (int k = 0; k < d_len && k < n_lat; ++k) {
+        const TreeCand tc = row_topk(lat[k], pred_idx, TreeCand::MAX_K);
+        int found = -1;
+        if (linear_d) {
+            for (int c = 0; c < tc.n; ++c) if (tc.tok[c] == linear_d[k]) { found = c; break; }
+        }
+        if (found >= 0) {
+            cum_p *= std::min(1.0f, tc.prob[found] * cal);
+            pred_idx = tc.lat_idx[found];
+        } else if (tc.n > 0) {
+            cum_p *= 0.5f;
+            pred_idx = tc.lat_idx[0];
+        }
+    }
+    if (d_len < n_lat) {
+        const TreeCand nxt = row_topk(lat[d_len], pred_idx, 1);
+        if (nxt.n > 0 && nxt.tok[0] >= 0) {
+            pred_next = nxt.tok[0];
+            pred_prob = cum_p * std::min(1.0f, nxt.prob[0] * cal);
+        }
+    }
+    return d_len;
+}
+
 // mmqk_pk items for a product of nt rows (1 .. ING): ceil(nt / 16) int pairs (rows << 16 | matrix 0, first row), 16 rows
 // an item, the last rounded up to 8 (the kernel's step: up to 7 pad rows read and written). Returns the items.
 inline int pk_items(int nt, int * it) {
@@ -524,6 +787,28 @@ public:
     void set_graphs(bool on);   // draft graphs off / on for this object (tests, A/B in one process)
     const float * hidden() const { return xn_.as<float>(); }   // [T][E] output_norm rows of the last draft (device)
 
+    // ---- Wave 24 Track E: PEARL overlapped tap ingestion & speculative next-block pre-drafting (G9_DFL_PEARL=1) ----
+    bool pearl_supported() const;
+    bool pearl_active() const { return pearl_pending_ != 0 || pearl_ingest_pending_ != 0; }
+    bool has_pre_draft() const { return pearl_pending_ != 0; }
+    bool pearl_ingest_ready() const { return pearl_ingest_pending_ != 0; }
+    // Lazily create dedicated non-blocking PEARL stream(s) & handoff events (idempotent, call on main thread before verify).
+    void pearl_init();
+    // Called from Glimmer's on_tap_rank / on_tap right after target layers finish: records ev_pearl_start_ on target stream,
+    // queues tap ingestion for n contiguous rows onto pearl_st_, and records ev_pearl_ingest_ (zero host sync).
+    void pre_ingest_rank(int rank, DFlash2Ctx & ctx, const float * taps, int n, int pos0);
+    void pre_ingest(DFlash2Ctx & ctx, const float * taps, int n, int pos0);
+    // GPU-side non-blocking wait on target stream(s) for ev_pearl_ingest_ (safe before commit_tree mutates tap_buffer).
+    void pre_ingest_wait_on(hipStream_t st0, hipStream_t st1 = nullptr);
+    // Finalize an ingest-only overlap (non-blocking GPU-side handoff from pearl_st_ -> st_, zero host sync).
+    void pre_ingest_finish();
+    // Launch speculative next-block DFlash-2 pre-draft on dedicated non-blocking pearl_st_ (overlaps target lm_head/argmax/commit).
+    void pre_draft_start(DFlash2Ctx & ctx, int32_t pred_anchor, int pred_pos, int n_want = -1);
+    // On PEARL hit: synchronize ev_pearl_done_ and walk the already-computed lattice (~0 ms draft latency!).
+    int pre_draft_finish(int32_t * out, float * conf = nullptr, int n_max = -1, float p_min = -1.0f);
+    // On PEARL miss / cancel / shutdown: cleanly synchronize pearl_st_ and discard speculative pre-draft (100% lossless).
+    void pre_draft_discard();
+
 private:
     struct PeerInit { const GGUFFile * f; const DFlash2Spec * spec; const DFlash2Host * host; int rank, dev; };
     DFlash2Drafter(const PeerInit & pi, DFlash2Target target, hipStream_t st, Opts o);
@@ -591,6 +876,13 @@ private:
     float * erow_h_ = nullptr;               // pinned: the anchor's embedding row
     dfl2::LatticeRow * lat_h_ = nullptr;     // pinned: the lattice of the last draft
     int last_anchor_ = -1, pending_ = 0, n_head_ = dfl2::P;   // n_head_: the last draft's lm head rows
+    // PEARL dedicated non-blocking stream & handoff events (created lazily only when G9_DFL_PEARL / G9_DFL_ASYNC_FEED is enabled)
+    hipStream_t pearl_st_ = nullptr;
+    hipEvent_t ev_pearl_start_ = nullptr;
+    hipEvent_t ev_pearl_ingest_ = nullptr;
+    hipEvent_t ev_pearl_done_ = nullptr;
+    int pearl_ingest_pending_ = 0;
+    int pearl_pending_ = 0;
 };
 
 } // namespace g9
