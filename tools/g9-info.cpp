@@ -399,7 +399,7 @@ int main(int argc, char ** argv) {
         if (fit && mc.arch == Arch::GEMMA4) {
             const auto show = [&](const FitCards & fc, const char * tag) {
                 if (fc.c.size() > 1) {
-                    printf("  gemma4 (mtp %s, %s, %zu cards):\n", tag, fc.kind.c_str(), fc.c.size());
+                    printf("  gemma4 (mtp %s, %s, %zu cards):\n", tag, fc.kind ? fc.kind : "split", fc.c.size());
                     for (const auto & card : fc.c) {
                         FitPlan p = card.p;
                         if (!fa.gb.empty()) {
@@ -438,7 +438,7 @@ int main(int argc, char ** argv) {
             printf("  %s\n", plan.summary().c_str());
             const auto fc = Cascade::fit_cards(f, mc, fa.gpu);
             if (fc.c.size() > 1) {
-                printf("  cascade3 (%s, %zu cards):\n", fc.kind.c_str(), fc.c.size());
+                printf("  cascade3 (%s, %zu cards):\n", fc.kind ? fc.kind : "split", fc.c.size());
                 for (const auto & card : fc.c) {
                     FitPlan p = card.p;
                     if (!fa.gb.empty()) {

@@ -713,7 +713,7 @@ public:
                 for (auto & e : *v) G9_CK(hipEventCreateWithFlags(&e, hipEventDisableTiming | hipEventReleaseToSystem));   // another card reads what it stands behind
             }
         }
-        link_.p2p = cards_reach(dev0, dev1);
+        link_.p2p = can_p2p(dev0, dev1);
         if (!link_.p2p) G9_CK(hipHostMalloc((void **) &link_.host, (size_t) 2 * d_.max_patches * d_.D * 4, hipHostMallocPortable));
     }
     ~GlvGpu() override {
