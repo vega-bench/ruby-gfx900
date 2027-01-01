@@ -1520,11 +1520,20 @@ DFlash2Drafter::DFlash2Drafter(const std::string & path, int64_t n_vocab, DFlash
 }
 
 DFlash2Drafter::~DFlash2Drafter() {
-    if (peer_) { (void) hipSetDevice(peer_->dev_); if (peer_->st_) (void) hipStreamSynchronize(peer_->st_); }
+    if (peer_) {
+        (void) hipSetDevice(peer_->dev_);
+        if (peer_->pearl_st_) (void) hipStreamSynchronize(peer_->pearl_st_);
+        if (peer_->st_) (void) hipStreamSynchronize(peer_->st_);
+    }
     (void) hipSetDevice(dev_);
+    if (pearl_st_) (void) hipStreamSynchronize(pearl_st_);
     if (st_) (void) hipStreamSynchronize(st_);
     peer_.reset();
     gg_.reset();
+    if (ev_pearl_start_) { (void) hipSetDevice(dev_); (void) hipEventDestroy(ev_pearl_start_); }
+    if (ev_pearl_ingest_) { (void) hipSetDevice(dev_); (void) hipEventDestroy(ev_pearl_ingest_); }
+    if (ev_pearl_done_) { (void) hipSetDevice(dev_); (void) hipEventDestroy(ev_pearl_done_); }
+    if (pearl_st_) { (void) hipSetDevice(dev_); (void) hipStreamDestroy(pearl_st_); }
     if (ev_r1_) { (void) hipSetDevice(dev_); (void) hipEventDestroy(ev_r1_); }
     if (ev_tap_) { (void) hipSetDevice(dev_); (void) hipEventDestroy(ev_tap_); }
     if (ev_tap_h2d_) { (void) hipSetDevice(dev_); (void) hipEventDestroy(ev_tap_h2d_); }
@@ -2153,6 +2162,159 @@ dfl2::TreeBuildResult DFlash2Drafter::draft_tree_finish(int32_t root_tok, const 
         if (prof_->drafts >= prof_->every) prof_->print();
     }
     return build_lattice_tree(lat_h_, n_head_, root_tok, opt, tree);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Wave 24 Track E: PEARL overlapped tap ingestion & speculative next-block pre-drafting
+
+bool DFlash2Drafter::pearl_supported() const {
+    // Safe on single-card (!ts_ && !lm_split) and 2-card tensor-split with stream-isolated lm_head_local_y.
+    if (ts_) return (bool) tgt_.peer.lm_head_local_y && peer_ != nullptr;
+    return !tgt_.peer.lm_split;
+}
+
+void DFlash2Drafter::pearl_init() {
+    auto init_one = [](DFlash2Drafter & dr) {
+        if (dr.pearl_st_) return;
+        G9_CK(hipSetDevice(dr.dev_));
+        G9_CK(hipStreamCreateWithFlags(&dr.pearl_st_, hipStreamNonBlocking));
+        const unsigned ev_flags = hipEventDisableTiming | (dr.ts_ ? hipEventReleaseToSystem : 0u);
+        G9_CK(hipEventCreateWithFlags(&dr.ev_pearl_start_, ev_flags));
+        G9_CK(hipEventCreateWithFlags(&dr.ev_pearl_ingest_, ev_flags));
+        G9_CK(hipEventCreateWithFlags(&dr.ev_pearl_done_, ev_flags));
+    };
+    init_one(*this);
+    if (ts_ && peer_) init_one(*peer_);
+    G9_CK(hipSetDevice(dev_));
+}
+
+void DFlash2Drafter::pre_ingest_rank(int rank, DFlash2Ctx & ctx, const float * taps, int n, int pos0) {
+    if (n <= 0) return;
+    if (rank == 1) {
+        if (peer_) peer_->pre_ingest_rank(0, ctx, taps, n, pos0);
+        return;
+    }
+    if (!pearl_st_) return;
+    G9_CK(hipSetDevice(dev_));
+    G9_CK(hipEventRecord(ev_pearl_start_, st_));
+    G9_CK(hipStreamWaitEvent(pearl_st_, ev_pearl_start_, 0));
+    hipStream_t saved = st_;
+    struct Restore { hipStream_t & s; hipStream_t old; ~Restore() { s = old; } } guard{st_, saved};
+    st_ = pearl_st_;
+    ingest_rank(0, ctx, taps, n, pos0);
+    G9_CK(hipEventRecord(ev_pearl_ingest_, pearl_st_));
+    pearl_ingest_pending_ = 1;
+}
+
+void DFlash2Drafter::pre_ingest(DFlash2Ctx & ctx, const float * taps, int n, int pos0) {
+    if (n <= 0 || !pearl_st_) return;
+    if (!ts_) {
+        pre_ingest_rank(0, ctx, taps, n, pos0);
+        return;
+    }
+    // Tensor-split callers go through pre_ingest_rank from Glimmer::on_tap_rank (no nested ts_exec).
+    pre_ingest_rank(0, ctx, taps, n, pos0);
+}
+
+void DFlash2Drafter::pre_ingest_wait_on(hipStream_t st0, hipStream_t st1) {
+    if (pearl_ingest_pending_ && ev_pearl_ingest_ && st0) {
+        G9_CK(hipSetDevice(dev_));
+        G9_CK(hipStreamWaitEvent(st0, ev_pearl_ingest_, 0));
+    }
+    if (ts_ && peer_ && peer_->pearl_ingest_pending_ && peer_->ev_pearl_ingest_ && st1) {
+        G9_CK(hipSetDevice(peer_->dev_));
+        G9_CK(hipStreamWaitEvent(st1, peer_->ev_pearl_ingest_, 0));
+        G9_CK(hipSetDevice(dev_));
+    }
+}
+
+void DFlash2Drafter::pre_ingest_finish() {
+    pre_ingest_wait_on(st_, ts_ && peer_ ? peer_->st_ : nullptr);
+    pearl_ingest_pending_ = 0;
+    if (ts_ && peer_) peer_->pearl_ingest_pending_ = 0;
+}
+
+void DFlash2Drafter::pre_draft_start(DFlash2Ctx & ctx, int32_t pred_anchor, int pred_pos, int n_want) {
+    if (pearl_pending_) pre_draft_discard();
+    if (!pearl_supported()) return;
+    pearl_init();
+    alloc_ctx(ctx);
+    // If pre_ingest_rank did not already establish stream order from st_ -> pearl_st_, do it now.
+    if (!pearl_ingest_pending_) {
+        G9_CK(hipSetDevice(dev_));
+        G9_CK(hipEventRecord(ev_pearl_start_, st_));
+        G9_CK(hipStreamWaitEvent(pearl_st_, ev_pearl_start_, 0));
+    }
+    if (ts_ && peer_ && !peer_->pearl_ingest_pending_) {
+        G9_CK(hipSetDevice(peer_->dev_));
+        G9_CK(hipEventRecord(peer_->ev_pearl_start_, peer_->st_));
+        G9_CK(hipStreamWaitEvent(peer_->pearl_st_, peer_->ev_pearl_start_, 0));
+        G9_CK(hipSetDevice(dev_));
+    }
+    hipStream_t saved0 = st_;
+    hipStream_t saved1 = (ts_ && peer_) ? peer_->st_ : nullptr;
+    struct RestoreStreams {
+        DFlash2Drafter & self;
+        hipStream_t s0, s1;
+        ~RestoreStreams() {
+            self.st_ = s0;
+            if (self.ts_ && self.peer_) self.peer_->st_ = s1;
+        }
+    } guard{*this, saved0, saved1};
+    st_ = pearl_st_;
+    if (ts_ && peer_) peer_->st_ = peer_->pearl_st_;
+
+    draft_queue(ctx, pred_anchor, pred_pos, n_want);
+    G9_CK(hipSetDevice(dev_));
+    G9_CK(hipEventRecord(ev_pearl_done_, pearl_st_));
+    if (ts_ && peer_) {
+        G9_CK(hipSetDevice(peer_->dev_));
+        G9_CK(hipEventRecord(peer_->ev_pearl_done_, peer_->pearl_st_));
+        G9_CK(hipSetDevice(dev_));
+    }
+    pending_ = 0;
+    pearl_pending_ = 1;
+}
+
+int DFlash2Drafter::pre_draft_finish(int32_t * out, float * conf, int n_max, float p_min) {
+    if (!pearl_pending_) return 0;
+    G9_CK(hipSetDevice(dev_));
+    G9_CK(hipEventSynchronize(ev_pearl_done_));
+    if (ts_ && peer_) {
+        G9_CK(hipSetDevice(peer_->dev_));
+        G9_CK(hipEventSynchronize(peer_->ev_pearl_done_));
+        peer_->pearl_ingest_pending_ = 0;
+        peer_->pearl_pending_ = 0;
+        G9_CK(hipSetDevice(dev_));
+    }
+    pearl_pending_ = 0;
+    pearl_ingest_pending_ = 0;
+    if (prof_) {
+        prof_->wall += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - prof_->tq).count();
+        ++prof_->drafts;
+        prof_->resolve();
+        if (prof_->drafts >= prof_->every) prof_->print();
+    }
+    const int n = std::max(0, std::min(n_max < 0 ? opt_.n_max : n_max, n_head_));
+    return walk(lat_h_, n, p_min < 0 ? opt_.p_min : p_min, out, conf);
+}
+
+void DFlash2Drafter::pre_draft_discard() {
+    if (ts_ && peer_ && (pearl_pending_ || peer_->pearl_ingest_pending_ || peer_->pearl_pending_)) {
+        G9_CK(hipSetDevice(peer_->dev_));
+        if (peer_->pearl_st_) G9_CK(hipStreamSynchronize(peer_->pearl_st_));
+        peer_->pearl_ingest_pending_ = 0;
+        peer_->pearl_pending_ = 0;
+        peer_->pending_ = 0;
+    }
+    if (pearl_pending_ || pearl_ingest_pending_) {
+        G9_CK(hipSetDevice(dev_));
+        if (pearl_st_) G9_CK(hipStreamSynchronize(pearl_st_));
+    }
+    pearl_pending_ = 0;
+    pearl_ingest_pending_ = 0;
+    pending_ = 0;
+    if (prof_) prof_->used = 0;
 }
 
 } // namespace g9

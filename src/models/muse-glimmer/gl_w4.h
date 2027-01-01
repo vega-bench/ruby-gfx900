@@ -17,14 +17,19 @@
 //   row's |terms|), not mv_q8's bits. A column's sum depends on nothing but that column: any launch width, any split of
 //   the columns into launches, gives the same bits (so decode and verify agree when both run here).
 #pragma once
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#ifndef G9_GL_W4_HEADER_ONLY
 #include <hip/hip_runtime.h>
 #if defined(__HIPCC__) || defined(__HIP__)
 #include <hip/hip_fp16.h>
 #endif
-#include <cstddef>
-#include <cstdint>
 #include "device.h"
 #include "mv.h"
+#endif
 
 #if defined(__HIPCC__) || defined(__HIP__)
 #define G9_GLW4_HD __host__ __device__ __forceinline__
@@ -39,6 +44,25 @@ constexpr int GLW4_NT = 16;     // columns a launch at most (more: several launc
 constexpr int GLW4_REC = 20;    // dwords an activation record (q8_1): 16 int16 pairs, d, -(d * sum q), 2 pad
 constexpr int GLW4_REC_H = 16;  // dwords an activation record (fp16): 16 half2 pairs (zero scales/padding)
 
+// Wave 24 Track E: register-tiled wide-verify (nt = 9..16) packed-FP16 micro-GEMM constants (G9_GL_W4_TILE16=1, opt-in default 0)
+constexpr int GLW4_TILE16_MIN_NT = 9;
+constexpr int GLW4_TILE16_FLUSH_SB = 4;   // superblocks accumulated in half2 registers before staged FP32 LDS reduction
+constexpr int GLW4_TILE16_RED_BLK = 4;    // columns reduced per LDS barrier (keeps LDS <= 8-16 KiB -> 4 waves/SIMD on gfx900)
+
+// Host-safe env parser & LDS budget helpers for G9_GL_W4_TILE16 (default 0: baseline test_glimmer_state 0-ULP checks untouched)
+inline bool gl_parse_w4_tile16(const char * v) { return v && *v && std::atoi(v) != 0; }
+inline bool gl_env_w4_tile16() { return gl_parse_w4_tile16(std::getenv("G9_GL_W4_TILE16")); }
+constexpr size_t gl_w4_tile16_lds_bytes(int act, int S) {
+    return (size_t) (act * 64 + GLW4_TILE16_RED_BLK * S * 64) * sizeof(float);
+}
+constexpr size_t gl_w4_tile16_glu_lds_bytes(int act, int S) {
+    return (size_t) (2 * act * 64 + GLW4_TILE16_RED_BLK * S * 64) * sizeof(float);
+}
+static_assert(gl_w4_tile16_lds_bytes(16, 4) == 8192, "tile16 S=4 LDS must be 8 KiB");
+static_assert(gl_w4_tile16_lds_bytes(16, 8) == 12288, "tile16 S=8 LDS must be 12 KiB");
+static_assert(gl_w4_tile16_glu_lds_bytes(16, 4) == 12288, "tile16_glu S=4 LDS must be 12 KiB");
+static_assert(gl_w4_tile16_glu_lds_bytes(16, 8) == 16384, "tile16_glu S=8 LDS must be 16 KiB");
+
 // the tensor split's all-reduce slots (tsplit.inc: two a rank, by the sum's number & 1), for the kernels that find their own
 constexpr size_t GLTS_SLOT_BYTES = (size_t) 1 << 24;   // GTS_FLOATS floats
 constexpr int GLTS_SLOT_FLAGS = 64 * 16;               // GTS_NB flags, GTS_FS ints apart
@@ -46,12 +70,15 @@ constexpr int GLTS_SLOT_FLAGS = 64 * 16;               // GTS_NB flags, GTS_FS i
 // columns a launch for cw real ones (<= GLW4_NT): 1, else even (the kernels instantiated)
 inline int gl_w4_ntl(int cw) { return cw == 1 ? 1 : (cw + 1) & ~1; }
 
+#ifndef G9_GL_W4_HEADER_ONLY
 // true when k_gl_w4_f16 (packed v_pk_fma_f16, 16-dword half2 records) is active (G9_GL_W4_F16, default 1 on gfx900)
 bool gl_w4_use_f16();
 // true when fused gate + up + SwiGLU -> w4y_out (k_gl_w4_f16_glu) is enabled (G9_GL_W4_GLU, default 1 on gfx900)
 bool gl_w4_use_glu();
 // true when wide-verify (W=12..16) LDS & flush optimization is enabled (G9_GL_W4_FAST16, default 0)
 bool gl_w4_use_fast16();
+// true when Wave 24 register-tiled wide-verify micro-GEMM (k_gl_w4_tile16 / k_gl_w4_tile16_glu, nt=9..16) is enabled (G9_GL_W4_TILE16, default 0)
+bool gl_w4_use_tile16();
 // Q4_K, one matrix, whole 256-weight superblocks, in v4 with one block a superblock (g 1, W 36), or in ROW (ggml rows) while
 // gl_w4_use_f16() is off: k_gl_w4_f16 reads v4 only (gl_w4_mv_f32, and gl_w4_mv_y with fp16 records, throw on a ROW matrix)
 bool gl_w4_ok(const DevMat & W);
@@ -69,6 +96,7 @@ void gl_w4_mv_y(const DevMat * const * W, int nw, const uint32_t * ylg, float * 
 bool gl_w4_mv_glu_f16(const DevMat & Wg, const DevMat & Wu, const uint32_t * ylg_in, uint32_t * ylg_out, int nt, hipStream_t st);
 // same, from contiguous fp32 columns x [nt][K] (packs x -> yl, then runs k_gl_w4_f16_glu -> ylg_out).
 bool gl_w4_mv_glu_f32(const DevMat & Wg, const DevMat & Wu, const float * x, uint32_t * ylg_out, int nt, hipStream_t st, DevBuf & yl);
+#endif // !G9_GL_W4_HEADER_ONLY
 
 namespace glw4 {
 
@@ -97,6 +125,125 @@ G9_GLW4_HD uint32_t rec_word(const int8_t * q, int w) {
     const int c = w >> 1, o = w & 1;
     return (uint32_t) (uint16_t) (int16_t) q[4 * c + o] | (uint32_t) (uint16_t) (int16_t) q[4 * c + o + 2] << 16;
 }
+
+#if !defined(__HIP_DEVICE_COMPILE__)
+// Host IEEE-754 fp32 <-> fp16 (round-to-nearest-even) & exact CPU emulation of k_gl_w4_tile16 / k_gl_w4_tile16_glu
+// (packed v_pk_fma_f16 half-subblock dequantization, FLUSH_SB=4 half2 register accumulation, and staged FP32 reduction).
+inline uint16_t f32_to_f16_rn(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    const uint32_t sg = (u >> 16) & 0x8000u, a = u & 0x7fffffffu;
+    if (a >= 0x7f800000u) return (uint16_t) (sg | (a > 0x7f800000u ? 0x7e00u : 0x7c00u));
+    if (a >= 0x477ff000u) return (uint16_t) (sg | 0x7c00u);
+    if (a < 0x38800000u) {
+        float af;
+        std::memcpy(&af, &a, 4);
+        return (uint16_t) (sg | (uint32_t) std::rintf(af * 16777216.0f));
+    }
+    const uint32_t m = a - 0x38000000u;
+    return (uint16_t) (sg | ((m + 0x0fffu + ((m >> 13) & 1u)) >> 13));
+}
+inline float f16_to_f32(uint16_t h) {
+    const uint32_t sg = (uint32_t) (h & 0x8000u) << 16, e = (h >> 10) & 31u, m = h & 0x3ffu;
+    uint32_t u;
+    if (e == 0) {
+        const float sub = (float) m * (1.0f / 16777216.0f);
+        std::memcpy(&u, &sub, 4);
+        u |= sg;
+    } else {
+        u = sg | (e == 31u ? 0x7f800000u : (e + 112u) << 23) | (m << 13);
+    }
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+inline uint32_t pack_h2(float lo, float hi) {
+    return (uint32_t) f32_to_f16_rn(lo) | ((uint32_t) f32_to_f16_rn(hi) << 16);
+}
+inline uint32_t pk_fma_f16_host(uint32_t a, uint32_t b, uint32_t c) {
+    const float lo = std::fmaf(f16_to_f32((uint16_t) (a & 0xFFFFu)), f16_to_f32((uint16_t) (b & 0xFFFFu)),
+                               f16_to_f32((uint16_t) (c & 0xFFFFu)));
+    const float hi = std::fmaf(f16_to_f32((uint16_t) (a >> 16)), f16_to_f32((uint16_t) (b >> 16)),
+                               f16_to_f32((uint16_t) (c >> 16)));
+    return pack_h2(lo, hi);
+}
+// Pack contiguous fp32 activation columns x[nt][K] into k_gl_w4_f16 / k_gl_w4_tile16's 16-dword half2 records.
+inline void pack_f32_to_w4y_h_host(const float * x, int K, int nt, uint32_t * ylg) {
+    const int nb = K / 32;
+    const int ntl = gl_w4_ntl(nt);
+    for (int b = 0; b < nb; ++b) {
+        for (int t = 0; t < ntl; ++t) {
+            uint32_t * dst = ylg + (size_t) (b * ntl + t) * GLW4_REC_H;
+            if (t < nt) {
+                const float * src = x + (size_t) t * K + (size_t) b * 32;
+                for (int c = 0; c < 8; ++c) {
+                    dst[2 * c]     = pack_h2(src[4 * c + 0], src[4 * c + 2]);
+                    dst[2 * c + 1] = pack_h2(src[4 * c + 1], src[4 * c + 3]);
+                }
+            } else {
+                for (int w = 0; w < GLW4_REC_H; ++w) dst[w] = 0u;
+            }
+        }
+    }
+}
+// Dequantize one half (h=0: bytes 0..15 -> 8 half2s, h=1: bytes 16..31 -> 8 half2s) of Q4_K sub-block sb (0..7)
+// using the exact gfx900 bit-hack (v | 0x6400) + (-1024.0h) -> v_pk_fma_f16(nibble, dsc_h2, ndm_h2).
+inline void dequant_half_f16_host(const uint32_t * r, int sb, int h, uint32_t (&wq)[8]) {
+    const float dx = f16_to_f32((uint16_t) (r[0] & 0xFFFFu));
+    const float dy = f16_to_f32((uint16_t) (r[0] >> 16));
+    int sc = 0, mm = 0;
+    scale_min(r, sb, sc, mm);
+    const uint32_t dsc_h2 = pack_h2(dx * (float) sc, dx * (float) sc);
+    const uint32_t ndm_h2 = pack_h2(-(dy * (float) mm), -(dy * (float) mm));
+    const int p = sb >> 1, u = sb & 1;
+    const uint32_t * qs4 = r + 4 + 8 * p + 4 * h;
+    for (int c = 0; c < 4; ++c) {
+        const uint32_t v = qs4[c] >> (4 * u);
+        const uint32_t a_raw = (v & 0x000F000Fu) | 0x64006400u;
+        const uint32_t b_raw = ((v >> 8) & 0x000F000Fu) | 0x64006400u;
+        const uint32_t a_nib = pack_h2(f16_to_f32((uint16_t) (a_raw & 0xFFFFu)) - 1024.0f,
+                                       f16_to_f32((uint16_t) (a_raw >> 16)) - 1024.0f);
+        const uint32_t b_nib = pack_h2(f16_to_f32((uint16_t) (b_raw & 0xFFFFu)) - 1024.0f,
+                                       f16_to_f32((uint16_t) (b_raw >> 16)) - 1024.0f);
+        wq[2 * c]     = pk_fma_f16_host(a_nib, dsc_h2, ndm_h2);
+        wq[2 * c + 1] = pk_fma_f16_host(b_nib, dsc_h2, ndm_h2);
+    }
+}
+// Exact CPU reference model of k_gl_w4_tile16 for one row (nsb superblocks of 36 dwords) across nt columns (1..16).
+inline void tile16_row_host(const uint32_t * row_sbs, int nsb, const uint32_t * ylg, int nt, int W_TOT, int flush_sb, float * out_cols) {
+    const int ntl = gl_w4_ntl(nt);
+    const int act = nt;
+    for (int t = 0; t < act; ++t) out_cols[t] = 0.0f;
+    for (int jc = 0; jc < nsb; jc += W_TOT * flush_sb) {
+        const int j_lim = jc + W_TOT * flush_sb < nsb ? jc + W_TOT * flush_sb : nsb;
+        float chunk_red[GLW4_NT][8] = {};
+        for (int w = 0; w < W_TOT; ++w) {
+            uint32_t hacc[GLW4_NT] = {};
+            for (int j = jc + w; j < j_lim; j += W_TOT) {
+                const uint32_t * r = row_sbs + (size_t) j * 36;
+                const uint32_t * q = ylg + (size_t) j * 8 * ntl * GLW4_REC_H;
+                for (int sb = 0; sb < 8; ++sb) {
+                    for (int h = 0; h < 2; ++h) {
+                        uint32_t wq[8];
+                        dequant_half_f16_host(r, sb, h, wq);
+                        for (int t = 0; t < act; ++t) {
+                            const uint32_t * yp = q + (size_t) (sb * ntl + t) * GLW4_REC_H + (size_t) h * 8;
+                            for (int k = 0; k < 8; ++k) hacc[t] = pk_fma_f16_host(wq[k], yp[k], hacc[t]);
+                        }
+                    }
+                }
+            }
+            for (int t = 0; t < act; ++t)
+                chunk_red[t][w] = f16_to_f32((uint16_t) (hacc[t] & 0xFFFFu)) + f16_to_f32((uint16_t) (hacc[t] >> 16));
+        }
+        for (int t = 0; t < act; ++t) {
+            float s = 0.0f;
+            for (int w = 0; w < W_TOT; ++w) s += chunk_red[t][w];
+            out_cols[t] += s;
+        }
+    }
+}
+#endif // !__HIP_DEVICE_COMPILE__
 
 #if defined(__HIP_DEVICE_COMPILE__) || defined(__HIPCC__)
 // quantise 32 consecutive floats across 8 consecutive lanes (each lane c = 0..7 holds float4(4c..4c+3)) straight into

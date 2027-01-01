@@ -51,6 +51,14 @@ struct NemoHbmDraftStats {
     uint64_t oracle_hits = 0;        // (token, slot) verify_n MoE lookups that hit an oracle-prefetched expert
     double draft_ms = 0.0;           // cumulative HBM2 draft burst wall time (ms)
     double oracle_bind_ms = 0.0;     // cumulative oracle bind/unbind time (ms)
+    uint64_t mtp_draft_steps = 0;    // compound HBM2-MTP3 draft steps (blk.40) inside draft_hbm_mtp_burst
+    uint64_t trunk_batches = 0;      // batched HBM2-only trunk passes inside draft_hbm_mtp_burst
+};
+
+struct NemoVerGrpStats {
+    uint64_t total_items = 0;        // active (token, slot) MoE items routed in grouped verify_n
+    uint64_t total_groups = 0;       // unique NemoExpGrp groups launched in grouped verify_n
+    double compression() const { return total_groups ? (double) total_items / (double) total_groups : 1.0; }
 };
 
 struct NemoCard;
@@ -129,20 +137,32 @@ public:
     // rows pos0 .. pos0 + n - 1 (n <= the prefill chunk): next[i] = token pos0 + i + 1, h[r] = card r's n rows of n_embd floats
     void mtp_ingest(int pos0, const int32_t * next, const float * const * h, int n);
 
-    // ---- HBM2-only self-speculation ("Resident-Expert Drafting") + Oracle Prefetch + Opt-in MoE Tail Pruning ----
+    // ---- HBM2-only self-speculation ("Resident-Expert Drafting") + Oracle Prefetch + Compound MTP-3 + Grouped Verify ----
     // Controlled by G9_NEMO_HBM_DRAFT=1 (default 0), G9_NEMO_HBM_DRAFT_K (default 6, 1..15),
-    // G9_NEMO_HBM_TOPK (default 0 = full model top-K), G9_NEMO_ORACLE_PREFETCH (default 1 when HBM_DRAFT=1),
-    // G9_NEMO_ORACLE_SLOTS (default 48), and G9_NEMO_PRUNE_THRESH (default 0.0f).
+    // G9_NEMO_HBM_TOPK (default 0 = full model top-K), G9_NEMO_ORACLE_PREFETCH (default 1 when HBM_DRAFT=1 or HBM_MTP=1),
+    // G9_NEMO_ORACLE_SLOTS (default 48), G9_NEMO_PRUNE_THRESH (default 0.0f),
+    // G9_NEMO_VER_GRP=1 (opt-in default 0: bit-exact expert-grouped verify_n), and
+    // G9_NEMO_HBM_MTP=1 (opt-in default 0: compound HBM2-only trunk + blk.40 MTP-3 self-speculation).
     const NemoHbmDraftCfg & hbm_draft_cfg() const { return hbm_draft_cfg_; }
     bool hbm_draft_enabled() const { return hbm_draft_cfg_.enabled; }
+    bool hbm_mtp_enabled() const { return hbm_mtp_ && mtp_ != nullptr; }
+    bool ver_grp_enabled() const { return ver_grp_; }
+    void set_ver_grp(bool on);        // toggle G9_NEMO_VER_GRP at runtime (paired A/B tests in one process)
+    void set_hbm_mtp(bool on);        // toggle G9_NEMO_HBM_MTP at runtime (paired A/B tests in one process)
     // Single HBM2-only draft step at current n_past_ (advances n_past_ by 1; zero GTT/PCIe reads).
     int32_t decode_hbm_draft(int32_t token, float * lead = nullptr);
     // Snapshot GDP state, run up to k_max HBM2-only draft steps from tok0 (recording true unmasked cold experts
     // for async copy_st oracle prefetch), then roll back GDP state and n_past_ to pre-draft.
     // Returns drafts.size() (<= k_max). Follow with exact verify_n([tok0, drafts...]) + commit_verify() for 0-diff output.
     int draft_hbm_burst(int32_t tok0, int k_max, std::vector<int32_t> & drafts, std::vector<float> * leads = nullptr);
+    // Compound HBM2-only trunk + blk.40 MTP-3 self-speculation burst: drafts up to k_max tokens in 1-3 HBM2 trunk passes
+    // interleaved with HBM2-only MTP-3 bursts, fires Oracle Prefetch for true unmasked cold experts, and cleanly restores
+    // GDP + MTP state before returning. Falls back to draft_hbm_burst when !has_mtp() or n_past_ == 0 or k_max <= 1.
+    int draft_hbm_mtp_burst(int32_t tok0, int k_max, std::vector<int32_t> & drafts, std::vector<float> * leads = nullptr);
     NemoHbmDraftStats hbm_draft_stats() const;
     void reset_hbm_draft_stats();
+    NemoVerGrpStats ver_grp_stats() const;
+    void reset_ver_grp_stats();
 
 private:
     const GGUFFile & f_;
@@ -181,6 +201,9 @@ private:
     bool ik_q8_ = false;                          // G9_NEMO_IK_Q8: symmetric int8 (136 B/row) indexer key cache
     bool ik_host_ = false;                        // G9_NEMO_IK_HOST: shared mapped pinned host RAM for indexer key cache
     bool pf_slim_ = false;                        // G9_NEMO_PF_SLIM: aliased prefill phase arena + 384 MiB EXP_MARGIN
+    bool ver_grp_ = false;                        // G9_NEMO_VER_GRP: bit-exact expert-grouped verify_n (opt-in default 0)
+    bool hbm_mtp_ = false;                        // G9_NEMO_HBM_MTP: compound HBM2-only trunk + MTP-3 drafting (opt-in default 0)
+    int hbm_mtp_stride_ = 3;                      // G9_NEMO_HBM_MTP_STRIDE: MTP steps per trunk round (default 3, 1..3)
     uint8_t * h_k_cache_ = nullptr;               // shared host K cache (owned on rank 0 when kv_host_)
     uint8_t * h_v_cache_ = nullptr;               // shared host V cache (owned on rank 0 when kv_host_)
     uint8_t * h_mt_kc_ = nullptr;                 // shared host MTP K cache (owned on rank 0 when kv_host_ && mtp_)
@@ -207,6 +230,8 @@ private:
     bool oracle_has_done_ev_ = false;
     NemoHbmDraftStats hbm_stats_{};
     uint64_t oracle_hits_base_ = 0;
+    uint64_t ver_grp_items_base_ = 0;
+    uint64_t ver_grp_groups_base_ = 0;
     struct Mtp;                                   // host state of the MTP block
     std::unique_ptr<Mtp> mtp_;
     void no_verify(const char * what) const;      // throws between verify_n and commit_verify
@@ -215,7 +240,10 @@ private:
     void topk_row(int row, int k, int32_t * ids, float * vals) const;
     void top2_rows(int row0, int n, int32_t * ids, float * lead) const;
     int32_t decode_hbm_draft_step(int32_t token, int pos, bool record_oracle, float * lead);
+    void verify_hbm_draft_batch(const int32_t * tokens, int B, int pos0, bool record_oracle, int32_t * out_ids, float * out_leads);
+    int mtp_run_steps(int pos0, int32_t tok0, int depth, int32_t * out, float * lead, bool force_hbm);
     void oracle_prefetch_step();
+    void oracle_prefetch_steps(int n_steps, int n_keep = -1);
     void bind_oracle_slots();
     void unbind_oracle_slots();
     // one step of all cards: rec's kernels, captured once a key and replayed (DGraphs), d_pos = pos
