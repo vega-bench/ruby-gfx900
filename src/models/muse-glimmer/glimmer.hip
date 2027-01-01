@@ -2708,8 +2708,9 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
     ss_.assign(o_.n_slots, SlotState{});
     if (o_.n_ctx < 1 || o_.n_ctx > c.n_ctx_train) throw std::runtime_error("glimmer: n_ctx " + std::to_string(o_.n_ctx) + " (1 .. " +
                                                                            std::to_string(c.n_ctx_train) + ")");
-    // Parse and validate KV / host-offload / prefetch / paged options BEFORE spawning worker threads or uploading weights
-    pf_min_ = env_int("G9_PF_MIN", NMAX + 1);
+    // Parse and validate KV / host-offload / prefetch / paged / prefill options BEFORE spawning worker threads or uploading weights
+    pf_min_ = gl_env_pf_min(NMAX + 1);
+    pf_fused_ = gl_env_pf_fused(vram_tight);
     const int E = c.n_embd, F = c.n_ff, Hq = c.n_head, Hkv = c.n_head_kv;
     kvrow_ = (int64_t) Hkv * HD;
     W_ = std::min(o_.n_ctx, c.n_swa - 1 + T_);
@@ -2815,6 +2816,7 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
         bi.kv_paged = kv_paged_; bi.kv_pool_pages = pool_pages; bi.include_global_kv = include_gkv;
         bi.attn_fa_active = attn_fa_active; bi.att_budget_fallback = att_budget_;
         bi.all_pf_f16 = est_all_pf_f16;
+        bi.pf_fused = pf_fused_;
         bi.gemm_1slot = gemm_1slot; bi.gemm_nofuse = gemm_nofuse_; bi.gemm_transient = gemm_transient;
         bi.scratch_alias = scratch_alias_; bi.vram_tight = vram_tight;
         bi.w4y_max_bytes = w4y_max_b; bi.w4y_f_bytes = w4y_f_b;
@@ -3029,6 +3031,11 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
         all_w4_ = ok;
     }
     gemm_ = std::make_unique<Gemm>(st_, env_int("G9_GL_GEMM_OWNQ", 1) != 0);   // dequantise on a hardware queue of its own
+    gemm_->set_fused(pf_fused_);
+    if (rank_ == 0 && (pf_fused_ || pf_min_ != NMAX + 1)) {
+        fprintf(stderr, "glimmer: prefill tuning: G9_GL_PF_FUSED=%d%s, G9_GL_PF_MIN=%d\n",
+                pf_fused_ ? 1 : 0, pf_fused_ ? " (zero-slot fused v_pk_fma_f16 GEMM)" : "", pf_min_);
+    }
     // blas_ (rocblas_handle for legacy non-FA2 prefill attention) is created lazily in ensure_blas() (-32 MiB/card when FA2 is active).
     tap_of_.assign(c.n_layer, -1);
     if (commn_ && graphs_ok()) {
@@ -4431,7 +4438,7 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16, bool w4y_dir
         } else {
             const DevMat * W2[2] = {&Wfg, &Wfu};
             gemm_->run_multi_h(W2, 2, xn_.p, fg_.p, ntg);
-            const bool fd_nt = (ntg & 3) == 0 && (F & 3) == 0 && Gemm::wants_nt_h(E, F, ntg);
+            const bool fd_nt = !pf_fused_ && (ntg & 3) == 0 && (F & 3) == 0 && Gemm::wants_nt_h(E, F, ntg);
             if (fd_nt) {
                 k_gl_silu_mul_ht<<<dim3((unsigned) ((F + 63) / 64), (unsigned) ((ntg + 63) / 64)), 256, 0, st_>>>(fg_.as<__half>(), fu_.as<__half>(), ntg, F);
                 gemm_->run_h(Wfd, fu_.p, fg_.p, ntg, true);
@@ -4735,13 +4742,13 @@ const float * Glimmer::pass_head(int nt, int lm, float * host, bool w4y_ready) {
     return lg + (size_t) (m - 1) * V;
 }
 
-const float * Glimmer::pass(const float * rows, int nt, int lm, float * host) {
+const float * Glimmer::pass(const float * rows, int nt, int lm, float * host, bool pf_gemm) {
     const GlimmerConfig & c = c_;
     if (nt < 1 || nt > T_) throw std::runtime_error("glimmer: pass of " + std::to_string(nt) + " tokens (1 .. " + std::to_string(T_) + ")");
     const int p0 = n_past_;
     if (p0 + nt > o_.n_ctx) throw std::runtime_error("glimmer: context full (" + std::to_string(o_.n_ctx) + " tokens)");
-    const bool gemm = nt > NMAX || (vgemm_ > 0 && nt >= vgemm_);   // prefill chunks; G9_GL_VERIFY_GEMM: verify too (attention stays attn_dec)
-    const bool pf_f16 = pf_f16_ && gemm && nt > NMAX && !Gemm::int8_path(M(0, "attn_q.weight")) &&
+    const bool gemm = pf_gemm || nt > NMAX || (vgemm_ > 0 && nt >= vgemm_);   // prefill chunks; G9_GL_VERIFY_GEMM: verify too (attention stays attn_dec)
+    const bool pf_f16 = pf_f16_ && gemm && (pf_gemm || nt > NMAX) && !Gemm::int8_path(M(0, "attn_q.weight")) &&
                         (int64_t) (c.n_head + c.n_head_kv) * HD <= ff_min_ && c.n_embd <= 2 * ff_min_;   // alike on all ranks
     // direct w4y packing: every producer writes k_gl_w4's records directly (skips q8_1 and all 208 k_gl_w4y launches/pass)
     // note: lm == 1 with nt > 1 (short prefill < pf_min_) only computes logits for row nt - 1, so keep q8_ on the last layer there
@@ -5058,7 +5065,8 @@ const float * Glimmer::logits_n(int i) const { return logits_.as<float>() + (siz
 const float * Glimmer::prefill_any(const int32_t * toks, const float * rows, int n, float * all_logits) {
     if (n < 1) throw std::runtime_error("glimmer: empty prefill");
     const int E = c_.n_embd;
-    const int ch = n < pf_min_ ? NMAX : pm_;
+    const GlPrefillChunkPlan plan = gl_prefill_chunk_plan(n, pf_min_, pm_, NMAX, all_w4_ && w4min_ > 0);
+    const int ch = plan.chunk;
     const float * lg = nullptr;
     std::vector<float> buf;
     for (int j0 = 0; j0 < n; j0 += ch) {
@@ -5070,7 +5078,8 @@ const float * Glimmer::prefill_any(const int32_t * toks, const float * rows, int
             r = pin_;
         } else r = rows + (size_t) j0 * E;
         const bool lastc = j0 + nt == n;
-        lg = pass(r, nt, all_logits ? 2 : lastc ? 1 : 0, all_logits ? all_logits + (size_t) j0 * c0_.n_vocab : nullptr);
+        const bool use_gemm = plan.chunk_gemm(nt, pf_min_, NMAX);
+        lg = pass(r, nt, all_logits ? 2 : lastc ? 1 : 0, all_logits ? all_logits + (size_t) j0 * c0_.n_vocab : nullptr, use_gemm);
         n_past_ += nt;
     }
     last_n_ = 0;

@@ -6,6 +6,7 @@
 //   clang++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined tests/test_qwen4_tree.cpp -o /tmp/test_qwen4_tree_asan && /tmp/test_qwen4_tree_asan
 #define G9_Q4_TREE_HEADER_ONLY
 #include "../src/models/qwen3.8-27b/qwen35.h"
+#include "../src/models/qwen4-35b-a3b/qwen4_tree_runner.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1033,6 +1034,272 @@ static void test_env_parsing() {
     }
 }
 
+// -----------------------------------------------------------------------------
+// 7. Wave 26 Track C: Q4TreeCfg, Q4HybridTreeBuilder, Q4TreeStats, 10k+ random stress & sampled verification
+// -----------------------------------------------------------------------------
+static void test_q4_tree_runner_cfg_and_builders() {
+    // 7a. Q4TreeCfg parsing, clamping, and adaptive effective_width bucketing
+    {
+        const Q4TreeCfg c = Q4TreeCfg::parse(nullptr, nullptr, nullptr, nullptr, nullptr);
+        CHECK(!c.enabled && c.hybrid && c.width == 0 && c.branch_k == 3 && c.max_forks == 3,
+              "Q4TreeCfg defaults");
+        CHECK(c.effective_width(0.1f, false) == 8, "adaptive low-accept width buckets to 8");
+        CHECK(c.effective_width(0.95f, false) == 12, "adaptive high-accept width without lookup buckets to 12");
+        CHECK(c.effective_width(0.95f, true) == 16, "adaptive high-accept width with lookup buckets to 16");
+    }
+    {
+        const Q4TreeCfg c = Q4TreeCfg::parse("1", "14", "4", "0", "0.05");
+        CHECK(c.enabled && !c.hybrid && c.width == 14 && c.branch_k == 4 && std::fabs(c.min_prob - 0.05f) < 1e-6f,
+              "Q4TreeCfg explicit parse");
+        CHECK(c.effective_width(0.1f, true) == 14, "fixed width overrides adaptive");
+    }
+    {
+        Q4TreeCfg c = Q4TreeCfg::parse("1", "99", "9", "1", "2.0");
+        c.max_forks = 99;
+        c.clamp();
+        CHECK(c.width == 16 && c.branch_k == 4 && c.max_forks == 3 && c.min_prob <= 0.95f,
+              "Q4TreeCfg upper clamps enforce <= 16 nodes and <= 3 fork points");
+    }
+
+    // 7b. DFlash-2 + Lookup hybrid builder + greedy recovery telemetry
+    {
+        Q4TreeCfg cfg = Q4TreeCfg::parse("1", "16", "3", "1", "0.01");
+        Q4HybridTreeBuilder builder(cfg);
+        constexpr int P = 7, K = 3;
+        int32_t ids[P * K];
+        float probs[P * K];
+        for (int r = 0; r < P; ++r) {
+            ids[r * K + 0] = 100 + r * 10 + 0; probs[r * K + 0] = 0.55f;
+            ids[r * K + 1] = 100 + r * 10 + 1; probs[r * K + 1] = 0.30f;
+            ids[r * K + 2] = 100 + r * 10 + 2; probs[r * K + 2] = 0.15f;
+        }
+        // Lookup Branch B shares first token (100) then diverges [801, 802, 803, 804]
+        const int32_t lk[5] = {100, 801, 802, 803, 804};
+        const Q4TreeBuildResult built = builder.build_dflash(50, ids, probs, P, K, lk, 5);
+        CHECK(built.valid(), "DFlash+Lookup hybrid tree valid");
+        CHECK(built.spec.n <= 16 && built.spec.n_forks <= 3 && built.fork_points <= 3,
+              "DFlash+Lookup invariants (n<=16, n_forks<=3, fork_points<=3)");
+        CHECK(built.has_lookup() && built.lookup_grafted == 4, "DFlash+Lookup grafted 4 new lookup nodes");
+
+        // Verify node alignment between spec and tt
+        for (int i = 0; i < built.spec.n; ++i) {
+            CHECK(built.tt.tok[i] == built.spec.tokens[i], "tt.tok aligned with spec.tokens");
+            CHECK(built.tt.parent[i] == built.spec.parent[i], "tt.parent aligned with spec.parent");
+            CHECK(built.tt.depth[i] == built.spec.depth[i], "tt.depth aligned with spec.depth");
+            CHECK(built.tt.mask[i] == (uint32_t) built.spec.anc_mask[i], "tt.mask aligned with spec.anc_mask");
+        }
+
+        // Target agrees with Lookup branch: 50 -> 100 -> 801 -> 802 -> 803 -> 804 -> bonus 777
+        std::vector<int32_t> argmax((size_t) built.spec.n, 777);
+        int cur = 0;
+        for (int s = 0; s < 5; ++s) {
+            argmax[(size_t) cur] = lk[s];
+            cur = built.spec.find_child(cur, lk[s]);
+            CHECK(cur > 0, "lookup node present in DFS-reordered Q4TreeSpec");
+        }
+        argmax[(size_t) cur] = 777;
+        const Q4TreeVerifyOut ver = Q4HybridTreeBuilder::verify_greedy(built, argmax.data());
+        CHECK(ver.res.n_accepted == 5 && ver.res.n_nodes == 6 && ver.res.bonus_token == 777,
+              "DFlash+Lookup greedy verify recovers full 5-token lookup branch");
+        CHECK(ver.alt_recovered && ver.lookup_recovered, "DFlash+Lookup telemetry detects alt + lookup recovery");
+        CHECK(built.spec.valid_path(ver.res.accepted_nodes, ver.res.n_nodes), "verified path valid for commit_tree");
+
+        builder.stats.record_cycle(built, ver, 1.2, 6.5, 0.3);
+        CHECK(builder.stats.cycles == 1 && builder.stats.alt_recoveries == 1 && builder.stats.lookup_recoveries == 1 &&
+              builder.stats.total_emitted == 6 && builder.stats.hybrid_cycles == 1,
+              "Q4TreeStats records cycle telemetry accurately");
+    }
+
+    // 7c. MTP linear chain + top-2 alt forks + Lookup Branch B
+    {
+        Q4TreeCfg cfg = Q4TreeCfg::parse("1", "16", "3", "1", "0.01");
+        Q4HybridTreeBuilder builder(cfg);
+        Q4MtpStepCand steps[4];
+        steps[0] = Q4MtpStepCand::from_top2_logits(200, 10.0f, 201, 9.6f);  // close top-2 -> forks!
+        steps[1] = Q4MtpStepCand::from_top2_logits(210, 10.0f, 211, 9.5f);  // close top-2 -> forks!
+        steps[2] = Q4MtpStepCand::from_top2_logits(220, 10.0f, 221, 3.0f);  // confident -> no alt fork
+        steps[3] = Q4MtpStepCand::from_top2_logits(230, 10.0f, 231, 9.7f);
+        const int32_t lk[5] = {200, 901, 902, 903, 904};
+        const Q4TreeBuildResult built = builder.build_mtp(10, steps, 4, lk, 5);
+        CHECK(built.valid() && built.spec.n <= 16 && built.spec.n_forks <= 3 && built.fork_points <= 3,
+              "MTP+Alt+Lookup tree valid and respects <= 3 fork points");
+        CHECK(built.has_lookup(), "MTP+Alt+Lookup grafted lookup branch");
+
+        // Test 1: target takes top-2 alternative at root (201) -> alt_recovered = true, lookup_recovered = false
+        std::vector<int32_t> argmax_alt((size_t) built.spec.n, 555);
+        argmax_alt[0] = 201;
+        const int alt_node = built.spec.find_child(0, 201);
+        CHECK(alt_node > 0 && !built.is_primary[alt_node], "MTP top-2 alt child present and non-primary");
+        const Q4TreeVerifyOut v_alt = Q4HybridTreeBuilder::verify_greedy(built, argmax_alt.data());
+        CHECK(v_alt.res.n_accepted == 1 && v_alt.res.bonus_token == 555 && v_alt.alt_recovered && !v_alt.lookup_recovered,
+              "MTP top-2 alt fork recovered");
+
+        // Test 2: target takes Lookup branch (200 -> 901 -> 902 -> 903 -> 904 -> bonus 666)
+        std::vector<int32_t> argmax_lk((size_t) built.spec.n, 666);
+        int cur = 0;
+        for (int s = 0; s < 5; ++s) {
+            argmax_lk[(size_t) cur] = lk[s];
+            cur = built.spec.find_child(cur, lk[s]);
+            CHECK(cur > 0, "MTP hybrid lookup node present");
+        }
+        const Q4TreeVerifyOut v_lk = Q4HybridTreeBuilder::verify_greedy(built, argmax_lk.data());
+        CHECK(v_lk.res.n_accepted == 5 && v_lk.res.bonus_token == 666 && v_lk.alt_recovered && v_lk.lookup_recovered,
+              "MTP hybrid lookup branch recovered");
+    }
+}
+
+static void test_q4_tree_runner_10k_random_invariants() {
+    std::mt19937 rng(2603);
+    int total_tested = 0;
+    int max_forks_observed = 0;
+    int max_fp_observed = 0;
+    int hybrid_hits = 0;
+
+    // 6,000 random DFlash-2 (+ optional Lookup) distributions
+    for (int trial = 0; trial < 6000; ++trial) {
+        Q4TreeCfg cfg;
+        cfg.enabled = true;
+        cfg.hybrid = (trial % 3) != 0;
+        cfg.width = 2 + (int) (rng() % 15);        // [2..16]
+        cfg.branch_k = 1 + (int) (rng() % 4);      // [1..4]
+        cfg.max_forks = 1 + (int) (rng() % 3);     // [1..3]
+        cfg.min_prob = (trial % 4 == 0) ? 0.0f : 0.01f * (float) (rng() % 10);
+        Q4HybridTreeBuilder builder(cfg);
+
+        const int P = 1 + (int) (rng() % 7);
+        const int K = cfg.branch_k;
+        std::vector<int32_t> ids((size_t) P * K);
+        std::vector<float> probs((size_t) P * K);
+        for (int r = 0; r < P; ++r) {
+            float sum = 0.0f;
+            for (int k = 0; k < K; ++k) {
+                ids[(size_t) r * K + k] = 100 + r * 20 + k;
+                const float w = 0.05f + (float) (rng() % 1000) / 1000.0f;
+                probs[(size_t) r * K + k] = w;
+                sum += w;
+            }
+            for (int k = 0; k < K; ++k) probs[(size_t) r * K + k] /= sum;
+        }
+        std::vector<int32_t> lk;
+        if (cfg.hybrid && (rng() % 2 == 0)) {
+            const int n_lk = 1 + (int) (rng() % 12);
+            const int share = (int) (rng() % (unsigned) std::min(P + 1, 4));
+            for (int i = 0; i < n_lk; ++i) {
+                if (i < share) lk.push_back(ids[(size_t) i * K]);
+                else if (i == n_lk - 1 && (rng() % 7 == 0)) lk.push_back(-1); // negative sentinel safety test
+                else lk.push_back(5000 + i);
+            }
+        }
+        const Q4TreeBuildResult built = builder.build_dflash(1, ids.data(), probs.data(), P, K,
+                                                             lk.empty() ? nullptr : lk.data(), (int) lk.size());
+        if (!built.valid() || built.spec.n > cfg.width || built.spec.n_forks > 3 || built.fork_points > cfg.max_forks) {
+            CHECK(false, "10k DFlash random invariant violated");
+            return;
+        }
+        if (built.spec.n_forks > max_forks_observed) max_forks_observed = built.spec.n_forks;
+        if (built.fork_points > max_fp_observed) max_fp_observed = built.fork_points;
+        if (built.has_lookup()) ++hybrid_hits;
+        ++total_tested;
+    }
+
+    // 6,000 random MTP (+ top-2 alt forks + optional Lookup) distributions
+    for (int trial = 0; trial < 6000; ++trial) {
+        Q4TreeCfg cfg;
+        cfg.enabled = true;
+        cfg.hybrid = (trial % 2) == 0;
+        cfg.width = 2 + (int) (rng() % 15);
+        cfg.max_forks = 1 + (int) (rng() % 3);
+        cfg.mtp_alt_forks = (int) (rng() % 4);
+        cfg.mtp_alt_min_prob = 0.05f;
+        cfg.min_prob = 0.0f;
+        Q4HybridTreeBuilder builder(cfg);
+
+        const int ns = 1 + (int) (rng() % 7);
+        std::vector<Q4MtpStepCand> steps((size_t) ns);
+        for (int d = 0; d < ns; ++d) {
+            const float v0 = 10.0f;
+            const float v1 = 10.0f - (float) (rng() % 60) * 0.1f;
+            steps[(size_t) d] = Q4MtpStepCand::from_top2_logits(200 + d * 10, v0, 200 + d * 10 + 1, v1);
+        }
+        std::vector<int32_t> lk;
+        if (cfg.hybrid && (rng() % 2 == 0)) {
+            const int n_lk = 1 + (int) (rng() % 10);
+            const int share = (int) (rng() % (unsigned) std::min(ns + 1, 3));
+            for (int i = 0; i < n_lk; ++i) {
+                lk.push_back(i < share ? steps[(size_t) i].tok0 : (7000 + i));
+            }
+        }
+        const Q4TreeBuildResult built = builder.build_mtp(2, steps.data(), ns,
+                                                          lk.empty() ? nullptr : lk.data(), (int) lk.size());
+        if (!built.valid() || built.spec.n > cfg.width || built.spec.n_forks > 3 || built.fork_points > cfg.max_forks) {
+            CHECK(false, "10k MTP random invariant violated");
+            return;
+        }
+        if (built.spec.n_forks > max_forks_observed) max_forks_observed = built.spec.n_forks;
+        if (built.fork_points > max_fp_observed) max_fp_observed = built.fork_points;
+        if (built.has_lookup()) ++hybrid_hits;
+        ++total_tested;
+    }
+
+    CHECK(total_tested == 12000, "ran 12,000 random DFlash+MTP hybrid tree builds");
+    CHECK(max_forks_observed <= 3 && max_fp_observed <= 3, "all 12,000 trees respect <= 3 fork points & <= 3 LIFO stack depth");
+    CHECK(hybrid_hits > 1000, "hybrid lookup branches grafted across random trials");
+}
+
+static void test_q4_tree_runner_sampled_lossless() {
+    // Verify lossless SpecInfer tree rejection sampling via Q4HybridTreeBuilder::verify_sampled_logits
+    // on a branching 8-node DFlash+Lookup tree (small vocab V = 6).
+    constexpr int V = 6;
+    Q4TreeCfg cfg = Q4TreeCfg::parse("1", "8", "2", "1", "0.01");
+    Q4HybridTreeBuilder builder(cfg);
+    const int32_t ids[3 * 2] = {1, 2, 3, 4, 5, 0};
+    const float probs[3 * 2] = {0.55f, 0.35f, 0.60f, 0.30f, 0.70f, 0.20f};
+    const int32_t lk[3] = {0, 4, 2};
+    const Q4TreeBuildResult built = builder.build_dflash(0, ids, probs, 3, 2, lk, 3);
+    CHECK(built.valid() && built.spec.n >= 5, "sampled verification tree valid");
+
+    // Fixed target logits at root (node 0) and children
+    const float root_logits[V] = {1.2f, 2.0f, 1.5f, 0.4f, 0.9f, -0.3f};
+    std::vector<float> logits((size_t) built.spec.n * V, 0.0f);
+    for (int u = 0; u < built.spec.n; ++u) {
+        for (int v = 0; v < V; ++v) logits[(size_t) u * V + v] = root_logits[(v + u) % V];
+    }
+
+    // Exact greedy via verify_sampled_logits with temperature = 0.0f
+    uint64_t rng_g = 12345ull;
+    const Q4TreeVerifyOut vg_s = Q4HybridTreeBuilder::verify_sampled_logits(built, logits.data(), V, 0.0f, rng_g);
+    const Q4TreeVerifyOut vg_d = Q4HybridTreeBuilder::verify_greedy_logits(built, logits.data(), V);
+    CHECK(vg_s.res.n_accepted == vg_d.res.n_accepted && vg_s.res.bonus_token == vg_d.res.bonus_token &&
+          vg_s.res.last_node == vg_d.res.last_node,
+          "verify_sampled_logits(temp=0) matches verify_greedy_logits exactly");
+
+    // Exact target marginal distribution at root (temp = 0.9f) over 60,000 draws
+    constexpr float temp = 0.9f;
+    double ref_p[V] = {};
+    double z = 0.0;
+    for (int v = 0; v < V; ++v) { ref_p[v] = std::exp((double) root_logits[v] / (double) temp); z += ref_p[v]; }
+    for (int v = 0; v < V; ++v) ref_p[v] /= z;
+
+    int counts[V] = {};
+    constexpr int TRIALS = 60000;
+    uint64_t rng_state = 0xDEADBEEFCAFE1234ull;
+    int any_alt = 0;
+    for (int t = 0; t < TRIALS; ++t) {
+        const Q4TreeVerifyOut vo = Q4HybridTreeBuilder::verify_sampled_logits(built, logits.data(), V, temp, rng_state);
+        const int32_t first_tok = vo.res.n_accepted > 0 ? vo.res.accepted_tokens[0] : vo.res.bonus_token;
+        CHECK(first_tok >= 0 && first_tok < V, "sampled first token in [0, V)");
+        ++counts[first_tok];
+        if (vo.alt_recovered) ++any_alt;
+    }
+    double max_err = 0.0;
+    for (int v = 0; v < V; ++v) {
+        const double emp = (double) counts[v] / (double) TRIALS;
+        max_err = std::max(max_err, std::fabs(emp - ref_p[v]));
+    }
+    CHECK(max_err < 0.01, "sampled tree verification matches exact target distribution (max |err| < 0.01)");
+    CHECK(any_alt > 1000, "sampled tree verification recovers alternative branches");
+}
+
 int main() {
     test_tree_spec_invariants();
     test_gdn_tree_bit_exact();
@@ -1040,6 +1307,9 @@ int main() {
     test_attention_and_qsa_tree_bit_exact();
     test_dflash_and_hybrid_builders();
     test_env_parsing();
+    test_q4_tree_runner_cfg_and_builders();
+    test_q4_tree_runner_10k_random_invariants();
+    test_q4_tree_runner_sampled_lossless();
     std::printf("test_qwen4_tree: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

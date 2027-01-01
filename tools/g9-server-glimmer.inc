@@ -163,6 +163,29 @@ static dfl2::TreeBuildResult gl_build_draft_tree(const GlTreeCfg & cfg, const Gl
     return best_res;
 }
 
+// Compact a GlTreeSpec by pruning grammar-disallowed branches (preserving topological order).
+static inline int gl_tree_filter_grammar(const Sampler & smp, GlTreeSpec & tree, g9_grammar_stats & gstats) {
+    if (!tree.valid() || tree.n_nodes <= 1 || !smp.constrained()) return 0;
+    bool keep[GlTreeSpec::MAX_NODES] = {};
+    const g9_grammar_stats gs0 = gstats;
+    const int trimmed = g9_grammar_filter_tree_mask(smp, tree.n_nodes, tree.tok, tree.parent, keep, &gstats);
+    g9_met_record_grammar(gs0, gstats);
+    if (trimmed <= 0) return 0;
+    GlTreeSpec next;
+    next.init_root(tree.tok[0]);
+    int remap[GlTreeSpec::MAX_NODES];
+    std::fill(remap, remap + GlTreeSpec::MAX_NODES, -1);
+    remap[0] = 0;
+    for (int i = 1; i < tree.n_nodes; ++i) {
+        if (!keep[i]) continue;
+        const int p = remap[tree.parent[i]];
+        if (p < 0) continue;
+        remap[i] = next.add_node(tree.tok[i], p);
+    }
+    tree = next;
+    return trimmed;
+}
+
 // the target's half of DFlash-2: its embeddings and lm head, and the two cards' hooks under the tensor split
 static DFlash2Target gl_dflash_target(Glimmer * g, const GGUFFile & f) {
     DFlash2Target tg;
@@ -470,7 +493,9 @@ public:
                         }
                         m.prefill_embd(rows.data(), n);
                     } else m.prefill(&T[a], n);
+                    const int prev_sz = (int) cur_.size();
                     cur_.insert(cur_.end(), T.begin() + a, T.begin() + a + n);
+                    if (m.kv_paged() && r.imgs.empty()) m.paged_commit_tokens(0, cur_.data() + prev_sz, prev_sz, n);
                     a += n;
                     live_.n_prompt_processed.store(std::max(0, a - (int) L), std::memory_order_relaxed);
                     g_pf.mark(0, a);
@@ -581,14 +606,16 @@ public:
             long n_lk = 0, n_dfl = 0, n_plain = 0, acc_lk = 0, acc_dfl = 0, dr_lk = 0, dr_dfl = 0;
             long n_pool = 0, acc_pool = 0, dr_pool = 0;   // of the lookup's: the n-gram tables'
             long n_tree = 0, tree_nodes_sum = 0, tree_acc_sum = 0, tree_branch_hits = 0, tree_hyb_inj = 0;
+            g9_grammar_stats gstats;
             double dfl_ms = 0;
             bool warned = false;
             auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
             // a cycle's drafts after pend, which is not in the state yet (it is the next pass's first column)
             struct Cycle {
-                int room = 0, nd = 0, src = 0, ask = 0;   // src: 1 lookup, 2 DFlash-2; ask: drafts asked of DFlash-2
+                int room = 0, nd = 0, src = 0, ask = 0;   // src: 1 lookup, 2 DFlash-2, 3 grammar jump; ask: drafts asked of DFlash-2
                 int lk_len = 0, lk_c = 0;        // the lookup's match on offer (0: none); its drafts (in lkd) when DFlash-2 goes first
                 bool pool = false;               // ... is the n-gram tables'
+                bool from_grammar = false;       // forced-span grammar jump skipped DFlash-2/lookup
                 bool dfl_ok = false, queued = false, pearl_hit = false;   // DFlash-2 can draft; its draft is on the stream (or PEARL hit)
                 clk::time_point t0, tq;          // the cycle's start, the draft's
             } cy;
@@ -605,6 +632,17 @@ public:
                 cy.room = std::min({Glimmer::NMAX - 1, max_new - out.n_gen, n_ctx_ - m.n_past() - 2});
                 cy.dfl_ok = use_dfl && cy.room > 0 && dctx_.hi == m.n_past();
                 const bool have_pearl_hit = use_pearl && pearl_ctl_.state == dfl2::PearlController::State::HitReady && dft_->has_pre_draft();
+                // Wave 26 Track F: deterministic grammar forced-span jump (>= 2 tokens) goes straight to verify_n without burning a DFlash-2 pass!
+                if (spec >= 1 && cy.room >= 2 && gr && g9_grammar_spec_enabled() && smp.constrained()) {
+                    const g9_grammar_stats gs0 = gstats;
+                    const int gj = g9_grammar_try_jump(smp, d, cy.room, 2, &gstats);
+                    g9_met_record_grammar(gs0, gstats);
+                    if (gj >= 2) {
+                        if (have_pearl_hit) { dft_->pre_draft_discard(); pearl_ctl_.discard(); }
+                        cy.nd = gj; cy.src = 3; cy.from_grammar = true;
+                        return;
+                    }
+                }
                 if (spec >= 1 && cy.room > 0 && lk_on) {
                     const int nh = (int) cur_.size() + 1, nmax = std::min(cy.room, lk_n);
                     auto h = [&](int i) { return i < nh - 1 ? cur_[i] : pend; };
@@ -709,8 +747,32 @@ public:
                     src = 2;
                 }
                 if (!sent) { out.finish = "cancelled"; break; }
+                // Wave 26 Track F: filter DFlash-2 / lookup / tree drafts through the active grammar stepper before verify.
+                if (!cy.from_grammar && gr && g9_grammar_spec_enabled() && smp.constrained()) {
+                    if (use_tree) {
+                        gl_tree_filter_grammar(smp, tree, gstats);
+                        if (tree.n_nodes <= 1) {
+                            use_tree = false;
+                            nd = 0;
+                        } else if (tree.is_linear()) {
+                            use_tree = false;
+                            nd = tree.n_nodes - 1;
+                            for (int k = 0; k < nd; ++k) d[k] = tree.tok[1 + k];
+                        } else {
+                            nd = tree.n_nodes - 1;
+                        }
+                    }
+                    if (!use_tree) {
+                        if (nd == 0 && cy.lk_c > 0) { nd = cy.lk_c; src = 1; std::copy(lkd, lkd + nd, d); }
+                        bool from_g = false;
+                        const g9_grammar_stats gs0 = gstats;
+                        nd = g9_grammar_augment_drafts(smp, d, nd, cy.room, &gstats, &from_g);
+                        g9_met_record_grammar(gs0, gstats);
+                        if (from_g) src = 3;
+                    }
+                }
                 if (!use_tree) {
-                    if (nd == 0 && cy.lk_c > 0) { nd = cy.lk_c; src = 1; std::copy(lkd, lkd + nd, d); }
+                    if (nd == 0 && cy.lk_c > 0 && !cy.from_grammar && !(gr && g9_grammar_spec_enabled() && smp.constrained())) { nd = cy.lk_c; src = 1; std::copy(lkd, lkd + nd, d); }
                     for (int k = 0; k < nd; ++k) if (d[k] < 0) { nd = k; break; }   // never an image row's placeholder
                     if (nd == 0) src = 0;
                     in[0] = pend;
@@ -786,8 +848,12 @@ public:
                     if (pearl_armed) dft_->pre_ingest_wait_on(m.stream(), m.peer_stream());
                     m.commit_tree(tree, acc_nodes, 1 + a, m.n_past());
                     ++n_tree; tree_nodes_sum += tree.n_nodes; tree_acc_sum += a;
+                    g_met.tree_verify_cycles.fetch_add(1, std::memory_order_relaxed);
                     if (tres.lk_added > 0) ++tree_hyb_inj;
-                    if (!path_contiguous) ++tree_branch_hits;
+                    if (!path_contiguous) {
+                        ++tree_branch_hits;
+                        g_met.tree_alt_recoveries.fetch_add(1, std::memory_order_relaxed);
+                    }
                 } else {
                     if (nd == 0) {
                         defer_tap_ = !use_dfl;
@@ -834,7 +900,9 @@ public:
                     dft_->ingest(dctx_, m.tap_buffer(), 1 + a, m.tap_pos0());
                 }
                 const auto te = clk::now();
+                const int prev_cur = (int) cur_.size();
                 cur_.insert(cur_.end(), in.begin(), in.begin() + 1 + a);
+                if (m.kv_paged() && r.imgs.empty()) m.paged_commit_tokens(0, in.data(), prev_cur, 1 + a);
                 ix_.extend(cur_);
                 if (learn) stack_.observe_tokens(in.data(), 1 + a);
                 if (dft_ && dctx_.hi > m.n_past()) DFlash2Drafter::trim(dctx_, m.n_past());
@@ -878,6 +946,7 @@ public:
                 fprintf(stderr, "g9-server: Muse Glimmer DFlash-2 passes by drafts verified: 3: %ld, 5: %ld, 7: %ld, 11: %ld, 15: %ld; verify %.1f / %.1f / %.1f / %.1f / %.1f ms, "
                                 "draft %.1f ms, confidence x %.2f\n", ctl_.picked[0], ctl_.picked[1], ctl_.picked[2], ctl_.picked[3], ctl_.picked[4],
                         ctl_.tv(0), ctl_.tv(1), ctl_.tv(2), ctl_.tv(3), ctl_.tv(4), ctl_.td, ctl_.cal);
+            gstats.log("g9-server: Muse Glimmer");
         } catch (const ReadGone &) {   // the client left while its prompt was read: what was read is kept
             if (m.n_past() != (int) cur_.size()) { reset_state(); }
             out.finish = "cancelled";
@@ -929,7 +998,9 @@ private:
         fprintf(stderr, "g9-server: Muse Glimmer: %.0f MB a checkpoint%s%s%s\n", (b[0] + b[1]) / 1048576.0,
                 sys_checkpoint ? ", one where the system prompt ends" : "", edit_checkpoint ? ", one before the last message's end" : "",
                 (gl_ckpt_fork() && ck_->max_checkpoints() >= 2) ? ", automatic fork checkpoints" : "");
-        if (chat_resume_mb > 0) {
+        if (chat_resume_mb > 0 && m_->kv_paged()) {
+            fprintf(stderr, "g9-server: Muse Glimmer: --chat-resume skipped under G9_GL_KV_PAGED=1 (in-VRAM paged CoW active)\n");
+        } else if (chat_resume_mb > 0) {
             const int ranks = part_[1].empty() ? 1 : 2;
             for (int k = 0; k < ranks; ++k) arch_[k] = std::make_unique<ConvArchive>((chat_resume_mb << 20) / ranks, b[k]);
             part_bytes_ = b[0];
@@ -1177,6 +1248,7 @@ private:
         int tkK = 0, spec = 0;               // tkK 1: greedy, 2 .. 64: GPU top-k, 0: full logits
         g9::glimmer::ThinkBudget tb;
         std::string said;                    // the tokens drawn as text (a grammar's reply only)
+        g9_grammar_stats gstats;
         int32_t pend = -1;                   // the last token of the reply, not in the state yet
         int max_new = 0;
         size_t maxstop = 0;
@@ -1371,6 +1443,7 @@ private:
                     s, S.n_lk, S.acc_lk, S.dr_lk, S.n_dfl, S.acc_dfl, S.dr_dfl, S.n_dfl ? S.dfl_ms / S.n_dfl : 0.0, S.n_plain, S.n_shared);
         if (S.n_pool > 0)
             fprintf(stderr, "g9-server: slot %d: %ld of the lookup's cycles from the n-gram tables, %ld/%ld kept\n", s, S.n_pool, S.acc_pool, S.dr_pool);
+        S.gstats.log("g9-server: Muse Glimmer");
         S.live.n_prompt_cache.store((int) S.cur.size(), std::memory_order_relaxed);
         S.live.processing.store(false, std::memory_order_release);
         publish(*S.job, "", true);
@@ -1390,7 +1463,7 @@ private:
         const int N = (int) T.size(), E = mc_.glim.n_embd;
         const auto t0 = clk::now();
         S.gr = S.lp = S.use_dfl = S.warned = false;
-        S.tb = {}; S.said.clear();
+        S.tb = {}; S.said.clear(); S.gstats = g9_grammar_stats();
         S.n_lk = S.n_dfl = S.n_plain = S.n_shared = S.acc_lk = S.acc_dfl = S.dr_lk = S.dr_dfl = S.n_pool = S.acc_pool = S.dr_pool = 0; S.dfl_ms = 0;
         S.cool = S.streak = 0; S.hold = HOLD;
         S.dlen.reset(); S.dworth.reset();
@@ -1416,6 +1489,7 @@ private:
         const bool diverged = gl_reuse() && old_ok && L_orig < old_cur;
         if (arch_[0] && L < S.cur.size()) archive(S, L);
         bool resumed = arch_[0] && r.imgs.empty() && gl_reuse() && resume(S, T, L);
+        if (!resumed && m.kv_paged() && r.imgs.empty() && gl_reuse()) resumed = paged_reuse(s, T, r.session, L);
         if (!resumed && gl_reuse()) resumed = borrow(s, T, r.session, L);
         if (!resumed && (L != S.cur.size() || m.n_past() != (int) S.cur.size())) {
             int f = m.n_past() == (int) S.cur.size() ? m.rewind_floor((int) L) : 0;
@@ -1496,7 +1570,9 @@ private:
                         }
                         m.prefill_embd(rows.data(), n);
                     } else m.prefill(&T[a], n);
+                    const int prev_sz = (int) S.cur.size();
                     S.cur.insert(S.cur.end(), T.begin() + a, T.begin() + a + n);
+                    if (m.kv_paged() && r.imgs.empty()) m.paged_commit_tokens(s, S.cur.data() + prev_sz, prev_sz, n);
                     a += n;
                     lv.n_prompt_processed.store(a - from, std::memory_order_relaxed);
                     g_pf.mark(s, a);
@@ -1504,13 +1580,22 @@ private:
             };
             if (S.ck && N - 1 >= ck_min_ && from < N - 1) {   // the last token on its own, behind the checkpoint
                 const int sys_cut = sys_checkpoint ? gl_sys_end(T, r.sys_end) : 0;
-                const int sc = sys_cut >= ck_min_ ? sys_cut : 0;
+                int sc = sys_cut >= ck_min_ ? sys_cut : 0;
+                if (m.kv_paged() && r.imgs.empty() && sc > 0) {
+                    const int aligned_sc = sc & ~GL_KV_PAGE_MASK;
+                    sc = aligned_sc >= ck_min_ ? aligned_sc : 0;
+                }
                 int fc = (int) fork_cut;
-                if (fc > 0 && ((sc > 0 && std::abs(fc - sc) < 512) || (N - 1 - fc) < 128)) fc = 0;
+                if (m.kv_paged() && r.imgs.empty() && fc == 0) {
+                    const int aligned_end = (N - 1) & ~GL_KV_PAGE_MASK;
+                    if (aligned_end > from && aligned_end >= ck_min_ && aligned_end < N - 1) fc = aligned_end;
+                }
+                if (fc > 0 && ((sc > 0 && std::abs(fc - sc) < 512) || (!m.kv_paged() && (N - 1 - fc) < 128))) fc = 0;
                 S.ck->prefill(T, from, m.stream(), feed, [&] { m.set_tap_enabled(true); put_bounds(S); },
                               [&](size_t n) { return img_ident(req, n); }, sc, edit_checkpoint, fc);
                 if (fc > from && fc < N - 1)
-                    fprintf(stderr, "g9-server: Muse Glimmer: slot %d: fork checkpoint saved at %d tokens (diverged at %zu)\n", s, fc, L_orig);
+                    fprintf(stderr, "g9-server: Muse Glimmer: slot %d: %s checkpoint saved at %d tokens\n", s,
+                            fork_cut > 0 ? "fork" : "paged-aligned", fc);
                 feed(N - 1, N);
             } else feed(from, N);
         } catch (const ReadGone &) {   // the client left while its prompt was read: what was read is kept
@@ -1678,19 +1763,40 @@ private:
             Slot & S = S_[q.s];
             const int pos = (int) S.cur.size(), room = std::min({Glimmer::BMAX - nb, S.max_new - S.job->out.n_gen, n_ctx_ - pos - 2});
             if (room <= 0) continue;
-            const int len = lookup(S, room, q.in + 1, want[b], q.pool);
-            if (len > 0) { q.src = 1; p[b] = S.hold; }
-            if (dfl && S.dctx.hi == pos && !(len >= gate_.min_len && S.hold >= 0.5f)) {
-                int32_t d[dfl2::P];
-                const auto t = clk::now();
-                dft_->draft_queue(S.dctx, S.pend, pos, gl_most_drafts(ctl_, room));
-                int n = dft_->draft_finish(d, q.conf);
-                q.t_draft = std::chrono::duration<double, std::milli>(clk::now() - t).count();
-                n = ctl_.pick_for_load(q.conf, std::min(n, room), nb);
-                if (n > 0) { q.src = 2; q.pool = false; want[b] = n; std::copy(d, d + n, q.in + 1); }
+            // Wave 26 Track F: deterministic forced-span grammar jump (>= 2 tokens) skips lookup & DFlash-2 in shared passes too.
+            bool jumped = false;
+            if (S.spec >= 1 && room >= 2 && S.gr && g9_grammar_spec_enabled() && S.smp && S.smp->constrained()) {
+                const g9_grammar_stats gs0 = S.gstats;
+                const int gj = g9_grammar_try_jump(*S.smp, q.in + 1, room, 2, &S.gstats);
+                g9_met_record_grammar(gs0, S.gstats);
+                if (gj >= 2) {
+                    q.src = 3; q.pool = false; want[b] = gj; q.nd = gj; left -= q.nd;
+                    jumped = true;
+                }
             }
-            for (int k = 0; k < want[b]; ++k) if (q.in[1 + k] < 0) { want[b] = k; break; }   // never an image row's placeholder
-            if (q.src == 2) { q.nd = want[b]; left -= q.nd; }
+            if (!jumped) {
+                const int len = lookup(S, room, q.in + 1, want[b], q.pool);
+                if (len > 0) { q.src = 1; p[b] = S.hold; }
+                if (dfl && S.dctx.hi == pos && !(len >= gate_.min_len && S.hold >= 0.5f)) {
+                    int32_t d[dfl2::P];
+                    const auto t = clk::now();
+                    dft_->draft_queue(S.dctx, S.pend, pos, gl_most_drafts(ctl_, room));
+                    int n = dft_->draft_finish(d, q.conf);
+                    q.t_draft = std::chrono::duration<double, std::milli>(clk::now() - t).count();
+                    n = ctl_.pick_for_load(q.conf, std::min(n, room), nb);
+                    if (n > 0) { q.src = 2; q.pool = false; want[b] = n; std::copy(d, d + n, q.in + 1); }
+                }
+                if (S.gr && g9_grammar_spec_enabled() && S.smp && S.smp->constrained()) {
+                    bool from_g = false;
+                    const g9_grammar_stats gs0 = S.gstats;
+                    want[b] = g9_grammar_augment_drafts(*S.smp, q.in + 1, want[b], room, &S.gstats, &from_g);
+                    g9_met_record_grammar(gs0, S.gstats);
+                    if (from_g) { q.src = 3; q.pool = false; }
+                    else if (want[b] == 0) { q.src = 0; q.pool = false; }
+                }
+                for (int k = 0; k < want[b]; ++k) if (q.in[1 + k] < 0) { want[b] = k; break; }   // never an image row's placeholder
+                if (q.src == 2 || q.src == 3) { q.nd = want[b]; left -= q.nd; }
+            }
         }
         for (; left < 0; ++left) {
             Part * w = pt;
@@ -1776,7 +1882,9 @@ private:
             if (!q.ok) { fail(q.s, q.err); continue; }
             try {
                 if (taps) dft_->ingest(S.dctx, m_->tap_buffer() + (size_t) q.off * dfl2::TW, 1 + q.a, (int) S.cur.size());
+                const int prev_cur = (int) S.cur.size();
                 S.cur.insert(S.cur.end(), q.in, q.in + 1 + q.a);
+                if (m_->kv_paged() && S.cur_imgs.empty()) m_->paged_commit_tokens(q.s, q.in, prev_cur, 1 + q.a);
                 S.ix.extend(S.cur);
                 if (learn_) S.stack.observe_tokens(q.in, 1 + q.a);
                 count(S, q.src, q.nd, q.a, q.pool);
@@ -1807,20 +1915,30 @@ private:
         const int room = std::min({Glimmer::NMAX - 1, S.max_new - out.n_gen, n_ctx_ - m.n_past() - 2});
         const bool dfl_ok = S.use_dfl && room > 0 && S.dctx.hi == m.n_past();   // not after shared steps: the next pass's taps start it again
         bool pool = false;                           // the lookup's match is the n-gram tables'
-        int nd = 0, src = 0, lk_len = 0, lk_c = 0;   // src: 1 lookup, 2 DFlash-2; lk_*: the match on offer, its drafts (in lkd) when DFlash-2 goes first
+        bool from_grammar = false;
+        int nd = 0, src = 0, lk_len = 0, lk_c = 0;   // src: 1 lookup, 2 DFlash-2, 3 grammar jump; lk_*: the match on offer, its drafts (in lkd) when DFlash-2 goes first
         double t_draft = 0;
         int c = 0;
-        if (const int len = lookup(S, room, d, c, pool); len > 0) {
-            lk_len = len;
-            if (!dfl_ok || gate_.take(len)) { nd = c; src = 1; }
-            else { lk_c = c; std::copy(d, d + c, lkd); }
+        // Wave 26 Track F: forced-span grammar jump (>= 2 tokens) skips lookup & DFlash-2 completely.
+        if (S.spec >= 1 && room >= 2 && S.gr && g9_grammar_spec_enabled() && S.smp && S.smp->constrained()) {
+            const g9_grammar_stats gs0 = S.gstats;
+            const int gj = g9_grammar_try_jump(*S.smp, d, room, 2, &S.gstats);
+            g9_met_record_grammar(gs0, S.gstats);
+            if (gj >= 2) { nd = gj; src = 3; from_grammar = true; }
+        }
+        if (!from_grammar) {
+            if (const int len = lookup(S, room, d, c, pool); len > 0) {
+                lk_len = len;
+                if (!dfl_ok || gate_.take(len)) { nd = c; src = 1; }
+                else { lk_c = c; std::copy(d, d + c, lkd); }
+            }
         }
         const bool use_dlen = ctl_.on && GlDraftLen::enabled();
         const bool use_dworth = ctl_.on && GlDraftWorth::enabled();
         int ask = 0;
         GlTreeSpec tree;
         bool use_tree = false;
-        if (nd == 0 && dfl_ok && (!use_dworth || S.dworth.draft())) {
+        if (!from_grammar && nd == 0 && dfl_ok && (!use_dworth || S.dworth.draft())) {
             const int most = gl_most_drafts(ctl_, room);
             ask = use_dlen ? std::min(most, S.dlen.next()) : most;
             if (tree_cfg_.on && tree_cfg_.fixed_w > 1)
@@ -1845,8 +1963,32 @@ private:
             }
             src = 2;
         }
+        // Wave 26 Track F: filter tree / linear drafts through grammar stepper before verify.
+        if (!from_grammar && S.gr && g9_grammar_spec_enabled() && S.smp && S.smp->constrained()) {
+            if (use_tree) {
+                gl_tree_filter_grammar(*S.smp, tree, S.gstats);
+                if (tree.n_nodes <= 1) {
+                    use_tree = false;
+                    nd = 0;
+                } else if (tree.is_linear()) {
+                    use_tree = false;
+                    nd = tree.n_nodes - 1;
+                    for (int k = 0; k < nd; ++k) d[k] = tree.tok[1 + k];
+                } else {
+                    nd = tree.n_nodes - 1;
+                }
+            }
+            if (!use_tree) {
+                if (nd == 0 && lk_c > 0) { nd = lk_c; src = 1; std::copy(lkd, lkd + nd, d); }
+                bool from_g = false;
+                const g9_grammar_stats gs0 = S.gstats;
+                nd = g9_grammar_augment_drafts(*S.smp, d, nd, room, &S.gstats, &from_g);
+                g9_met_record_grammar(gs0, S.gstats);
+                if (from_g) src = 3;
+            }
+        }
         if (!use_tree) {
-            if (nd == 0 && lk_c > 0) { nd = lk_c; src = 1; std::copy(lkd, lkd + nd, d); }
+            if (nd == 0 && lk_c > 0 && !from_grammar && !(S.gr && g9_grammar_spec_enabled() && S.smp && S.smp->constrained())) { nd = lk_c; src = 1; std::copy(lkd, lkd + nd, d); }
             for (int k = 0; k < nd; ++k) if (d[k] < 0) { nd = k; break; }   // never an image row's placeholder
             if (nd == 0) src = 0;
             in[0] = S.pend;
@@ -1861,7 +2003,11 @@ private:
             rows_in(tree.n_nodes, S.tkK, S.tkK == 1);
             int acc_nodes[GlTreeSpec::MAX_NODES];
             a = gl_tree_verify(tree, [&](int i) { return draw(S, i); }, [&](int32_t y) { return ends(S, y) || S.tb.due(); }, acc_nodes, in, next);
+            bool path_contiguous = true;
+            for (int j = 1; j <= a; ++j) if (acc_nodes[j] != j) { path_contiguous = false; break; }
             m.commit_tree(tree, acc_nodes, 1 + a, m.n_past());
+            g_met.tree_verify_cycles.fetch_add(1, std::memory_order_relaxed);
+            if (!path_contiguous) g_met.tree_alt_recoveries.fetch_add(1, std::memory_order_relaxed);
             if (S.use_dfl) dft_->ingest(S.dctx, m.tap_buffer(), 1 + a, m.tap_pos0());
         } else {
             if (nd == 0) {
@@ -1879,7 +2025,9 @@ private:
             }
         }
         const auto te = clk::now();
+        const int prev_cur = (int) S.cur.size();
         S.cur.insert(S.cur.end(), in, in + 1 + a);
+        if (m.kv_paged() && S.cur_imgs.empty()) m.paged_commit_tokens(s, in, prev_cur, 1 + a);
         S.ix.extend(S.cur);
         if (learn_) S.stack.observe_tokens(in, 1 + a);
         if (S.dctx.hi > m.n_past()) DFlash2Drafter::trim(S.dctx, m.n_past());
@@ -1894,7 +2042,7 @@ private:
         } else if (src == 0 && use_dworth) {
             S.dworth.observe_plain(t_ver);
         }
-        if (dfl_ok && lk_len > 0 && src) gate_.seen(lk_len, src == 1, nd, a, ms(tc, clk::now()));
+        if (dfl_ok && lk_len > 0 && (src == 1 || src == 2)) gate_.seen(lk_len, src == 1, nd, a, ms(tc, clk::now()));
         S.cool = gate_.cool; S.streak = gate_.streak;
         bool live = true;
         for (int j = 0; j < a && live; ++j) live = take(S, in[1 + j]);
@@ -1932,7 +2080,9 @@ private:
                 sys_checkpoint ? ", one where the system prompt ends" : "", edit_checkpoint ? ", one before the last message's end" : "",
                 (gl_ckpt_fork() && S_[0].ck->max_checkpoints() >= 2) ? ", automatic fork checkpoints" : "");
         part_bytes_ = b[0];
-        if (chat_resume_mb > 0) {   // one archive: any slot goes on with a conversation another one let go
+        if (chat_resume_mb > 0 && m_->kv_paged()) {
+            fprintf(stderr, "g9-server: Muse Glimmer: --chat-resume skipped under G9_GL_KV_PAGED=1 (in-VRAM paged CoW active)\n");
+        } else if (chat_resume_mb > 0) {   // one archive: any slot goes on with a conversation another one let go
             const int ranks = S_[0].part[1].empty() ? 1 : 2;
             for (int k = 0; k < ranks; ++k) arch_[k] = std::make_unique<ConvArchive>((chat_resume_mb << 20) / ranks, b[k]);
             fprintf(stderr, "g9-server: Muse Glimmer: chat resume: up to %zu MB of host RAM\n", chat_resume_mb);
@@ -2000,6 +2150,91 @@ private:
         fprintf(stderr, "g9-server: Muse Glimmer: chat resume: %zu tokens restored from host RAM in %.1f ms\n", n,
                 std::chrono::duration<double, std::milli>(clk::now() - ta).count());
         return true;
+    }
+
+    // ---- Wave 26 Track F: G9_GL_KV_PAGED=1 automatic CoW prefix reuse (live fork + 64-aligned checkpoint page match)
+    bool paged_reuse(int self, const std::vector<int32_t> & T, const std::string & key, size_t & L) {
+        Glimmer & m = *m_;
+        if (!m.kv_paged() || T.size() <= (size_t) GL_KV_PAGE_SIZE) return false;
+        const char * env_share = getenv("G9_GL_PREFIX_SHARE");
+        if (env_share && *env_share && pfx_mode_ == g9share::Mode::off) return false;   // user explicitly disabled sharing
+        const bool require_owner = (pfx_mode_ == g9share::Mode::session);
+        const size_t min_tok = env_share && *env_share ? (size_t) pfx_min_ : (size_t) GL_KV_PAGE_SIZE;
+
+        Slot & S = S_[self];
+        const bool here = m.n_past() == (int) S.cur.size() && (L == S.cur.size() || m.rewind_floor((int) L) == (int) L);
+        const size_t have = here ? L : (S.ck ? S.ck->longest(std::vector<int32_t>(T.begin(), T.begin() + L)) : 0);
+
+        struct CkRef { const void * bytes = nullptr; bool host = false; size_t n = 0; };
+        std::vector<g9_paged_reuse_slot> sv(S_.size());
+        std::vector<CkRef> ck_best(S_.size());
+        const size_t cap = T.size() - 1;
+        for (size_t s = 0; s < S_.size(); ++s) {
+            const Slot & A = S_[s];
+            auto & v = sv[s];
+            v.ok = A.cur_imgs.empty() && m.n_past_of((int) s) == (int) A.cur.size();
+            v.same_owner = !key.empty() && A.owner == key;
+            size_t c = 0;
+            while (c < A.cur.size() && c < cap && A.cur[c] == T[c]) ++c;
+            v.common = c;
+            v.min_rewind = (size_t) m.min_rewind_of((int) s);
+            if (A.ck && S.ck) {
+                A.ck->each_prefix_of(std::vector<int32_t>(T.begin(), T.begin() + cap), have, cap,
+                                     [&](size_t n, const void * p, bool h) {
+                                         if ((n & (size_t) GL_KV_PAGE_MASK) == 0 && n > ck_best[s].n) {
+                                             ck_best[s] = {p, h, n};
+                                         }
+                                     });
+                v.aligned_ck = ck_best[s].n;
+            }
+        }
+        const g9_paged_reuse_plan plan = g9_paged_kv_pick_reuse(self, have, min_tok, (size_t) GL_KV_PAGE_SIZE, require_owner, sv);
+        if (plan.kind == g9_paged_reuse_kind::none || plan.donor < 0) return false;
+
+        const auto ta = clk::now();
+        if (plan.kind == g9_paged_reuse_kind::live_fork) {
+            Slot & A = S_[(size_t) plan.donor];
+            const int n = (int) plan.tokens;
+            if (!m.paged_fork_slot(self, plan.donor)) return false;
+            if (n < (int) A.cur.size()) m.set_n_past(n);
+            if (dft_) {
+                G9_CK(hipMemcpyWithStream(S.dctx.ring.p, A.dctx.ring.p, S.dctx.ring.n, hipMemcpyDeviceToDevice, m.stream()));
+                if (dft_->tsplit() && S.dctx.ring1.p && A.dctx.ring1.p)
+                    G9_CK(hipMemcpyWithStream(S.dctx.ring1.p, A.dctx.ring1.p, S.dctx.ring1.n, hipMemcpyDeviceToDevice, m.peer_stream()));
+                S.dctx.set_bounds(A.dctx.bounds());
+                DFlash2Drafter::trim(S.dctx, n);
+            }
+            S.cur.assign(T.begin(), T.begin() + n);
+            S.cur_imgs.clear();
+            if (S.ck) S.ck->clear();
+            L = (size_t) n;
+            g_met.paged_kv_prefix_tokens.fetch_add((uint64_t) n, std::memory_order_relaxed);
+            fprintf(stderr, "g9-server: slot %d: Muse Glimmer paged CoW fork from slot %d: %d tokens shared in %.1f ms\n",
+                    self, plan.donor, n, std::chrono::duration<double, std::milli>(clk::now() - ta).count());
+            return true;
+        }
+        if (plan.kind == g9_paged_reuse_kind::ckpt_match) {
+            const CkRef & cr = ck_best[(size_t) plan.donor];
+            if (!cr.bytes || cr.n != plan.tokens || !S.ck) return false;
+            const int want = (int) plan.tokens;
+            const int matched = m.paged_match_prefix(self, T.data(), want);
+            if (matched != want) {
+                if (matched > 0) m.reset();
+                return false;
+            }
+            S.ck->load_bytes(cr.bytes, cr.host, m.stream());
+            got_state(S, matched);
+            S.cur.assign(T.begin(), T.begin() + matched);
+            S.cur_imgs.clear();
+            S.ck->clear();
+            S.ck->save(S.cur, m.stream());
+            L = (size_t) matched;
+            g_met.paged_kv_prefix_tokens.fetch_add((uint64_t) matched, std::memory_order_relaxed);
+            fprintf(stderr, "g9-server: slot %d: Muse Glimmer paged CoW prefix match (slot %d ckpt): %d tokens reused in %.1f ms\n",
+                    self, plan.donor, matched, std::chrono::duration<double, std::milli>(clk::now() - ta).count());
+            return true;
+        }
+        return false;
     }
 
     // ---- cross-slot prefix sharing (G9_GL_PREFIX_SHARE, default off; g9-share.h)

@@ -1451,17 +1451,19 @@ __global__ void __launch_bounds__(512) k_gdn_commit(const GdnCommitL * __restric
 // without mutating permanent S or conv_state. On branch switches (reload_slot[tk] >= 0), reloads S + conv_win from
 // the transient per-layer fork stack; at fork points (fork_slot[tk] >= 0), snapshots S + conv_win after updating tk.
 // Saves per-node (ks, vs, gs) indexed by node tk for k_gdn_commit_tree. Every step's arithmetic matches k_gdn_head bit-for-bit.
-template <int SV, int BF>
+template <int SV, int BF, bool DEV_META = false>
 __global__ void __launch_bounds__(512) k_gdn_tree(Q4TreeDev tr, const block_q8_1 * __restrict__ xq, const float * __restrict__ xf,
         const uint8_t * __restrict__ wa, const uint8_t * __restrict__ wb, int nbE, int64_t rowb, const float * __restrict__ dt,
         const float * __restrict__ sa, const float * __restrict__ qkv, int conv_dim, const float * __restrict__ sin,
         const float * __restrict__ cw, int KC, int key_dim, const float * __restrict__ S, const float * __restrict__ z,
         const float * __restrict__ nw, float * __restrict__ y, block_q8_1 * __restrict__ yq, float * __restrict__ ks,
         float * __restrict__ vs, float * __restrict__ gs, float * __restrict__ fork_s, float * __restrict__ fork_c,
-        int Hk, int H, float eps, float scale, int64_t qst = 0, int64_t zst = 0) {
+        int Hk, int H, float eps, float scale, int64_t qst = 0, int64_t zst = 0,
+        const Q4TreeMetaDev * __restrict__ tm = nullptr, int64_t conv_half_stride = 0) {
     __shared__ float sq[SV], sk[SV], sv[SV], so[SV], red[16], gb[2];
     if (qst == 0) qst = conv_dim;
     if (zst == 0) zst = (int64_t) H * SV;
+    if constexpr (DEV_META) sin += (int64_t) tm->conv_half * conv_half_stride;
     constexpr int LPC = 16, RPL = SV / LPC, CPP = 512 / LPC, NP = SV / CPP;
     const int t = threadIdx.x, h = blockIdx.x, hk = h % Hk, wv = t / 64, lc = t % LPC;
     float m[NP][RPL];
@@ -1476,9 +1478,10 @@ __global__ void __launch_bounds__(512) k_gdn_tree(Q4TreeDev tr, const block_q8_1
     float st[8];
     if (t < 3 * SV) for (int i = 0; i < KC - 1; ++i) st[i] = sin[ch * (KC - 1) + i];
     const int HS = H * SV;
-    for (int tk = 0; tk < tr.n; ++tk) {
+    const int nt_n = DEV_META ? tm->tr.n : tr.n;
+    for (int tk = 0; tk < nt_n; ++tk) {
         // Branch switch: reload parent's saved S and private conv window (block-uniform, outside hot loops)
-        const int rslot = (int) tr.reload_slot[tk];
+        const int rslot = (int) (DEV_META ? tm->tr.reload_slot[tk] : tr.reload_slot[tk]);
         if (rslot >= 0) {
             const float * fs_base = fork_s + ((int64_t) rslot * H + h) * SV * SV;
 #pragma unroll
@@ -1618,7 +1621,7 @@ __global__ void __launch_bounds__(512) k_gdn_tree(Q4TreeDev tr, const block_q8_1
         }
         __syncthreads();
         // Fork point: snapshot post-tk S and private conv window (block-uniform, outside hot loops)
-        const int fslot = (int) tr.fork_slot[tk];
+        const int fslot = (int) (DEV_META ? tm->tr.fork_slot[tk] : tr.fork_slot[tk]);
         if (fslot >= 0) {
             float * fs_base = fork_s + ((int64_t) fslot * H + h) * SV * SV;
 #pragma unroll
@@ -2794,12 +2797,13 @@ __global__ void k_attn_prep_tree(const float * __restrict__ qg, const float * __
                                  const float * __restrict__ qn, const float * __restrict__ kn, float * __restrict__ qout,
                                  float * __restrict__ gate, uint8_t * __restrict__ kc, uint8_t * __restrict__ vc,
                                  int n_head, int n_head_kv, int hd, float eps, RopeP rp, int pos0, int q8,
-                                 Q4TreeDev tr, int pbase, int R) {
+                                 Q4TreeDev tr, int pbase, int R, const Q4TreeMetaDev * __restrict__ tm = nullptr) {
     const int64_t rb = q8 == 2 ? 4 * hd : q8 ? 16 + hd : 2 * hd;
     extern __shared__ float sh[];   // hd + 8
     const int b = blockIdx.x, tk = blockIdx.y, t = threadIdx.x;
-    const int p = pos0 + (int) tr.depth[tk];
-    const int64_t kv_slot = q8 == 2 ? (int64_t) tk : (int64_t) ((pbase + tk) % R);
+    const int pb = tm ? tm->pbase : pbase;
+    const int p = tm ? (tm->pos0 + (int) tm->tr.depth[tk]) : (pos0 + (int) tr.depth[tk]);
+    const int64_t kv_slot = q8 == 2 ? (int64_t) tk : (int64_t) ((pb + tk) % R);
     qg += (int64_t) tk * 2 * n_head * hd;
     kin += (int64_t) tk * n_head_kv * hd;
     vin += (int64_t) tk * n_head_kv * hd;
@@ -2858,10 +2862,11 @@ __global__ void k_attn_prep_tree(const float * __restrict__ qg, const float * __
 template <int G>
 __global__ void __launch_bounds__(256) k_attn_split_tree(const float * __restrict__ q, const __half * __restrict__ K,
         const __half * __restrict__ V, float * __restrict__ part, int n_kv, int pbase, uint16_t anc_mask, int R,
-        int n_head_kv, int CH, float scale, int n_head) {
+        int n_head_kv, int CH, float scale, int n_head, const Q4TreeMetaDev * __restrict__ tm = nullptr, int q_col = 0) {
     constexpr int HD = 256;
     __shared__ float qs[G][HD], sc[G][32], cr[G], ml[G][2];
     __shared__ int8_t spath[16];
+    if (tm) { pbase = tm->pbase; n_kv = pbase + (int) tm->tr.depth[q_col] + 1; anc_mask = tm->tr.anc_mask[q_col]; }
     const int kvh = blockIdx.x, ch = blockIdx.y, nch = gridDim.y, t = threadIdx.x, key = t >> 3, part8 = t & 7;
     for (int i = t; i < G * HD; i += 256) qs[i / HD][i % HD] = q[kvh * G * HD + i];
     if (t < G) { ml[t][0] = -INFINITY; ml[t][1] = 0.0f; }
@@ -2948,10 +2953,11 @@ __global__ void __launch_bounds__(256) k_attn_split_tree(const float * __restric
 template <int G>
 __global__ void __launch_bounds__(256) k_attn_split_q8_tree(const float * __restrict__ q, const uint8_t * __restrict__ K,
         const uint8_t * __restrict__ V, float * __restrict__ part, int n_kv, int pbase, uint16_t anc_mask, int R,
-        int n_head_kv, int CH, float scale, int n_head) {
+        int n_head_kv, int CH, float scale, int n_head, const Q4TreeMetaDev * __restrict__ tm = nullptr, int q_col = 0) {
     constexpr int HD = 256, RB = 16 + HD;
     __shared__ float qs[G][HD], sc[G][32], cr[G], ml[G][2];
     __shared__ int8_t spath[16];
+    if (tm) { pbase = tm->pbase; n_kv = pbase + (int) tm->tr.depth[q_col] + 1; anc_mask = tm->tr.anc_mask[q_col]; }
     const int kvh = blockIdx.x, ch = blockIdx.y, t = threadIdx.x, key = t >> 3, part8 = t & 7;
     for (int i = t; i < G * HD; i += 256) qs[i / HD][i % HD] = q[kvh * G * HD + i];
     if (t < G) { ml[t][0] = -INFINITY; ml[t][1] = 0.0f; }
@@ -3048,10 +3054,11 @@ template <int G>
 __global__ void __launch_bounds__(256) k_attn_split_rotor4_tree(const float * __restrict__ q, const uint8_t * __restrict__ K,
         const uint8_t * __restrict__ V, const uint16_t * __restrict__ kf_sink, const uint16_t * __restrict__ vf_sink,
         int n_sink, int n_recent, int n_ring, float * __restrict__ part, int n_kv, int pbase, uint16_t anc_mask, int R,
-        int n_head_kv, int CH, float scale, int n_head) {
+        int n_head_kv, int CH, float scale, int n_head, const Q4TreeMetaDev * __restrict__ tm = nullptr, int q_col = 0) {
     constexpr int HD = 256, RB = 144;
     __shared__ float qs[G][HD], sc[G][32], cr[G], ml[G][2];
     __shared__ int8_t spath[16];
+    if (tm) { pbase = tm->pbase; n_kv = pbase + (int) tm->tr.depth[q_col] + 1; anc_mask = tm->tr.anc_mask[q_col]; }
     const int kvh = blockIdx.x, ch = blockIdx.y, t = threadIdx.x, key = t >> 3, part8 = t & 7;
     for (int i = t; i < G * HD; i += 256) qs[i / HD][i % HD] = q[kvh * G * HD + i];
     if (t < G) { ml[t][0] = -INFINITY; ml[t][1] = 0.0f; }
@@ -4632,7 +4639,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
                 &gate_, &ao_, &rsj_, &fg_, &fu_, &fh_, &scores_, &q8b_, &attn_part_, &gpf_, &gsv_, &qkvs_, &posb_,
                 &mlog_, &msel_, &myq_, &mg_, &mu_, &mhq_, &mdn_, &msh_, &mrow_,
                 &hres_, &hxn_, &hli_, &hlo2_, &hgate_, &hinj_, &kidx_, &qir_, &qiq_, &qsc_, &qsel_, &qpart_, &kneed_, &kst_, &kmiss_,
-                &gdn_tree_fork_s_, &gdn_tree_fork_c_};
+                &gdn_tree_fork_s_, &gdn_tree_fork_c_, &d_tree_meta_};
         for (int s = 0; s <= home_; ++s) {
             Stage & T = *stages_[s];
             DevScope ds(T.dev);
@@ -4939,6 +4946,7 @@ Qwen35::~Qwen35() {
         if (gin_[g]) (void) hipHostFree(gin_[g]);
         if (gev_[g]) (void) hipEventDestroy(gev_[g]);
     }
+    if (tree_meta_h_) (void) hipHostFree(tree_meta_h_);
     if (pin_) (void) hipHostFree(pin_);
     if (pin_ev_) (void) hipEventDestroy(pin_ev_);
     qsa_free();
@@ -6020,7 +6028,8 @@ void Qwen35::layer_gdn_tree(int il, const Q4TreeSpec & tree) {
                ff32 = Wa.L.type == GGML_TYPE_F32 && Wb.L.type == GGML_TYPE_F32;
     if (!(fuse_ && Wa.L.row && Wb.L.row && (fq8 || fbf || ff32) && SV == 128 && c.ssm_conv <= 8))
         throw std::runtime_error("qwen35: verify_tree needs the fused GDN head (ROW alpha, beta)");
-    if (tree.n_forks > 0) {
+    const bool dg = q4g_on();
+    if (!dg && tree.n_forks > 0) {
         const size_t need_s = (size_t) tree.n_forks * H * SV * SV * sizeof(float);
         const size_t need_c = (size_t) tree.n_forks * H * 3 * SV * (c.ssm_conv - 1) * sizeof(float);
         if (gdn_tree_fork_s_.n < need_s) gdn_tree_fork_s_.alloc(need_s);
@@ -6028,26 +6037,38 @@ void Qwen35::layer_gdn_tree(int il, const Q4TreeSpec & tree) {
     }
     const size_t half = (size_t) c.conv_dim() * (c.ssm_conv - 1);
     const int NM = std::max((int) NMAX, (int) VMAX);
-    const Q4TreeDev tr = tree.to_dev();
-    auto * kern = (ff32 ? k_gdn_tree<128, 2> : fbf ? k_gdn_tree<128, 1> : k_gdn_tree<128, 0>);
-    kern<<<H, 512, 0, st_>>>(tr, (const block_q8_1 *) q8_.p, xn_.as<float>(), Wa.mat(0), Wb.mat(0), E / 32, (int64_t) Wa.L.row_bytes,
-        Vv(L(il, "ssm_dt.bias")), Vv(L(il, "ssm_a")), qkvs, c.conv_dim(), conv_[il].as<float>() + (n_past_ & 1) * half,
-        Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, c.key_dim(), ssm_[il].as<float>(), zp,
-        Vv(L(il, "ssm_norm.weight")), gn_.as<float>(), (block_q8_1 *) q8b_.p,
-        g, g + NM * Hk * SV, g + NM * (Hk * SV + H * SV),
-        tree.n_forks > 0 ? gdn_tree_fork_s_.as<float>() : nullptr,
-        tree.n_forks > 0 ? gdn_tree_fork_c_.as<float>() : nullptr,
-        Hk, H, c.eps, 1.0f / sqrtf((float) SV), qst, zst);
+    if (dg) {
+        auto * kern = (ff32 ? k_gdn_tree<128, 2, true> : fbf ? k_gdn_tree<128, 1, true> : k_gdn_tree<128, 0, true>);
+        kern<<<H, 512, 0, st_>>>(Q4TreeDev{}, (const block_q8_1 *) q8_.p, xn_.as<float>(), Wa.mat(0), Wb.mat(0), E / 32, (int64_t) Wa.L.row_bytes,
+            Vv(L(il, "ssm_dt.bias")), Vv(L(il, "ssm_a")), qkvs, c.conv_dim(), conv_[il].as<float>(),
+            Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, c.key_dim(), ssm_[il].as<float>(), zp,
+            Vv(L(il, "ssm_norm.weight")), gn_.as<float>(), (block_q8_1 *) q8b_.p,
+            g, g + NM * Hk * SV, g + NM * (Hk * SV + H * SV),
+            gdn_tree_fork_s_.as<float>(), gdn_tree_fork_c_.as<float>(),
+            Hk, H, c.eps, 1.0f / sqrtf((float) SV), qst, zst, d_tree_meta_.as<Q4TreeMetaDev>(), (int64_t) half);
+    } else {
+        const Q4TreeDev tr = tree.to_dev();
+        auto * kern = (ff32 ? k_gdn_tree<128, 2, false> : fbf ? k_gdn_tree<128, 1, false> : k_gdn_tree<128, 0, false>);
+        kern<<<H, 512, 0, st_>>>(tr, (const block_q8_1 *) q8_.p, xn_.as<float>(), Wa.mat(0), Wb.mat(0), E / 32, (int64_t) Wa.L.row_bytes,
+            Vv(L(il, "ssm_dt.bias")), Vv(L(il, "ssm_a")), qkvs, c.conv_dim(), conv_[il].as<float>() + (n_past_ & 1) * half,
+            Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, c.key_dim(), ssm_[il].as<float>(), zp,
+            Vv(L(il, "ssm_norm.weight")), gn_.as<float>(), (block_q8_1 *) q8b_.p,
+            g, g + NM * Hk * SV, g + NM * (Hk * SV + H * SV),
+            tree.n_forks > 0 ? gdn_tree_fork_s_.as<float>() : nullptr,
+            tree.n_forks > 0 ? gdn_tree_fork_c_.as<float>() : nullptr,
+            Hk, H, c.eps, 1.0f / sqrtf((float) SV), qst, zst, (const Q4TreeMetaDev *) nullptr, (int64_t) 0);
+    }
     out_gdn(il, nt);
 }
 
 void Qwen35::layer_attn_tree(int il, const int pos4[4], int pbase, const Q4TreeSpec & tree) {
     const QwenConfig & c = c_;
+    const bool dg = q4g_on();
     const int nt = tree.n, E = c.n_embd, hd = c.head_dim, nh = c.n_head, nkv = c.n_head_kv;
     if (c.qwen4 && idx_on_) {
         const int DI = c.idx_dim;
         if (!(m9_att_ & 1)) mv(L(il, "indexer.k_proj.weight"), xn_.as<float>(), E, kidx_.as<float>(), nt);
-        k_idx_raw<<<nt, DI, 0, st_>>>(kidx_.as<float>(), ik_[il].as<__half>(), QInt<&Q4Step::past>(pbase), DI, qsa_W_);
+        k_idx_raw<<<nt, DI, 0, st_>>>(kidx_.as<float>(), ik_[il].as<__half>(), q4g_v<&Q4Step::past>(0, pbase), DI, qsa_W_);
     }
     if (!(m9_att_ & 1)) {
         mvm({{L(il, "attn_q.weight"), qg_.as<float>()}, {L(il, "attn_k.weight"), kk_.as<float>()}, {L(il, "attn_v.weight"), vv_.as<float>()}},
@@ -6068,23 +6089,27 @@ void Qwen35::layer_attn_tree(int il, const int pos4[4], int pbase, const Q4TreeS
     }();
     RopeP rp{powf(c.rope_base, -2.0f / c.rope_dims), c.rope_dims, {c.rope_sections[0], c.rope_sections[1], c.rope_sections[2], c.rope_sections[3]}};
     const int R = qsa_W_ > 0 ? qsa_W_ : o_.n_ctx;
-    const Q4TreeDev tr = tree.to_dev();
+    const Q4TreeMetaDev * tm = dg ? d_tree_meta_.as<Q4TreeMetaDev>() : nullptr;
+    const Q4TreeDev tr = dg ? Q4TreeDev{} : tree.to_dev();
+    const int pos0_arg = dg ? 0 : pos4[0];
+    const int pbase_arg = dg ? 0 : pbase;
     if (kv_rotor_) {
         const int G = nh / nkv;
         k_attn_prep_tree<<<dim3(nh + nkv, nt), hd, (hd + 8) * 4, st_>>>(qg_.as<float>(), kk_.as<float>(), vv_.as<float>(),
             Vv(L(il, "attn_q_norm.weight")), Vv(L(il, "attn_k_norm.weight")), q_.as<float>(), gate_.as<float>(),
-            (uint8_t *) kk_.as<float>(), nullptr, nh, nkv, hd, c.eps, rp, pos4[0], 2, tr, pbase, R);
+            (uint8_t *) kk_.as<float>(), nullptr, nh, nkv, hd, c.eps, rp, pos0_arg, 2, tr, pbase_arg, R, tm);
         uint16_t * kf = kv_kf_[il].as<uint16_t>(), * vf = kv_vf_[il].as<uint16_t>();
         q4_rotor4_rot_q(st_, q_.as<float>(), nt * nh, G, nkv, kvr_seed(il), kvr_p_.n_stage);
         q4_rotor4_store(st_, kk_.as<float>(), vv_.as<float>(), (uint8_t *) kv_k_[il].p, (uint8_t *) kv_v_[il].p,
-                        kf, vf, kvr_p_.n_sink, kvr_p_.n_ring, nt, nkv, kvr_seed(il), kvr_p_.n_stage, QInt<&Q4Step::past>(pbase), R);
+                        kf, vf, kvr_p_.n_sink, kvr_p_.n_ring, nt, nkv, kvr_seed(il), kvr_p_.n_stage, q4g_v<&Q4Step::past>(0, pbase), R);
         for (int tk = 0; tk < nt; ++tk) {
             const size_t qo = (size_t) tk * nh * hd;
             const int n_kv = pbase + tree.depth[tk] + 1;
-            const int CH = 32 * (((n_kv + 31) / 32 + attn_nch() - 1) / attn_nch()), nch = (n_kv + CH - 1) / CH;
+            const int CH = dg ? 32 : 32 * (((n_kv + 31) / 32 + attn_nch() - 1) / attn_nch());
+            const int nch = dg ? q4g_nch() : (n_kv + CH - 1) / CH;
             k_attn_split_rotor4_tree<8><<<dim3(nkv, nch), 256, 0, st_>>>(q_.as<float>() + qo, (const uint8_t *) kv_k_[il].p,
                 (const uint8_t *) kv_v_[il].p, kf, vf, kvr_p_.n_sink, kvr_p_.n_recent, kvr_p_.n_ring,
-                attn_part_.as<float>(), n_kv, pbase, tree.anc_mask[tk], R, nkv, CH, c.attn_scale, nh);
+                attn_part_.as<float>(), dg ? 0 : n_kv, pbase_arg, dg ? (uint16_t) 0 : tree.anc_mask[tk], R, nkv, CH, c.attn_scale, nh, tm, tk);
             attn_combine_nogate(st_, attn_part_.as<float>(), ao_.as<float>() + qo, nch, nh);
         }
         q4_rotor4_unrot_gate(st_, ao_.as<float>(), gate_.as<float>(), can_q8 ? (block_q8_1 *) q8_.p : nullptr,
@@ -6095,13 +6120,14 @@ void Qwen35::layer_attn_tree(int il, const int pos4[4], int pbase, const Q4TreeS
     }
     k_attn_prep_tree<<<dim3(nh + nkv, nt), hd, (hd + 8) * 4, st_>>>(qg_.as<float>(), kk_.as<float>(), vv_.as<float>(),
         Vv(L(il, "attn_q_norm.weight")), Vv(L(il, "attn_k_norm.weight")), q_.as<float>(), gate_.as<float>(),
-        (uint8_t *) kv_k_[il].p, (uint8_t *) kv_v_[il].p, nh, nkv, hd, c.eps, rp, pos4[0], kvq8_ ? 1 : 0, tr, pbase, R);
+        (uint8_t *) kv_k_[il].p, (uint8_t *) kv_v_[il].p, nh, nkv, hd, c.eps, rp, pos0_arg, kvq8_ ? 1 : 0, tr, pbase_arg, R, tm);
     for (int tk = 0; tk < nt; ++tk) {
         const size_t qo = (size_t) tk * nh * hd;
         const int n_kv = pbase + tree.depth[tk] + 1;
-        const int CH = 32 * (((n_kv + 31) / 32 + attn_nch() - 1) / attn_nch()), nch = (n_kv + CH - 1) / CH;
+        const int CH = dg ? 32 : 32 * (((n_kv + 31) / 32 + attn_nch() - 1) / attn_nch());
+        const int nch = dg ? q4g_nch() : (n_kv + CH - 1) / CH;
         const dim3 gr(nkv, nch);
-#define G9_AST(G) if (kvq8_) k_attn_split_q8_tree<G><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, (const uint8_t *) kv_k_[il].p,                       (const uint8_t *) kv_v_[il].p, attn_part_.as<float>(), n_kv, pbase, tree.anc_mask[tk], R, nkv, CH, c.attn_scale, nh);                   else k_attn_split_tree<G><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, kv_k_[il].as<__half>(), kv_v_[il].as<__half>(),                       attn_part_.as<float>(), n_kv, pbase, tree.anc_mask[tk], R, nkv, CH, c.attn_scale, nh)
+#define G9_AST(G) if (kvq8_) k_attn_split_q8_tree<G><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, (const uint8_t *) kv_k_[il].p, (const uint8_t *) kv_v_[il].p, attn_part_.as<float>(), dg ? 0 : n_kv, pbase_arg, dg ? (uint16_t) 0 : tree.anc_mask[tk], R, nkv, CH, c.attn_scale, nh, tm, tk); else k_attn_split_tree<G><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, kv_k_[il].as<__half>(), kv_v_[il].as<__half>(), attn_part_.as<float>(), dg ? 0 : n_kv, pbase_arg, dg ? (uint16_t) 0 : tree.anc_mask[tk], R, nkv, CH, c.attn_scale, nh, tm, tk)
         switch (nh / nkv) {
             case 1: G9_AST(1); break; case 2: G9_AST(2); break; case 3: G9_AST(3); break; case 4: G9_AST(4); break;
             case 5: G9_AST(5); break; case 6: G9_AST(6); break; case 7: G9_AST(7); break; default: G9_AST(8); break;
@@ -6958,7 +6984,7 @@ void Qwen35::commit(int a) {
 void Qwen35::verify_tree(const Q4TreeSpec & tree) {
     if (ts_fan()) { ts_run([=](Qwen35 & r) { r.verify_tree(tree); }); return; }
     if (!c_.qwen4) throw std::runtime_error("qwen35: verify_tree is supported for Qwen4-35B-A3B only");
-    q4_verify_tree(tree);
+    q4_verify_tree_g(tree);
 }
 
 void Qwen35::q4_compact_kv_tree(int pos0, const int * accepted_nodes, int n_acc) {
@@ -7440,6 +7466,99 @@ void Qwen35::mid_kvh_reset() {
         G9_CK(hipMemsetAsync(kst_.p, 0, kst_.n, st_));
     }
     go_to(at);
+}
+
+// HIP-graphed Qwen4 verify_tree entry point (Wave 26 Track C).
+// Falls back cleanly to plain q4_verify_tree() when G9_Q4_TREE_GRAPH=0 or when a pass is ineligible (e.g. dense->QSA
+// transition window, layer split, or debug env vars). Otherwise uploads Q4TreeMetaDev into fixed-address d_tree_meta_
+// via pinned H2D hipMemcpyAsync, runs layers [0, ple_layer) + ple_in plainly, and captures/replays layers [ple_layer, n_layer)
+// + final mixer + lm_head via q4g_run keyed by (nt, mode_tag) so any tree topology of width nt replays with zero re-capture.
+void Qwen35::q4_verify_tree_g(const Q4TreeSpec & tree) {
+    const QwenConfig & c = c_;
+    if (!tree.valid()) throw std::runtime_error("qwen4: verify_tree invalid Q4TreeSpec");
+    const int nt = tree.n, E = c.n_embd, HW = c.hcw();
+    if (n_past_ + nt > o_.n_ctx) throw std::runtime_error("qwen4: context full");
+    const int lim = c.idx_pool > 0 ? c.idx_topk + c.idx_pool - 1 : o_.n_ctx;
+    if (n_past_ + nt > lim && !qsa_dense_ && !qsa_on_)
+        throw std::runtime_error("qwen4: past " + std::to_string(lim) + " tokens QSA selects blocks (phase 2, not drafted; G9_QSA_DENSE=1 runs dense)");
+    struct End { Qwen35 & m; ~End() { m.q4g_end(); } } end{*this};
+    if (!q4g_begin_tree(tree, n_past_)) {
+        q4_verify_tree(tree);
+        return;
+    }
+    for (int i = 0; i < nt; ++i) embed_row(f_, *emb_, tree.tokens[i], hrow_.data() + (size_t) i * E);
+    go_far();
+    // Upload per-call tree metadata into fixed-address d_tree_meta_ BEFORE k_q4g_bcast & graph replay.
+    q4_tree_meta_upload(tree, n_past_);
+    q4_embed(hrow_.data(), nt);
+    if (c.ple_layer >= 0) ple_prep_tree(tree);
+    const int pp0 = n_past_ + pos_off_;
+    int pos4[4] = {pp0, pp0, pp0, pp0};
+    struct TreeGuard { const Q4TreeSpec *& p; ~TreeGuard() { p = nullptr; } } tg{tree_active_};
+    tree_active_ = &tree;
+    HcCols hc(hcc_, q4_hc_cv());
+    static const bool own_on = !getenv("G9_HC_OWN") || atoi(getenv("G9_HC_OWN")) != 0;
+    const int cdev_body = comm_ ? ts_dev_ : coop_dev_;
+    const CoopHcPlan hp_body = nt > 1 ? q4_hc_plan(nt, rs_, comm_, cdev_body) : CoopHcPlan{};
+    const bool own = own_on && rs_ && comm_ && comm_->lbuf[0] && !dfl_ && !split_ && !card_shared && q4_hc_cs() >= 4 && nt >= q4_hc_cs() &&
+                     nt <= std::min(q4_hc_fn(), hp_body.use_x ? (int) NMAX : 16) && hp_body.ok && q4_cols() && q4_hc_b() && q4_hc_fuse() && q4_hc_dm() == 3 && !getenv("G9_HC_SLOW") &&
+                     !M(L(0, "hc_attn_down_inject.weight")).L.row && rs_ko(c) && c.ple_layer >= 0;
+    struct Own { bool & f; ~Own() { f = false; } } own_end{hc_own_};
+    const float * pend = nullptr;
+    auto ple_apply_tree_g = [&]() {
+        const std::string p = L(c.ple_layer, "ple_");
+        k_ple_gate<256><<<dim3(c.hc, nt), 256, 0, st_>>>(pkey_.as<float>(), pval_.as<float>(), hres_.as<float>(),
+            Vv(p + "norm_key.weight"), Vv(p + "norm_query.weight"), Vv(p + "norm_conv.weight"),
+            pg_.as<float>(), pn_.as<float>(), E, c.eps);
+        k_ple_conv_tree_g<<<(HW + 255) / 256, 256, 0, st_>>>(pn_.as<float>(), pg_.as<float>(),
+            pconv_.as<float>(), Vv(p + "conv1d.weight"), hres_.as<float>(),
+            d_tree_meta_.as<Q4TreeMetaDev>(), HW, c.ple_conv, c.ple_ngram);
+    };
+    auto run = [&](int l0, int l1) {
+        for (int il = l0; il < l1; ++il) {
+            if (il == c.ple_layer) { if (pend) hc_post(nt); pend = nullptr; ple_apply_tree_g(); }
+            if (own && il >= c.ple_layer) hc_own_ = true;
+            g_q4_yf = q4_yf_on() && nt <= NMAX && (c.is_recr[il] ? nt >= 5 : idx_on_);
+            hc_pre(L(il, "hc_attn_"), hres_.as<float>(), nt, true, pend);
+            g_q4_yf = false;
+            dfl_tap(il, nt);
+            if (c.is_recr[il]) {
+                layer_gdn_tree(il, tree);
+            } else {
+                attn_mv9(il, nt, n_past_);
+                layer_attn_tree(il, pos4, n_past_, tree);
+                m9_att_ = 0;
+            }
+            ts_sum(t_.as<float>(), (size_t) nt * c.n_embd);
+            hc_pre(L(il, "hc_ffn_"), hres_.as<float>(), nt, true, t_.as<float>());
+            if (il == c.n_layer - 1 && hc_own_) hc_own_ = false;
+            layer_moe(il, nt);
+            ts_sum(t_.as<float>(), (size_t) nt * c.n_embd);
+            pend = t_.as<float>();
+        }
+        if (l1 < c.n_layer) { if (pend) hc_post(nt); pend = nullptr; return; }
+        if (own) {
+            const int n0 = (nt + 1) / 2, r = ts_rank_;
+            const size_t a = (size_t) n0 * HW, b = (size_t) (nt - n0) * HW;
+            float * R = hres_.as<float>();
+            comm_->xch(r, R + (r ? a : 0), r ? b : a, R + (r ? 0 : a), r ? a : b, st_, false, false);
+        }
+        hc_pre("output_hc_", hres_.as<float>(), nt, false, pend);
+        k_q4g_copy<<<std::min(240, nt * HW / 1024), 256, 0, st_>>>(hres_.as<float4>(), hbuf_.as<float4>(), nt * HW / 4);
+        mv(q4_lm(f_), xn_.as<float>(), c.n_embd, logits_.as<float>(), nt);
+    };
+    const int cut = c.ple_layer;
+    if (cut < 0) {
+        q4g_run([&] { pend = nullptr; run(0, c.n_layer); });
+    } else {
+        run(0, cut);
+        pend = nullptr;
+        ple_in(nt);
+        q4g_run([&] { pend = nullptr; run(cut, c.n_layer); });
+    }
+    last_tree_ = tree;
+    last_tree_valid_ = true;
+    last_n_ = nt;
 }
 
 } // namespace g9

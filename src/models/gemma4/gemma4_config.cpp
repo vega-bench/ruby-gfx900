@@ -9,35 +9,17 @@ static void need(bool ok, const std::string & what) {
     if (!ok) throw std::runtime_error("gemma4: " + what);
 }
 
-int Gemma4Config::max_q() const {
-    int m = 0;
-    for (int i = 0; i < n_layer; ++i) m = std::max(m, n_head * hd(i));
-    return m;
-}
-int Gemma4Config::max_kv() const {
-    int m = 0;
-    for (int i = 0; i < n_layer; ++i) m = std::max(m, kv_width(i));
-    return m;
-}
-size_t Gemma4Config::global_row_bytes() const {
-    size_t n = 0;
-    for (int i = 0; i < n_layer; ++i) if (!is_swa[i]) n += (size_t) kv_width(i) * 2 * 2;
-    return n;
-}
-size_t Gemma4Config::sliding_row_bytes() const {
-    size_t n = 0;
-    for (int i = 0; i < n_layer; ++i) if (is_swa[i]) n += (size_t) kv_width(i) * 2 * 2;
-    return n;
-}
-
 std::string Gemma4Config::summary() const {
     std::ostringstream o;
     const int glob = (int) std::count(is_swa.begin(), is_swa.end(), false);
+    const Gemma4KvMode kvm = gemma4_kv_mode_from_env();
+    const Gemma4Shard sh1 = gemma4_make_shard(*this, 0, 1);
     o << "gemma4: " << n_layer << " layers (" << n_layer - glob << " sliding-window " << n_swa << ", " << glob << " global), embd " << n_embd
       << ", vocab " << n_vocab << ", ctx " << n_ctx_train << "\n  attention: " << n_head << " q heads x " << head_dim_swa << " (sliding, RoPE base "
       << rope_base_swa << ") / x " << head_dim << " (global, base " << rope_base << ")\n  moe: " << n_expert << " experts, top " << n_expert_used
       << " (softmax, renormalised), expert ff " << expert_ff << ", beside a dense ff " << n_ff << "; softcap " << softcap << ", eps " << eps
-      << "\n  f16 KV " << global_row_bytes() / 1024.0 << " KiB/token (global layers), " << sliding_row_bytes() / 1024.0
+      << "\n  " << gemma4_kv_mode_name(kvm) << " KV " << sh1.global_row_bytes(*this, kvm) / 1024.0
+      << " KiB/token (global layers), " << sliding_row_bytes() / 1024.0
       << " KiB/token of window (sliding layers)\n  global layers:";
     for (int i = 0; i < n_layer; ++i) if (!is_swa[i]) o << " " << i;
     return o.str();

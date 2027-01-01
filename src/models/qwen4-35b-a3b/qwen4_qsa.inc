@@ -1577,7 +1577,7 @@ bool Qwen35::q4_attn(int il, const int pos4[4], int nt, int pbase, bool r8) {
 
 // Indexer queries for a token tree: applies M-RoPE at pos0 + tr.depth[tk] (text: all 4 sectors equal).
 __global__ void __launch_bounds__(128) k_idx_q_tree(const float * __restrict__ qr, const float * __restrict__ qn, float * __restrict__ qo,
-                                                    int nh, float eps, RopeP rp, int pos0, Q4TreeDev tr) {
+                                                    int nh, float eps, RopeP rp, int pos0, Q4TreeDev tr, const Q4TreeMetaDev * __restrict__ tm = nullptr) {
     constexpr int DI = 128;
     __shared__ float sh[DI + 8];
     const int h = blockIdx.x, tk = blockIdx.y, t = threadIdx.x;
@@ -1596,7 +1596,7 @@ __global__ void __launch_bounds__(128) k_idx_q_tree(const float * __restrict__ q
     const int half = rp.n_dims / 2;
     if (t < rp.n_dims) {
         const int i = t < half ? t : t - half;
-        const int p = pos0 + (int) tr.depth[tk];
+        const int p = tm ? (tm->pos0 + (int) tm->tr.depth[tk]) : (pos0 + (int) tr.depth[tk]);
         const float theta = p * powf(rp.theta_scale, (float) i);
         const float cs = cosf(theta), sn = sinf(theta);
         const float x0 = sh[i], x1 = sh[i + half];
@@ -1609,7 +1609,8 @@ __global__ void __launch_bounds__(128) k_idx_q_tree(const float * __restrict__ q
 // Identical dot-product accumulation order as k_qsa_score / k_qsa_score_ip_q8.
 template <int NH, bool IP_Q8>
 __global__ void __launch_bounds__(256) k_qsa_score_pre(const float * __restrict__ qi, const uint8_t * __restrict__ ip, float * __restrict__ sc,
-                                                       int64_t ldsc, int nq, int nb_pre, float scale) {
+                                                       int64_t ldsc, int nq, int nb_pre, float scale, const Q4TreeMetaDev * __restrict__ tm = nullptr) {
+    if (tm) nb_pre = tm->nb_pre;
     constexpr int DI = 128;
     __shared__ float qs[QSA_QT][NH * DI];
     const int qb = blockIdx.y * QSA_QT, j = blockIdx.x * 256 + threadIdx.x;
@@ -1683,17 +1684,19 @@ __global__ void __launch_bounds__(256) k_qsa_score_pre(const float * __restrict_
 template <int NH, bool IP_Q8>
 __global__ void __launch_bounds__(128) k_idx_pool_score_tree(const float * __restrict__ qi, const __half * __restrict__ ik,
         const float * __restrict__ kn, float * __restrict__ sc, int64_t ldsc, Q4TreeDev tr, int pbase, int pos_off,
-        int P, int R, float eps, RopeP rp, float scale, const int * __restrict__ pool_pos) {
+        int P, int R, float eps, RopeP rp, float scale, const int * __restrict__ pool_pos, const Q4TreeMetaDev * __restrict__ tm = nullptr) {
     constexpr int DI = 128;
     const int q = blockIdx.y, t = threadIdx.x;
+    if (tm) { pbase = tm->pbase; pos_off = tm->pos_off; }
+    const int q_depth = tm ? (int) tm->tr.depth[q] : (int) tr.depth[q];
     const int nb_pre = pbase / P;
-    const int nv_q = (pbase + (int) tr.depth[q] + 1) / P;
+    const int nv_q = (pbase + q_depth + 1) / P;
     const int j = nb_pre + (int) blockIdx.x;
     if (j >= nv_q) return;
     __shared__ float sh[DI + 8], sh_sc[4];
     __shared__ int8_t spath[16];
     if (t == 0) {
-        const uint16_t mask = tr.anc_mask[q];
+        const uint16_t mask = tm ? tm->tr.anc_mask[q] : tr.anc_mask[q];
         int k = 0;
         for (int c = 0; c < 16; ++c) if ((mask >> c) & 1u) spath[k++] = (int8_t) c;
     }
@@ -1774,10 +1777,12 @@ __global__ void __launch_bounds__(128) k_idx_pool_score_tree(const float * __res
 // Top-KB block selection for tree queries: identical 3-pass radix select & tie-break to k_qsa_topk,
 // using each node's logical token index tok = pbase + tr.depth[q].
 __global__ void __launch_bounds__(1024) k_qsa_topk_tree(const float * __restrict__ sc, int64_t ldsc, int pbase, Q4TreeDev tr,
-                                                        int P, int KB, int * __restrict__ sel, int ldsel) {
+                                                        int P, int KB, int * __restrict__ sel, int ldsel, const Q4TreeMetaDev * __restrict__ tm = nullptr) {
     __shared__ int hist[2048], wsum[16], sh_d, sh_above;
     const int q = blockIdx.x, t = threadIdx.x, lane = t & 63, w = t >> 6;
-    const int tok = pbase + (int) tr.depth[q], nv = (tok + 1) / P;
+    const int pb = tm ? tm->pbase : pbase;
+    const int qd = tm ? (int) tm->tr.depth[q] : (int) tr.depth[q];
+    const int tok = pb + qd, nv = (tok + 1) / P;
     const float * row = sc + (int64_t) q * ldsc;
     int * out = sel + (int64_t) q * ldsel;
     if (t == 0) { out[KB] = min(nv, KB); out[KB + 1] = nv; out[KB + 2] = (tok + 1) % P; }
@@ -1838,18 +1843,20 @@ __global__ void __launch_bounds__(1024) k_qsa_topk_tree(const float * __restrict
 template <int G, bool Q8>
 __global__ void __launch_bounds__(256) k_attn_sel_tree(const float * __restrict__ q, const uint8_t * __restrict__ K, const uint8_t * __restrict__ V,
         const int * __restrict__ sel, int ldsel, int KB, const int * __restrict__ map, int hcb, int Wb,
-        Q4TreeDev tr, int q_off, int pbase, int R, float * __restrict__ part, int n_head_kv, int rows, float scale, int n_head) {
+        Q4TreeDev tr, int q_off, int pbase, int R, float * __restrict__ part, int n_head_kv, int rows, float scale, int n_head,
+        const Q4TreeMetaDev * __restrict__ tm = nullptr) {
     constexpr int HD = 256, RB = Q8 ? 16 + HD : 2 * HD;
     __shared__ float qs[G][HD], sc[G][32], ml[G][2];
     __shared__ int prow[32];
     __shared__ int8_t spath[16];
     const int kvh = blockIdx.x, ch = blockIdx.y, qq = blockIdx.z, t = threadIdx.x, key = t >> 3, part8 = t & 7;
     const int q_node = q_off + qq;
+    if (tm) { pbase = tm->pbase; hcb = tm->hcb; }
     const int nb_pre = pbase / 4;
     const float * qp = q + (int64_t) qq * n_head * HD;
     for (int i = t; i < G * HD; i += 256) qs[i / HD][i % HD] = qp[kvh * G * HD + i];
     if (t == 0) {
-        const uint16_t mask = tr.anc_mask[q_node];
+        const uint16_t mask = tm ? tm->tr.anc_mask[q_node] : tr.anc_mask[q_node];
         int k = 0;
         for (int c = 0; c < 16; ++c) if ((mask >> c) & 1u) spath[k++] = (int8_t) c;
     }
@@ -1981,20 +1988,22 @@ template <int G>
 __global__ void __launch_bounds__(256) k_attn_sel_rotor4_tree(const float * __restrict__ q, const uint8_t * __restrict__ K, const uint8_t * __restrict__ V,
         const uint16_t * __restrict__ kf_sink, const uint16_t * __restrict__ vf_sink, int n_sink, int n_recent, int n_ring,
         const int * __restrict__ sel, int ldsel, int KB, const int * __restrict__ map, int hcb, int Wb,
-        Q4TreeDev tr, int q_off, int pbase, int R, float * __restrict__ part, int n_head_kv, int rows, float scale, int n_head) {
+        Q4TreeDev tr, int q_off, int pbase, int R, float * __restrict__ part, int n_head_kv, int rows, float scale, int n_head,
+        const Q4TreeMetaDev * __restrict__ tm = nullptr) {
     constexpr int HD = 256, RB = 144;
     __shared__ float qs[G][HD], sc[G][32], ml[G][2];
     __shared__ int prow[32], ptok_log[32], ptok_phys[32], sh_vwin;
     __shared__ int8_t spath[16];
     const int kvh = blockIdx.x, ch = blockIdx.y, qq = blockIdx.z, t = threadIdx.x, key = t >> 3, part8 = t & 7;
     const int q_node = q_off + qq;
+    if (tm) { pbase = tm->pbase; hcb = tm->hcb; }
     const int nb_pre = pbase / 4;
-    const int qpos = pbase + (int) tr.depth[q_node];
+    const int qpos = pbase + (tm ? (int) tm->tr.depth[q_node] : (int) tr.depth[q_node]);
     const int rcut = (n_ring > 0 && n_recent > 0) ? (qpos - n_recent + 1) : (qpos + 1);
     const float * qp = q + (int64_t) qq * n_head * HD;
     for (int i = t; i < G * HD; i += 256) qs[i / HD][i % HD] = qp[kvh * G * HD + i];
     if (t == 0) {
-        const uint16_t mask = tr.anc_mask[q_node];
+        const uint16_t mask = tm ? tm->tr.anc_mask[q_node] : tr.anc_mask[q_node];
         int k = 0;
         for (int c = 0; c < 16; ++c) if ((mask >> c) & 1u) spath[k++] = (int8_t) c;
     }
@@ -2146,45 +2155,51 @@ bool Qwen35::q4_attn_tree_qsa(int il, const int pos4[4], int pbase, const Q4Tree
     const QwenConfig & c = c_;
     const int P = c.idx_pool, lim = c.idx_topk + P - 1;
     if (!qsa_on_ || pbase + tree.max_depth() < lim) return false;
+    const bool dg = q4g_on();
     const int nt = tree.n, E = c.n_embd, hd = c.head_dim, nh = c.n_head, nkv = c.n_head_kv, R = qsa_W_;
     RopeP rp{powf(c.rope_base, -2.0f / c.rope_dims), c.rope_dims, {c.rope_sections[0], c.rope_sections[1], c.rope_sections[2], c.rope_sections[3]}};
     const float * qn = Vv(L(il, "attn_q_norm.weight")), * kn = Vv(L(il, "attn_k_norm.weight"));
-    const Q4TreeDev tr = tree.to_dev();
+    const Q4TreeMetaDev * tm = dg ? d_tree_meta_.as<Q4TreeMetaDev>() : nullptr;
+    const Q4TreeDev tr = dg ? Q4TreeDev{} : tree.to_dev();
+    const int pos0_arg = dg ? 0 : pos4[0];
+    const int pbase_arg = dg ? 0 : pbase;
+    const int poff_arg = dg ? 0 : pos_off_;
     const bool q4_rot_recent = kv_rotor_ && nt <= (kvr_p_.n_ring - kvr_p_.n_recent);
     if (kv_rotor_) {
         k_attn_prep_tree<<<dim3(nh + nkv, nt), hd, (hd + 8) * 4, st_>>>(qg_.as<float>(), kk_.as<float>(), vv_.as<float>(),
             qn, kn, q_.as<float>(), gate_.as<float>(), (uint8_t *) kk_.as<float>(), nullptr,
-            nh, nkv, hd, c.eps, rp, pos4[0], 2, tr, pbase, R);
+            nh, nkv, hd, c.eps, rp, pos0_arg, 2, tr, pbase_arg, R, tm);
         q4_rotor4_store(st_, kk_.as<float>(), vv_.as<float>(), (uint8_t *) kv_k_[il].p, (uint8_t *) kv_v_[il].p,
                         kv_kf_[il].as<uint16_t>(), kv_vf_[il].as<uint16_t>(), kvr_p_.n_sink, kvr_p_.n_ring,
-                        nt, nkv, kvr_seed(il), kvr_p_.n_stage, QInt<&Q4Step::past>(pbase), R);
+                        nt, nkv, kvr_seed(il), kvr_p_.n_stage, q4g_v<&Q4Step::past>(0, pbase), R);
         q4_rotor4_rot_q(st_, q_.as<float>(), nt * nh, nh / nkv, nkv, kvr_seed(il), kvr_p_.n_stage);
     } else {
         k_attn_prep_tree<<<dim3(nh + nkv, nt), hd, (hd + 8) * 4, st_>>>(qg_.as<float>(), kk_.as<float>(), vv_.as<float>(),
             qn, kn, q_.as<float>(), gate_.as<float>(), (uint8_t *) kv_k_[il].p, (uint8_t *) kv_v_[il].p,
-            nh, nkv, hd, c.eps, rp, pos4[0], kvq8_ ? 1 : 0, tr, pbase, R);
+            nh, nkv, hd, c.eps, rp, pos0_arg, kvq8_ ? 1 : 0, tr, pbase_arg, R, tm);
     }
     const int NHI = c.idx_heads, DI = c.idx_dim;
     if (!(m9_att_ & 2)) mv(L(il, "indexer.q_proj.weight"), xn_.as<float>(), E, qir_.as<float>(), nt);
-    k_idx_q_tree<<<dim3(NHI, nt), DI, 0, st_>>>(qir_.as<float>(), Vv(L(il, "indexer.q_norm.weight")), qiq_.as<float>(), NHI, c.eps, rp, pos4[0], tr);
+    k_idx_q_tree<<<dim3(NHI, nt), DI, 0, st_>>>(qir_.as<float>(), Vv(L(il, "indexer.q_norm.weight")), qiq_.as<float>(), NHI, c.eps, rp, pos0_arg, tr, tm);
     const int nb_pre = pbase / P;
+    const int nb_grid = dg ? q4g_nblk() : nb_pre;
     const float scale = 1.0f / sqrtf((float) DI);
-    if (nb_pre > 0) {
-        const dim3 gs((nb_pre + 255) / 256, (nt + QSA_QT - 1) / QSA_QT);
-        if (qsa_ip_q8_) k_qsa_score_pre<4, true><<<gs, 256, 0, st_>>>(qiq_.as<float>(), (const uint8_t *) ip_[il].p, qsc_.as<float>(), qsa_ldsc_, nt, nb_pre, scale);
-        else k_qsa_score_pre<4, false><<<gs, 256, 0, st_>>>(qiq_.as<float>(), (const uint8_t *) ip_[il].p, qsc_.as<float>(), qsa_ldsc_, nt, nb_pre, scale);
+    if (nb_grid > 0) {
+        const dim3 gs((nb_grid + 255) / 256, (nt + QSA_QT - 1) / QSA_QT);
+        if (qsa_ip_q8_) k_qsa_score_pre<4, true><<<gs, 256, 0, st_>>>(qiq_.as<float>(), (const uint8_t *) ip_[il].p, qsc_.as<float>(), qsa_ldsc_, nt, dg ? 0 : nb_pre, scale, tm);
+        else k_qsa_score_pre<4, false><<<gs, 256, 0, st_>>>(qiq_.as<float>(), (const uint8_t *) ip_[il].p, qsc_.as<float>(), qsa_ldsc_, nt, dg ? 0 : nb_pre, scale, tm);
     }
     if (qsa_ip_q8_) {
         k_idx_pool_score_tree<4, true><<<dim3(4, nt), 128, 0, st_>>>(qiq_.as<float>(), ik_[il].as<__half>(), Vv(L(il, "indexer.k_norm.weight")),
-            qsc_.as<float>(), qsa_ldsc_, tr, pbase, pos_off_, P, R, c.eps, rp, scale, q4_pool_pos_.as<int>());
+            qsc_.as<float>(), qsa_ldsc_, tr, pbase_arg, poff_arg, P, R, c.eps, rp, scale, dg ? nullptr : q4_pool_pos_.as<int>(), tm);
     } else {
         k_idx_pool_score_tree<4, false><<<dim3(4, nt), 128, 0, st_>>>(qiq_.as<float>(), ik_[il].as<__half>(), Vv(L(il, "indexer.k_norm.weight")),
-            qsc_.as<float>(), qsa_ldsc_, tr, pbase, pos_off_, P, R, c.eps, rp, scale, q4_pool_pos_.as<int>());
+            qsc_.as<float>(), qsa_ldsc_, tr, pbase_arg, poff_arg, P, R, c.eps, rp, scale, dg ? nullptr : q4_pool_pos_.as<int>(), tm);
     }
-    k_qsa_topk_tree<<<nt, 1024, 0, st_>>>(qsc_.as<float>(), qsa_ldsc_, pbase, tr, P, qsa_kb_, qsel_.as<int>(), qsa_ldsel_);
+    k_qsa_topk_tree<<<nt, 1024, 0, st_>>>(qsc_.as<float>(), qsa_ldsc_, pbase_arg, tr, P, qsa_kb_, qsel_.as<int>(), qsa_ldsel_, tm);
     const uint8_t * Kp = (const uint8_t *) kv_k_[il].p, * Vp = (const uint8_t *) kv_v_[il].p;
     const int * map = kvh_ ? kmap_[il].as<int>() : nullptr;
-    const int hcb = kvh_ ? hc_ / P : 0;
+    const int hcb = dg ? 0 : (kvh_ ? hc_ / P : 0);
     const int Wb = kvh_ ? qsa_W_ / P : 1;
     std::function<void(int, int)> run_sel = [&](int a, int n) {
         if (kvh_ && !kvh_get(il, a, n)) {
@@ -2200,16 +2215,16 @@ bool Qwen35::q4_attn_tree_qsa(int il, const int pos4[4], int pbase, const Q4Tree
             const int nr = q4_rot_recent ? kvr_p_.n_recent : 0;
             const int nrg = q4_rot_recent ? kvr_p_.n_ring : 0;
             k_attn_sel_rotor4_tree<8><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, Kp, Vp, kv_kf_[il].as<uint16_t>(), kv_vf_[il].as<uint16_t>(),
-                kvr_p_.n_sink, nr, nrg, sel, qsa_ldsel_, qsa_kb_, map, hcb, Wb, tr, a, pbase, R, qpart_.as<float>(), nkv, rows, c.attn_scale, nh);
+                kvr_p_.n_sink, nr, nrg, sel, qsa_ldsel_, qsa_kb_, map, hcb, Wb, tr, a, pbase_arg, R, qpart_.as<float>(), nkv, rows, c.attn_scale, nh, tm);
             attn_combine_nogate(st_, qpart_.as<float>(), ao_.as<float>() + qo, QSA_NCH, rows);
             q4_rotor4_unrot_gate(st_, ao_.as<float>() + qo, gate_.as<float>() + qo, nullptr, rows, 8, nkv, kvr_seed(il), kvr_p_.n_stage);
         } else if (kvq8_) {
             k_attn_sel_tree<8, true><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, Kp, Vp, sel, qsa_ldsel_, qsa_kb_, map, hcb, Wb,
-                tr, a, pbase, R, qpart_.as<float>(), nkv, rows, c.attn_scale, nh);
+                tr, a, pbase_arg, R, qpart_.as<float>(), nkv, rows, c.attn_scale, nh, tm);
             attn_combine(st_, qpart_.as<float>(), gate_.as<float>() + qo, ao_.as<float>() + qo, QSA_NCH, rows);
         } else {
             k_attn_sel_tree<8, false><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, Kp, Vp, sel, qsa_ldsel_, qsa_kb_, map, hcb, Wb,
-                tr, a, pbase, R, qpart_.as<float>(), nkv, rows, c.attn_scale, nh);
+                tr, a, pbase_arg, R, qpart_.as<float>(), nkv, rows, c.attn_scale, nh, tm);
             attn_combine(st_, qpart_.as<float>(), gate_.as<float>() + qo, ao_.as<float>() + qo, QSA_NCH, rows);
         }
     };

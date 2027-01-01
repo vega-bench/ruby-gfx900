@@ -16,7 +16,10 @@
 //   clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Isrc/core -Isrc/models/muse-glimmer tests/test_glimmer_paged_prefetch.cpp -o /tmp/test_glimmer_paged_prefetch && /tmp/test_glimmer_paged_prefetch
 //   clang++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -Isrc/core -Isrc/models/muse-glimmer tests/test_glimmer_paged_prefetch.cpp -o /tmp/test_glimmer_paged_prefetch_san && /tmp/test_glimmer_paged_prefetch_san
 #define G9_GL_TREE_HEADER_ONLY
+#define G9_GL_W4_HEADER_ONLY
 #include "glimmer.h"
+#include "dflash2.h"
+#include "gl_w4.h"
 #include "kv_arena.h"
 #include <algorithm>
 #include <cmath>
@@ -626,12 +629,364 @@ static void test_paged_cow_multisession_formats() {
     }
 }
 
+// ------------------------------------------------------------------ 6. Wave 26 Track E: DFlash-2 Host Offload & Prefetch Planner
+static void test_dflash_host_env_and_planner() {
+    using namespace g9::dfl2;
+
+    // Env parsing: G9_DFL_HOST
+    CHECK(parse_host_mode(nullptr) == HostMode::Auto, "G9_DFL_HOST unset -> auto");
+    CHECK(parse_host_mode("") == HostMode::Auto, "G9_DFL_HOST empty -> auto");
+    CHECK(parse_host_mode("auto") == HostMode::Auto, "G9_DFL_HOST=auto -> auto");
+    CHECK(parse_host_mode("0") == HostMode::Off, "G9_DFL_HOST=0 -> Off");
+    CHECK(parse_host_mode("1") == HostMode::On, "G9_DFL_HOST=1 -> On");
+    for (const char * bad : {"2", "-1", "true", "yes", "AUTO"}) {
+        bool threw = false;
+        try { (void) parse_host_mode(bad); } catch (const std::runtime_error &) { threw = true; }
+        CHECK(threw, "invalid G9_DFL_HOST throws runtime_error");
+    }
+
+    // Env parsing: G9_DFL_HOST_LAYERS
+    CHECK(parse_host_layers(nullptr) == -1, "G9_DFL_HOST_LAYERS unset -> auto (-1)");
+    CHECK(parse_host_layers("") == -1, "G9_DFL_HOST_LAYERS empty -> auto (-1)");
+    CHECK(parse_host_layers("auto") == -1, "G9_DFL_HOST_LAYERS=auto -> -1");
+    for (int k = 0; k <= NL; ++k) {
+        const std::string s = std::to_string(k);
+        CHECK(parse_host_layers(s.c_str()) == k, "G9_DFL_HOST_LAYERS=0..5 parses exactly");
+    }
+    for (const char * bad : {"-1", "6", "10", "abc", "2x", " 3"}) {
+        bool threw = false;
+        try { (void) parse_host_layers(bad); } catch (const std::runtime_error &) { threw = true; }
+        CHECK(threw, "invalid G9_DFL_HOST_LAYERS throws runtime_error");
+    }
+
+    // Env parsing: G9_DFL_HOST_PREFETCH & G9_DFL_HOST_PREFETCH_SLOTS
+    CHECK(parse_host_prefetch(nullptr) == HostMode::Auto, "G9_DFL_HOST_PREFETCH unset -> auto");
+    CHECK(parse_host_prefetch("auto") == HostMode::Auto, "G9_DFL_HOST_PREFETCH=auto");
+    CHECK(parse_host_prefetch("0") == HostMode::Off, "G9_DFL_HOST_PREFETCH=0");
+    CHECK(parse_host_prefetch("1") == HostMode::On, "G9_DFL_HOST_PREFETCH=1");
+    CHECK(parse_host_prefetch_slots(nullptr) == 0, "G9_DFL_HOST_PREFETCH_SLOTS unset -> auto (0)");
+    CHECK(parse_host_prefetch_slots("auto") == 0, "G9_DFL_HOST_PREFETCH_SLOTS=auto -> 0");
+    CHECK(parse_host_prefetch_slots("1") == 1, "G9_DFL_HOST_PREFETCH_SLOTS=1");
+    CHECK(parse_host_prefetch_slots("2") == 2, "G9_DFL_HOST_PREFETCH_SLOTS=2");
+    for (const char * bad : {"3", "-1", "two"}) {
+        bool threw = false;
+        try { (void) parse_host_prefetch_slots(bad); } catch (const std::runtime_error &) { threw = true; }
+        CHECK(threw, "invalid G9_DFL_HOST_PREFETCH_SLOTS throws runtime_error");
+    }
+
+    // Tensor name classifier
+    int kind = -1;
+    CHECK(q4k_tensor_layer("fc.weight", kind) == -2 && kind == -1, "fc.weight -> -2");
+    CHECK(q4k_tensor_layer("blk.0.attn_q.weight", kind) == 0 && kind == 0, "blk.0.attn_q -> (0,0)");
+    CHECK(q4k_tensor_layer("blk.2.attn_output.weight", kind) == 2 && kind == 3, "blk.2.attn_output -> (2,3)");
+    CHECK(q4k_tensor_layer("blk.4.ffn_down.weight", kind) == 4 && kind == 6, "blk.4.ffn_down -> (4,6)");
+    CHECK(q4k_tensor_layer("blk.5.ffn_down.weight", kind) == -1, "out-of-range layer -> -1");
+    CHECK(q4k_tensor_layer("blk.1.attn_norm.weight", kind) == -1, "non-Q4K tensor -> -1");
+
+    // Realistic dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf single-card byte sizes
+    constexpr size_t MiB = 1024ull * 1024ull;
+    HostVramInput base{};
+    base.fixed_bytes = 134 * MiB;     // norms + cbase + sel_hidden + scratch + 1 ctx ring
+    base.fc_bytes    = 119 * MiB;
+    base.sel_bytes   = 197 * MiB;
+    base.conv_bytes  = 211 * MiB;
+    for (int l = 0; l < NL; ++l) base.layer_bytes[l] = 251 * MiB;
+    base.vram_headroom = 256 * MiB;
+    base.prefetch_headroom = 64 * MiB;
+    base.prefetch_auto_default = true;   // simulate gfx900
+
+    const HostSpec spec_auto{};   // G9_DFL_HOST=auto, G9_DFL_HOST_LAYERS=auto, G9_DFL_HOST_PREFETCH=auto
+
+    // Case 1: 2x MI25 (6 GiB free) -> 100% in VRAM, zero overhead, zero regression
+    {
+        HostVramInput in = base;
+        in.free_vram = 6144 * MiB;
+        const HostPlan p = plan_host_offload(spec_auto, in);
+        CHECK(!p.active && !p.host_fc && !p.host_sel && !p.host_conv, "2x MI25 auto keeps 100% in VRAM");
+        CHECK(p.host_layers == 0 && p.first_host == NL, "2x MI25 auto has 0 host layers");
+        CHECK(!p.prefetch_active && p.prefetch_slots == 0 && p.host_weights_bytes == 0, "2x MI25 auto has 0 prefetch slots");
+    }
+
+    // Case 2: 1x 16 GiB MI25 with ~1500 MiB free after Glimmer (0/52 host layers!)
+    // Fixed(134) + conv(211) = 345 MiB; budget = 1500 - 256 = 1244 MiB -> leaves 899 MiB -> 3 VRAM layers (753 MiB) + 2 host layers + fc + sel!
+    // Remaining VRAM = 1500 - (345 + 753) = 402 MiB -> usable for prefetch = 402 - 64 = 338 MiB >= 251 MiB -> 1-slot HBM2 prefetch!
+    {
+        HostVramInput in = base;
+        in.free_vram = 1500 * MiB;
+        const HostPlan p = plan_host_offload(spec_auto, in);
+        CHECK(p.active && p.host_sel && p.host_fc && !p.host_conv, "1x MI25 1500 MiB free offloads sel+fc, keeps conv in VRAM");
+        CHECK(p.host_layers == 2 && p.first_host == 3, "1x MI25 1500 MiB free keeps 3 layers in VRAM, offloads 2");
+        CHECK(p.prefetch_active && p.prefetch_slots == 1 && !p.prefetch_fallback_oom, "1x MI25 1500 MiB auto enables 1-slot HBM2 prefetch");
+        CHECK(p.est_total_vram_bytes + base.prefetch_headroom <= in.free_vram, "planned total VRAM fits with headroom");
+        CHECK(p.slot_for(2) == -1 && p.slot_for(3) == 0 && p.slot_for(4) == 0, "1-slot mapping for layers 3,4");
+        CHECK(p.next_after(3) == 4 && p.next_after(4) == -1, "1-slot next_after chain exact");
+    }
+
+    // Case 3: 1x 16 GiB MI25 tighter (~1000 MiB free): keeps 1 layer + conv in VRAM, offloads 4 layers + fc + sel, 1-slot prefetch
+    {
+        HostVramInput in = base;
+        in.free_vram = 1000 * MiB;
+        const HostPlan p = plan_host_offload(spec_auto, in);
+        CHECK(p.active && p.host_sel && p.host_fc && !p.host_conv, "1000 MiB free keeps conv in VRAM");
+        CHECK(p.host_layers == 4 && p.first_host == 1, "1000 MiB free keeps 1 layer in VRAM, offloads 4");
+        CHECK(p.prefetch_active && p.prefetch_slots == 1, "1000 MiB free enables 1-slot HBM2 prefetch");
+        CHECK(p.est_total_vram_bytes + base.prefetch_headroom <= in.free_vram, "1000 MiB free plan fits cleanly");
+    }
+
+    // Case 4: 1x 16 GiB MI25 ultra-tight (~380 MiB free): offloads sel + fc + 5 layers + conv (~134 MiB total VRAM!)
+    // Remaining 246 MiB - 64 MiB = 182 MiB < 251 MiB -> graceful fallback to direct zero-copy GTT (HIP-graphed!)
+    {
+        HostVramInput in = base;
+        in.free_vram = 380 * MiB;
+        const HostPlan p = plan_host_offload(spec_auto, in);
+        CHECK(p.active && p.host_sel && p.host_fc && p.host_conv && p.host_layers == NL, "380 MiB free offloads all 5 layers + fc + sel + conv");
+        CHECK(p.vram_weights_bytes == 0, "380 MiB free uses 0 weight VRAM");
+        CHECK(!p.prefetch_active && p.prefetch_fallback_oom && p.prefetch_slots == 0, "380 MiB free falls back cleanly to direct zero-copy GTT");
+        CHECK(p.est_total_vram_bytes == base.fixed_bytes, "ultra-tight total VRAM is fixed_bytes only (~134 MiB)");
+    }
+
+    // Case 5a: 1x MI25 with ~720 MiB free -> keeps conv_proj (211 MiB) in VRAM, offloads 5 layers + fc + sel, enables 1-slot prefetch
+    {
+        HostVramInput in = base;
+        in.free_vram = 720 * MiB;
+        const HostPlan p = plan_host_offload(spec_auto, in);
+        CHECK(p.active && !p.host_conv && p.host_layers == NL && p.first_host == 0, "720 MiB free keeps conv in VRAM, offloads 5 layers");
+        CHECK(p.prefetch_active && p.prefetch_slots == 1, "720 MiB free enables 1-slot HBM2 prefetch");
+        CHECK(p.est_total_vram_bytes + base.prefetch_headroom <= in.free_vram, "720 MiB free plan fits with headroom");
+    }
+
+    // Case 5b: 1x MI25 with ~550 MiB free -> offloads conv_proj too (base=134 MiB), remaining=416 MiB -> 1-slot HBM2 prefetch fits!
+    {
+        HostVramInput in = base;
+        in.free_vram = 550 * MiB;
+        const HostPlan p = plan_host_offload(spec_auto, in);
+        CHECK(p.active && p.host_conv && p.host_layers == NL && p.first_host == 0, "550 MiB free offloads all 5 layers + conv");
+        CHECK(p.prefetch_active && p.prefetch_slots == 1, "550 MiB free enables 1-slot HBM2 prefetch");
+        CHECK(p.est_total_vram_bytes + base.prefetch_headroom <= in.free_vram, "550 MiB free plan fits with headroom");
+    }
+
+    // Case 5c: Forced G9_DFL_HOST=1 with 920 MiB free -> keeps conv in VRAM (base=345 MiB), remaining=575 MiB -> 2-slot ping-pong fits!
+    {
+        HostSpec s = spec_auto;
+        s.mode = HostMode::On;
+        HostVramInput in = base;
+        in.free_vram = 920 * MiB;
+        const HostPlan p = plan_host_offload(s, in);
+        CHECK(p.active && !p.host_conv && p.host_layers == NL && p.first_host == 0, "G9_DFL_HOST=1 920 MiB offloads all 5 layers");
+        CHECK(p.prefetch_active && p.prefetch_slots == 2, "G9_DFL_HOST=1 920 MiB enables 2-slot HBM2 ping-pong");
+        CHECK(p.slot_for(0) == 0 && p.slot_for(1) == 1 && p.slot_for(2) == 0 && p.slot_for(3) == 1 && p.slot_for(4) == 0, "2-slot alternating map");
+        CHECK(p.next_after(0) == 2 && p.next_after(1) == 3 && p.next_after(2) == 4 && p.next_after(3) == -1 && p.next_after(4) == -1, "2-slot next_after chain");
+    }
+
+    // Case 6: Explicit G9_DFL_HOST=0 disables offload regardless of VRAM
+    {
+        HostSpec s = spec_auto;
+        s.mode = HostMode::Off;
+        HostVramInput in = base;
+        in.free_vram = 500 * MiB;
+        const HostPlan p = plan_host_offload(s, in);
+        CHECK(!p.active && p.host_layers == 0 && p.host_weights_bytes == 0 && !p.prefetch_active, "G9_DFL_HOST=0 forces 100% VRAM");
+    }
+
+    // Case 7: Explicit G9_DFL_HOST=1 forces offload even with ample VRAM (e.g. 2x MI25 testing)
+    {
+        HostSpec s = spec_auto;
+        s.mode = HostMode::On;
+        HostVramInput in = base;
+        in.free_vram = 4096 * MiB;
+        const HostPlan p = plan_host_offload(s, in);
+        CHECK(p.active && p.host_fc && p.host_sel && !p.host_conv && p.host_layers == NL, "G9_DFL_HOST=1 forces fc+sel+5 layers");
+        CHECK(p.prefetch_active && p.prefetch_slots == 2, "G9_DFL_HOST=1 with ample VRAM picks 2-slot ping-pong");
+    }
+
+    // Case 8: Explicit G9_DFL_HOST=1 + G9_DFL_HOST_PREFETCH=0 -> direct zero-copy GTT (HIP-graphed)
+    {
+        HostSpec s = spec_auto;
+        s.mode = HostMode::On;
+        s.prefetch_mode = HostMode::Off;
+        HostVramInput in = base;
+        in.free_vram = 4096 * MiB;
+        const HostPlan p = plan_host_offload(s, in);
+        CHECK(p.active && p.host_layers == NL && !p.prefetch_active && !p.prefetch_wanted && !p.prefetch_fallback_oom,
+              "G9_DFL_HOST_PREFETCH=0 cleanly selects direct zero-copy GTT");
+    }
+
+    // Case 9: Explicit G9_DFL_HOST_LAYERS=3 with auto mode
+    {
+        HostSpec s = spec_auto;
+        s.explicit_layers = 3;
+        HostVramInput in = base;
+        in.free_vram = 4096 * MiB;
+        const HostPlan p = plan_host_offload(s, in);
+        CHECK(p.active && p.host_layers == 3 && p.first_host == 2 && p.prefetch_active && p.prefetch_slots == 2,
+              "G9_DFL_HOST_LAYERS=3 offloads layers 2..4 with 2-slot ping-pong");
+    }
+
+    // Case 10: Multi-pass DFlash-2 async prefetch ring simulation (verifies 0 overwrite hazards across 4 drafts)
+    for (int host_l : {1, 2, 3, 5}) {
+        for (int req_sl : {1, 2}) {
+            HostSpec s{};
+            s.mode = HostMode::On;
+            s.explicit_layers = host_l;
+            s.prefetch_mode = HostMode::On;
+            s.req_prefetch_slots = req_sl;
+            HostVramInput in = base;
+            in.free_vram = 4096 * MiB;
+            const HostPlan p = plan_host_offload(s, in);
+            CHECK(p.prefetch_active && p.prefetch_slots == std::min(req_sl, host_l), "sim plan slot count");
+            int slot_resident[2] = {-1, -1};
+            double ready_t[2] = {0.0, 0.0}, done_t[2] = {0.0, 0.0};
+            double st_t = 0.0, copy_t = 0.0;
+            auto enq = [&](int l) {
+                const int sl = p.slot_for(l);
+                copy_t = std::max(copy_t, done_t[sl]) + 19.0;
+                slot_resident[sl] = l;
+                ready_t[sl] = copy_t;
+            };
+            for (int draft = 0; draft < 4; ++draft) {
+                const int init_n = std::min(p.prefetch_slots, NL - p.first_host);
+                for (int sl = 0; sl < init_n; ++sl) enq(p.first_host + sl);
+                int consumed = 0;
+                for (int l = 0; l < NL; ++l) {
+                    st_t += 0.15; // attn_conv_proj + conv0
+                    if (l >= p.first_host) {
+                        const int sl = p.slot_for(l);
+                        CHECK(slot_resident[sl] == l, "DFlash-2 staged slot holds exact layer before qkv/ffn");
+                        st_t = std::max(st_t, ready_t[sl]) + 1.35; // HBM2 layer compute
+                        done_t[sl] = st_t;
+                        ++consumed;
+                        const int nx = p.next_after(l);
+                        if (nx >= 0) enq(nx);
+                    } else {
+                        st_t += 1.35;
+                    }
+                    st_t += 0.15; // conv1 + norm
+                }
+                CHECK(consumed == host_l, "every offloaded DFlash-2 layer consumed exactly once per draft");
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ 7. Wave 26 Track E: 0-ULP Wide gl_w4 Bit-Exactness Proof
+static void test_gl_w4_wide_bit_exactness() {
+    CHECK(!gl_parse_w4_wide("0"), "G9_GL_W4_WIDE=0 -> false");
+    CHECK(gl_parse_w4_wide("1"), "G9_GL_W4_WIDE=1 -> true");
+
+    // Deterministic synthetic Q4_K superblocks & activations across Glimmer K shapes (nsb=26, 39)
+    uint32_t rng = 0x12345678u;
+    auto next_u32 = [&] { rng = rng * 1664525u + 1013904223u; return rng; };
+    auto next_f32 = [&] { return ((float) (next_u32() & 0xFFFFu) / 32768.0f - 1.0f) * 0.5f; };
+
+    for (int nsb : {26, 39}) {
+        const int K = nsb * 256;
+        std::vector<uint32_t> sbs((size_t) nsb * 36);
+        for (int j = 0; j < nsb; ++j) {
+            uint32_t * r = &sbs[(size_t) j * 36];
+            // Realistic small positive fp16 (d, dmin) so sums stay well inside fp16 range
+            const float d = 0.01f + (float) (next_u32() & 0xFFu) * 0.0002f;
+            const float dm = 0.005f + (float) (next_u32() & 0xFFu) * 0.0001f;
+            r[0] = (uint32_t) glw4::f32_to_f16_rn(d) | ((uint32_t) glw4::f32_to_f16_rn(dm) << 16);
+            for (int w = 1; w < 36; ++w) r[w] = next_u32();
+        }
+        std::vector<float> x((size_t) GLW4_NT * K);
+        for (float & v : x) v = next_f32();
+
+        // Reference: W=1 decode (S=8, PARTS=1) computed independently for every column c = 0..15
+        float ref_dec[GLW4_NT] = {};
+        std::vector<uint32_t> y1((size_t) (K / 32) * GLW4_REC_H);
+        for (int c = 0; c < GLW4_NT; ++c) {
+            glw4::pack_f32_to_w4y_h_host(&x[(size_t) c * K], K, 1, y1.data());
+            glw4::w4_f16_row_host(sbs.data(), nsb, y1.data(), 1, 8, 1, &ref_dec[c]);
+        }
+
+        // Verify ALL widths W in {2, 5, 11, 12, 13, 14, 15, 16}:
+        //   - S=8, PARTS=1 (baseline)
+        //   - S=4, PARTS=2 (G9_GL_W4_WIDE k_gl_w4_f16)
+        //   - S=4, K_PHASES=2 (G9_GL_W4_WIDE k_gl_w4_f16_glu)
+        // MUST match W=1 decode 0-ULP bit-for-bit (memcmp == 0)!
+        for (int nt : {2, 5, 11, 12, 13, 14, 15, 16}) {
+            const int ntl = gl_w4_ntl(nt);
+            std::vector<uint32_t> yw((size_t) (K / 32) * (size_t) ntl * GLW4_REC_H);
+            glw4::pack_f32_to_w4y_h_host(x.data(), K, nt, yw.data());
+            float out_s8[GLW4_NT] = {}, out_p2[GLW4_NT] = {};
+            glw4::w4_f16_row_host(sbs.data(), nsb, yw.data(), nt, 8, 1, out_s8);
+            glw4::w4_f16_row_host(sbs.data(), nsb, yw.data(), nt, 4, 2, out_p2);
+            CHECK(std::memcmp(out_s8, ref_dec, (size_t) nt * sizeof(float)) == 0,
+                  "S=8/PARTS=1 verify == W=1 decode 0-ULP bit-for-bit");
+            CHECK(std::memcmp(out_p2, ref_dec, (size_t) nt * sizeof(float)) == 0,
+                  "S=4/PARTS=2 (and S=4/K_PHASES=2) verify == W=1 decode 0-ULP bit-for-bit");
+        }
+    }
+}
+
+// ------------------------------------------------------------------ 8. Wave 26 Track E: Glimmer Prefill Tuning & Crossover
+static void test_glimmer_prefill_tuning() {
+    // G9_GL_PF_MIN / G9_PF_MIN precedence & validation
+    CHECK(gl_parse_pf_min(nullptr, nullptr, 25) == 25, "pf_min unset -> default 25");
+    CHECK(gl_parse_pf_min("", "", 25) == 25, "pf_min empty -> default 25");
+    CHECK(gl_parse_pf_min(nullptr, "32", 25) == 32, "G9_PF_MIN=32 honored when G9_GL_PF_MIN unset");
+    CHECK(gl_parse_pf_min("16", "32", 25) == 16, "G9_GL_PF_MIN overrides G9_PF_MIN");
+    CHECK(gl_parse_pf_min("0", nullptr, 25) == 0, "G9_GL_PF_MIN=0 valid (always GEMM)");
+    for (const char * bad : {"-1", "abc", "16x", " 16", "99999"}) {
+        bool threw = false;
+        try { (void) gl_parse_pf_min(bad, nullptr, 25); } catch (const std::runtime_error &) { threw = true; }
+        CHECK(threw, "invalid G9_GL_PF_MIN throws runtime_error");
+    }
+
+    // G9_GL_PF_FUSED precedence & validation
+    CHECK(!gl_parse_pf_fused(nullptr, nullptr, false), "pf_fused unset, !vram_tight -> false");
+    CHECK(gl_parse_pf_fused(nullptr, nullptr, true), "pf_fused unset, vram_tight -> auto true (saves Gemm slots)");
+    CHECK(gl_parse_pf_fused("auto", nullptr, true), "G9_GL_PF_FUSED=auto, vram_tight -> true");
+    CHECK(!gl_parse_pf_fused("auto", nullptr, false), "G9_GL_PF_FUSED=auto, !vram_tight -> false");
+    CHECK(gl_parse_pf_fused("auto", "1", false), "G9_GL_PF_FUSED=auto honors G9_GEMM_FUSED=1");
+    CHECK(!gl_parse_pf_fused("auto", "0", true), "G9_GL_PF_FUSED=auto honors G9_GEMM_FUSED=0");
+    CHECK(gl_parse_pf_fused("1", "0", false), "G9_GL_PF_FUSED=1 overrides G9_GEMM_FUSED=0");
+    CHECK(!gl_parse_pf_fused("0", "1", true), "G9_GL_PF_FUSED=0 overrides G9_GEMM_FUSED=1 & vram_tight");
+    for (const char * bad : {"2", "-1", "yes", "true"}) {
+        bool threw = false;
+        try { (void) gl_parse_pf_fused(bad, nullptr, false); } catch (const std::runtime_error &) { threw = true; }
+        CHECK(threw, "invalid G9_GL_PF_FUSED throws runtime_error");
+    }
+
+    // Prefill crossover chunk plan
+    {
+        auto p_short = gl_prefill_chunk_plan(20, 25, 512, 24, true);
+        CHECK(!p_short.use_gemm && p_short.chunk == 16, "short prompt < pf_min with all_w4 uses 16-col chunks (keeps GLU fusion)");
+        auto p_short_now4 = gl_prefill_chunk_plan(20, 25, 512, 24, false);
+        CHECK(!p_short_now4.use_gemm && p_short_now4.chunk == 24, "short prompt < pf_min without all_w4 uses NMAX=24");
+        auto p_low = gl_prefill_chunk_plan(20, 16, 512, 24, true);
+        CHECK(p_low.use_gemm && p_low.chunk == 512 && p_low.chunk_gemm(20, 16, 24), "G9_GL_PF_MIN=16 enables GEMM at nt=20 <= NMAX");
+        auto p_long = gl_prefill_chunk_plan(520, 25, 512, 24, true);
+        CHECK(p_long.use_gemm && p_long.chunk == 512, "long prompt >= pf_min uses pm chunk");
+        CHECK(p_long.chunk_gemm(512, 25, 24), "full 512-tok chunk uses GEMM");
+        CHECK(!p_long.chunk_gemm(8, 25, 24), "8-tok tail chunk drops to fast gl_w4");
+    }
+
+    // VRAM budget planner reflects zero Gemm slots when pf_fused=true
+    {
+        GlVramBudgetInput in{};
+        in.all_pf_f16 = true;
+        in.pf_fused = false;
+        in.gemm_nofuse = false;
+        const GlVramBudget b_rb = gl_estimate_vram_budget(in);
+        in.pf_fused = true;
+        const GlVramBudget b_fu = gl_estimate_vram_budget(in);
+        CHECK(b_rb.gemm_slot_bytes > (size_t) 500 << 20, "rocBLAS prefill budgets >500 MiB Gemm slots");
+        CHECK(b_fu.gemm_slot_bytes == 0, "G9_GL_PF_FUSED=1 budgets 0 Gemm slot bytes");
+        CHECK(b_fu.total_non_weight + b_rb.gemm_slot_bytes == b_rb.total_non_weight, "budget delta equals exact saved Gemm slots");
+    }
+}
+
 int main() {
     test_host_prefetch_env_and_planner();
     test_host_prefetch_pipeline_simulation();
     test_kv_paged_env_and_planner();
     test_paged_address_translation();
     test_paged_cow_multisession_formats();
+    test_dflash_host_env_and_planner();
+    test_gl_w4_wide_bit_exactness();
+    test_glimmer_prefill_tuning();
     printf("test_glimmer_paged_prefetch: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

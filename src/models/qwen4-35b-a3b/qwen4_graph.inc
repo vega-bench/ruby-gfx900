@@ -47,6 +47,28 @@ __global__ void k_q4g_set_hcb(int b) {
 __global__ void k_q4g_copy(const float4 * __restrict__ s, float4 * __restrict__ d, int n4) {
     for (int i = blockIdx.x * 256 + threadIdx.x; i < n4; i += gridDim.x * 256) d[i] = s[i];
 }
+// Graph-safe PLE depthwise causal conv over a DFS-preorder token tree reading fixed-address Q4TreeMetaDev.
+__global__ void k_ple_conv_tree_g(const float * __restrict__ pn, const float * __restrict__ pg, const float * __restrict__ hist_base,
+                                  const float * __restrict__ w, float * __restrict__ R, const Q4TreeMetaDev * __restrict__ tm,
+                                  int C, int KC, int D) {
+    const int c = blockIdx.x * 256 + threadIdx.x;
+    if (c >= C) return;
+    const int HN = (KC - 1) * D;
+    const float * hist = hist_base + (int64_t) tm->pcp * HN * C;
+    const int nt = tm->tr.n;
+    for (int t = 0; t < nt; ++t) {
+        int8_t anc[16];
+        int cur = t, d = 0;
+        while (cur >= 0 && d < 16) { anc[d++] = (int8_t) cur; cur = (int) tm->tr.parent[cur]; }
+        float y = 0.0f;
+        for (int k = 0; k < KC; ++k) {
+            const int back = (KC - 1 - k) * D;
+            const float x = back < d ? pn[(int64_t) anc[back] * C + c] : hist[(int64_t) (HN - (back - d + 1)) * C + c];
+            y += w[(int64_t) c * KC + k] * x;
+        }
+        R[(int64_t) t * C + c] += pg[(int64_t) t * C + c] + y / (1.0f + expf(-y));
+    }
+}
 
 // a card's BF16 router copies (q4_moe_rs) are the process's: what they hold is in a graph's key
 static unsigned q4_rb_gen[16] = {};
@@ -64,6 +86,7 @@ struct Q4Graphs {
     std::map<uint64_t, Seg> segs;
     bool on = false;        // a pass with a graph form runs
     bool batched = false;   // decode_batch graph (g_q4_bstep populated alongside g_q4_step)
+    bool tree = false;      // verify_tree graph (d_tree_meta_ populated alongside g_q4_step)
     uint64_t key = 0;
     Q4Step v{};             // its values (the host's copy)
     Q4BStep bv{};           // per-column values for decode_batch graphs
@@ -166,7 +189,135 @@ bool Qwen35::q4g_begin(int mode, int n, int row) {
     C.dg[r] = true;
     C.q0[r][0] = C.seq[r]; C.q0[r][1] = C.seq2[r]; C.q0[r][2] = C.seq3[r];
     hinj_p_ = 0; q8_src_ = nullptr;   // a pass reads neither's old value
-    G.on = true; G.batched = false; --G.plain;
+    G.on = true; G.batched = false; G.tree = false; --G.plain;
+    return true;
+}
+
+// G9_Q4_TREE_GRAPH (default 1 when DGraphs::enabled(); 0 disables HIP graphs for Qwen4 verify_tree)
+static bool q4_tree_graph_on() {
+    static const bool on = [] {
+        const int v = getenv("G9_Q4_TREE_GRAPH") ? atoi(getenv("G9_Q4_TREE_GRAPH")) : 1;
+        static const char * dbg[] = {"G9_PARTS", "G9_FFN_TS", "G9_HCF_TS", "G9_MOE_STAT", "G9_HC_SLOW", "G9_ATTN_PERTOK", "G9_RS_TRACE", "G9_R5_CHECK"};
+        for (const char * e : dbg) if (getenv(e)) return false;
+        return DGraphs::enabled() && v != 0;
+    }();
+    return on;
+}
+
+int64_t Qwen35::tree_graph_replays() const { return tree_graph_replays_; }
+
+// Upload per-call Q4TreeMetaDev into lazy fixed-address device buffer d_tree_meta_ via pinned H2D hipMemcpyAsync.
+void Qwen35::q4_tree_meta_upload(const Q4TreeSpec & tree, int pbase) {
+    const QwenConfig & c = c_;
+    if (!d_tree_meta_.p) d_tree_meta_.alloc(sizeof(Q4TreeMetaDev));
+    if (!tree_meta_h_) G9_CK(hipHostMalloc((void **) &tree_meta_h_, 4 * sizeof(Q4TreeMetaDev), hipHostMallocDefault));
+    Q4TreeMetaDev & m = tree_meta_h_[tree_meta_i_++ & 3];
+    m.tr        = tree.to_dev();
+    m.pbase     = pbase;
+    m.pos0      = pbase + pos_off_;
+    m.pos_off   = pos_off_;
+    m.conv_half = pbase & 1;
+    m.pcp       = pcp_;
+    m.hcb       = kvh_ && c.idx_pool > 0 ? hc_ / c.idx_pool : 0;
+    m.nb_pre    = c.idx_pool > 0 ? pbase / c.idx_pool : 0;
+    m.n_forks   = tree.n_forks;
+    G9_CK(hipMemcpyAsync(d_tree_meta_.p, &m, sizeof(Q4TreeMetaDev), hipMemcpyHostToDevice, st_));
+}
+
+// HIP-graphed Qwen4 verify_tree pass (mode 3), keyed by (nt, tree_mode_tag, buffers) so ANY tree topology of width nt
+// replays the exact same captured HIP graph with zero re-capture. Supports 1-card and 2-card G9_RSPLIT, f16/q8_0/rotor4 KV,
+// G9_KV_HOST=1, G9_QSA_IP_Q8=1 / G9_QSA_IP_HOST=1, DFlash-2, and MTP.
+bool Qwen35::q4g_begin_tree(const Q4TreeSpec & tree, int row) {
+    const QwenConfig & c = c_;
+    const int nt = tree.n;
+    if (!q4_tree_graph_on() || !c.qwen4 || nt < 1 || nt > Q4TreeSpec::MAX_NODES) return false;
+    if (split_ || (comm_ && !rs_) || card_shared || img_pos_ || q4_pool_pos_.p || attn_old_ || !fuse_ || prof_lm || clef_dst_) return false;
+    if (c.head_dim != 256 || c.idx_pool <= 0) return false;
+    if (rs_) {
+        if (!comm_ || !comm_->lbuf[0] || !q4_cols() || pm_ <= 0 || !rs_ko(c) || !rs_fcol(c) || c.n_head != 8 * c.n_head_kv) return false;
+    }
+    const int P = c.idx_pool, lim = c.idx_topk + P - 1, end = row + nt;
+    if (end > o_.n_ctx) return false;
+    // Dense (end <= lim) vs sparse QSA (row >= lim). Leave the <= (nt - 1)-token transition window plain.
+    const bool sel = qsa_on_ && row >= lim;
+    if (qsa_on_ && !sel && end > lim) return false;
+    if (!q4g_) q4g_.reset(new Q4Graphs);
+    Q4Graphs & G = *q4g_;
+    ++G.passes; ++G.plain;
+    int dev = ts_dev_;
+    if (!comm_) G9_CK(hipGetDevice(&dev));
+    if (G.dev < 0) {
+        if (dev < 0 || dev >= 16 || Q4Graphs::own[dev]) return false;
+        G.dev = dev; Q4Graphs::own[G.dev] = &G;
+#ifdef G9_GFX900
+        G.m9 = mv9_step(st_);
+#endif
+    }
+    int var = 0;
+    G.nch = G.nblk = 0;
+    if (sel) {
+        if (kvh_ && !kvh_id(kmap_) && (size_t) nt * qsa_kb_ > (size_t) qsa_S_) return false;
+        int b = 256;
+        while (b < row / P) b *= 2;
+        G.nblk = b;
+        var = 256 + __builtin_ctz((unsigned) b);
+        if (kvh_ && !kvh_id(kmap_)) var |= 1024;
+    } else {
+        G.nch = ((end + 31) / 32 + 15) / 16 * 16;
+        if (G.nch > std::min(attn_nch(), 80)) return false;
+        var = G.nch / 16;
+    }
+    // Lazily allocate fixed-address tree metadata & full MAX_FORKS GDN fork stack before hashing buffer pointers.
+    if (!d_tree_meta_.p) d_tree_meta_.alloc(sizeof(Q4TreeMetaDev));
+    const size_t need_s = (size_t) Q4TreeSpec::MAX_FORKS * c.ssm_v_heads * c.ssm_state * c.ssm_state * sizeof(float);
+    const size_t need_c = (size_t) Q4TreeSpec::MAX_FORKS * c.ssm_v_heads * 3 * c.ssm_state * (c.ssm_conv - 1) * sizeof(float);
+    if (gdn_tree_fork_s_.n < need_s) gdn_tree_fork_s_.alloc(need_s);
+    if (gdn_tree_fork_c_.n < need_c) gdn_tree_fork_c_.alloc(need_c);
+
+    const uint64_t mode_tag = ((uint64_t) (kvq8_ ? 1 : 0)) |
+                              ((uint64_t) (kv_rotor_ ? 1 : 0) << 1) |
+                              ((uint64_t) (qsa_ip_q8_ ? 1 : 0) << 2) |
+                              ((uint64_t) (qsa_ip_host_ ? 1 : 0) << 3) |
+                              ((uint64_t) (kvh_ ? 1 : 0) << 4) |
+                              ((uint64_t) (dfl_ != nullptr ? 1 : 0) << 5) |
+                              ((uint64_t) (rs_ ? 1 : 0) << 6) |
+                              ((uint64_t) (idx_on_ ? 1 : 0) << 7) |
+#ifdef G9_GFX900
+                              ((uint64_t) (mv9_pk16_on(m9_.pk16_auto) ? 1 : 0) << 8) |
+#endif
+                              ((uint64_t) var << 10);
+
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&](uint64_t x) { h = (h ^ x) * 1099511628211ull; h ^= h >> 29; };
+    mix((uint64_t) 3 | ((uint64_t) nt << 4) | (mode_tag << 10));
+    mix((uintptr_t) st_); mix(dev >= 0 && dev < 16 ? q4_rb_gen[dev] : 0);
+    mix((uint64_t) slot_);
+    for (const DevBuf * b : std::initializer_list<const DevBuf *>{&xn_, &q8_, &t_, &qkv_, &z_, &gn_, &qg_, &kk_, &vv_, &q_, &gate_, &ao_, &rsj_, &q8b_, &attn_part_, &gpf_, &gsv_, &qkvs_, &mlog_, &msel_, &mhq_,
+                             &hres_, &hxn_, &hli_, &hgate_, &hinj_, &kidx_, &qir_, &qiq_, &qsc_, &qsel_, &qpart_, &kneed_, &kst_, &kmiss_, &logits_, &hbuf_,
+                             &pemb_, &pkey_, &pval_, &pg_, &pn_, &pconv_, &rs_bar_, &d_tree_meta_, &gdn_tree_fork_s_, &gdn_tree_fork_c_, &dtap_}) mix((uintptr_t) b->p);
+    for (const std::vector<DevBuf> * b : {&kv_k_, &kv_v_, &kv_kf_, &kv_vf_, &ssm_, &conv_, &ik_, &kmap_, &krev_, &kstamp_})
+        for (const DevBuf & x : *b) if (x.p) { mix((uintptr_t) x.p); break; }
+    for (const Q4Buf & x : ip_) if (x.p) { mix((uintptr_t) x.p); break; }
+    for (const uint4 * p : q4_rb16_) if (p) { mix((uintptr_t) p); break; }
+    G.key = h;
+    if (G.segs.size() > 512) { G9_CK(hipStreamSynchronize(st_)); G.dg.invalidate(); G.segs.clear(); }
+    const int r = ts_rank_;
+    Q4Step & v = G.v;
+    v = Q4Step{};
+    if (comm_) {
+        TsComm & C = *comm_;
+        v.seq = (int) C.seq[r]; v.seq2 = (int) C.seq2[r]; v.seq3 = (int) C.seq3[r];
+        C.dg[r] = true;
+        C.q0[r][0] = C.seq[r]; C.q0[r][1] = C.seq2[r]; C.q0[r][2] = C.seq3[r];
+    }
+    v.gen = (int) rs_gen_; v.kstep = kstep_; v.m9 = 0;
+    v.past = row; v.row = sel ? row % qsa_W_ : row; v.pos = row + pos_off_; v.poff = pos_off_;
+    v.conv = n_past_ & 1; v.pcp = pcp_; v.hcb = kvh_ ? hc_ / P : 0;
+#ifdef G9_GFX900
+    v.m9 = (int) m9_.seq; m9_.rel = true; m9_.seq0 = m9_.seq; m9_.pre = 0;
+#endif
+    hinj_p_ = 0; q8_src_ = nullptr;
+    G.on = true; G.batched = false; G.tree = true; --G.plain;
     return true;
 }
 
@@ -275,7 +426,7 @@ bool Qwen35::q4g_begin_batch(const int * slots, int B) {
     C.dg[r] = true;
     C.q0[r][0] = C.seq[r]; C.q0[r][1] = C.seq2[r]; C.q0[r][2] = C.seq3[r];
     hinj_p_ = 0; q8_src_ = nullptr;
-    G.on = true; G.batched = true; --G.plain;
+    G.on = true; G.batched = true; G.tree = false; --G.plain;
     return true;
 }
 
@@ -283,6 +434,7 @@ void Qwen35::q4g_end() {
     if (!q4g_on()) return;
     q4g_->on = false;
     q4g_->batched = false;
+    q4g_->tree = false;
     if (comm_) comm_->dg[ts_rank_] = false;   // (one card: Qwen3.8-27B, graph27.inc)
 #ifdef G9_GFX900
     m9_.rel = false;
@@ -321,6 +473,7 @@ template <class F> void Qwen35::q4g_run(F f) {
     const Q4Graphs::Seg a = get();
     if (S.ready && !DGraphs::checking()) {   // replayed: f does not run, this is the host's side of it
         G.dg.launch(G.key, st_, f);
+        if (G.tree) ++tree_graph_replays_;
         Q4Graphs::Seg b = S;
         b.seq += a.seq; b.seq2 += a.seq2; b.seq3 += a.seq3; b.gen += a.gen; b.kstep += a.kstep; b.m9 += a.m9;
         set(b);

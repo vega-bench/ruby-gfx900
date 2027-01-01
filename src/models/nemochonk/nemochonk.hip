@@ -3443,7 +3443,8 @@ __global__ void __launch_bounds__(256)
 k_nemo_pf_stage_cold(const uint8_t * const * __restrict__ tbl, const int * __restrict__ exp_cnt, int n_exp,
                      const uint8_t * hot, size_t hot_bytes, uint8_t * __restrict__ stage, size_t slab_bytes, size_t up_bytes,
                      const uint8_t ** __restrict__ up_out, const uint8_t ** __restrict__ dn_out,
-                     const uint8_t * const * __restrict__ dn_tbl = nullptr) {
+                     const uint8_t * const * __restrict__ dn_tbl = nullptr,
+                     unsigned long long * __restrict__ stage_cnt = nullptr) {
     __shared__ int sh_cnt[512];
     __shared__ int sh_slot[512];
     __shared__ int sh_bv[4];
@@ -3491,15 +3492,32 @@ k_nemo_pf_stage_cold(const uint8_t * const * __restrict__ tbl, const int * __res
     }
 
     if (blockIdx.x == 0 && mine == 0) {
+        uint32_t loc_st = 0, loc_saved = 0, loc_ovf = 0;
         for (int e = tid; e < n_exp; e += 256) {
             const int s = sh_slot[e];
             if (s >= 0) {
                 const uint8_t * q = stage + (size_t) s * slab_bytes;
                 up_out[e] = q;
                 dn_out[e] = q + up_bytes;
+                if (stage_cnt) {
+                    const int c = exp_cnt[e];
+                    ++loc_st;
+                    loc_saved += (uint32_t) ((c - 1) / NEMO_GRP);
+                }
             } else {
                 up_out[e] = tbl[e];
                 dn_out[e] = dn_tbl ? dn_tbl[e] : (tbl[e] + up_bytes);
+                if (stage_cnt && sh_cnt[e] > 0) ++loc_ovf;
+            }
+        }
+        if (stage_cnt) {
+            const uint32_t ws_st = wave_scan64(loc_st);
+            const uint32_t ws_sv = wave_scan64(loc_saved);
+            const uint32_t ws_ov = wave_scan64(loc_ovf);
+            if (lane == 63) {
+                if (ws_st) atomicAdd(&stage_cnt[0], (unsigned long long) ws_st);
+                if (ws_sv) atomicAdd(&stage_cnt[1], (unsigned long long) ws_sv);
+                if (ws_ov) atomicAdd(&stage_cnt[2], (unsigned long long) ws_ov);
             }
         }
     }
@@ -4794,7 +4812,7 @@ static void rec_moe(NemoCard & C, const NemoChonkConfig & c, const NemoCard::Lay
         // (zero host sync, HIP-graph safe), reads each unique expert's weights ONCE per group of up to 8 items,
         // and writes B.part[item * moe_latent + row] with wave-matched reduction -> 0/N logit diffs vs decode()!
         const int nz = T * ku;
-        const int max_grps = (nz <= c.n_expert) ? nz : (c.n_expert + (nz - c.n_expert) / NEMO_GRP);
+        const int max_grps = nemo_ver_grp_max_groups(T, ku, c.n_expert);
         const bool need_pf_stage = (T > NEMO_GRP) && C.stage_slots > 0 && C.pf_stage_up.n > 0 && C.has_cold[m];
         const uint8_t * oracle_lo = (C.rank == 0 && C.oracle_cap > 0) ? C.oracle_slot_ptr(0) : nullptr;
         unsigned long long * stage_cnt = (C.rank == 0 && C.stage_cnt.n >= 4 * sizeof(unsigned long long))
@@ -4811,7 +4829,7 @@ static void rec_moe(NemoCard & C, const NemoChonkConfig & c, const NemoCard::Lay
             k_nemo_pf_stage_cold<<<dim3(STAGE_PARTS, C.stage_slots), 256, 0, st>>>(
                 up_tbl, C.pf_exp_cnt.as<int>(), c.n_expert, C.hbm_pool, C.hbm_bytes,
                 C.stage_pool.as<uint8_t>(), C.slab_bytes, C.up_bytes,
-                C.pf_stage_up.as<const uint8_t *>(), C.pf_stage_dn.as<const uint8_t *>(), dn_tbl);
+                C.pf_stage_up.as<const uint8_t *>(), C.pf_stage_dn.as<const uint8_t *>(), dn_tbl, stage_cnt);
             up_tbl = C.pf_stage_up.as<const uint8_t *>();
             dn_tbl = C.pf_stage_dn.as<const uint8_t *>();
         }
@@ -5020,7 +5038,7 @@ static void rec_moe_hbm_draft_n(NemoCard & C, const NemoChonkConfig & c, const N
 
     // 4. Grouped HBM2-only routed MXFP4 (+ optional HQ) experts (zeroes skipped/cold -1 slots in B.part -> ZERO GTT reads!)
     const int nz = T * draft_k;
-    const int max_grps = (nz <= c.n_expert) ? nz : (c.n_expert + (nz - c.n_expert) / NEMO_GRP);
+    const int max_grps = nemo_ver_grp_max_groups(T, draft_k, c.n_expert);
     const bool has_hq = C.hq_tier_on && (C.hq_up_qt[m] != NEMO_EXP_QT_MXFP4 || C.hq_dn_qt[m] != NEMO_EXP_QT_MXFP4);
     const uint8_t * qt_m = has_hq ? (C.d_exp_qtype.as<const uint8_t>() + (size_t) m * c.n_expert) : nullptr;
     k_nemo_moe_group_ver<<<1, 512, 0, st>>>(
@@ -5137,10 +5155,8 @@ struct NemoChonk::ExpState {
     ExpTransitionPredictor predictor;
     std::vector<int> h_last_ids;
     uint64_t la_boosts = 0, la_swaps = 0;
-    // Oracle async prefetch slots populated during HBM2-only self-speculation bursts (bound for verify_n, unbound at commit)
-    struct OracleSlot { int m, e, slot; bool bound; };
-    std::vector<OracleSlot> oracle_slots;
-    std::vector<uint8_t> oracle_queued;          // [n_moe * n_exp] 1 while (m, e) is in oracle_slots
+    // Persistent zero-copy oracle async prefetch pool (populated during HBM2-only self-speculation bursts, bound for verify_n)
+    NemoOraclePool oracle_pool;
 
     bool saves() const { return !cfg.profile.empty() && cfg.profile_save; }
     void save() const {
@@ -5222,6 +5238,8 @@ bool NemoChonk::self_test_hq_tier(double * max_err) { return nemo_hq_tier_self_t
 
 bool NemoChonk::graphs_on() const { return !cpu_tier_ && DGraphs::enabled() && (!comm_ || comm_->graph_safe()); }
 
+bool NemoChonk::ver_graph_enabled() const { return ver_graph_ && graphs_on() && (!card_[0] || !card_[0]->cold_store); }
+
 const char * NemoChonk::exchange() const {
     if (comm_) return comm_->host_sync() ? "CommN, host-sync (test mode)" : comm_->all_p2p() ? "CommN, P2P" : "CommN, host memory";
     return fused_ ? "fused" : "none";
@@ -5256,12 +5274,16 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
     ik_q8_        = env_on("G9_NEMO_IK_Q8", false);
     ik_host_      = env_on("G9_NEMO_IK_HOST", false);
     ver_grp_      = env_on("G9_NEMO_VER_GRP", gfx900_def);
+    ver_graph_    = env_on("G9_NEMO_VER_GRAPH", true);
     hbm_mtp_      = env_on("G9_NEMO_HBM_MTP", false);
     if (const char * e = getenv("G9_NEMO_HBM_MTP_STRIDE"); e && *e) {
         hbm_mtp_stride_ = std::max(1, std::min(3, atoi(e)));
     }
     hbm_draft_cfg_ = nemo_hbm_draft_cfg_from(getenv);
     if (hbm_mtp_ && !getenv("G9_NEMO_ORACLE_PREFETCH")) hbm_draft_cfg_.oracle_prefetch = true;
+    const NemoHbmAdaptCfg adapt_cfg = nemo_hbm_adapt_cfg_from(getenv, hbm_draft_cfg_.draft_k);
+    hbm_adapt_.init(adapt_cfg, hbm_mtp_);
+    if (hbm_adapt_.cfg.enabled && !getenv("G9_NEMO_ORACLE_PREFETCH")) hbm_draft_cfg_.oracle_prefetch = true;
     const bool kv_low = o_.kv_type != KvQuantType::F16;
     emb_ = &f_.at("token_embd.weight");
     h_emb_.resize(c_.n_embd);
@@ -5330,7 +5352,7 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
         mtp_->pre = on("G9_NEMO_MTP_PRENORM");
     }
     const int def_vmax = pf_slim_tight_ ? NEMO_TIGHT_VMAX_DEF : NEMO_SPEC_COLS;
-    vmax_ = o_.spec_max < 0 ? ((mtp_ || hbm_draft_cfg_.enabled || hbm_mtp_) ? def_vmax : 0) : std::min(o_.spec_max, NEMO_SPEC_COLS);
+    vmax_ = o_.spec_max < 0 ? ((mtp_ || hbm_draft_cfg_.enabled || hbm_mtp_ || hbm_adapt_.cfg.enabled) ? def_vmax : 0) : std::min(o_.spec_max, NEMO_SPEC_COLS);
     const int VX = std::max(1, vmax_);                 // columns of the captured steps
     const int U = std::max(o_.n_ubatch, vmax_);        // columns of the batched buffers
     if (mtp_) mtp_->cap = U;
@@ -6162,7 +6184,7 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
     }
     // Reserve dedicated HBM2 oracle prefetch slots (contiguous at tail of hbm_pool) when HBM2 self-speculation + oracle prefetch are on
     int oracle_cap = 0;
-    if ((hbm_draft_cfg_.enabled || hbm_mtp_) && hbm_draft_cfg_.oracle_prefetch && hbm_draft_cfg_.oracle_slots > 0 &&
+    if ((hbm_draft_cfg_.enabled || hbm_mtp_ || hbm_adapt_.cfg.enabled) && hbm_draft_cfg_.oracle_prefetch && hbm_draft_cfg_.oracle_slots > 0 &&
         !staged && !X.cfg.cpu_tier && std::min(hbm_budget, total_exp_b) < total_exp_b) {
         const size_t want_or = (size_t) hbm_draft_cfg_.oracle_slots;
         if (explicit_exp_cap) {
@@ -6257,7 +6279,6 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
     X.seen.assign((size_t) n_moe * c_.n_expert, 0u);
     X.h_hits.assign((size_t) n_moe * c_.n_expert, 0u);
     X.lookups.assign(n_moe, 0); X.hits.assign(n_moe, 0); X.swaps.assign(n_moe, 0);
-    X.oracle_queued.assign((size_t) n_moe * c_.n_expert, 0u);
 
     if (hq_tier_on_) {
         for (int m = 0; m < n_moe; ++m) {
@@ -6383,12 +6404,14 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
                 C.stage_up.alloc((size_t) items * sizeof(uint8_t *));
                 C.stage_dn.alloc((size_t) items * sizeof(uint8_t *));
                 C.stage_ids.alloc((size_t) items * sizeof(int));
-                C.stage_cnt.alloc(4 * sizeof(unsigned long long));
                 std::vector<int> own(items);
                 for (int i = 0; i < items; ++i) own[i] = i;
                 G9_CK(hipMemcpy(C.stage_ids.p, own.data(), C.stage_ids.n, hipMemcpyHostToDevice));
-                G9_CK(hipMemset(C.stage_cnt.p, 0, C.stage_cnt.n));
             }
+        }
+        if ((stage_slots > 0 && want_verify_stage) || (r == 0 && card_oracle_cap > 0)) {
+            C.stage_cnt.alloc(4 * sizeof(unsigned long long));
+            G9_CK(hipMemset(C.stage_cnt.p, 0, C.stage_cnt.n));
         }
         if (r == 0 && vmax_ > 1) {
             C.ver_grp_cnt.alloc(2 * sizeof(unsigned long long));
@@ -6663,7 +6686,10 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
 
     // HBM2-only self-speculation oracle recording buffer (mapped pinned on dev 0: up to 4 cols * 39 * 10 * 4 = ~6.2 KiB)
     constexpr int HBM_MTP_MAX_BATCH = 4;
-    if ((hbm_draft_cfg_.enabled || hbm_mtp_) && n_trunk > 0) {
+    if (card_[0]->oracle_cap > 0 && n_trunk > 0) {
+        X.oracle_pool.init(card_[0]->oracle_cap, n_trunk, c_.n_expert);
+    }
+    if ((hbm_draft_cfg_.enabled || hbm_mtp_ || hbm_adapt_.cfg.enabled) && n_trunk > 0) {
         if (hbm_draft_cfg_.oracle_prefetch || X.n_cold > 0) {
             ScopedDev sd(devs_[0]);
             const size_t n_oids = (size_t) HBM_MTP_MAX_BATCH * n_trunk * c_.n_expert_used;
@@ -6672,16 +6698,18 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
             G9_CK(hipHostGetDevicePointer((void **) &card_[0]->d_oracle_ids, h_oracle_ids_, 0));
         }
         const int eff_dk = (hbm_draft_cfg_.hbm_topk > 0) ? std::min(hbm_draft_cfg_.hbm_topk, c_.n_expert_used) : c_.n_expert_used;
-        fprintf(stderr, "nemochonk: HBM2-only self-speculation enabled (G9_NEMO_HBM_DRAFT=%d, G9_NEMO_HBM_MTP=%d [stride=%d, mtp=%d], K=%d, draft_topk=%d/%d, oracle=%d [%d slots, %.1f MiB/card], prune=%.4f)\n",
+        fprintf(stderr, "nemochonk: HBM2-only self-speculation enabled (G9_NEMO_HBM_DRAFT=%d, G9_NEMO_HBM_MTP=%d [stride=%d, mtp=%d], G9_NEMO_HBM_ADAPT=%d [%d..%d], K=%d, draft_topk=%d/%d, oracle=%d [%d slots, %.1f MiB/card], prune=%.4f)\n",
                 hbm_draft_cfg_.enabled ? 1 : 0, hbm_mtp_ ? 1 : 0, hbm_mtp_stride_, mtp_ ? 1 : 0,
+                hbm_adapt_.cfg.enabled ? 1 : 0, hbm_adapt_.cfg.min_k, hbm_adapt_.cfg.max_k,
                 hbm_draft_cfg_.draft_k, eff_dk, c_.n_expert_used,
                 hbm_draft_cfg_.oracle_prefetch ? 1 : 0, card_[0]->oracle_cap,
                 (double) card_[0]->oracle_bytes / (double) (1 << 20), hbm_draft_cfg_.prune_thresh);
     } else if (hbm_draft_cfg_.prune_thresh > 0.0f) {
         fprintf(stderr, "nemochonk: standalone MoE tail pruning enabled (G9_NEMO_PRUNE_THRESH=%.4f)\n", hbm_draft_cfg_.prune_thresh);
     }
-    if (ver_grp_) {
-        fprintf(stderr, "nemochonk: bit-exact expert-grouped verify_n enabled (G9_NEMO_VER_GRP=1)\n");
+    if (ver_grp_ || vmax_ > 1) {
+        fprintf(stderr, "nemochonk: verify_n: G9_NEMO_VER_GRP=%d, G9_NEMO_VER_GRAPH=%d (%s)\n",
+                ver_grp_ ? 1 : 0, ver_graph_ ? 1 : 0, ver_graph_enabled() ? "active" : "fallback");
     }
 
     // Online cross-layer Markov lookahead predictor (G9_EXP_LOOKAHEAD=1, opt-in default 0, 100% graph-safe)
@@ -6852,6 +6880,8 @@ void NemoChonk::reset() {
     n_past_ = 0;
     vf_tok_.clear();
     logits_row_ = -1;
+    hbm_adapt_.reset();
+    last_burst_cold_miss_rate_ = -1.0f;
     if (exp_ && exp_->predictor.active()) exp_->predictor.reset_stream();
     if (mtp_) {
         mtp_->past = mtp_->pend = 0;
@@ -7228,6 +7258,12 @@ void NemoChonk::set_ver_grp(bool on) {
     ver_grp_ = on;
 }
 
+void NemoChonk::set_ver_graph(bool on) {
+    if (ver_graph_ == on) return;
+    sync_all();
+    ver_graph_ = on;
+}
+
 void NemoChonk::set_hbm_mtp(bool on) {
     if (hbm_mtp_ == on) return;
     sync_all();
@@ -7236,6 +7272,35 @@ void NemoChonk::set_hbm_mtp(bool on) {
         card_[r]->graphs.invalidate();
     }
     hbm_mtp_ = on;
+    hbm_adapt_.compound = on;
+}
+
+void NemoChonk::set_hbm_adapt(bool on) {
+    hbm_adapt_.cfg.enabled = on;
+    hbm_adapt_.compound = hbm_mtp_;
+    hbm_adapt_.reset();
+}
+
+void NemoChonk::reset_hbm_adapt() {
+    hbm_adapt_.reset();
+    last_burst_cold_miss_rate_ = -1.0f;
+}
+
+int NemoChonk::hbm_draft_k_eff(int room) const {
+    const int lim = std::min(room, std::max(0, vmax_ - 1));
+    if (lim <= 0) return 0;
+    if (hbm_adapt_.cfg.enabled) return hbm_adapt_.next_k(lim);
+    return std::max(1, std::min(hbm_draft_cfg_.draft_k, lim));
+}
+
+void NemoChonk::observe_hbm_accept(int drafted, int accepted) {
+    hbm_adapt_.observe(drafted, accepted, last_burst_cold_miss_rate_);
+}
+
+void NemoChonk::reset_ver_graph_stats() {
+    ver_graph_captures_ = 0;
+    ver_graph_replays_ = 0;
+    ver_ungraphed_calls_ = 0;
 }
 
 void nemo_topk_rows(const float * scores, int rows, int stride, int n_kv0, int topk, bool radix, int32_t * out) {
@@ -7259,24 +7324,38 @@ void NemoChonk::print_stats() const {
             tot ? 100.0 * (double) exp_->total_hits / (double) tot : 100.0,
             (unsigned long long) exp_->total_swaps, exp_->swap_ms,
             card_[0]->graphs.captures(), (long long) card_[0]->graphs.replays());
-    if (const NemoCard & C = *card_[0]; C.stage_slots > 0 && C.stage_cnt.n > 0) {   // maybe_promote(true) has waited for the streams, or nothing has run
+    if (const NemoCard & C = *card_[0]; C.stage_cnt.n >= 4 * sizeof(unsigned long long)) {   // maybe_promote(true) has waited for the streams, or nothing has run
         ScopedDev sd(devs_[0]);
         unsigned long long n[4] = {};
         G9_CK(hipMemcpy(n, C.stage_cnt.p, std::min(sizeof n, C.stage_cnt.n), hipMemcpyDeviceToHost));
-        fprintf(stderr, "exp_cache: verify staging: %llu GTT experts staged, %llu expert reads over PCIe saved a card, %llu experts without a slot\n", n[0], n[1], n[2]);
+        if (C.stage_slots > 0)
+            fprintf(stderr, "exp_cache: verify staging: %llu GTT experts staged, %llu expert reads over PCIe saved a card, %llu experts without a slot\n", n[0], n[1], n[2]);
         if (hbm_stats_.bursts > 0 || n[3] > 0) {
-            fprintf(stderr, "exp_cache: hbm_draft: %llu bursts, %llu trunk steps (%llu batches), %llu mtp steps (%.1f ms), %llu cold GTT reads saved, oracle %llu enq / %llu bound / %llu hits\n",
+            fprintf(stderr, "exp_cache: hbm_draft: %llu bursts, %llu trunk steps (%llu batches), %llu mtp steps (%.1f ms), %llu cold GTT reads saved, oracle %llu enq / %llu reused / %llu bound / %llu hits\n",
                     (unsigned long long) hbm_stats_.bursts, (unsigned long long) hbm_stats_.draft_steps,
                     (unsigned long long) hbm_stats_.trunk_batches, (unsigned long long) hbm_stats_.mtp_draft_steps,
                     hbm_stats_.draft_ms, (unsigned long long) hbm_stats_.draft_cold_saved,
-                    (unsigned long long) hbm_stats_.oracle_enqueued, (unsigned long long) hbm_stats_.oracle_bound, n[3]);
+                    (unsigned long long) hbm_stats_.oracle_enqueued, (unsigned long long) hbm_stats_.oracle_reused,
+                    (unsigned long long) hbm_stats_.oracle_bound, n[3]);
         }
     } else if (hbm_stats_.bursts > 0) {
-        fprintf(stderr, "exp_cache: hbm_draft: %llu bursts, %llu trunk steps (%llu batches), %llu mtp steps (%.1f ms), %llu cold GTT reads saved, oracle %llu enq / %llu bound\n",
+        fprintf(stderr, "exp_cache: hbm_draft: %llu bursts, %llu trunk steps (%llu batches), %llu mtp steps (%.1f ms), %llu cold GTT reads saved, oracle %llu enq / %llu reused / %llu bound\n",
                 (unsigned long long) hbm_stats_.bursts, (unsigned long long) hbm_stats_.draft_steps,
                 (unsigned long long) hbm_stats_.trunk_batches, (unsigned long long) hbm_stats_.mtp_draft_steps,
                 hbm_stats_.draft_ms, (unsigned long long) hbm_stats_.draft_cold_saved,
-                (unsigned long long) hbm_stats_.oracle_enqueued, (unsigned long long) hbm_stats_.oracle_bound);
+                (unsigned long long) hbm_stats_.oracle_enqueued, (unsigned long long) hbm_stats_.oracle_reused,
+                (unsigned long long) hbm_stats_.oracle_bound);
+    }
+    if (ver_graph_replays_ > 0 || ver_ungraphed_calls_ > 0) {
+        fprintf(stderr, "exp_cache: ver_graph: %llu cap / %llu rep (%llu ungraphed)\n",
+                (unsigned long long) ver_graph_captures_, (unsigned long long) ver_graph_replays_,
+                (unsigned long long) ver_ungraphed_calls_);
+    }
+    if (hbm_adapt_.cfg.enabled && hbm_adapt_.updates > 0) {
+        fprintf(stderr, "exp_cache: hbm_adapt: avg_k=%.2f (cur=%d, range=[%d..%d]), acc_ema=%.2f, cold_ema=%.2f, grows=%llu, shrinks=%llu\n",
+                hbm_adapt_.avg_k(), hbm_adapt_.k_eff, hbm_adapt_.cfg.min_k, hbm_adapt_.cfg.max_k,
+                hbm_adapt_.acc_ema, hbm_adapt_.cold_miss_ema,
+                (unsigned long long) hbm_adapt_.grows, (unsigned long long) hbm_adapt_.shrinks);
     }
     if (const NemoCard & C = *card_[0]; C.ver_grp_cnt.n >= 2 * sizeof(unsigned long long)) {
         ScopedDev sd(devs_[0]);
@@ -7315,8 +7394,8 @@ void NemoChonk::print_stats() const {
     }
 }
 
-void NemoChonk::launch_step(uint64_t gkey, int pos, const std::function<void(NemoCard &)> & rec) {
-    if (!graphs_on()) {
+void NemoChonk::launch_step(uint64_t gkey, int pos, const std::function<void(NemoCard &)> & rec, bool use_graph) {
+    if (!use_graph || !graphs_on()) {
         each_card([&](NemoCard & C) {
             k_nemo_step_prep<<<1, 1, 0, C.st>>>(C.d_pos.as<int>(), pos, C.m9_step, 0);
             rec(C);
@@ -8748,7 +8827,16 @@ void NemoChonk::verify_n(const int32_t * tokens, int K) {
         k_nemo_top2<<<dim3(TOP2_PARTS, K), 256, 0, st>>>(C.v_logits.as<float>(), C.v_loc, C.v_off, C.d_top);
     };
     const bool mixed = !card_[0]->kvr.empty() && n_plain > 0 && n_plain < K;   // a graph of its own for each such split
-    launch_step(DGraphs::key(K, mixed ? 16 + n_plain : 2 + var), pos0, record);
+    const uint64_t gkey = DGraphs::key(K, mixed ? 16 + n_plain : 2 + var);
+    const bool use_vg = ver_graph_enabled();
+    const bool had_graph = use_vg && card_[0]->graphs.has(gkey);
+    launch_step(gkey, pos0, record, use_vg);
+    if (use_vg) {
+        if (!had_graph) ++ver_graph_captures_;
+        ++ver_graph_replays_;
+    } else {
+        ++ver_ungraphed_calls_;
+    }
 
     emb_busy_ = true;
     vf_tok_.assign(tokens, tokens + K);
@@ -8782,20 +8870,44 @@ void NemoChonk::commit_verify(int n) {
     if (mtp_) mtp_feed(tok.data(), n, true);
 }
 
-// ---- HBM2-only self-speculation ("Resident-Expert Drafting") + Oracle Prefetch ----
+// ---- HBM2-only self-speculation ("Resident-Expert Drafting") + Persistent Zero-Copy Oracle Prefetch ----
 
-void NemoChonk::oracle_prefetch_step() {
-    oracle_prefetch_steps(1, 1);
+void NemoChonk::oracle_prefetch_begin() {
+    if (!exp_) return;
+    exp_->oracle_pool.begin_burst();
 }
 
-void NemoChonk::oracle_prefetch_steps(int n_steps, int n_keep) {
+void NemoChonk::oracle_execute_actions(const std::vector<NemoOraclePool::Action> & actions) {
+    if (!exp_ || actions.empty()) return;
+    const int n_exp = exp_->n_exp;
+    for (const auto & act : actions) {
+        if (!act.needs_dma) {
+            ++hbm_stats_.oracle_reused;
+            continue;
+        }
+        const size_t id = (size_t) act.m * n_exp + act.e;
+        const int g_slot = exp_->slot_of[id];
+        for (int r = 0; r < n_cards_; ++r) {
+            ScopedDev sd(devs_[r]);
+            NemoCard & C = *card_[r];
+            G9_CK(hipMemcpyAsync(C.oracle_slot_ptr(act.slot), C.gtt_slot_host(act.m, g_slot), C.slab_bytes, hipMemcpyHostToDevice, C.copy_st));
+            G9_CK(hipEventRecord(C.oracle_ev[(size_t) act.slot], C.copy_st));
+        }
+        ++hbm_stats_.oracle_enqueued;
+    }
+}
+
+void NemoChonk::oracle_prefetch_step(int step_idx, int max_new_dma, bool repeat_only) {
+    oracle_prefetch_steps(1, 1, step_idx, max_new_dma, repeat_only);
+}
+
+void NemoChonk::oracle_prefetch_steps(int n_steps, int n_keep, int step_base, int max_new_dma, bool repeat_only) {
     if (!exp_ || !h_oracle_ids_ || n_steps <= 0) return;
     if (n_keep < 0) n_keep = n_steps;
     n_keep = std::min(n_keep, n_steps);
     const int n_trunk = card_[0]->n_moe;
     const int ku = c_.n_expert_used;
     const int n_exp = exp_->n_exp;
-    const int oracle_cap = card_[0]->oracle_cap;
     const size_t step_stride = (size_t) n_trunk * (size_t) ku;
 
     // 1. Count all cold GTT reads avoided by HBM2-only drafting across all executed columns and trunk MoE layers.
@@ -8811,55 +8923,23 @@ void NemoChonk::oracle_prefetch_steps(int n_steps, int n_keep) {
         }
     }
 
-    if (!hbm_draft_cfg_.oracle_prefetch || oracle_cap <= 0 || n_keep <= 0 || (int) exp_->oracle_slots.size() >= oracle_cap) return;
+    if (!hbm_draft_cfg_.oracle_prefetch || exp_->oracle_pool.cap <= 0 || n_keep <= 0) return;
 
-    auto enqueue_one = [&](int m, int e) {
-        const size_t id = (size_t) m * n_exp + e;
-        if (exp_->in_hbm[id] || exp_->oracle_queued[id]) return;
-        const int slot = (int) exp_->oracle_slots.size();
-        const int g_slot = exp_->slot_of[id];
-        exp_->oracle_queued[id] = 1;
-        exp_->oracle_slots.push_back({m, e, slot, false});
-        for (int r = 0; r < n_cards_; ++r) {
-            ScopedDev sd(devs_[r]);
-            NemoCard & C = *card_[r];
-            G9_CK(hipMemcpyAsync(C.oracle_slot_ptr(slot), C.gtt_slot_host(m, g_slot), C.slab_bytes, hipMemcpyHostToDevice, C.copy_st));
-            G9_CK(hipEventRecord(C.oracle_ev[(size_t) slot], C.copy_st));
-        }
-        ++hbm_stats_.oracle_enqueued;
-    };
+    // 2. Track per-burst cold-expert counts, reuse persistent oracle_pool hits with zero DMA,
+    //    and enqueue async H2D copies onto copy_st (prioritizing experts appearing >= 2 times across the burst!).
+    const auto actions = exp_->oracle_pool.observe_steps(
+        h_oracle_ids_, n_keep, ku, step_base, exp_->in_hbm.data(), max_new_dma, repeat_only);
+    oracle_execute_actions(actions);
+}
 
-    // 2. Enqueue async H2D copies onto copy_st:
-    //    - Single step: rank-priority order (k outer, m inner) so every layer gets its highest-weight cold expert first.
-    //    - Multi-step batch: deduplicate and prioritize cold experts shared across multiple valid draft columns first.
-    if (n_keep == 1) {
-        for (int k = 0; k < ku && (int) exp_->oracle_slots.size() < oracle_cap; ++k) {
-            for (int m = 0; m < n_trunk && (int) exp_->oracle_slots.size() < oracle_cap; ++m) {
-                const int e = h_oracle_ids_[(size_t) m * ku + k];
-                if (e >= 0 && e < n_exp) enqueue_one(m, e);
-            }
-        }
-    } else {
-        std::vector<int> m_idx((size_t) n_trunk);
-        std::iota(m_idx.begin(), m_idx.end(), 0);
-        const int rem_slots = oracle_cap - (int) exp_->oracle_slots.size();
-        const auto reqs = exp_oracle_select(
-            h_oracle_ids_, n_keep, n_trunk, ku, m_idx,
-            [&](int m, int e) {
-                if (e < 0 || e >= n_exp) return false;
-                const size_t id = (size_t) m * n_exp + e;
-                return !exp_->in_hbm[id] && !exp_->oracle_queued[id];
-            },
-            rem_slots);
-        for (const auto & rq : reqs) {
-            if ((int) exp_->oracle_slots.size() >= oracle_cap) break;
-            enqueue_one(rq.layer_idx, rq.expert_id);
-        }
-    }
+void NemoChonk::oracle_prefetch_backfill() {
+    if (!exp_ || !hbm_draft_cfg_.oracle_prefetch || exp_->oracle_pool.cap <= 0) return;
+    const auto actions = exp_->oracle_pool.backfill(exp_->in_hbm.data());
+    oracle_execute_actions(actions);
 }
 
 void NemoChonk::bind_oracle_slots() {
-    if (!exp_ || exp_->oracle_slots.empty() || oracle_bound_ || cpu_tier_) return;
+    if (!exp_ || exp_->oracle_pool.active_count == 0 || oracle_bound_ || cpu_tier_) return;
     const auto t0 = std::chrono::steady_clock::now();
     const int n_exp = exp_->n_exp;
     PatchBatch pb[G9_MAX_CARDS];
@@ -8871,13 +8951,15 @@ void NemoChonk::bind_oracle_slots() {
     };
 
     int bound_n = 0;
-    for (auto & os : exp_->oracle_slots) {
+    for (int s = 0; s < exp_->oracle_pool.cap; ++s) {
+        auto & os = exp_->oracle_pool.slots[(size_t) s];
+        if (!os.active || os.bound || os.m < 0 || os.e < 0) continue;
         const size_t id = (size_t) os.m * n_exp + os.e;
         if (exp_->in_hbm[id]) continue;   // already promoted permanently
         bool ready = true;
         for (int r = 0; r < n_cards_; ++r) {
             ScopedDev sd(devs_[r]);
-            const hipError_t st = hipEventQuery(card_[r]->oracle_ev[(size_t) os.slot]);
+            const hipError_t st = hipEventQuery(card_[r]->oracle_ev[(size_t) s]);
             if (st == hipErrorNotReady) { ready = false; break; }
             G9_CK(st);
         }
@@ -8885,7 +8967,7 @@ void NemoChonk::bind_oracle_slots() {
         for (int r = 0; r < n_cards_; ++r) {
             if (pb[r].n + 2 > 64) flush(r);
             NemoCard & C = *card_[r];
-            uint8_t * ptr = C.oracle_slot_ptr(os.slot);
+            uint8_t * ptr = C.oracle_slot_ptr(s);
             uint8_t ** up_tbl = C.d_up_ptrs.as<uint8_t *>() + (size_t) os.m * n_exp;
             uint8_t ** dn_tbl = C.d_dn_ptrs.as<uint8_t *>() + (size_t) os.m * n_exp;
             pb[r].items[pb[r].n++] = {up_tbl, os.e, ptr};
@@ -8903,7 +8985,7 @@ void NemoChonk::bind_oracle_slots() {
 }
 
 void NemoChonk::unbind_oracle_slots() {
-    if (!exp_ || exp_->oracle_slots.empty()) {
+    if (!exp_ || exp_->oracle_pool.cap <= 0) {
         oracle_bound_ = false;
         return;
     }
@@ -8917,8 +8999,9 @@ void NemoChonk::unbind_oracle_slots() {
             k_nemo_patch_ptrs<<<1, 64, 0, card_[r]->st>>>(pb[r]);
             pb[r].n = 0;
         };
-        for (const auto & os : exp_->oracle_slots) {
-            if (!os.bound) continue;
+        for (int s = 0; s < exp_->oracle_pool.cap; ++s) {
+            auto & os = exp_->oracle_pool.slots[(size_t) s];
+            if (!os.bound || os.m < 0 || os.e < 0) continue;
             const size_t id = (size_t) os.m * n_exp + os.e;
             const bool is_hot = exp_->in_hbm[id] != 0;
             const int cur_slot = exp_->slot_of[id];
@@ -8931,6 +9014,7 @@ void NemoChonk::unbind_oracle_slots() {
                 pb[r].items[pb[r].n++] = {up_tbl, os.e, home};
                 pb[r].items[pb[r].n++] = {dn_tbl, os.e, home + C.up_bytes};
             }
+            os.bound = false;
         }
         for (int r = 0; r < n_cards_; ++r) {
             flush(r);
@@ -8942,10 +9026,9 @@ void NemoChonk::unbind_oracle_slots() {
         oracle_bound_ = false;
         hbm_stats_.oracle_bind_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     }
-    for (const auto & os : exp_->oracle_slots) {
-        exp_->oracle_queued[(size_t) os.m * n_exp + os.e] = 0;
-    }
-    exp_->oracle_slots.clear();
+    // Keep cached (m, e) tags resident in HBM2 oracle_pool across bursts to avoid redundant PCIe re-copies;
+    // only clear active flags so a plain verify_n without drafting does not re-bind stale burst slots.
+    exp_->oracle_pool.clear_active();
 }
 
 int32_t NemoChonk::decode_hbm_draft_step(int32_t token, int pos, bool record_oracle, float * lead) {
@@ -9207,7 +9290,7 @@ int NemoChonk::draft_hbm_burst(int32_t tok0, int k_max, std::vector<int32_t> & d
     if (leads) leads->clear();
     no_verify("draft_hbm_burst");
     if (vmax_ < 2) throw std::runtime_error("nemochonk: draft_hbm_burst requires NemoOptions::spec_max >= 2");
-    if (k_max <= 0) k_max = hbm_draft_cfg_.draft_k;
+    if (k_max <= 0) k_max = hbm_draft_k_eff(vmax_ - 1);
     k_max = std::min({k_max, vmax_ - 1, o_.n_ctx - 1 - n_past_});
     if (o_.kv_type != KvQuantType::F16) k_max = std::min(k_max, NEMO_KV_AHEAD - 1);
     if (k_max <= 0) return 0;
@@ -9234,6 +9317,12 @@ int NemoChonk::draft_hbm_burst(int32_t tok0, int k_max, std::vector<int32_t> & d
 
     const int pos0 = n_past_;
     const bool rec_oracle = (h_oracle_ids_ != nullptr && card_[0]->d_oracle_ids != nullptr && exp_ && exp_->n_cold > 0);
+    const int oracle_cap = card_[0]->oracle_cap;
+    const int step0_budget = (k_max > 1 && oracle_cap > 1) ? std::max(1, oracle_cap / 2) : oracle_cap;
+    const uint64_t cold_before = hbm_stats_.draft_cold_saved;
+    const uint64_t steps_before = hbm_stats_.draft_steps;
+    if (rec_oracle) oracle_prefetch_begin();
+
     int32_t cur_tok = tok0;
     drafts.reserve((size_t) k_max);
     if (leads) leads->reserve((size_t) k_max);
@@ -9244,8 +9333,22 @@ int NemoChonk::draft_hbm_burst(int32_t tok0, int k_max, std::vector<int32_t> & d
         drafts.push_back(nxt);
         if (leads) leads->push_back(ld);
         ++hbm_stats_.draft_steps;
-        if (rec_oracle) oracle_prefetch_step();
+        if (rec_oracle) {
+            // Step 0 overlaps immediately on copy_st up to half capacity; steps 1..k_max-1 promote >=2x repeated cold experts first!
+            if (s == 0) oracle_prefetch_step(0, step0_budget, /*repeat_only=*/false);
+            else        oracle_prefetch_step(s, oracle_cap, /*repeat_only=*/true);
+        }
         cur_tok = nxt;
+    }
+    if (rec_oracle) oracle_prefetch_backfill();
+
+    // Update live burst cold-miss pressure for NemoHbmAdapt (zero extra syncs!)
+    const uint64_t d_steps = hbm_stats_.draft_steps - steps_before;
+    const uint64_t d_tot_lookups = d_steps * (uint64_t) std::max(1, card_[0]->n_moe) * (uint64_t) std::max(1, c_.n_expert_used);
+    if (rec_oracle && d_tot_lookups > 0) {
+        last_burst_cold_miss_rate_ = (float) (hbm_stats_.draft_cold_saved - cold_before) / (float) d_tot_lookups;
+    } else if (exp_ && exp_->n_cold == 0) {
+        last_burst_cold_miss_rate_ = 0.0f;
     }
 
     // Restore GDP conv/ssm states back to pre-draft snapshot (stream-ordered before verify_n!)
@@ -9265,17 +9368,29 @@ int NemoChonk::draft_hbm_burst(int32_t tok0, int k_max, std::vector<int32_t> & d
 }
 
 int NemoChonk::draft_hbm_mtp_burst(int32_t tok0, int k_max, std::vector<int32_t> & drafts, std::vector<float> * leads) {
+    return draft_hbm_mtp_burst_impl(tok0, k_max, nullptr, 0, drafts, leads);
+}
+
+int NemoChonk::draft_hbm_mtp_burst_impl(int32_t tok0, int k_max, const int32_t * prefix_lookup, int n_prefix,
+                                        std::vector<int32_t> & drafts, std::vector<float> * leads) {
     drafts.clear();
     if (leads) leads->clear();
     no_verify("draft_hbm_mtp_burst");
     if (vmax_ < 2) throw std::runtime_error("nemochonk: draft_hbm_mtp_burst requires NemoOptions::spec_max >= 2");
-    if (k_max <= 0) k_max = hbm_draft_cfg_.draft_k;
+    if (k_max <= 0) k_max = hbm_draft_k_eff(vmax_ - 1);
     k_max = std::min({k_max, vmax_ - 1, o_.n_ctx - 1 - n_past_});
     if (o_.kv_type != KvQuantType::F16) k_max = std::min(k_max, NEMO_KV_AHEAD - 1);
     if (k_max <= 0) return 0;
 
+    n_prefix = (prefix_lookup && n_prefix > 0) ? std::min({n_prefix, 3, k_max}) : 0;
+
     // Fallback to pure HBM2 trunk drafting when MTP block is unavailable, context is empty, or only 1 draft is requested.
-    if (!mtp_ || n_past_ < 1 || k_max <= 1) {
+    if (!mtp_ || n_past_ < 1 || (n_prefix == 0 && k_max <= 1)) {
+        if (n_prefix > 0) {
+            drafts.assign(prefix_lookup, prefix_lookup + n_prefix);
+            if (leads) leads->assign((size_t) n_prefix, 0.0f);
+            return n_prefix;
+        }
         return draft_hbm_burst(tok0, k_max, drafts, leads);
     }
 
@@ -9311,6 +9426,12 @@ int NemoChonk::draft_hbm_mtp_burst(int32_t tok0, int k_max, std::vector<int32_t>
     const int D = c_.n_embd;
     const int pos0 = n_past_;
     const bool rec_oracle = (h_oracle_ids_ != nullptr && card_[0]->d_oracle_ids != nullptr && exp_ && exp_->n_cold > 0);
+    const int oracle_cap = card_[0]->oracle_cap;
+    const int step0_budget = (k_max > 1 && oracle_cap > 1) ? std::max(1, oracle_cap / 2) : oracle_cap;
+    const uint64_t cold_before = hbm_stats_.draft_cold_saved;
+    const uint64_t steps_before = hbm_stats_.draft_steps;
+    if (rec_oracle) oracle_prefetch_begin();
+
     drafts.reserve((size_t) k_max);
     if (leads) leads->reserve((size_t) k_max);
 
@@ -9322,27 +9443,77 @@ int NemoChonk::draft_hbm_mtp_burst(int32_t tok0, int k_max, std::vector<int32_t>
         mtp_ingest(pos0 - 1, &tok0, h0_ptrs, 1);
     }
 
-    // 4. Round 0 trunk step: 1 HBM2-only trunk pass on tok0 at pos0 -> d_0 + trunk hidden state h_{pos0} + Oracle Prefetch!
-    float ld0 = 0.0f;
-    const int32_t d0 = decode_hbm_draft_step(tok0, pos0, rec_oracle, leads ? &ld0 : nullptr);
-    drafts.push_back(d0);
-    if (leads) leads->push_back(ld0);
-    ++hbm_stats_.draft_steps;
-    if (rec_oracle) oracle_prefetch_steps(1, 1);
+    int trunk_pos = pos0;
+    int32_t anchor_tok = tok0;
+    int oracle_step_base = 0;
 
-    // Copy h_{pos0} into C.mt_hin for blk.40 MTP-3.
-    for (int r = 0; r < n_cards_; ++r) {
-        ScopedDev sd(devs_[r]);
-        NemoCard & C = *card_[r];
-        if (M.pre) {
-            k_nemo_hc_read<<<1, 256, 0, C.st>>>(C.streams.as<float>(), C.hc_head_read, nullptr, C.mt_hin.as<float>(), D, c_.eps_rms);
-        } else {
-            G9_CK(hipMemcpyAsync(C.mt_hin.p, C.cur.p, (size_t) D * sizeof(float), hipMemcpyDeviceToDevice, C.st));
+    if (n_prefix > 0) {
+        // 4a. Zero-waste short lookup extension: 1 batched HBM2-only trunk pass over [tok0, prefix_lookup[0..n_prefix-1]]
+        //     conditions trunk + MTP states on the lookup tokens, fires Oracle Prefetch for all B columns, and emits the next token!
+        const int B = 1 + n_prefix;
+        int32_t batch[4] = {};
+        batch[0] = tok0;
+        for (int k = 0; k < n_prefix; ++k) batch[1 + k] = prefix_lookup[k];
+        int32_t t_ids[4] = {};
+        float t_leads[4] = {};
+        verify_hbm_draft_batch(batch, B, pos0, rec_oracle, t_ids, leads ? t_leads : nullptr);
+        hbm_stats_.draft_steps += (uint64_t) B;
+        ++hbm_stats_.trunk_batches;
+        if (rec_oracle) oracle_prefetch_steps(B, B, 0, step0_budget, /*repeat_only=*/false);
+        oracle_step_base = B;
+
+        for (int k = 0; k < n_prefix; ++k) {
+            drafts.push_back(prefix_lookup[k]);
+            if (leads) leads->push_back(0.0f);
         }
+        if ((int) drafts.size() < k_max) {
+            drafts.push_back(t_ids[n_prefix]);
+            if (leads) leads->push_back(t_leads[n_prefix]);
+        }
+        if ((int) drafts.size() < k_max) {
+            if (M.pre) {
+                for (int r = 0; r < n_cards_; ++r) {
+                    ScopedDev sd(devs_[r]);
+                    NemoCard & C = *card_[r];
+                    k_nemo_hc_read_n<<<B, 256, 0, C.st>>>(C.pf_streams.as<float>(), C.hc_head_read, nullptr, C.pf_cur.as<float>(), D, c_.eps_rms);
+                }
+            }
+            const float * hb_ptrs[G9_MAX_CARDS] = {};
+            for (int r = 0; r < n_cards_; ++r) hb_ptrs[r] = card_[r]->pf_cur.as<float>();
+            mtp_ingest(pos0, prefix_lookup, hb_ptrs, n_prefix);
+            for (int r = 0; r < n_cards_; ++r) {
+                ScopedDev sd(devs_[r]);
+                NemoCard & C = *card_[r];
+                G9_CK(hipMemcpyAsync(C.mt_hin.p, C.pf_cur.as<float>() + (size_t) n_prefix * D,
+                                     (size_t) D * sizeof(float), hipMemcpyDeviceToDevice, C.st));
+            }
+        }
+        trunk_pos = pos0 + n_prefix;
+        anchor_tok = t_ids[n_prefix];
+    } else {
+        // 4b. Round 0 trunk step: 1 HBM2-only trunk pass on tok0 at pos0 -> d_0 + trunk hidden state h_{pos0} + Oracle Prefetch!
+        float ld0 = 0.0f;
+        const int32_t d0 = decode_hbm_draft_step(tok0, pos0, rec_oracle, leads ? &ld0 : nullptr);
+        drafts.push_back(d0);
+        if (leads) leads->push_back(ld0);
+        ++hbm_stats_.draft_steps;
+        if (rec_oracle) oracle_prefetch_steps(1, 1, 0, step0_budget, /*repeat_only=*/false);
+        oracle_step_base = 1;
+
+        // Copy h_{pos0} into C.mt_hin for blk.40 MTP-3.
+        for (int r = 0; r < n_cards_; ++r) {
+            ScopedDev sd(devs_[r]);
+            NemoCard & C = *card_[r];
+            if (M.pre) {
+                k_nemo_hc_read<<<1, 256, 0, C.st>>>(C.streams.as<float>(), C.hc_head_read, nullptr, C.mt_hin.as<float>(), D, c_.eps_rms);
+            } else {
+                G9_CK(hipMemcpyAsync(C.mt_hin.p, C.cur.p, (size_t) D * sizeof(float), hipMemcpyDeviceToDevice, C.st));
+            }
+        }
+        trunk_pos = pos0;
+        anchor_tok = d0;
     }
 
-    int trunk_pos = pos0;
-    int32_t anchor_tok = d0;
     bool trunk_alive = true;
 
     // 5. Compound loop: HBM2-only blk.40 MTP-3 (~2.5 ms for 3 tokens) interleaved with batched HBM2-only trunk pass
@@ -9374,7 +9545,10 @@ int NemoChonk::draft_hbm_mtp_burst(int32_t tok0, int k_max, std::vector<int32_t>
 
         int acc = 0;
         while (acc < m_steps && t_ids[acc] == m_out[acc]) ++acc;
-        if (rec_oracle) oracle_prefetch_steps(B, acc + 1);
+        if (rec_oracle) {
+            oracle_prefetch_steps(B, acc + 1, oracle_step_base, oracle_cap, /*repeat_only=*/true);
+            oracle_step_base += acc + 1;
+        }
 
         // Trim any MTP tokens that disagreed with the 40-layer HBM2 trunk, then append trunk's bonus/correction token.
         const size_t keep_base = drafts.size() - (size_t) m_steps;
@@ -9415,6 +9589,17 @@ int NemoChonk::draft_hbm_mtp_burst(int32_t tok0, int k_max, std::vector<int32_t>
         trunk_alive = (acc == m_steps);
     }
 
+    if (rec_oracle) oracle_prefetch_backfill();
+
+    // Update live burst cold-miss pressure for NemoHbmAdapt (zero extra syncs!)
+    const uint64_t d_steps = hbm_stats_.draft_steps - steps_before;
+    const uint64_t d_tot_lookups = d_steps * (uint64_t) std::max(1, card_[0]->n_moe) * (uint64_t) std::max(1, c_.n_expert_used);
+    if (rec_oracle && d_tot_lookups > 0) {
+        last_burst_cold_miss_rate_ = (float) (hbm_stats_.draft_cold_saved - cold_before) / (float) d_tot_lookups;
+    } else if (exp_ && exp_->n_cold == 0) {
+        last_burst_cold_miss_rate_ = 0.0f;
+    }
+
     // 6. Restore pre-burst GDP snapshot (stream-ordered before verify_n). Committed MTP state (M.past, M.pend, C.mt_h[0])
     //    was never mutated, and M.drafted stays -1 so commit_verify + mtp_feed writes exact verified rows over draft rows.
     for (int r = 0; r < n_cards_; ++r) {
@@ -9431,8 +9616,52 @@ int NemoChonk::draft_hbm_mtp_burst(int32_t tok0, int k_max, std::vector<int32_t>
     return (int) drafts.size();
 }
 
+int NemoChonk::draft_hybrid_burst(int32_t tok0, int room, const int32_t * lookup_drafts, int n_lookup,
+                                  NemoHybridBurst & out, bool allow_compound_mtp, bool want_leads, int k_override) {
+    out = NemoHybridBurst{};
+    no_verify("draft_hybrid_burst");
+    const int cap = std::min({room, std::max(0, vmax_ - 1), o_.n_ctx - 1 - n_past_});
+    if (cap <= 0) return 0;
+
+    const int n_lk = (lookup_drafts && n_lookup > 0) ? std::min(n_lookup, cap) : 0;
+    const int k_target = (k_override > 0) ? std::min(k_override, cap) : hbm_draft_k_eff(cap);
+    const bool use_compound = allow_compound_mtp && mtp_ != nullptr && n_past_ >= 1;
+
+    // Case 1: Strong lookup hit (>= 4 tokens, or already covers k_target, or compound MTP unavailable) -> zero draft overhead!
+    if (n_lk >= 4 || (n_lk > 0 && (n_lk >= k_target || !use_compound))) {
+        out.drafts.assign(lookup_drafts, lookup_drafts + n_lk);
+        if (want_leads) out.leads.assign((size_t) n_lk, 0.0f);
+        out.n_lookup = n_lk;
+        out.n_hbm = 0;
+        return n_lk;
+    }
+
+    // Case 2: Short lookup hit (1..3 tokens) with room to extend -> 1 batched HBM2 trunk pass + compound MTP-3 up to k_target!
+    if (n_lk > 0 && use_compound && k_target > n_lk) {
+        const int nd = draft_hbm_mtp_burst_impl(tok0, k_target, lookup_drafts, n_lk, out.drafts, want_leads ? &out.leads : nullptr);
+        out.n_lookup = std::min(n_lk, nd);
+        out.n_hbm = std::max(0, nd - out.n_lookup);
+        out.used_compound_mtp = true;
+        out.extended_lookup = out.n_hbm > 0;
+        return nd;
+    }
+
+    // Case 3: No lookup hit -> full adaptive-K compound HBM_MTP or plain HBM2 self-draft burst up to k_target <= 15.
+    if (k_target <= 0) return 0;
+    const int nd = use_compound
+        ? draft_hbm_mtp_burst_impl(tok0, k_target, nullptr, 0, out.drafts, want_leads ? &out.leads : nullptr)
+        : draft_hbm_burst(tok0, k_target, out.drafts, want_leads ? &out.leads : nullptr);
+    out.n_lookup = 0;
+    out.n_hbm = nd;
+    out.used_compound_mtp = use_compound && nd > 1;
+    return nd;
+}
+
 NemoVerGrpStats NemoChonk::ver_grp_stats() const {
     NemoVerGrpStats s{};
+    s.ver_graph_captures = ver_graph_captures_;
+    s.ver_graph_replays = ver_graph_replays_;
+    s.ver_ungraphed_calls = ver_ungraphed_calls_;
     const NemoCard & C = *card_[0];
     if (C.ver_grp_cnt.n >= 2 * sizeof(unsigned long long)) {
         sync_all();
@@ -9446,6 +9675,7 @@ NemoVerGrpStats NemoChonk::ver_grp_stats() const {
 }
 
 void NemoChonk::reset_ver_grp_stats() {
+    reset_ver_graph_stats();
     const NemoCard & C = *card_[0];
     if (C.ver_grp_cnt.n >= 2 * sizeof(unsigned long long)) {
         sync_all();
@@ -9463,7 +9693,7 @@ void NemoChonk::reset_ver_grp_stats() {
 NemoHbmDraftStats NemoChonk::hbm_draft_stats() const {
     NemoHbmDraftStats s = hbm_stats_;
     const NemoCard & C = *card_[0];
-    if (C.stage_slots > 0 && C.stage_cnt.n >= 4 * sizeof(unsigned long long)) {
+    if (C.stage_cnt.n >= 4 * sizeof(unsigned long long)) {
         sync_all();
         ScopedDev sd(devs_[0]);
         unsigned long long cnt4[4] = {};
@@ -9476,7 +9706,7 @@ NemoHbmDraftStats NemoChonk::hbm_draft_stats() const {
 void NemoChonk::reset_hbm_draft_stats() {
     hbm_stats_ = NemoHbmDraftStats{};
     const NemoCard & C = *card_[0];
-    if (C.stage_slots > 0 && C.stage_cnt.n >= 4 * sizeof(unsigned long long)) {
+    if (C.stage_cnt.n >= 4 * sizeof(unsigned long long)) {
         sync_all();
         ScopedDev sd(devs_[0]);
         unsigned long long cnt4[4] = {};

@@ -1247,8 +1247,9 @@ static std::mutex dfl_own_mu;   // the two ranks ask at the same time
 
 bool DFlash2Drafter::graph_ok() {
     static const bool env = (!getenv("G9_DFL_GRAPH") || atoi(getenv("G9_DFL_GRAPH")) != 0) && DGraphs::enabled();
-    // forms without a copy, an event or another stream inside: k_gl_w4, and the split's fused sums (or one card's lm head)
-    if (!env || !gr_on_ || prof_ || !w4_ || dev_ < 0 || dev_ >= 16) return false;
+    // forms without a copy, an event or another stream inside: k_gl_w4, and the split's fused sums (or one card's lm head).
+    // Note: direct zero-copy mapped host weights (G9_DFL_HOST=1 with !prefetch_active) keep fixed pointers -> 100% graph-safe!
+    if (!env || !gr_on_ || prof_ || !w4_ || pf_plan_.prefetch_active || dev_ < 0 || dev_ >= 16) return false;
     if (ts_ ? !(tgt_.peer.ts_next_slot && tgt_.peer.lm_head_local_y) || tgt_.peer.dev0 == tgt_.peer.dev1 : tgt_.peer.dev1 >= 0) return false;
     if (gg_) return true;
     std::lock_guard<std::mutex> l(dfl_own_mu);
@@ -1281,12 +1282,14 @@ static int dfl_q4k_cut(const std::string & name) {
     return 0;
 }
 
-void DFlash2Drafter::load_q4k(const GGUFFile & f) {
+void DFlash2Drafter::load_q4k(const GGUFFile & f, const DFlash2Host & h) {
     // v4 whatever pick_layout says (it puts most of these shapes in ROW): the packed 16-column kernel (mmqk_pk_items) and
-    // mv_q8's two-column Q4_K kernel (mv_q4kn) both read v4 only
-    struct QItem { const TensorInfo * t; V4Layout L; int cut; };
+    // mv_q8's two-column Q4_K kernel (mv_q4kn) both read v4 only.
+    // Wave 26 Track E: plan G9_DFL_HOST=0|1|auto against actual free VRAM and place offloaded Q4_K layers / fc / sel / conv
+    // into one contiguous mapped pinned host slab (layer-contiguous for 1-DMA async HBM2 ping-pong prefetch).
+    struct QItem { const TensorInfo * t; V4Layout L; int cut; int layer; int kind; size_t stride; };
     std::vector<QItem> ql;
-    size_t total = 0, stage = 0, raw_max = 0;
+    dfl2::HostVramInput vin{};
     for (const TensorInfo & t : f.tensors()) {
         if (t.type != GGML_TYPE_Q4_K) continue;
         if (t.ne[2] * t.ne[3] != 1) throw std::runtime_error("dflash2: " + t.name + " is not one matrix");
@@ -1294,40 +1297,152 @@ void DFlash2Drafter::load_q4k(const GGUFFile & f) {
         const int64_t K = cut == 2 ? t.ne[0] / 2 : t.ne[0];
         const int64_t N = cut == 1 ? t.ne[1] / 2 : t.ne[1];
         const V4Layout L = v4_layout(t.type, K, N, 1);
-        ql.push_back({&t, L, cut});
-        total += (L.bytes + 255) / 256 * 256 + 256;   // slack, as Weights::load: kernels may read past a partial superblock
-        stage = std::max(stage, L.bytes);
-        if (cut == 2) raw_max = std::max(raw_max, (size_t) N * (size_t) (K / 256) * 144);
+        const size_t stride = ((L.bytes + 255) & ~(size_t) 255) + 256;   // slack, as Weights::load
+        int kind = -1;
+        const int layer = dfl2::q4k_tensor_layer(t.name, kind);
+        ql.push_back({&t, L, cut, layer, kind, stride});
+        if (layer == -2) vin.fc_bytes += stride;
+        else if (layer >= 0 && layer < NL) vin.layer_bytes[layer] += stride;
     }
-    q4_.alloc(total);
-    uint8_t * h = nullptr;
-    G9_CK(hipHostMalloc((void **) &h, stage, hipHostMallocDefault));
-    std::vector<uint8_t> raw(raw_max);
-    size_t off = 0;
-    try {
-        for (auto & q : ql) {
-            memset(h, 0, q.L.bytes);
-            const uint8_t * src = f.data(*q.t);
-            if (q.cut == 1) {
-                const size_t half_bytes = (size_t) q.L.N * (size_t) (q.L.K / 256) * 144;
-                src += rank_ * half_bytes;
-            } else if (q.cut == 2) {
-                const size_t rb_half = (size_t) (q.L.K / 256) * 144, rb_full = 2 * rb_half;
-                for (int64_t r = 0; r < q.L.N; ++r)
-                    memcpy(raw.data() + (size_t) r * rb_half, src + (size_t) r * rb_full + rank_ * rb_half, rb_half);
-                src = raw.data();
-            }
-            v4_pack(q.L, src, h);
-            uint8_t * d = q4_.as<uint8_t>() + off;
-            G9_CK(hipMemcpy(d, h, q.L.bytes, hipMemcpyHostToDevice));
-            qm_[q.t->name] = DevMat{q.L, d};
-            off += (q.L.bytes + 255) / 256 * 256 + 256;
+    size_t sel_hid_bytes = 0;
+    for (const auto & kv : h.small) {
+        if (rank_ == 1 && kv.first == "selector_hidden.weight") continue;
+        const bool ksplit = ts_ && kv.second.type == GGML_TYPE_BF16 && kv.first != "selector_hidden.weight" && (kv.second.K % 16 == 0);
+        const size_t b = (ksplit ? kv.second.bytes() / 2 : kv.second.bytes()) + 768;
+        if (kv.first == "selector_hidden.weight") sel_hid_bytes += b;
+        else vin.conv_bytes += b;
+    }
+    vin.sel_bytes = (rank_ == 0) ? (h.sel_pred.size() + h.sel_succ.size()) : 0;
+    const size_t ctx_bytes = (size_t) NL * nkv_ * 2 * CAP * HD * 2;
+    const size_t scr_est = ts_ ? (scratch_bytes(spec_.n_vocab) * 3 / 4) : scratch_bytes(spec_.n_vocab);
+    vin.fixed_bytes = w_->bytes() + h.conv_base.size() * 4 + sel_hid_bytes + scr_est + ctx_bytes;
+    vin.free_vram = device_free_bytes();
+    host_plan_ = dfl2::plan_host_offload(host_spec_, vin);
+    pf_plan_ = host_plan_;
+    pf_plan_.prefetch_active = false;
+    pf_plan_.prefetch_slots = 0;
+    pf_plan_.prefetch_vram_bytes = 0;
+
+    std::vector<QItem> vram_q, host_q;
+    size_t vram_total = 0, vram_stage = 0, raw_max = 0;
+    for (const QItem & q : ql) {
+        const bool is_host = (q.layer == -2 && host_plan_.host_fc) ||
+                             (q.layer >= host_plan_.first_host && q.layer < NL);
+        if (q.cut == 2) raw_max = std::max(raw_max, (size_t) q.L.N * (size_t) (q.L.K / 256) * 144);
+        if (is_host) {
+            host_q.push_back(q);
+        } else {
+            vram_q.push_back(q);
+            vram_total += q.stride;
+            vram_stage = std::max(vram_stage, q.L.bytes);
         }
-    } catch (...) {
-        (void) hipHostFree(h);
-        throw;
     }
-    G9_CK(hipHostFree(h));
+    // Order host_q so offloaded layers [first_host .. NL-1] are contiguous in (layer, kind 0..6) order for 1-DMA prefetch.
+    std::sort(host_q.begin(), host_q.end(), [](const QItem & a, const QItem & b) {
+        const int la = a.layer >= 0 ? a.layer : NL + 1;
+        const int lb = b.layer >= 0 ? b.layer : NL + 1;
+        if (la != lb) return la < lb;
+        return a.kind < b.kind;
+    });
+
+    size_t host_total = 0;
+    host_layer_info_.clear();
+    if (host_plan_.host_layers > 0) {
+        host_layer_info_.assign((size_t) host_plan_.host_layers, HostLayerInfo{});
+        std::vector<uint8_t> seen((size_t) host_plan_.host_layers, 0);
+        for (const QItem & q : host_q) {
+            if (q.layer >= host_plan_.first_host && q.layer < NL && q.kind >= 0 && q.kind < 7) {
+                const int idx = q.layer - host_plan_.first_host;
+                HostLayerInfo & hi = host_layer_info_[(size_t) idx];
+                if (seen[(size_t) idx] == 0) hi.host_off = host_total;
+                hi.rel[q.kind] = host_total - hi.host_off;
+                hi.L[q.kind] = q.L;
+                hi.bytes = (host_total + q.stride) - hi.host_off;
+                seen[(size_t) idx] |= (uint8_t) (1u << q.kind);
+            }
+            host_total += q.stride;
+        }
+        for (int i = 0; i < host_plan_.host_layers; ++i) {
+            if (seen[(size_t) i] != 0x7Fu) { host_layer_info_.clear(); break; }
+        }
+    } else {
+        for (const QItem & q : host_q) host_total += q.stride;
+    }
+
+    host_conv_off_ = host_total;
+    if (host_plan_.host_conv && vin.conv_bytes > 0) host_total += ((vin.conv_bytes + 255) & ~(size_t) 255);
+    host_sel_off_ = host_total;
+    if (host_plan_.host_sel && vin.sel_bytes > 0) host_total += ((vin.sel_bytes + 255) & ~(size_t) 255);
+
+    std::vector<uint8_t> raw(raw_max);
+    auto slice_src = [&](const QItem & q) -> const uint8_t * {
+        const uint8_t * src = f.data(*q.t);
+        if (q.cut == 1) {
+            const size_t half_bytes = (size_t) q.L.N * (size_t) (q.L.K / 256) * 144;
+            src += rank_ * half_bytes;
+        } else if (q.cut == 2) {
+            const size_t rb_half = (size_t) (q.L.K / 256) * 144, rb_full = 2 * rb_half;
+            for (int64_t r = 0; r < q.L.N; ++r)
+                memcpy(raw.data() + (size_t) r * rb_half, src + (size_t) r * rb_full + rank_ * rb_half, rb_half);
+            src = raw.data();
+        }
+        return src;
+    };
+
+    if (vram_total > 0) {
+        q4_.alloc(vram_total);
+        uint8_t * stage_h = nullptr;
+        G9_CK(hipHostMalloc((void **) &stage_h, vram_stage, hipHostMallocDefault));
+        size_t off = 0;
+        try {
+            for (const QItem & q : vram_q) {
+                memset(stage_h, 0, q.L.bytes);
+                v4_pack(q.L, slice_src(q), stage_h);
+                uint8_t * d = q4_.as<uint8_t>() + off;
+                G9_CK(hipMemcpy(d, stage_h, q.L.bytes, hipMemcpyHostToDevice));
+                qm_[q.t->name] = DevMat{q.L, d};
+                off += q.stride;
+            }
+        } catch (...) {
+            (void) hipHostFree(stage_h);
+            throw;
+        }
+        G9_CK(hipHostFree(stage_h));
+    }
+
+    if (host_total > 0) {
+        unsigned hflags = hipHostMallocMapped | hipHostMallocPortable;
+#ifdef hipHostMallocNonCoherent
+        hflags |= hipHostMallocNonCoherent;
+#endif
+        const hipError_t he = hipHostMalloc(&host_slab_, host_total, hflags);
+        if (he != hipSuccess) {
+            (void) hipGetLastError();
+            throw std::runtime_error("dflash2: G9_DFL_HOST hipHostMalloc(" + std::to_string(host_total >> 20) +
+                                     " MiB mapped pinned GTT) failed: " + hipGetErrorString(he));
+        }
+        void * d_base = nullptr;
+        G9_CK(hipHostGetDevicePointer(&d_base, host_slab_, 0));
+        host_dev_ = (uint8_t *) d_base;
+        host_slab_bytes_ = host_total;
+        size_t off = 0;
+        for (const QItem & q : host_q) {
+            uint8_t * h_dst = (uint8_t *) host_slab_ + off;
+            v4_pack(q.L, slice_src(q), h_dst);
+            memset(h_dst + q.L.bytes, 0, q.stride - q.L.bytes);   // zero alignment + 256B slack tail
+            qm_[q.t->name] = DevMat{q.L, host_dev_ + off};
+            off += q.stride;
+        }
+    }
+}
+
+void DFlash2Drafter::prefetch_enqueue(int l) {
+    const int idx = l - pf_plan_.first_host;
+    const int s = pf_plan_.slot_for(l);
+    const HostLayerInfo & hi = host_layer_info_[(size_t) idx];
+    G9_CK(hipStreamWaitEvent(copy_st_, pf_done_ev_[s], 0));
+    G9_CK(hipMemcpyAsync(pf_slots_[s].p, (const uint8_t *) host_slab_ + hi.host_off, hi.bytes, hipMemcpyHostToDevice, copy_st_));
+    G9_CK(hipEventRecord(pf_ready_ev_[s], copy_st_));
 }
 
 void DFlash2Drafter::init_rank(const GGUFFile & f, const DFlash2Host & h) {
@@ -1337,20 +1452,28 @@ void DFlash2Drafter::init_rank(const GGUFFile & f, const DFlash2Host & h) {
     w_ = std::make_unique<Weights>();
     w_->load(f, [](const TensorInfo &) { return false; },
              [](const TensorInfo & t) { return t.type != GGML_TYPE_F32 || t.name.find("conv_base") != std::string::npos; }, false);
-    load_q4k(f);
+    load_q4k(f, h);
     size_t tb = 0;
     for (auto & kv : h.small) {
         if (rank_ == 1 && kv.first == "selector_hidden.weight") continue;
+        if (host_plan_.host_conv && kv.first != "selector_hidden.weight") continue;
         const bool ksplit = ts_ && kv.second.type == GGML_TYPE_BF16 && kv.first != "selector_hidden.weight" && (kv.second.K % 16 == 0);
         tb += (ksplit ? kv.second.bytes() / 2 : kv.second.bytes()) + 768;
     }
-    sm_arena_.alloc(tb);
-    size_t off = 0;
-    auto put = [&](const void * src, size_t n) {
+    if (tb > 0) sm_arena_.alloc(tb);
+    size_t off = 0, host_off = host_conv_off_;
+    auto put_vram = [&](const void * src, size_t n) {
         uint8_t * p = sm_arena_.as<uint8_t>() + off;
         if (n) G9_CK(hipMemcpy(p, src, n, hipMemcpyHostToDevice));
         off += (n + 255) / 256 * 256;
         return (const void *) p;
+    };
+    auto put_host = [&](const void * src, size_t n) {
+        uint8_t * hp = (uint8_t *) host_slab_ + host_off;
+        const uint8_t * dp = host_dev_ + host_off;
+        if (n) memcpy(hp, src, n);
+        host_off += (n + 255) / 256 * 256;
+        return (const void *) dp;
     };
 #ifdef G9_GFX900
     static const bool conv_f16 = !getenv("G9_DFL_CONV_F16") || atoi(getenv("G9_DFL_CONV_F16")) != 0;
@@ -1359,6 +1482,7 @@ void DFlash2Drafter::init_rank(const GGUFFile & f, const DFlash2Host & h) {
 #endif
     for (auto & kv : h.small) {
         if (rank_ == 1 && kv.first == "selector_hidden.weight") continue;
+        const bool to_host = host_plan_.host_conv && kv.first != "selector_hidden.weight";
         const Dfl2Small & m = kv.second;
         SmallDev & d = sm_[kv.first];
         const bool ksplit = ts_ && m.type == GGML_TYPE_BF16 && kv.first != "selector_hidden.weight" && (m.N % 64 == 0) && (m.K % 16 == 0);
@@ -1367,6 +1491,7 @@ void DFlash2Drafter::init_rank(const GGUFFile & f, const DFlash2Host & h) {
         d.K = ksplit ? m.K / 2 : m.K;
         d.k_off = ksplit && rank_ == 1 ? (int) d.K : 0;
         d.ldx = (int) m.K;
+        auto put = [&](const void * src, size_t n) { return to_host ? put_host(src, n) : put_vram(src, n); };
         if (m.type == GGML_TYPE_BF16 && d.N % 64 == 0 && d.K % 8 == 0) {
             const bool to_f16 = conv_f16 && kv.first != "selector_hidden.weight";
             d.f16 = to_f16;
@@ -1393,9 +1518,17 @@ void DFlash2Drafter::init_rank(const GGUFFile & f, const DFlash2Host & h) {
     }
     sel_tq1_ = h.sel_type == GGML_TYPE_TQ1_0;
     if (rank_ == 0) {
-        sel_.alloc(h.sel_pred.size() + h.sel_succ.size());
-        G9_CK(hipMemcpy(sel_.p, h.sel_pred.data(), h.sel_pred.size(), hipMemcpyHostToDevice));
-        G9_CK(hipMemcpy(sel_.as<uint8_t>() + h.sel_pred.size(), h.sel_succ.data(), h.sel_succ.size(), hipMemcpyHostToDevice));
+        sel_bytes_ = h.sel_pred.size() + h.sel_succ.size();
+        if (host_plan_.host_sel && host_slab_) {
+            memcpy((uint8_t *) host_slab_ + host_sel_off_, h.sel_pred.data(), h.sel_pred.size());
+            memcpy((uint8_t *) host_slab_ + host_sel_off_ + h.sel_pred.size(), h.sel_succ.data(), h.sel_succ.size());
+            sel_dev_ = host_dev_ + host_sel_off_;
+        } else {
+            sel_.alloc(sel_bytes_);
+            G9_CK(hipMemcpy(sel_.p, h.sel_pred.data(), h.sel_pred.size(), hipMemcpyHostToDevice));
+            G9_CK(hipMemcpy(sel_.as<uint8_t>() + h.sel_pred.size(), h.sel_succ.data(), h.sel_succ.size(), hipMemcpyHostToDevice));
+            sel_dev_ = sel_.as<uint8_t>();
+        }
     }
     cbase_.alloc(h.conv_base.size() * 4);
     G9_CK(hipMemcpy(cbase_.p, h.conv_base.data(), cbase_.n, hipMemcpyHostToDevice));
@@ -1452,6 +1585,59 @@ void DFlash2Drafter::init_rank(const GGUFFile & f, const DFlash2Host & h) {
     std::vector<float> m(E);
     tgt_.embed(spec_.mask_token, m.data());
     G9_CK(hipMemcpy(mrow_.p, m.data(), (size_t) E * 4, hipMemcpyHostToDevice));
+
+    // Wave 26 Track E: allocate 1 or 2 HBM2 ping-pong staging slots + async DMA copy stream for host DFlash-2 layers
+    // Reserve ctx ring bytes + 64 MiB headroom so alloc_ctx() never OOMs after staging buffers allocate.
+    if (host_plan_.host_layers > 0 && !host_layer_info_.empty()) {
+        size_t max_lb = 0;
+        for (const HostLayerInfo & hi : host_layer_info_) max_lb = std::max(max_lb, hi.bytes);
+        const size_t free_v = device_free_bytes();
+        const size_t ctx_res = (size_t) NL * nkv_ * 2 * CAP * HD * 2 + ((size_t) 64 << 20);
+#ifdef G9_GFX900
+        constexpr bool pf_auto_def = true;
+#else
+        constexpr bool pf_auto_def = false;
+#endif
+        pf_plan_ = host_plan_;
+        dfl2::plan_host_prefetch_slots(pf_plan_, host_spec_, max_lb, free_v, ctx_res, pf_auto_def);
+        if (pf_plan_.prefetch_active) {
+            int allocated = 0;
+            for (int s = 0; s < pf_plan_.prefetch_slots; ++s) {
+                void * ptr = nullptr;
+                const hipError_t he = hipMalloc(&ptr, pf_plan_.prefetch_slot_bytes);
+                if (he != hipSuccess) {
+                    (void) hipGetLastError();
+                    break;
+                }
+                pf_slots_[s].p = ptr;
+                pf_slots_[s].n = pf_plan_.prefetch_slot_bytes;
+                ++allocated;
+            }
+            if (allocated == 0) {
+                pf_plan_.prefetch_active = false;
+                pf_plan_.prefetch_fallback_oom = true;
+                pf_plan_.prefetch_slots = 0;
+                pf_plan_.prefetch_vram_bytes = 0;
+            } else {
+                pf_plan_.prefetch_slots = allocated;
+                pf_plan_.prefetch_vram_bytes = (size_t) allocated * pf_plan_.prefetch_slot_bytes;
+                G9_CK(hipStreamCreateWithFlags(&copy_st_, hipStreamNonBlocking));
+                for (int s = 0; s < allocated; ++s) {
+                    G9_CK(hipEventCreateWithFlags(&pf_ready_ev_[s], hipEventDisableTiming));
+                    G9_CK(hipEventCreateWithFlags(&pf_done_ev_[s], hipEventDisableTiming));
+                    G9_CK(hipEventRecord(pf_done_ev_[s], st_));
+                }
+                pf_mats_.resize((size_t) host_plan_.host_layers);
+                for (int i = 0; i < host_plan_.host_layers; ++i) {
+                    const int il = pf_plan_.first_host + i;
+                    const int s = pf_plan_.slot_for(il);
+                    uint8_t * base = pf_slots_[s].as<uint8_t>();
+                    for (int k = 0; k < 7; ++k)
+                        pf_mats_[(size_t) i][(size_t) k] = DevMat{host_layer_info_[(size_t) i].L[k], base + host_layer_info_[(size_t) i].rel[k]};
+                }
+            }
+        }
+    }
 }
 
 DFlash2Drafter::DFlash2Drafter(const PeerInit & pi, DFlash2Target target, hipStream_t st, Opts o)
@@ -1462,12 +1648,14 @@ DFlash2Drafter::DFlash2Drafter(const PeerInit & pi, DFlash2Target target, hipStr
     cap_pre_ = spec_.softcap_post ? 0.0f : cap;
     cap_post_ = spec_.softcap_post ? cap : 0.0f;
     opt_.n_max = std::max(1, std::min(opt_.n_max, P));
+    host_spec_ = dfl2::env_host_spec();
     init_rank(*pi.f, *pi.host);
 }
 
 DFlash2Drafter::DFlash2Drafter(const std::string & path, int64_t n_vocab, DFlash2Target target, hipStream_t st, Opts o)
     : tgt_(std::move(target)), opt_(o), st_(st) {
     if (!tgt_.embed || !tgt_.lm_head) throw std::runtime_error("dflash2: the target's embed and lm_head are both needed");
+    host_spec_ = dfl2::env_host_spec();
     GGUFFile f;
     f.open(path);
     spec_ = DFlash2Spec::read(f);
@@ -1507,7 +1695,7 @@ DFlash2Drafter::DFlash2Drafter(const std::string & path, int64_t n_vocab, DFlash
     }
     G9_CK(hipHostMalloc((void **) &erow_h_, (size_t) E * 4, hipHostMallocDefault));
     G9_CK(hipHostMalloc((void **) &lat_h_, (size_t) P * sizeof(LatticeRow), hipHostMallocDefault));
-    fprintf(stderr, "dflash2: %s: %.2f GiB on card %d%s (Q4_K %.2f, conv / selector_hidden %.3f, selector tables %.3f), taps at target layers %d %d %d %d %d, mask %d; "
+    fprintf(stderr, "dflash2: %s: %.2f GiB VRAM on card %d%s (Q4_K %.2f, conv / selector_hidden %.3f, selector tables %.3f), taps at target layers %d %d %d %d %d, mask %d; "
                     "Q4_K products %s%s\n",
             path.c_str(), weight_bytes() / 1073741824.0, dev_,
             ts_ ? (" + " + std::to_string((int) (peer_->weight_bytes() / 1048576)) + " MiB on card " + std::to_string(peer_->dev_) +
@@ -1517,6 +1705,21 @@ DFlash2Drafter::DFlash2Drafter(const std::string & path, int64_t n_vocab, DFlash
             w4_ ? "on k_gl_w4 (one weight pass a draft, q/k/v and gate/up fused)"
                 : pk_ ? "on the packed 16-column kernel (G9_DFL_W4=0; one weight pass a draft)" : "on mv_q8 in 8-column chunks (G9_DFL_W4=0 G9_DFL_PK=0 or not gfx900)",
             prof_ ? "; G9_DFL_PROF on" : "");
+    if (host_plan_.active) {
+        fprintf(stderr, "dflash2: G9_DFL_HOST active: %d/%d layers%s%s%s in mapped pinned host RAM (%.1f MiB GTT, %.1f MiB VRAM saved); %s\n",
+                host_plan_.host_layers, NL,
+                host_plan_.host_fc ? " + fc" : "",
+                host_plan_.host_sel ? " + selector" : "",
+                host_plan_.host_conv ? " + conv_proj" : "",
+                host_slab_bytes_ / 1048576.0,
+                host_plan_.host_weights_bytes / 1048576.0,
+                pf_plan_.prefetch_active
+                    ? (std::to_string(pf_plan_.prefetch_slots) + "-slot HBM2 async ping-pong prefetch (" +
+                       std::to_string((int) (pf_plan_.prefetch_vram_bytes / 1048576)) + " MiB staging)").c_str()
+                    : (pf_plan_.prefetch_fallback_oom
+                        ? "direct zero-copy GTT (prefetch fallback: tight VRAM, HIP-graphed)"
+                        : "direct zero-copy GTT (HIP-graphed)"));
+    }
 }
 
 DFlash2Drafter::~DFlash2Drafter() {
@@ -1524,12 +1727,21 @@ DFlash2Drafter::~DFlash2Drafter() {
         (void) hipSetDevice(peer_->dev_);
         if (peer_->pearl_st_) (void) hipStreamSynchronize(peer_->pearl_st_);
         if (peer_->st_) (void) hipStreamSynchronize(peer_->st_);
+        if (peer_->copy_st_) (void) hipStreamSynchronize(peer_->copy_st_);
     }
     (void) hipSetDevice(dev_);
     if (pearl_st_) (void) hipStreamSynchronize(pearl_st_);
     if (st_) (void) hipStreamSynchronize(st_);
+    if (copy_st_) (void) hipStreamSynchronize(copy_st_);
     peer_.reset();
     gg_.reset();
+    for (int s = 0; s < 2; ++s) {
+        if (pf_ready_ev_[s]) { (void) hipEventDestroy(pf_ready_ev_[s]); pf_ready_ev_[s] = nullptr; }
+        if (pf_done_ev_[s])  { (void) hipEventDestroy(pf_done_ev_[s]);  pf_done_ev_[s]  = nullptr; }
+        pf_slots_[s].release();
+    }
+    if (copy_st_) { (void) hipStreamDestroy(copy_st_); copy_st_ = nullptr; }
+    if (host_slab_) { (void) hipHostFree(host_slab_); host_slab_ = nullptr; host_dev_ = nullptr; }
     if (ev_pearl_start_) { (void) hipSetDevice(dev_); (void) hipEventDestroy(ev_pearl_start_); }
     if (ev_pearl_ingest_) { (void) hipSetDevice(dev_); (void) hipEventDestroy(ev_pearl_ingest_); }
     if (ev_pearl_done_) { (void) hipSetDevice(dev_); (void) hipEventDestroy(ev_pearl_done_); }
@@ -1592,8 +1804,7 @@ const DevMat & DFlash2Drafter::M(const std::string & n) const {
 const float * DFlash2Drafter::V(const std::string & n) const { return w_->vec(n); }
 
 // out[nt][N] = W . the nt q8_1 rows.
-void DFlash2Drafter::mvq(const std::string & n, const void * q8, int K, float * out, int nt) {
-    const DevMat & W = M(n);
+void DFlash2Drafter::mvq_mat(const DevMat & W, const void * q8, int K, float * out, int nt) {
     if (nt < 1) return;
     if (w4_) {
         const DevMat * w1 = &W;
@@ -1610,39 +1821,56 @@ void DFlash2Drafter::mvq(const std::string & n, const void * q8, int K, float * 
         mv_q8(W, 0, (const uint8_t *) q8 + (size_t) t0 * (K / 32) * 36, K / 32, out + (size_t) t0 * W.L.N, W.L.N, std::min(8, nt - t0), st_);
 }
 
-void DFlash2Drafter::mvq_n(const std::string * names, int nw, const void * q8, int K, float * const * out, int nt) {
+void DFlash2Drafter::mvq_n_mat(const DevMat * const * W, int nw, const void * q8, int K, float * const * out, int nt) {
     if (nt < 1) return;
     if (!w4_) {
-        for (int j = 0; j < nw; ++j) mvq(names[j], q8, K, out[j], nt);
+        for (int j = 0; j < nw; ++j) mvq_mat(*W[j], q8, K, out[j], nt);
         return;
     }
     if (nw < 1 || nw > GLW4_JOBS) throw std::runtime_error("dflash2: mvq_n of 1 .. 4 matrices");
-    const DevMat * W[GLW4_JOBS];
     int64_t os[GLW4_JOBS];
     for (int j = 0; j < nw; ++j) {
-        W[j] = &M(names[j]);
-        if (W[j]->L.K != K) throw std::runtime_error("dflash2: mvq_n: " + names[j] + " is not K " + std::to_string(K));
+        if (W[j]->L.K != K) throw std::runtime_error("dflash2: mvq_n: matrix K mismatch");
         os[j] = W[j]->L.N;
     }
     gl_w4_mv(W, nw, q8, out, os, nt, st_, w4y_);
 }
 
-void DFlash2Drafter::mvq_y(const std::string & n, float * out, int nt) {
-    const DevMat & W = M(n);
+void DFlash2Drafter::mvq_y_mat(const DevMat & W, float * out, int nt) {
     const DevMat * w1 = &W;
     const int64_t os = W.L.N;
     gl_w4_mv_y(&w1, 1, w4y_.as<uint32_t>(), &out, &os, nt, st_);
 }
 
-void DFlash2Drafter::mvq_n_y(const std::string * names, int nw, int K, float * const * out, int nt) {
-    const DevMat * W[GLW4_JOBS];
+void DFlash2Drafter::mvq_n_y_mat(const DevMat * const * W, int nw, int K, float * const * out, int nt) {
     int64_t os[GLW4_JOBS];
     for (int j = 0; j < nw; ++j) {
-        W[j] = &M(names[j]);
-        if (W[j]->L.K != K) throw std::runtime_error("dflash2: mvq_n_y: " + names[j] + " is not K " + std::to_string(K));
+        if (W[j]->L.K != K) throw std::runtime_error("dflash2: mvq_n_y: matrix K mismatch");
         os[j] = W[j]->L.N;
     }
     gl_w4_mv_y(W, nw, w4y_.as<uint32_t>(), out, os, nt, st_);
+}
+
+void DFlash2Drafter::mvq(const std::string & n, const void * q8, int K, float * out, int nt) {
+    mvq_mat(M(n), q8, K, out, nt);
+}
+
+void DFlash2Drafter::mvq_n(const std::string * names, int nw, const void * q8, int K, float * const * out, int nt) {
+    if (nt < 1) return;
+    if (nw < 1 || nw > GLW4_JOBS) throw std::runtime_error("dflash2: mvq_n of 1 .. 4 matrices");
+    const DevMat * W[GLW4_JOBS];
+    for (int j = 0; j < nw; ++j) W[j] = &M(names[j]);
+    mvq_n_mat(W, nw, q8, K, out, nt);
+}
+
+void DFlash2Drafter::mvq_y(const std::string & n, float * out, int nt) {
+    mvq_y_mat(M(n), out, nt);
+}
+
+void DFlash2Drafter::mvq_n_y(const std::string * names, int nw, int K, float * const * out, int nt) {
+    const DevMat * W[GLW4_JOBS];
+    for (int j = 0; j < nw; ++j) W[j] = &M(names[j]);
+    mvq_n_y_mat(W, nw, K, out, nt);
 }
 
 void DFlash2Drafter::smv(const std::string & n, const float * x, float * out, int nt, const uint32_t * xh) {
@@ -1916,9 +2144,15 @@ void DFlash2Drafter::draft_queue(DFlash2Ctx & c, int32_t id_last, int pos, int n
         const auto val = [&](int v) { return gr ? DInt::rel(0) : DInt(v); };
         a.pos = val(pos); a.lo = val(lo_eff); a.n = val(a_n); a.cks = val(cks);
         auto body = [&] {
+        if (dr.pf_plan_.prefetch_active) {
+            const int init_n = std::min(dr.pf_plan_.prefetch_slots, NL - dr.pf_plan_.first_host);
+            for (int s = 0; s < init_n; ++s) dr.prefetch_enqueue(dr.pf_plan_.first_host + s);
+        }
         k_norm_f4<0><<<tb, RMBS, 0, dr.st_>>>(x, dr.V(B(0, "attn_norm.weight")), dr.spec_.eps, xn, xnh, nullptr, nullptr, tb, ntl);
         dr.pmark(Prof::MISC);
         for (int l = 0; l < NL; ++l) {
+            const bool pf_host = dr.pf_plan_.prefetch_active && l >= dr.pf_plan_.first_host;
+            const int pf_idx = pf_host ? (l - dr.pf_plan_.first_host) : 0;
             const float * ca = dr.cbase_.as<float>() + (size_t) l * 2 * 2 * KC * E, * cf = ca + 2 * KC * E;
             dr.smv(B(l, "attn_conv_proj.weight"), xn, dyn, tb, xnh);
             if (fuse_ts) {
@@ -1937,11 +2171,21 @@ void DFlash2Drafter::draft_queue(DFlash2Ctx & c, int32_t id_last, int pos, int n
                 } else         k_conv0_f4<0><<<tb, RMBS, 0, dr.st_>>>(xn, dyn, ca, qb, nullptr, tb, ntl);
             }
             dr.pmark(Prof::MISC);
+            if (pf_host) {
+                G9_CK(hipStreamWaitEvent(dr.st_, dr.pf_ready_ev_[dr.pf_plan_.slot_for(l)], 0));
+            }
+            const DevMat & Wq = pf_host ? dr.pf_mats_[(size_t) pf_idx][0] : dr.M(B(l, "attn_q.weight"));
+            const DevMat & Wk = pf_host ? dr.pf_mats_[(size_t) pf_idx][1] : dr.M(B(l, "attn_k.weight"));
+            const DevMat & Wv = pf_host ? dr.pf_mats_[(size_t) pf_idx][2] : dr.M(B(l, "attn_v.weight"));
+            const DevMat & Wo = pf_host ? dr.pf_mats_[(size_t) pf_idx][3] : dr.M(B(l, "attn_output.weight"));
+            const DevMat & Wfg = pf_host ? dr.pf_mats_[(size_t) pf_idx][4] : dr.M(B(l, "ffn_gate.weight"));
+            const DevMat & Wfu = pf_host ? dr.pf_mats_[(size_t) pf_idx][5] : dr.M(B(l, "ffn_up.weight"));
+            const DevMat & Wfd = pf_host ? dr.pf_mats_[(size_t) pf_idx][6] : dr.M(B(l, "ffn_down.weight"));
             {
-                const std::string nm[3] = {B(l, "attn_q.weight"), B(l, "attn_k.weight"), B(l, "attn_v.weight")};
+                const DevMat * W3[3] = {&Wq, &Wk, &Wv};
                 float * const out[3] = {dr.q_.as<float>(), dr.k_.as<float>(), dr.v_.as<float>()};
-                if (w4d) dr.mvq_n_y(nm, 3, E, out, tb);
-                else     dr.mvq_n(nm, 3, qb, E, out, tb);
+                if (w4d) dr.mvq_n_y_mat(W3, 3, E, out, tb);
+                else     dr.mvq_n_mat(W3, 3, qb, E, out, tb);
             }
             dr.pmark(Prof::MM);
             k_qk<<<dim3(dr.nh_ + dr.nkv_, tb), 64, 0, dr.st_>>>(dr.q_.as<float>(), dr.V(B(l, "attn_q_norm.weight")),
@@ -1953,8 +2197,8 @@ void DFlash2Drafter::draft_queue(DFlash2Ctx & c, int32_t id_last, int pos, int n
                 else       k_merge<1><<<dim3(dr.nh_, tb), 128, 0, dr.st_>>>(dr.part_.as<float>(), nullptr, ylg, val(nsp), dr.nh_, tb, ntl);
             } else         k_merge<0><<<dim3(dr.nh_, tb), 128, 0, dr.st_>>>(dr.part_.as<float>(), qb, nullptr, val(nsp), dr.nh_, tb, ntl);
             dr.pmark(Prof::ATTN);
-            if (w4d) dr.mvq_y(B(l, "attn_output.weight"), o, tb);
-            else     dr.mvq(B(l, "attn_output.weight"), qb, dr.nh_ * HD, o, tb);
+            if (w4d) dr.mvq_y_mat(Wo, o, tb);
+            else     dr.mvq_mat(Wo, qb, dr.nh_ * HD, o, tb);
             if (fuse_ts) {
                 dr.pmark(Prof::MM);
                 const TsA sl = slot();
@@ -1983,9 +2227,6 @@ void DFlash2Drafter::draft_queue(DFlash2Ctx & c, int32_t id_last, int pos, int n
             }
             dr.pmark(Prof::MISC);
             {
-                const DevMat & Wfg = dr.M(B(l, "ffn_gate.weight"));
-                const DevMat & Wfu = dr.M(B(l, "ffn_up.weight"));
-                const DevMat & Wfd = dr.M(B(l, "ffn_down.weight"));
                 // Fused gate + up + SwiGLU straight into dr.g_ (non-aliasing half2 w4y_out, zero g_/u_ HBM traffic, graph-safe)
                 if (w4d && w4f16 && gl_w4_mv_glu_f16(Wfg, Wfu, ylg, dr.g_.as<uint32_t>(), tb, dr.st_)) {
                     dr.pmark(Prof::MM);
@@ -1993,10 +2234,10 @@ void DFlash2Drafter::draft_queue(DFlash2Ctx & c, int32_t id_last, int pos, int n
                     const int64_t os1 = Wfd.L.N;
                     gl_w4_mv_y(&w1, 1, dr.g_.as<uint32_t>(), &o, &os1, tb, dr.st_);
                 } else {
-                    const std::string nm[2] = {B(l, "ffn_gate.weight"), B(l, "ffn_up.weight")};
+                    const DevMat * W2[2] = {&Wfg, &Wfu};
                     float * const out[2] = {dr.g_.as<float>(), dr.u_.as<float>()};
-                    if (w4d) dr.mvq_n_y(nm, 2, E, out, tb);
-                    else     dr.mvq_n(nm, 2, qb, E, out, tb);
+                    if (w4d) dr.mvq_n_y_mat(W2, 2, E, out, tb);
+                    else     dr.mvq_n_mat(W2, 2, qb, E, out, tb);
                     dr.pmark(Prof::MM);
                     const dim3 gg((unsigned) ((dr.f_ / 4 + 255) / 256), (unsigned) tb);
                     if (w4d) {
@@ -2004,9 +2245,15 @@ void DFlash2Drafter::draft_queue(DFlash2Ctx & c, int32_t id_last, int pos, int n
                         else       k_glu_f4<1><<<gg, 256, 0, dr.st_>>>(dr.g_.as<float>(), dr.u_.as<float>(), nullptr, ylg, dr.f_, tb, ntl);
                     } else         k_glu_f4<0><<<gg, 256, 0, dr.st_>>>(dr.g_.as<float>(), dr.u_.as<float>(), qb, nullptr, dr.f_, tb, ntl);
                     dr.pmark(Prof::MISC);
-                    if (w4d) dr.mvq_y(B(l, "ffn_down.weight"), o, tb);
-                    else     dr.mvq(B(l, "ffn_down.weight"), qb, dr.f_, o, tb);
+                    if (w4d) dr.mvq_y_mat(Wfd, o, tb);
+                    else     dr.mvq_mat(Wfd, qb, dr.f_, o, tb);
                 }
+            }
+            if (pf_host) {
+                const int pfs = dr.pf_plan_.slot_for(l);
+                G9_CK(hipEventRecord(dr.pf_done_ev_[pfs], dr.st_));
+                const int nx = dr.pf_plan_.next_after(l);
+                if (nx >= 0) dr.prefetch_enqueue(nx);
             }
             const float * wn = dr.V(l + 1 < NL ? B(l + 1, "attn_norm.weight") : "output_norm.weight");
             if (fuse_ts) {
@@ -2107,7 +2354,7 @@ void DFlash2Drafter::draft_queue(DFlash2Ctx & c, int32_t id_last, int pos, int n
     } else {
         run_body(*this, c.ring);
     }
-    k_lattice<<<nh, 256, 0, st_>>>(cand_.as<int>(), cval_.as<float>(), gate_.as<float>(), sel_.as<uint8_t>(), sel_.as<uint8_t>() + sel_.n / 2, sel_tq1_,
+    k_lattice<<<nh, 256, 0, st_>>>(cand_.as<int>(), cval_.as<float>(), gate_.as<float>(), sel_dev_, sel_dev_ + sel_bytes_ / 2, sel_tq1_,
                                   id_last, cap_post_, lat_.as<LatticeRow>());
     pmark(Prof::LAT);
     G9_CK(hipMemcpyAsync(lat_h_, lat_.p, (size_t) nh * sizeof(LatticeRow), hipMemcpyDeviceToHost, st_));

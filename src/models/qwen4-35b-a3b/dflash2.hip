@@ -134,10 +134,11 @@ __device__ __forceinline__ float2 norm_rope(const float * h, const float * w, fl
 }
 struct PosZ { int pos[DFlash2::ZMAX]; };
 __global__ void __launch_bounds__(64) k_df_qk(float * __restrict__ q, const float * __restrict__ qw, float * __restrict__ k, const float * __restrict__ kw,
-                                              float eps, float base, PosZ p) {   // grid (NH + NKV, rows)
+                                              float eps, float base, PosZ p, const DFlash2::StepMeta * __restrict__ dm = nullptr) {   // grid (NH + NKV, rows)
     const int hb = blockIdx.x, row = blockIdx.y;
     float * h = hb < NH ? q + ((size_t) row * NH + hb) * HD : k + ((size_t) row * NKV + hb - NH) * HD;
-    const float2 v = norm_rope(h, hb < NH ? qw : kw, eps, base, p.pos[row / T] + row % T);
+    const int pos_base = dm ? dm->pos[row / T] : p.pos[row / T];
+    const float2 v = norm_rope(h, hb < NH ? qw : kw, eps, base, pos_base + row % T);
     h[threadIdx.x] = v.x; h[threadIdx.x + 64] = v.y;
 }
 
@@ -156,12 +157,17 @@ struct AttnZ { const __half * ring[DFlash2::ZMAX]; int pos[DFlash2::ZMAX], lo[DF
 // window attention: grid (NSPL key ranges, 4 groups of 4 heads, Z). 256 threads = 32 queries (4 heads x 8 rows) x 8 lanes of
 // 16 dims; keys 16 at a time through LDS; keys: the ring rows [lo, pos), then the block's own rows (causal)
 __global__ void __launch_bounds__(256) k_df_attn(const float * __restrict__ q, const float * __restrict__ kb, const float * __restrict__ vb, int l,
-                                                 AttnZ a, float * __restrict__ part) {
+                                                 AttnZ a, float * __restrict__ part, const DFlash2::StepMeta * __restrict__ dm = nullptr) {
     __shared__ float4 ks[16][HD / 4], vs[16][HD / 4];
     const int z = blockIdx.z, sp = blockIdx.x, hg = blockIdx.y, kv = hg / 2;
-    const int lo = a.lo[z], ns = a.n[z], total = ns + T, cks = a.cks[z];
+    const int lo = dm ? dm->lo[z] : a.lo[z];
+    const int ns = dm ? dm->hist_len[z] : a.n[z];
+    const int total = ns + T;
+    const int cks = dm ? dm->cks[z] : a.cks[z];
+    const int pos_z = dm ? dm->pos[z] : a.pos[z];
     const int th = threadIdx.x, qi = th >> 3, g = th & 7, r = qi & 7, h = hg * 4 + (qi >> 3);
-    const __half * K = a.ring[z] + ((size_t) l * NKV + kv) * 2 * RING_PLANE, * Vr = K + RING_PLANE;
+    const __half * ring_z = dm ? (const __half *) dm->ring[z] : a.ring[z];
+    const __half * K = ring_z + ((size_t) l * NKV + kv) * 2 * RING_PLANE, * Vr = K + RING_PLANE;
     const float4 * qr4 = (const float4 *) (q + (((size_t) z * T + r) * NH + h) * HD);
     constexpr float SC = 1.4426950408889634f / 11.313708498984761f;   // log2(e) / sqrt(128)
     float4 qr[4], acc[4];
@@ -206,7 +212,7 @@ __global__ void __launch_bounds__(256) k_df_attn(const float * __restrict__ q, c
 #pragma unroll
         for (int k = 0; k < 2; ++k) {
             const int pk = p0 + 2 * g + k;
-            const bool ok = pk < p_hi && (pk >= ns ? pk - ns <= r : a.pos[z] + r - (lo + pk) < WIN);
+            const bool ok = pk < p_hi && (pk >= ns ? pk - ns <= r : pos_z + r - (lo + pk) < WIN);
             s[k] = ok ? s[k] : -3e30f;
             tm = fmaxf(tm, s[k]);
         }
@@ -234,9 +240,12 @@ __global__ void __launch_bounds__(256) k_df_attn(const float * __restrict__ q, c
 #pragma unroll
     for (int j = 0; j < 4; ++j) { const int b = 2 + (8 * j + g) * 4; o[b] = acc[j].x; o[b + 1] = acc[j].y; o[b + 2] = acc[j].z; o[b + 3] = acc[j].w; }
 }
-__global__ void __launch_bounds__(128) k_df_merge(const float * __restrict__ part, block_q8_1 * __restrict__ q, AttnZ a) {   // grid (NH, rows)
+__global__ void __launch_bounds__(128) k_df_merge(const float * __restrict__ part, block_q8_1 * __restrict__ q, AttnZ a,
+                                                  const DFlash2::StepMeta * __restrict__ dm = nullptr) {   // grid (NH, rows)
     const int h = blockIdx.x, row = blockIdx.y, z = row / T, r = row % T, d = threadIdx.x;
-    const int ns = (a.n[z] + T + a.cks[z] - 1) / a.cks[z];
+    const int n_z = dm ? dm->hist_len[z] : a.n[z];
+    const int cks_z = dm ? dm->cks[z] : a.cks[z];
+    const int ns = (n_z + T + cks_z - 1) / cks_z;
     const float * B = part + (((size_t) z * NSPL * NH + h) * T + r) * PW;
     constexpr size_t ST = (size_t) NH * T * PW;
     float m = -3e30f, l = 0.0f, o = 0.0f;
@@ -307,7 +316,21 @@ DFlash2::DFlash2(const std::string & path, int n_vocab, hipStream_t st, const DF
     G9_CK(hipHostMalloc((void **) &erow_h_, (size_t) 4 * ZMAX * E * 4, hipHostMallocDefault));
 }
 
-DFlash2::~DFlash2() { if (gate_h_) (void) hipHostFree(gate_h_); if (erow_h_) (void) hipHostFree(erow_h_); }
+DFlash2::~DFlash2() {
+    dg_.invalidate();
+    if (meta_h_) (void) hipHostFree(meta_h_);
+    if (gate_h_) (void) hipHostFree(gate_h_);
+    if (erow_h_) (void) hipHostFree(erow_h_);
+}
+
+bool DFlash2::graph_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("G9_Q4_DFL_GRAPH");
+        const bool want = !e || !*e || atoi(e) != 0;
+        return want && DGraphs::enabled();
+    }();
+    return on;
+}
 
 void DFlash2::mvn(const std::string & n, const void * q, int K, float * out, int nt) {
     const DevMat & W = M(n);
@@ -360,7 +383,11 @@ void DFlash2::feed(DflState & s, const float * taps, int n, int pos) {
 void DFlash2::body(DflState * const * s, const int * pos, const float * const * erow, const float * mask_row, int Z) {
     if (Z < 1 || Z > ZMAX) throw std::runtime_error("dflash2: blocks");
     const int R = Z * T;
-    if (!mask_up_) { G9_CK(hipMemcpy(mrow_.p, mask_row, (size_t) E * 4, hipMemcpyHostToDevice)); mask_up_ = true; }
+    if (!mask_up_ || last_mask_ != mask_row) {
+        G9_CK(hipMemcpy(mrow_.p, mask_row, (size_t) E * 4, hipMemcpyHostToDevice));
+        mask_up_ = true;
+        last_mask_ = mask_row;
+    }
     PosZ pz{}; AttnZ az{};
     float * x = x_.as<float>();
     float * eh = erow_h_ + (size_t) (eri_++ & 3) * ZMAX * E;   // 4 uploads before a reuse: each draft ends in a host sync
@@ -375,31 +402,58 @@ void DFlash2::body(DflState * const * s, const int * pos, const float * const * 
         memcpy(eh + (size_t) z * E, erow[z], (size_t) E * 4);
         G9_CK(hipMemcpyAsync(x + (size_t) z * T * E, eh + (size_t) z * E, (size_t) E * 4, hipMemcpyHostToDevice, st_));
     }
-    k_df_fill<<<dim3(E / 256, R), 256, 0, st_>>>(mrow_.as<float>(), x);
-    float * xn = xn_.as<float>(), * dyn = dyn_.as<float>();
-    block_q8_1 * qa = (block_q8_1 *) qa_.p, * qb = (block_q8_1 *) qb_.p;
-    k_df_norm<<<R, 256, 0, st_>>>(x, V(B(0, "attn_norm.weight")), eps_, xn, qa);
-    for (int l = 0; l < NL; ++l) {
-        const float * ca = cb_->as<float>() + (size_t) l * 2 * 4 * E, * cf = ca + 4 * E;
-        mvn(B(l, "attn_conv_proj.weight"), qa, E, dyn, R);
-        k_df_conv0<<<R, 256, 0, st_>>>(xn, dyn, ca, qb);
-        mvn(B(l, "attn_q.weight"), qb, E, q_.as<float>(), R);
-        mvn(B(l, "attn_k.weight"), qb, E, k_.as<float>(), R);
-        mvn(B(l, "attn_v.weight"), qb, E, v_.as<float>(), R);
-        k_df_qk<<<dim3(NH + NKV, R), 64, 0, st_>>>(q_.as<float>(), V(B(l, "attn_q_norm.weight")), k_.as<float>(), V(B(l, "attn_k_norm.weight")), eps_, base_, pz);
-        k_df_attn<<<dim3(NSPL, 4, Z), 256, 0, st_>>>(q_.as<float>(), k_.as<float>(), v_.as<float>(), l, az, part_.as<float>());
-        k_df_merge<<<dim3(NH, R), 128, 0, st_>>>(part_.as<float>(), qb, az);
-        mvn(B(l, "attn_output.weight"), qb, NH * HD, o_.as<float>(), R);
-        k_df_conv1<<<R, 256, 0, st_>>>(o_.as<float>(), dyn, ca, x, V(B(l, "ffn_norm.weight")), eps_, xn, qa);
-        mvn(B(l, "ffn_conv_proj.weight"), qa, E, dyn, R);
-        k_df_conv0<<<R, 256, 0, st_>>>(xn, dyn, cf, qb);
-        mvn(B(l, "ffn_gate.weight"), qb, E, g_.as<float>(), R);
-        mvn(B(l, "ffn_up.weight"), qb, E, u_.as<float>(), R);
-        k_df_glu<<<dim3(F / 1024, R), 256, 0, st_>>>(g_.as<float>(), u_.as<float>(), qb);
-        mvn(B(l, "ffn_down.weight"), qb, F, o_.as<float>(), R);
-        k_df_conv1<<<R, 256, 0, st_>>>(o_.as<float>(), dyn, cf, x, V(l + 1 < NL ? B(l + 1, "attn_norm.weight") : "output_norm.weight"), eps_, xn, qa);
+    const bool use_graph = graph_enabled();
+    const StepMeta * dm = nullptr;
+    if (use_graph) {
+        if (!d_meta_.p) d_meta_.alloc(sizeof(StepMeta));
+        if (!meta_h_) G9_CK(hipHostMalloc((void **) &meta_h_, 4 * sizeof(StepMeta), hipHostMallocDefault));
+        StepMeta & hm = meta_h_[metai_++ & 3];
+        hm = StepMeta{};
+        for (int z = 0; z < Z; ++z) {
+            hm.ring[z]     = az.ring[z];
+            hm.pos[z]      = az.pos[z];
+            hm.lo[z]       = az.lo[z];
+            hm.hist_len[z] = az.n[z];
+            hm.cks[z]      = az.cks[z];
+        }
+        G9_CK(hipMemcpyAsync(d_meta_.p, &hm, sizeof(StepMeta), hipMemcpyHostToDevice, st_));
+        dm = d_meta_.as<StepMeta>();
     }
-    mvn("selector_hidden.weight", qa, E, gate_.as<float>(), R);
+    const PosZ pz_arg = use_graph ? PosZ{} : pz;
+    const AttnZ az_arg = use_graph ? AttnZ{} : az;
+    auto launch_body = [&]() {
+        k_df_fill<<<dim3(E / 256, R), 256, 0, st_>>>(mrow_.as<float>(), x);
+        float * xn = xn_.as<float>(), * dyn = dyn_.as<float>();
+        block_q8_1 * qa = (block_q8_1 *) qa_.p, * qb = (block_q8_1 *) qb_.p;
+        k_df_norm<<<R, 256, 0, st_>>>(x, V(B(0, "attn_norm.weight")), eps_, xn, qa);
+        for (int l = 0; l < NL; ++l) {
+            const float * ca = cb_->as<float>() + (size_t) l * 2 * 4 * E, * cf = ca + 4 * E;
+            mvn(B(l, "attn_conv_proj.weight"), qa, E, dyn, R);
+            k_df_conv0<<<R, 256, 0, st_>>>(xn, dyn, ca, qb);
+            mvn(B(l, "attn_q.weight"), qb, E, q_.as<float>(), R);
+            mvn(B(l, "attn_k.weight"), qb, E, k_.as<float>(), R);
+            mvn(B(l, "attn_v.weight"), qb, E, v_.as<float>(), R);
+            k_df_qk<<<dim3(NH + NKV, R), 64, 0, st_>>>(q_.as<float>(), V(B(l, "attn_q_norm.weight")), k_.as<float>(), V(B(l, "attn_k_norm.weight")), eps_, base_, pz_arg, dm);
+            k_df_attn<<<dim3(NSPL, 4, Z), 256, 0, st_>>>(q_.as<float>(), k_.as<float>(), v_.as<float>(), l, az_arg, part_.as<float>(), dm);
+            k_df_merge<<<dim3(NH, R), 128, 0, st_>>>(part_.as<float>(), qb, az_arg, dm);
+            mvn(B(l, "attn_output.weight"), qb, NH * HD, o_.as<float>(), R);
+            k_df_conv1<<<R, 256, 0, st_>>>(o_.as<float>(), dyn, ca, x, V(B(l, "ffn_norm.weight")), eps_, xn, qa);
+            mvn(B(l, "ffn_conv_proj.weight"), qa, E, dyn, R);
+            k_df_conv0<<<R, 256, 0, st_>>>(xn, dyn, cf, qb);
+            mvn(B(l, "ffn_gate.weight"), qb, E, g_.as<float>(), R);
+            mvn(B(l, "ffn_up.weight"), qb, E, u_.as<float>(), R);
+            k_df_glu<<<dim3(F / 1024, R), 256, 0, st_>>>(g_.as<float>(), u_.as<float>(), qb);
+            mvn(B(l, "ffn_down.weight"), qb, F, o_.as<float>(), R);
+            k_df_conv1<<<R, 256, 0, st_>>>(o_.as<float>(), dyn, cf, x, V(l + 1 < NL ? B(l + 1, "attn_norm.weight") : "output_norm.weight"), eps_, xn, qa);
+        }
+        mvn("selector_hidden.weight", qa, E, gate_.as<float>(), R);
+    };
+    if (use_graph) {
+        const uint64_t gkey = ((uint64_t) (uintptr_t) st_ * 1099511628211ull) ^ (uint64_t) Z;
+        dg_.launch(gkey, st_, launch_body);
+    } else {
+        launch_body();
+    }
     G9_CK(hipMemcpyAsync(gate_h_, gate_.p, (size_t) R * RK * 4, hipMemcpyDeviceToHost, st_));
 }
 
