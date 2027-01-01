@@ -358,7 +358,7 @@ if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests)
 
     # Wave 24 CPU-only unit tests (Tracks A-F)
     add_executable(test_qwen4_tree EXCLUDE_FROM_ALL tests/test_qwen4_tree.cpp)
-    target_include_directories(test_qwen4_tree PRIVATE src/core src/models/qwen3.8-27b)
+    target_include_directories(test_qwen4_tree PRIVATE src/core src/models/qwen3.8-27b src/models/qwen4-35b-a3b)
     set_target_properties(test_qwen4_tree PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
     add_executable(test_grammar_spec EXCLUDE_FROM_ALL tests/test_grammar_spec.cpp)
@@ -401,4 +401,13 @@ if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests)
     add_executable(test_nemo_hq_tier EXCLUDE_FROM_ALL tests/test_nemo_hq_tier.cpp)
     target_include_directories(test_nemo_hq_tier PRIVATE src/core src/models/nemochonk)
     set_target_properties(test_nemo_hq_tier PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+
+    # Wave 26 CPU-only unit tests (Dual-MI25 Unlock & Server Speculation Unification)
+    add_executable(test_gemma4_rsplit EXCLUDE_FROM_ALL tests/test_gemma4_rsplit.cpp)
+    target_include_directories(test_gemma4_rsplit PRIVATE src/core src/models/gemma4 ${LCPP}/ggml/include)
+    set_target_properties(test_gemma4_rsplit PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+
+    add_executable(test_server_wave26 EXCLUDE_FROM_ALL tests/test_server_wave26.cpp)
+    target_include_directories(test_server_wave26 PRIVATE src/core src/text src/models/qwen3.8-27b tools)
+    set_target_properties(test_server_wave26 PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 endif()

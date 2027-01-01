@@ -2561,7 +2561,12 @@ static std::vector<int> split_cards(Arch a) {
         return fit_nemo_devs(nd);
     }
     if (a == Arch::NEMOTRON) {
+        if (const char * e = set("G9_RSPLIT")) return parse_card_list("G9_RSPLIT", e, 0, true);
         if (const char * e = set("G9_SPLIT")) return parse_pipeline_spec(e, 0, true).devs;
+        return {};
+    }
+    if (a == Arch::GEMMA4) {
+        if (const char * e = set("G9_RSPLIT")) return parse_card_list("G9_RSPLIT", e, 0, true);
         return {};
     }
     if (a != Arch::QWEN35 && a != Arch::GLIMMER) return {};
@@ -4591,7 +4596,8 @@ int main(int argc, char ** argv) {
             base_mb = 0;
         }
         if (base_mb > 0) { sys_checkpoint = true; base_key = base_prompt_key(argv[1], dflash_path, mtp_file, kv_q8); }
-        if (kv_arg == "rotor4" && arch != Arch::NEMOCHONK && arch != Arch::GLIMMER && !cascade) fprintf(stderr, "g9-server: --kv rotor4 is NemoChonk / Muse Glimmer / Cascade-3 only: ignored\n");
+        if (kv_arg == "rotor4" && arch != Arch::NEMOCHONK && arch != Arch::GLIMMER && arch != Arch::GEMMA4 && arch != Arch::QWEN35 && !cascade)
+            fprintf(stderr, "g9-server: --kv rotor4 is NemoChonk / Muse Glimmer / Qwen / Gemma 4 / Cascade-3 only: ignored\n");
         if (kv_arg == "f16-q8_0" && arch != Arch::GLIMMER) fprintf(stderr, "g9-server: --kv f16-q8_0 is Muse Glimmer only: ignored\n");
         // --cards: Qwen takes a list of single cards; every model that can be split takes groups of several ('0,1;2,3')
         if (!cards_arg.empty() && (arch == Arch::QWEN35 || ((arch == Arch::GLIMMER || arch == Arch::NEMOCHONK) && cards_arg.find(';') != std::string::npos))) {

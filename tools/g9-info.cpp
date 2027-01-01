@@ -397,7 +397,25 @@ int main(int argc, char ** argv) {
         if (fit && mc.arch == Arch::GLIMMER) fit_report_glimmer(f, mc.glim, fa);
         if (fit && mc.arch == Arch::NEMOCHONK) fit_report_nemo(argv[1], f, mc.nemo, fa);
         if (fit && mc.arch == Arch::GEMMA4) {
-            const auto show = [&](FitPlan p, const char * tag) {
+            const auto show = [&](const FitCards & fc, const char * tag) {
+                if (fc.c.size() > 1) {
+                    printf("  gemma4 (mtp %s, %s, %zu cards):\n", tag, fc.kind.c_str(), fc.c.size());
+                    for (const auto & card : fc.c) {
+                        FitPlan p = card.p;
+                        if (!fa.gb.empty()) {
+                            const double gb = fa.gb[std::min<size_t>(card.dev >= 0 ? (size_t) card.dev : 0, fa.gb.size() - 1)];
+                            p.free = p.total = (size_t) (gb * 1e9);
+                        } else if (!fa.gpu && p.free == 0) {
+                            p.free = p.total = (size_t) (15.8 * 1e9);
+                        }
+                        const int ctx = std::min(mc.gemma.n_ctx_train, p.max_ctx(1));
+                        printf("    card %d (%s): weights %.2f GB, fixed %.2f GB, kv %.1f KiB/tok, max ctx %d on %.1f GB\n",
+                               card.dev, card.role.c_str(), p.weights / 1e9, p.fixed / 1e9,
+                               p.per_token / 1024.0, ctx, p.free / 1e9);
+                    }
+                    return;
+                }
+                FitPlan p = fc.c.empty() ? Gemma4::fit(f, mc.gemma, false) : fc.c[0].p;
                 const double gb = fa.gb.empty() ? (fa.gpu ? device_free_bytes() / 1e9 : 15.8) : fa.gb[0];
                 const size_t free_b = fa.gpu ? device_free_bytes() : (size_t) (gb * 1e9);
                 p.free = free_b; p.total = free_b;
@@ -405,11 +423,11 @@ int main(int argc, char ** argv) {
                 printf("  gemma4 (mtp %s): weights %.2f GB, fixed %.2f GB, kv %.1f KiB/tok, max ctx %d on %.1f GB\n",
                        tag, p.weights / 1e9, p.fixed / 1e9, p.per_token / 1024.0, ctx, gb);
             };
-            show(Gemma4::fit(f, mc.gemma, false), "off");
+            show(Gemma4::fit_cards(f, mc.gemma, fa.gpu), "off");
             if (const std::string path = Gemma4::find_draft(argv[1], mc.gemma, ""); !path.empty()) {
                 GGUFFile head;
                 head.open(path);
-                show(Gemma4::fit(f, mc.gemma, false, &head), "on ");
+                show(Gemma4::fit_cards(f, mc.gemma, fa.gpu, &head), "on ");
             }
         }
         if (fit && Cascade::matches(mc)) {
@@ -418,6 +436,23 @@ int main(int argc, char ** argv) {
             const size_t free_b = fa.gpu ? device_free_bytes() : (size_t) ((fa.gb.empty() ? 15.8 : fa.gb[0]) * 1e9);
             auto plan = plan_memory(mc, bytes, free_b, 0, 1, KvType::F16, 0);
             printf("  %s\n", plan.summary().c_str());
+            const auto fc = Cascade::fit_cards(f, mc, fa.gpu);
+            if (fc.c.size() > 1) {
+                printf("  cascade3 (%s, %zu cards):\n", fc.kind.c_str(), fc.c.size());
+                for (const auto & card : fc.c) {
+                    FitPlan p = card.p;
+                    if (!fa.gb.empty()) {
+                        const double gb = fa.gb[std::min<size_t>(card.dev >= 0 ? (size_t) card.dev : 0, fa.gb.size() - 1)];
+                        p.free = p.total = (size_t) (gb * 1e9);
+                    } else if (!fa.gpu && p.free == 0) {
+                        p.free = p.total = (size_t) (15.8 * 1e9);
+                    }
+                    const int ctx = std::min(mc.qwen.n_ctx_train, p.max_ctx(1));
+                    printf("    card %d (%s): weights %.2f GB, fixed %.2f GB, state %.1f MiB, kv %.1f KiB/tok, max ctx %d on %.1f GB\n",
+                           card.dev, card.role.c_str(), p.weights / 1e9, p.fixed / 1e9,
+                           p.per_slot / (1024.0 * 1024.0), p.per_token / 1024.0, ctx, p.free / 1e9);
+                }
+            }
         }
     } catch (std::exception & e) {
         fprintf(stderr, "error: %s\n", e.what());
