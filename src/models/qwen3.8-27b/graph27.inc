@@ -13,9 +13,9 @@
 //                         skips them and adds exact +0.0f only), so attention is the plain launch's bit for bit while cutting empty
 //                         chunk launches and attn_part_ HBM reads by 2x-32x at short/medium contexts.
 //   GDN conv window half  k_gdn_head: Q4Step::conv (n_past & 1), as Qwen4's
-//   TsComm's seq          k_ts_sum: TsComm::sq (dg[r]: the pass's count on the device plus a fixed offset; rule 7). The pointers G9_RS_P2P
-//                         moves (dbuf, dfl, lb, lf) are fixed at start: a graph may hold them
-//   Mv9Buf::seq (gfx900)  counted from the pass's start as Qwen4's (one column launches no mv9 today; kept for when it does)
+//   TsComm's seq          k_ts_sum / k_ts_lm_gather (G9_TS_LM=1): TsComm::sq (dg[r]: the pass's count on the device plus a fixed
+//                         offset; rule 7). The pointers G9_RS_P2P moves (dbuf, dfl, lb, lf) are fixed at start: a graph may hold them
+//   Mv9Buf::seq (gfx900)  counted from the pass's start as Qwen4's (covering k_mv9 and k_mv9_pk16 in forward_n)
 // The host's side (rule 8): TsComm's counters, q8_src_ and the mv9 counters through q4g_run's Seg; cur_ (xres_'s ping-pong) flips twice a
 // layer, so a pass leaves it where it found it (decode() checks), and the buffer it starts in is in the key.
 //
@@ -83,7 +83,7 @@ bool Qwen35::g27_begin(int mode, int n, int row) {
     G.nch = nch; G.ch = CH; G.nblk = 0;
     uint64_t h = 1469598103934665603ull;
     auto mix = [&](uint64_t x) { h = (h ^ x) * 1099511628211ull; h ^= h >> 29; };
-    mix((uint64_t) 27 | (uint64_t) (CH / 32) << 8 | (uint64_t) cur_ << 40 | (uint64_t) n << 44 | (uint64_t) mode << 52);
+    mix((uint64_t) 27 | (uint64_t) (CH / 32) << 8 | (uint64_t) cur_ << 40 | (uint64_t) n << 44 | (uint64_t) mode << 52 | (uint64_t) ts_lm_ << 56);
     mix((uint64_t) nch);
     mix((uintptr_t) st_); mix((uint64_t) slot_);
     for (const DevBuf * b : {&xres_[0], &xres_[1], &xn_, &q8_, &q8b_, &t_, &qkv_, &z_, &beta_, &alpha_, &co_, &g_, &b_, &go_, &gn_, &qg_, &kk_, &vv_, &q_,

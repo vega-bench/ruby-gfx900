@@ -79,8 +79,26 @@ inline QwenConfig rs_config(const QwenConfig & c0, int n_ranks = 2) {
     return c;
 }
 
+// G9_TS_LM (default 1): split output.weight evenly across the cards of G9_TSPLIT
+// (Qwen3.8-27B on two cards: halves lm_head HBM2 read & frees 644 MiB on card 0)
+inline bool ts_lm_on() {
+    const char * e = getenv("G9_TS_LM");
+    return !(e && *e && atoi(e) == 0);
+}
+
+// Sharded output.weight requires an exact 64-row (v4 row-group) aligned slice per rank.
+inline bool ts_lm_div(int64_t n_vocab, int n_ranks) {
+    return n_ranks >= 2 && n_ranks <= G9_MAX_CARDS && n_vocab > 0 && (n_vocab % (64 * (int64_t) n_ranks) == 0);
+}
+
+inline bool ts_lm_active(int64_t n_vocab, int n_ranks, bool tied) {
+    return !tied && ts_lm_on() && ts_lm_div(n_vocab, n_ranks);
+}
+
 // the cut of tensor t (full config c): dim 1 rows, dim 0 row elements; every `chunk` of them is cut in n_ranks. dim -1: mirrored
 inline TensorSlice ts_slice(const QwenConfig & c, const TensorInfo & t, int n_ranks = 2) {
+    if (t.name == "output.weight" && ts_lm_on() && ts_lm_div(c.n_vocab, n_ranks) && t.ne[1] == c.n_vocab)
+        return {1, c.n_vocab, true, true};
     if (t.name.rfind("blk.", 0) != 0) return {};
     const size_t dot = t.name.find('.', 4);
     if (dot == std::string::npos) return {};

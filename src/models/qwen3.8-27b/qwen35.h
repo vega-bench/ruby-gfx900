@@ -635,6 +635,10 @@ private:
     std::atomic<int> pf_mid_dec_{0};       // rank 0 -> peer mid-chunk pf_yield decision ((t << 2) | act, INT_MAX on abort)
     TsComm * comm_ = nullptr;
     int ts_rank_ = 0, ts_dev_ = 0;
+    bool ts_lm_ = false;                   // G9_TS_LM: output.weight sharded across G9_TSPLIT ranks (v_loc_ rows/rank)
+    int64_t v_loc_ = 0, v_off_ = 0;        // this rank's output.weight row count and vocab offset (full n_vocab / 0 when !ts_lm_)
+    void ts_lm_head(const float * x, float * out, int nt);
+    const float * ts_draft_head(const float * x);
     std::shared_ptr<struct PartProf> parts_;   // G9_PARTS=1 (measurement only): where a Qwen4 pass's time goes, both cards of a row split too
     void part(int kind, bool end = false);
     DevBuf rsj_;                           // row split: both cards' head outputs, joined

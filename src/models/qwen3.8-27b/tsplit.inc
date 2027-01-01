@@ -226,6 +226,88 @@ template <bool H, bool ADD> __global__ void __launch_bounds__(256) k_ts_xch(floa
     }
 }
 
+// Sharded output.weight gather (G9_TS_LM=1, 2 ranks): rank 1 writes its contiguous [nt][v_loc] slice into mine (dbuf[1][1],
+// P2P VRAM on card 0 or pinned coherent host memory) and raises f_mine; rank 0 waits for f_other, scatters into
+// dst[col][dst_col_off + ..] (stride dst_stride), and raises f_mine back so rank 1 never overwrites a live slot on reuse.
+// 100% HIP-graph safe: uses QInt<&Q4Step::seq> and TsComm's fixed dbuf/dfl pointers (exact same protocol as k_ts_sum).
+__global__ void __launch_bounds__(256) k_ts_lm_gather(
+        int rank, float * __restrict__ dst, int64_t dst_stride, int64_t dst_col_off,
+        const float * __restrict__ src, int64_t v_loc, int64_t elem0, int m,
+        float * __restrict__ mine, const float * __restrict__ other,
+        int * f_mine, const int * f_other, QInt<&Q4Step::seq> sq, int * err, unsigned long long limit) {
+    const int seq = sq.get();
+    const int sl = seq & 1;
+    mine += sl * TS_FLOATS; other += sl * TS_FLOATS;
+    f_mine += sl * (TS_NB * TS_FS); f_other += sl * (TS_NB * TS_FS);
+    const int m4 = m >> 2, ch = (m4 + (int) gridDim.x - 1) / (int) gridDim.x;
+    const int lo = (int) blockIdx.x * ch, hi = min(m4, lo + ch), tid = threadIdx.x;
+    if (rank == 1) {
+        const float4 * s4 = (const float4 *) (src + elem0);
+        float4 * m4p = (float4 *) mine;
+        for (int i = lo + tid; i < hi; i += 256) m4p[i] = s4[i];
+        if (blockIdx.x == 0 && tid < (m & 3)) mine[4 * m4 + tid] = src[elem0 + 4 * m4 + tid];
+        __threadfence_system();
+        __syncthreads();
+        if (tid == 0) {
+            *(volatile int *) (f_mine + blockIdx.x * TS_FS) = seq;
+            __threadfence_system();
+            const volatile int * fo = f_other + blockIdx.x * TS_FS;
+            if (!ts_failed()) {
+                const unsigned long long t0 = wall_clock64();
+                for (unsigned p = 0; (int32_t) ((uint32_t) *fo - (uint32_t) seq) < 0; ++p) {
+                    __builtin_amdgcn_s_sleep(2);
+                    if ((p & 63u) == 63u && ts_failed()) break;
+                    if (limit && wall_clock64() - t0 > limit) { ts_trip_seq(err, seq); break; }
+                }
+            }
+        }
+    } else {
+        if (tid == 0) {
+            const volatile int * fo = f_other + blockIdx.x * TS_FS;
+            if (!ts_failed()) {
+                const unsigned long long t0 = wall_clock64();
+                for (unsigned p = 0; (int32_t) ((uint32_t) *fo - (uint32_t) seq) < 0; ++p) {
+                    __builtin_amdgcn_s_sleep(2);
+                    if ((p & 63u) == 63u && ts_failed()) break;
+                    if (limit && wall_clock64() - t0 > limit) { ts_trip_seq(err, seq); break; }
+                }
+            }
+        }
+        __syncthreads();
+        __threadfence_system();
+        if ((v_loc & 3) == 0 && (dst_stride & 3) == 0 && (dst_col_off & 3) == 0 && (elem0 & 3) == 0) {
+            const float4 * o4 = (const float4 *) other;
+            float4 * d4 = (float4 *) dst;
+            const int64_t vl4 = v_loc >> 2, ds4 = dst_stride >> 2, co4 = dst_col_off >> 2, e04 = elem0 >> 2;
+            for (int i = lo + tid; i < hi; i += 256) {
+                const int64_t g4 = e04 + i;
+                const int64_t col = g4 / vl4;
+                const int64_t off4 = g4 - col * vl4;
+                d4[col * ds4 + co4 + off4] = o4[i];
+            }
+            if (blockIdx.x == 0 && tid < (m & 3)) {
+                const int64_t g = elem0 + 4 * m4 + tid;
+                const int64_t col = g / v_loc;
+                dst[col * dst_stride + dst_col_off + (g - col * v_loc)] = other[4 * m4 + tid];
+            }
+        } else {
+            const int ch1 = (m + (int) gridDim.x - 1) / (int) gridDim.x;
+            const int lo1 = (int) blockIdx.x * ch1, hi1 = min(m, lo1 + ch1);
+            for (int i = lo1 + tid; i < hi1; i += 256) {
+                const int64_t g = elem0 + i;
+                const int64_t col = g / v_loc;
+                dst[col * dst_stride + dst_col_off + (g - col * v_loc)] = other[i];
+            }
+        }
+        __threadfence_system();
+        __syncthreads();
+        if (tid == 0) {
+            *(volatile int *) (f_mine + blockIdx.x * TS_FS) = seq;
+            __threadfence_system();
+        }
+    }
+}
+
 // the pinned buffers of the all-reduce: per rank 2 slots (a rank is at most one sum ahead of its peer) and their flags. The kernels take slot
 // 0's pointers and the sequence number (QInt: a decode graph's comes from the device), whose low bit is the slot
 struct TsComm {
@@ -243,6 +325,8 @@ struct TsComm {
     int * derr[2] = {};
     unsigned long long limit[2] = {};
     uint32_t seq[G9_MAX_CARDS] = {};
+    uint32_t lm_seq[G9_MAX_CARDS] = {};      // CommN (n > 2): rank r's send count on channel r -> 0 (G9_TS_LM)
+    uint32_t lm_seq_r0[G9_MAX_CARDS] = {};   // CommN (n > 2): rank 0's recv count on channel peer -> 0 (G9_TS_LM)
     // the row split's FFN kernel (qwen4_rsplit.inc): its own buffers, flags and sequence. [card of rank r][buffer of rank q]
     static constexpr size_t RS_INTS = (size_t) 1 << 18, RS_FLAGS = (size_t) 2 * 64 * TS_FS;
     int * rbuf[2] = {}, * rflg[2] = {}, * rb[2][2] = {}, * rf[2][2] = {};
@@ -446,6 +530,45 @@ struct TsComm {
         trace_post(r, s, "sum_own", q, (size_t) nt * E);
     }
     void join(int r, const void * src, int64_t ss, void * dst, int64_t ds, int w, int n, hipStream_t s);   // qwen4_rsplit.inc
+    // Sharded output.weight gather (G9_TS_LM=1): ranks 1..n-1 send their [nt][v_loc] logits at src into rank 0's
+    // dst[col][peer * dst_col_off + ..] (stride dst_stride). dst_col_off defaults to v_loc (pass v_off_ for partial MTP vocab).
+    void gather_lm(int r, float * dst, int64_t dst_stride, const float * src, int64_t v_loc, int nt, hipStream_t s, int64_t dst_col_off = -1) {
+        if (dst_col_off < 0) dst_col_off = v_loc;
+        if (v_loc <= 0 || nt <= 0) return;
+        if (many) {
+            if (dg[r]) nog[r] = true;
+            for (int col = 0; col < nt; ++col) {
+                for (size_t o = 0; o < (size_t) v_loc; o += CN_FLOATS) {
+                    const int m = (int) std::min(CN_FLOATS, (size_t) v_loc - o);
+                    if (r > 0) {
+                        const uint32_t q = ++lm_seq[r];
+                        trace_pre(r, s, "lm_send", q, (size_t) m);
+                        many->send_f32(r, 0, s, src + (size_t) col * v_loc + o, m, q);
+                        trace_post(r, s, "lm_send", q, (size_t) m);
+                    } else {
+                        for (int peer = 1; peer < n; ++peer) {
+                            const uint32_t q = ++lm_seq_r0[peer];
+                            trace_pre(0, s, "lm_recv", q, (size_t) m, peer);
+                            many->recv_f32(peer, 0, s, dst + (size_t) col * dst_stride + (size_t) peer * dst_col_off + o, m, q);
+                            trace_post(0, s, "lm_recv", q, (size_t) m, peer);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        const int64_t total = (int64_t) nt * v_loc;
+        for (int64_t o = 0; o < total; o += (int64_t) TS_FLOATS) {
+            const int m = (int) std::min<int64_t>((int64_t) TS_FLOATS, total - o);
+            const uint32_t q = ++seq[r];
+            const int nb = std::max(1, std::min(TS_NB, (m + 1023) / 1024));
+            int * fm = fl(r, r), * fo = fl(r, r ^ 1);
+            trace_pre(r, s, "lm_gather", q, (size_t) m);
+            k_ts_lm_gather<<<nb, 256, 0, s>>>(r, dst, dst_stride, dst_col_off, src, v_loc, o, m,
+                                              dbuf[r][r], dbuf[r][r ^ 1], fm, fo, sq<&Q4Step::seq>(r, q), derr[r], limit[r]);
+            trace_post(r, s, "lm_gather", q, (size_t) m);
+        }
+    }
     // G9_SPLIT_CANCEL: a fanned prefill's chunk-start handshake (Qwen35::pf_split_edge), host memory only. Each rank counts the
     // chunk starts it reaches (pf_t[r]); rank r > 0 posts its count in pf_arr[r] and waits for rank 0's word pf_dec = count << 1 | stop.
     // Reset by ts_run before it posts a job (the other ranks idle); PF_CLOSED: that rank left its call by a throw (no wait hangs).
