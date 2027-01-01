@@ -352,4 +352,29 @@ if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests)
     add_executable(test_kv_arena EXCLUDE_FROM_ALL tests/test_kv_arena.cpp)
     target_include_directories(test_kv_arena PRIVATE src/core)
     set_target_properties(test_kv_arena PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+
+    # Wave 24 CPU-only unit tests (Tracks A-F)
+    add_executable(test_qwen4_tree EXCLUDE_FROM_ALL tests/test_qwen4_tree.cpp)
+    target_include_directories(test_qwen4_tree PRIVATE src/core src/models/qwen3.8-27b)
+    set_target_properties(test_qwen4_tree PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+
+    add_executable(test_grammar_spec EXCLUDE_FROM_ALL tests/test_grammar_spec.cpp)
+    target_include_directories(test_grammar_spec PRIVATE src/text tools)
+    set_target_properties(test_grammar_spec PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+
+    add_executable(test_glimmer_paged_prefetch EXCLUDE_FROM_ALL tests/test_glimmer_paged_prefetch.cpp)
+    target_include_directories(test_glimmer_paged_prefetch PRIVATE src/core src/models/muse-glimmer)
+    set_target_properties(test_glimmer_paged_prefetch PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+
+    add_executable(test_nemo_warp EXCLUDE_FROM_ALL tests/test_nemo_warp.cpp)
+    target_include_directories(test_nemo_warp PRIVATE src/core src/models/nemochonk)
+    set_target_properties(test_nemo_warp PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+
+    add_executable(test_glimmer_tile_pearl EXCLUDE_FROM_ALL tests/test_glimmer_tile_pearl.cpp)
+    target_include_directories(test_glimmer_tile_pearl PRIVATE src/core src/models/muse-glimmer)
+    set_target_properties(test_glimmer_tile_pearl PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+
+    add_executable(test_cascade3_plan EXCLUDE_FROM_ALL tests/test_cascade3_plan.cpp)
+    target_include_directories(test_cascade3_plan PRIVATE src/core src/models/nemotron-cascade3)
+    set_target_properties(test_cascade3_plan PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 endif()

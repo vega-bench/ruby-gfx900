@@ -426,7 +426,7 @@ int main(int argc, char ** argv) {
     std::string prompt = "The capital of France is";
     bool chat = false, think = true, show = false;
     int n_gen = 128, n_ctx = 4096, mtp_d = -1;   // -1: not given (the head file's depth, else off); -2: --mtp auto
-    bool check_n = false, check_pf_ = false;
+    bool check_n = false, check_tree = false, check_pf_ = false;
     float mtp_gap = -1;
     int draft_vocab = -1;
     std::string mtp_file, image, mmproj, dflash;
@@ -459,6 +459,7 @@ int main(int argc, char ** argv) {
         else if (a == "--mtp-gap") mtp_gap = std::stof(next());       // adaptive depth (as G9_MTP_GAP)
         else if (a == "--draft-vocab") draft_vocab = std::stoi(next());   // the draft lm_head scores ids 0 .. N - 1 (as G9_MTP_VOCAB)
         else if (a == "--check-n") check_n = true;
+        else if (a == "--check-tree") check_tree = true;   // Qwen4: verify_tree / commit_tree vs decode(), bit for bit
         else if (a == "--check-pf") check_pf_ = true;   // decode vs batched prefill logits (KLD), every prompt position
         else if (a == "--check-copy") g_check_copy = true;   // Muse Glimmer: copy_seq vs source slot, bit for bit
         else if (a == "--depth") depth = std::stoi(next());
@@ -1168,7 +1169,75 @@ int main(int argc, char ** argv) {
         printf("check-n: %d of %d columns differ from decode() (max |diff| %.3g) -> %s\n", bad, cols, md, bad ? "FAIL" : "PASS");
         return bad ? 1 : 0;
     }
-    if (!dflash.empty()) {   // greedy: a DFlash2 block of drafts a cycle, verified in one forward_n
+    if (check_tree) {   // Qwen4 Wave 24 Track A: verify_tree + commit_tree vs sequential decode(), bit for bit across branching trees
+        if (!m.cfg().qwen4) { fprintf(stderr, "g9-gen: --check-tree is for Qwen4-35B-A3B\n"); return 1; }
+        const int P = (int) toks.size();
+        if (P < 12) { fprintf(stderr, "g9-gen: --check-tree needs a prompt of >= 12 tokens\n"); return 1; }
+        std::vector<std::vector<float>> ref_rows(P, std::vector<float>(V));
+        for (int i = 0; i < P; ++i) { m.decode(toks[i]); m.logits_to_host(ref_rows[i].data()); }
+        const int base = std::max(4, P - 16);
+        auto eval_path_ref = [&](int prefix_len, const std::vector<int32_t> & path_toks) {
+            m.reset();
+            for (int i = 0; i < prefix_len; ++i) m.decode(toks[i]);
+            std::vector<std::vector<float>> out(path_toks.size(), std::vector<float>(V));
+            for (size_t k = 0; k < path_toks.size(); ++k) { m.decode(path_toks[k]); m.logits_to_host(out[k].data()); }
+            return out;
+        };
+        const int rem = P - base;
+        const int len_a = std::min(5, rem - 1);
+        std::vector<int32_t> br_a(toks.begin() + base + 1, toks.begin() + base + 1 + len_a);
+        std::vector<int32_t> br_b = {(toks[base + 1] + 17) % V, (toks[base + 1] + 31) % V, (toks[base + 1] + 47) % V};
+        std::vector<int32_t> br_c = {br_a[0], (toks[base + 1] + 73) % V, (toks[base + 1] + 89) % V};
+        TokenTree tt;
+        tt.add_root(toks[base]);
+        int cur = 0;
+        for (int32_t tk : br_a) cur = tt.add_child(cur, tk, 0.9f, TokenTree::SRC_NEURAL);
+        merge_hybrid_branch(tt, br_b.data(), (int) br_b.size(), 16, 0.8f);
+        merge_hybrid_branch(tt, br_c.data(), (int) br_c.size(), 16, 0.7f);
+        const Q4TreeSpec tree = Q4TreeSpec::from_token_tree_clamped(tt, 16);
+        if (!tree.valid() || tree.n < 8) { fprintf(stderr, "check-tree: failed to build multi-branch tree\n"); return 1; }
+        std::vector<std::vector<float>> node_ref(tree.n, std::vector<float>(V));
+        for (int nid = 0; nid < tree.n; ++nid) {
+            std::vector<int32_t> ptoks;
+            for (int x = nid; x >= 0; x = tree.parent[x]) ptoks.push_back(tree.tokens[x]);
+            std::reverse(ptoks.begin(), ptoks.end());
+            auto res = eval_path_ref(base, ptoks);
+            node_ref[nid] = std::move(res.back());
+        }
+        m.reset();
+        for (int i = 0; i < base; ++i) m.decode(toks[i]);
+        m.verify_tree(tree);
+        G9_CK(hipStreamSynchronize(m.stream()));
+        std::vector<float> row(V);
+        int bad_nodes = 0; double max_d = 0.0;
+        for (int nid = 0; nid < tree.n; ++nid) {
+            m.row_to_host(m.logits_n(nid), row.data());
+            int nb = 0;
+            for (int v = 0; v < V; ++v) if (row[v] != node_ref[nid][v]) { ++nb; max_d = std::max(max_d, (double) std::fabs(row[v] - node_ref[nid][v])); }
+            if (nb) ++bad_nodes;
+        }
+        std::vector<int> acc_path = {0};
+        for (int32_t tk : br_a) {
+            int nxt_n = -1;
+            for (int i = 1; i < tree.n; ++i) if (tree.parent[i] == acc_path.back() && tree.tokens[i] == tk) { nxt_n = i; break; }
+            if (nxt_n < 0) break;
+            acc_path.push_back(nxt_n);
+        }
+        m.commit_tree(tree, acc_path.data(), (int) acc_path.size());
+        int bad_post = 0, post_n = 0;
+        for (int i = base + (int) acc_path.size(); i < P; ++i) {
+            m.decode(toks[i]);
+            m.logits_to_host(row.data());
+            int nb = 0;
+            for (int v = 0; v < V; ++v) if (row[v] != ref_rows[i][v]) { ++nb; max_d = std::max(max_d, (double) std::fabs(row[v] - ref_rows[i][v])); }
+            if (nb) ++bad_post;
+            ++post_n;
+        }
+        printf("check-tree: %d nodes (%d forks), verify diffs %d/%d, post-commit diffs %d/%d (max |diff| %.3g) -> %s\n",
+               tree.n, tree.n_forks, bad_nodes, tree.n, bad_post, post_n, max_d, (bad_nodes || bad_post) ? "FAIL" : "PASS");
+        return (bad_nodes || bad_post) ? 1 : 0;
+    }
+    if (!dflash.empty()) {   // greedy: a DFlash2 block of drafts a cycle, verified in one forward_n (or verify_tree when G9_Q4_TREE=1)
         if (sp.temp > 0) fprintf(stderr, "g9-gen: --dflash decodes greedy (temp ignored)\n");
         auto ms_of = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
         const int P = (int) toks.size(), DP = DflCtl::P;
@@ -1186,11 +1255,46 @@ int main(int argc, char ** argv) {
             printf("%s", tx.piece(t).c_str()); fflush(stdout); ++n_out;
         };
         emit(y);
+        const Q4TreeEnv tenv = Q4TreeEnv::from_env();
+        const bool use_tree = tenv.enabled && m.cfg().qwen4 && !m.split();
         DflCtl ctl;
-        int32_t d[8], in[8], ys[8]; float conf[8], vs[8];
+        int32_t d[8], in[8], ys[16]; float conf[8], vs[16];
         const int s0 = 0;
         double msd = 0, msv = 0;
+        long tree_cy = 0, tree_nodes = 0, tree_acc = 0;
         while (!done && m.n_past() + NM < n_ctx) {
+            if (use_tree) {
+                const int K = tenv.branch_k;
+                const int W = tenv.width > 0 ? tenv.width : 12;
+                int32_t tids[DflCtl::P * 4]; float tprobs[DflCtl::P * 4];
+                const auto a0 = clk::now();
+                m.dfl_draft_tree(s0, y, K, tids, tprobs, dv);
+                const auto a1 = clk::now();
+                const Q4TreeSpec tree = Q4TreeSpec::from_dflash_topk(y, tids, tprobs, DflCtl::P, K, W);
+                m.verify_tree(tree);
+                m.topk_rows(m.logits_n(0), V, tree.n, 1, ys, vs);
+                int acc_nodes[Q4TreeSpec::MAX_NODES];
+                int n_acc = 1, cur = 0;
+                acc_nodes[0] = 0;
+                int32_t next_y = ys[0];
+                while (n_acc < tree.n) {
+                    int match = -1;
+                    for (int i = cur + 1; i < tree.n; ++i) {
+                        if (tree.parent[i] == cur && tree.tokens[i] == next_y) { match = i; break; }
+                    }
+                    if (match < 0) break;
+                    acc_nodes[n_acc++] = match;
+                    cur = match;
+                    next_y = ys[cur];
+                }
+                m.commit_tree(tree, acc_nodes, n_acc);
+                const auto a2 = clk::now();
+                msd += ms_of(a0, a1); msv += ms_of(a1, a2);
+                ++tree_cy; tree_nodes += tree.n; tree_acc += (n_acc - 1);
+                for (int k = 1; k < n_acc; ++k) emit(tree.tokens[acc_nodes[k]]);
+                y = next_y; emit(y);
+                continue;
+            }
             const auto a0 = clk::now();
             m.dfl_draft(&s0, &y, 1, d, conf, dv);
             const auto a1 = clk::now();
@@ -1211,6 +1315,12 @@ int main(int argc, char ** argv) {
         auto t2 = clk::now();
         const double tp = ms_of(t0, t1) / 1e3, tg = ms_of(t1, t2) / 1e3;
         fprintf(stderr, "\n\nprefill %d tokens %.2f s (%.1f tok/s)   decode %d tokens %.2f s (%.1f tok/s)\n", P, tp, P / tp, n_out, tg, n_out / tg);
+        if (use_tree) {
+            const double cy = std::max(1L, tree_cy);
+            fprintf(stderr, "dflash-tree: %ld cycles, %.2f nodes/cyc, %.2f accepted/cyc (%.2f tok/pass), draft %.2f ms, verify %.2f ms\n",
+                    tree_cy, tree_nodes / cy, tree_acc / cy, (tree_acc + tree_cy) / cy, msd / cy, msv / cy);
+            return 0;
+        }
         const double cy = std::max(1L, ctl.n_cyc);
         fprintf(stderr, "dflash: %ld cycles, %.2f drafts and %.2f accepted a cycle; draft %.2f ms, verify %.2f ms a cycle; confidence scale %.2f\naccepted:", ctl.n_cyc,
                 ctl.n_dr / cy, ctl.n_acc / cy, msd / cy, msv / cy, ctl.cal);

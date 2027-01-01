@@ -68,6 +68,7 @@
 #include "read_order.h"
 #include "ngram_pool.h"
 #include "repo_index.h"
+#include "g9-grammar-spec.h"
 #include "dfl_ctl.h"
 #include "../src/models/qwen4-35b-a3b/dflash2.h"
 #include <hip/hip_runtime.h>
@@ -708,6 +709,7 @@ private:
         bool pooled = false;                      // dense models: the last lookup's tokens are from the tables, not from the text
         CopyCtl::Reply copy[2];                   // dense models: this reply's copied stretches, [1] those from the tables (they break more often)
         std::unique_ptr<Sampler> smp;
+        g9_grammar_stats gstats;
         int max_new = 0;
         size_t maxstop = 0;
         clk::time_point t1;
@@ -1262,6 +1264,11 @@ private:
             more = draft(lgd, k);
             dd += more > 0;
         }
+        // Wave 24 Track B: optional grammar jump-forward / draft filtering (opt-in G9_GRAMMAR_JUMP / G9_GRAMMAR_FILTER)
+        if (g9_grammar_spec_enabled() && S.smp && S.smp->constrained()) {
+            const int cap = std::min(Dmax, n_ctx_ - 2 - m.n_past());
+            if (cap > 0) dd = g9_grammar_augment_drafts(*S.smp, d.data(), dd, cap, &S.gstats);
+        }
         const int D = dd;   // drafts this cycle
         const auto lt1 = clk::now();
         in[0] = S.y;
@@ -1310,6 +1317,11 @@ private:
             ng = S.ctl.lookup([&](int i) { return i < nh - 1 ? S.cur[i] : S.y; }, nh, nd.data(), P);
             ng = S.ctl.take(ng, nd.data(), d[0]);
             if (ng > w) { std::copy(nd.begin(), nd.begin() + ng, d.begin()); w = ng; } else ng = 0;
+        }
+        // Wave 24 Track B: optional grammar jump-forward / draft filtering in DFlash2 path
+        if (g9_grammar_spec_enabled() && S.smp && S.smp->constrained()) {
+            const int cap = std::min(P, n_ctx_ - 2 - m.n_past());
+            if (cap > 0) w = g9_grammar_augment_drafts(*S.smp, d.data(), w, cap, &S.gstats);
         }
         const int32_t d0 = d[0];
         in[0] = S.y;
@@ -3015,9 +3027,11 @@ public:
 
             // A cycle: y and its drafts in one verify_n, whose row i is decode()'s logits after the tokens up to i, by bits. The
             // sampler draws from row after row as plain decode would, and a draft is kept while it is that very draw: the same
-            // text at any temperature and seed, with penalties and the tool grammar too. Logprobs and a grammar that holds the whole
-            // answer (response_format, tool_choice required) take plain steps
-            const bool spec = m.spec_max() > 1 && r.logprobs < 0 && !(r.grammar && !r.grammar->grammar_lazy);
+            // text at any temperature and seed, with penalties and the tool grammar too. Wave 24 Track B re-enables speculation
+            // under non-lazy grammars (response_format, tool_choice:required) when G9_GRAMMAR_JUMP=1 or G9_GRAMMAR_FILTER=1.
+            const bool spec = m.spec_max() > 1 && r.logprobs < 0 &&
+                              g9_grammar_allow_spec(r.grammar != nullptr, r.grammar ? r.grammar->grammar_lazy : true);
+            g9_grammar_stats gstats;
             long lk_n = 0, lk_dr = 0, lk_acc = 0, mt_n = 0, mt_dr = 0, mt_acc = 0;
             bool run = false;   // the last cycle kept all of a lookup's drafts
             bool more = max_new > 0 && emit(y);
@@ -3027,7 +3041,14 @@ public:
                 int32_t t[NEMO_SPEC_COLS], am[NEMO_SPEC_COLS];
                 t[0] = y;
                 Drafts d;
-                if (const int room = spec ? std::min(m.spec_max(), max_new - out.n_gen) - 1 : 0; room > 0) d = draft(alt, t, room, run);
+                if (const int room = spec ? std::min(m.spec_max(), max_new - out.n_gen) - 1 : 0; room > 0) {
+                    d = draft(alt, t, room, run);
+                    if (g9_grammar_spec_enabled() && smp.constrained()) {
+                        bool from_g = false;
+                        d.n = g9_grammar_augment_drafts(smp, t + 1, d.n, room, &gstats, &from_g);
+                        if (from_g) { d.lookup = false; d.bucket = -1; }
+                    }
+                }
                 const int pos = m.n_past();
                 int a = 0;   // drafts kept
                 if (d.n == 0) {
@@ -3054,6 +3075,7 @@ public:
                 if (d.bucket >= 0 && more && timed(pos, d.n + 1)) lkc_.seen(d.bucket, d.lookup, a + 1, std::chrono::duration<double, std::milli>(clk::now() - ta).count());
             }
             if (lk_n + mt_n) fprintf(stderr, "g9-server: NemoChonk drafts: lookup %ld of %ld kept in %ld cycles, MTP %ld of %ld in %ld\n", lk_acc, lk_dr, lk_n, mt_acc, mt_dr, mt_n);
+            gstats.log("g9-server: NemoChonk");
             out.t_gen = std::chrono::duration<double>(clk::now() - t1).count();
         } catch (const ReadGone &) {   // between two chunks: the state holds exactly cur_, a retry goes on from here
             fprintf(stderr, "g9-server: the client left while its prompt was read: the %zu tokens read so far are kept\n", cur_.size());
@@ -3084,6 +3106,24 @@ private:
             if (len > 0 && c > 0) {
                 d.bucket = LookupCtl::bucket(len);
                 if (lkc_.pick(d.bucket)) { d.n = c; d.lookup = true; return d; }
+            }
+        }
+        // Wave 24 Track D: opt-in HBM2-only self-speculation / compound HBM2-MTP3 burst in server mode
+        if (m_->hbm_mtp_enabled() && m_->has_mtp() && m_->n_past() > 0) {
+            std::vector<int32_t> hb;
+            const int got = m_->draft_hbm_mtp_burst(t[0], room, hb);
+            if (got > 0) {
+                for (int i = 0; i < got; ++i) t[i + 1] = hb[i];
+                d.n = got;
+                return d;
+            }
+        } else if (m_->hbm_draft_enabled()) {
+            std::vector<int32_t> hb;
+            const int got = m_->draft_hbm_burst(t[0], room, hb);
+            if (got > 0) {
+                for (int i = 0; i < got; ++i) t[i + 1] = hb[i];
+                d.n = got;
+                return d;
             }
         }
         if (mtp_d_ < 1) return d;
