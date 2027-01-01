@@ -1164,6 +1164,15 @@ void mvk_fast_items(const DevMat & W, const int2 * it, int n, const block_q8_1 *
         L.W_tail, L.rg_bytes);
 }
 template <ggml_type T>
+void mvk_fast_items_w(const DevMat & W, int w, const int2 * it, int n, const block_q8_1 * y, int64_t ys, float * out, int64_t os, hipStream_t s) {
+    const V4Layout & L = W.L;
+    const int S = waves_for(L);
+    const dim3 grid((unsigned) L.n_rg, 1, (unsigned) n);
+    if (w == 1) k_mv_fastn_items<T, 1><<<grid, 64 * S, 1 * S * 64 * sizeof(float), s>>>(W.d, W.exps, L.mat_bytes, it, y, ys, out, os, (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes);
+    else if (w == 2) k_mv_fastn_items<T, 2><<<grid, 64 * S, 2 * S * 64 * sizeof(float), s>>>(W.d, W.exps, L.mat_bytes, it, y, ys, out, os, (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes);
+    else k_mv_fastn_items<T, 4><<<grid, 64 * S, 4 * S * 64 * sizeof(float), s>>>(W.d, W.exps, L.mat_bytes, it, y, ys, out, os, (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes);
+}
+template <ggml_type T>
 bool mvk_fast_quad(const DevMat * const W[4], const void * const y[4], float * const o[4], hipStream_t s, const F32Jobs * f, int nt) {
     if (nt < 1 || nt > 8) return false;
     QuadArgs a{};
@@ -1217,6 +1226,7 @@ void mvk_fast_pair(const DevMat & A, const void * ya, float * oa, const DevMat &
     template void mvk_fast_ids<T>(const DevMat &, const int *, int, const block_q8_1 *, int64_t, float *, int64_t, hipStream_t); \
     template void mvk_fast_ids2<T>(const DevMat &, const DevMat &, const int *, int, const block_q8_1 *, int64_t, float *, float *, int64_t, hipStream_t); \
     template void mvk_fast_items<T>(const DevMat &, const int2 *, int, const block_q8_1 *, int64_t, float *, int64_t, hipStream_t); \
+    template void mvk_fast_items_w<T>(const DevMat &, int, const int2 *, int, const block_q8_1 *, int64_t, float *, int64_t, hipStream_t); \
     template void mvk_fast_pair<T>(const DevMat &, const void *, float *, const DevMat &, const void *, float *, hipStream_t);
 #define G9_INST_FAST_GATE8(T) \
     template void mvk_fast_gate8<T>(const DevMat &, const int *, int, const block_q8_1 *, float *, hipStream_t);

@@ -115,6 +115,7 @@ template <ggml_type T> void mvk_fast_gate8(const DevMat & W, const int * ids, in
 template <ggml_type T> void mvk_fast_pair(const DevMat & A, const void * ya, float * oa, const DevMat & B, const void * yb, float * ob, hipStream_t s);
 template <ggml_type T> bool mvk_fast_quad(const DevMat * const W[4], const void * const y[4], float * const o[4], hipStream_t s, const F32Jobs * f, int nt);
 template <ggml_type T> void mvk_fast_items(const DevMat & W, const int2 * it, int n, const block_q8_1 * y, int64_t ys, float * out, int64_t os, hipStream_t s);
+template <ggml_type T> void mvk_fast_items_w(const DevMat & W, int w, const int2 * it, int n, const block_q8_1 * y, int64_t ys, float * out, int64_t os, hipStream_t s);
 // mv_wide.hip: two columns of a v4 Q4_K matrix, the weights decoded once
 void mvk_q4kn2(const DevMat & W, int64_t m, const block_q8_1 * y, int64_t ys, float * out, int64_t os, hipStream_t s, int ks, int64_t ps);
 // mv_row.inc (RowOk; NC columns): false when the row is too long for the activations in registers

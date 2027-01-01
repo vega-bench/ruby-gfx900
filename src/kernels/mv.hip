@@ -610,31 +610,12 @@ bool mv_q8_items(const DevMat & W, const int * items, int n, const void * y, int
 }
 template <ggml_type T>
 static bool launch_items_w(const DevMat & W, const int2 * it, int n, const block_q8_1 * y, int64_t ys, float * out, int64_t os, hipStream_t s, int w) {
-    if constexpr (Fast<T>::ok) {
-        if (g_generic) return false;
-        const V4Layout & L = W.L;
-        const int S = waves_for(L);
-        const dim3 grid((unsigned) L.n_rg, 1, (unsigned) n);
-#define G9_IA W.d, L.mat_bytes, it, y, ys, out, os, (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes
-        if (w == 1) mvk_fastn_items<T, 1>(grid, 64 * S, 1 * S * 64 * sizeof(float), s, G9_IA);
-        else if (w == 2) mvk_fastn_items<T, 2>(grid, 64 * S, 2 * S * 64 * sizeof(float), s, G9_IA);
-        else if (w == 4) mvk_fastn_items<T, 4>(grid, 64 * S, 4 * S * 64 * sizeof(float), s, G9_IA);
-        else return false;
-#undef G9_IA
-        return true;
+    if (w != 1 && w != 2 && w != 4) return false;
+    if constexpr (fast_type(T)) {
+        if (!g_generic) { mvk_fast_items_w<T>(W, w, it, n, y, ys, out, os, s); return true; }
     }
-    {
-        const V4Layout & L = W.L;
-        const int S = waves_for(L);
-        const dim3 grid((unsigned) L.n_rg, 1, (unsigned) n);
-#define G9_IA W.d, L.mat_bytes, it, y, ys, out, os, (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes
-        if (w == 1) mvk_q8_items<T, 1>(grid, 64 * S, 1 * S * 64 * sizeof(float), s, G9_IA);
-        else if (w == 2) mvk_q8_items<T, 2>(grid, 64 * S, 2 * S * 64 * sizeof(float), s, G9_IA);
-        else if (w == 4) mvk_q8_items<T, 4>(grid, 64 * S, 4 * S * 64 * sizeof(float), s, G9_IA);
-        else return false;
-#undef G9_IA
-        return true;
-    }
+    mvk_gen_items<T>(W, w, it, n, y, ys, out, os, s);
+    return true;
 }
 
 bool mv_q8_items_w_ok(const DevMat & W) {
