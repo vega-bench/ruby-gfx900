@@ -3641,6 +3641,100 @@ __global__ void __launch_bounds__(256) k_router_gemm_s7(const float * __restrict
     }
 }
 
+// Direct BF16 router logits from packed lane-interleaved uint4 buffer (G9_Q4_ROUTER_BF16=1):
+// out[t][n] = Wb[n] . x[t], 0.0 ULP bit-identical to rs::ffn_router_<true>. Grid ((N + 3) / 4, nt), block 256.
+__global__ void __launch_bounds__(256) k_router_bf16(const uint4 * __restrict__ Wb, const float * __restrict__ x,
+                                                     int E, int N, float * __restrict__ out) {
+    const int n = blockIdx.x * 4 + threadIdx.x / 64, lane = threadIdx.x % 64, t = blockIdx.y;
+    if (n >= N) return;
+    const uint4 * wp = Wb + (int64_t) n * (E / 8);
+    const float4 * x4 = (const float4 *) (x + (int64_t) t * E);
+    float a = 0.0f;
+    for (int k = 0; k < E / 512; ++k) {
+        const uint4 u = wp[k * 64 + lane];
+        const float4 x0 = x4[(2 * k) * 64 + lane], x1 = x4[(2 * k + 1) * 64 + lane];
+        const float4 w0 = make_float4(__uint_as_float(u.x << 16), __uint_as_float(u.x & 0xFFFF0000u),
+                                      __uint_as_float(u.y << 16), __uint_as_float(u.y & 0xFFFF0000u));
+        const float4 w1 = make_float4(__uint_as_float(u.z << 16), __uint_as_float(u.z & 0xFFFF0000u),
+                                      __uint_as_float(u.w << 16), __uint_as_float(u.w & 0xFFFF0000u));
+        a += w0.x * x0.x; a += w0.y * x0.y; a += w0.z * x0.z; a += w0.w * x0.w;
+        a += w1.x * x1.x; a += w1.y * x1.y; a += w1.z * x1.z; a += w1.w * x1.w;
+    }
+#pragma unroll
+    for (int o = 32; o > 0; o >>= 1) a += __shfl_xor(a, o, 64);
+    if (lane == 0) out[(int64_t) t * N + n] = a;
+}
+
+// Prefill tiled FP32 GEMM router reading packed BF16 uint4 weights (half HBM2 traffic, bit-identical to k_router_gemm_s7).
+__global__ void __launch_bounds__(256) k_router_gemm_bf16(const uint4 * __restrict__ Wb, const float * __restrict__ x,
+                                                          int E, int N, int nt, float * __restrict__ out) {
+    constexpr int BN = 64, BT = 64, NTH = 256, TX = BN / 4, LW = BN * 32 / NTH / 4, LX = BT * 32 / NTH / 4, PN = BN + 4, PT = BT + 4;
+    __shared__ __attribute__((aligned(16))) float ws[2][32][PN], xs[2][32][PT];
+    const int n0 = blockIdx.x * BN, t0 = blockIdx.y * BT, tid = threadIdx.x, tx = tid % TX, ty = tid / TX;
+    float acc[4][4] = {};
+    float4 rw[LW], rx[LX];
+    const uint32_t * W32 = (const uint32_t *) Wb;
+    const int64_t row_u32 = E / 2;
+    auto fetch = [&](int k0) {
+#pragma unroll
+        for (int u = 0; u < LW; ++u) {
+            const int l = tid + NTH * u, r = l / 8, k = 4 * (l % 8), col = k0 + k;
+            if (n0 + r < N) {
+                const int kb = col >> 9, sub = (col >> 8) & 1, ln = (col & 255) >> 2;
+                const uint2 p = *(const uint2 *) &W32[(int64_t) (n0 + r) * row_u32 + ((int64_t) kb * 64 + ln) * 4 + sub * 2];
+                rw[u] = make_float4(__uint_as_float(p.x << 16), __uint_as_float(p.x & 0xFFFF0000u),
+                                    __uint_as_float(p.y << 16), __uint_as_float(p.y & 0xFFFF0000u));
+            } else rw[u] = make_float4(0, 0, 0, 0);
+        }
+#pragma unroll
+        for (int u = 0; u < LX; ++u) {
+            const int l = tid + NTH * u, r = l / 8, k = 4 * (l % 8);
+            rx[u] = t0 + r < nt ? *(const float4 *) &x[(int64_t) (t0 + r) * E + k0 + k] : make_float4(0, 0, 0, 0);
+        }
+    };
+    auto stash = [&](int b) {
+#pragma unroll
+        for (int u = 0; u < LW; ++u) { const int l = tid + NTH * u, r = l / 8, k = 4 * (l % 8);
+            ws[b][k][r] = rw[u].x; ws[b][k + 1][r] = rw[u].y; ws[b][k + 2][r] = rw[u].z; ws[b][k + 3][r] = rw[u].w; }
+#pragma unroll
+        for (int u = 0; u < LX; ++u) { const int l = tid + NTH * u, r = l / 8, k = 4 * (l % 8);
+            xs[b][k][r] = rx[u].x; xs[b][k + 1][r] = rx[u].y; xs[b][k + 2][r] = rx[u].z; xs[b][k + 3][r] = rx[u].w; }
+    };
+    fetch(0);
+    stash(0);
+    __syncthreads();
+    int b = 0;
+    for (int k0 = 0; k0 < E; k0 += 32) {
+        const bool more = k0 + 32 < E;
+        if (more) fetch(k0 + 32);
+        float tp[4][4] = {};
+#pragma unroll 8
+        for (int k = 0; k < 32; ++k) {
+            const float4 a = *(const float4 *) &ws[b][k][4 * tx], c = *(const float4 *) &xs[b][k][4 * ty];
+            const float av[4] = {a.x, a.y, a.z, a.w}, cv[4] = {c.x, c.y, c.z, c.w};
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) tp[i][j] = fmaf(av[i], cv[j], tp[i][j]);
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+#pragma unroll
+            for (int j = 0; j < 4; ++j) acc[i][j] += tp[i][j];
+        if (more) stash(b ^ 1);
+        __syncthreads();
+        b ^= 1;
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int t = t0 + 4 * ty + j;
+        if (t >= nt) continue;
+        const int n = n0 + 4 * tx;
+        if (n + 3 < N) *(float4 *) &out[(int64_t) t * N + n] = make_float4(acc[0][j], acc[1][j], acc[2][j], acc[3][j]);
+        else for (int i = 0; i < 4; ++i) if (n + i < N) out[(int64_t) t * N + n + i] = acc[i][j];
+    }
+}
+
 // Per-card fast-fail flag for two-card split waits (qwen4_mixn.inc, tsplit.inc, qwen4_rsplit.inc): once any wait hits
 // G9_WAIT_LIMIT, subsequent waits on that card bail out in L2 without spinning another 30 s per piece or layer.
 __device__ unsigned g9_ts_fail = 0;
@@ -3953,6 +4047,63 @@ static void q35_pk16_mv(const Pk16Job *, int, const float *, int64_t, int, hipSt
 static void q35_pk16_drop(hipStream_t) {}
 #endif
 
+void Qwen35::q4_load_router_bf16(const GGUFFile & f, int nl_total, int lo, int hi, bool include_mtp, int fixed_dev) {
+    const Q4VramTightCfg vcfg = Q4VramTightCfg::from_env();
+    if (!vcfg.router_bf16 || !c_.qwen4 || !c_.moe || c_.n_embd != Q4_E || c_.n_expert != 256) return;
+    const int E = c_.n_embd, NE = c_.n_expert;
+    if ((int) q4_rb16_.size() < nl_total) q4_rb16_.resize((size_t) nl_total, nullptr);
+    const size_t layer_b = q4_router_bf16_layer_bytes(NE, E);
+    std::map<int, std::vector<std::pair<int, std::vector<uint8_t>>>> by_dev;
+    std::vector<float> wf((size_t) NE * E), wsf((size_t) E);
+    auto read_f32 = [&](const TensorInfo & t, float * dst, size_t n) -> bool {
+        if ((size_t) (t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3]) != n) return false;
+        const uint8_t * src = f.data(t);
+        if (t.type == GGML_TYPE_F32) { std::memcpy(dst, src, n * 4); return true; }
+        const auto * tr = ggml_get_type_traits(t.type);
+        if (!tr || !tr->to_float) return false;
+        tr->to_float(src, dst, (int64_t) n);
+        return true;
+    };
+    int packed_n = 0;
+    for (int il = 0; il < nl_total; ++il) {
+        const bool in_trunk = il >= lo && il < hi;
+        const bool in_mtp = include_mtp && il >= c_.n_layer;
+        if (!in_trunk && !in_mtp) continue;
+        const std::string wn = L(il, "ffn_gate_inp.weight");
+        const std::string wsn = L(il, "ffn_gate_inp_shexp.weight");
+        const TensorInfo * tw = f.find(wn), * tws = f.find(wsn);
+        if (!tw || !tws) continue;
+        if (tw->ne[0] != E || tw->ne[1] != NE || tws->ne[0] != E) continue;
+        if (!read_f32(*tw, wf.data(), (size_t) NE * E) || !read_f32(*tws, wsf.data(), (size_t) E)) continue;
+        std::vector<uint8_t> packed(layer_b, 0u);
+        if (!q4_pack_router_bf16_host(wf.data(), wsf.data(), NE, E, (uint32_t *) packed.data())) continue;
+        q4_rb16_skip_.insert(wn);
+        const int dev = fixed_dev >= 0 ? fixed_dev : (split_ ? owner(il) : -1);
+        by_dev[dev].push_back({il, std::move(packed)});
+        ++packed_n;
+    }
+    for (auto & kv : by_dev) {
+        DevScope ds(kv.first);
+        const size_t total = kv.second.size() * layer_b;
+        DevBuf arena;
+        arena.alloc(total);
+        uint8_t * base = arena.as<uint8_t>();
+        for (size_t i = 0; i < kv.second.size(); ++i) {
+            const int il = kv.second[i].first;
+            uint8_t * dst = base + i * layer_b;
+            G9_CK(hipMemcpy(dst, kv.second[i].second.data(), layer_b, hipMemcpyHostToDevice));
+            q4_rb16_[il] = (const uint4 *) dst;
+        }
+        q4_rb16_arenas_.push_back(std::move(arena));
+    }
+    if (packed_n > 0 && !ts_rank_) {
+        const double fp32_mb = (double) ((size_t) packed_n * NE * E * 4) / (1024.0 * 1024.0);
+        const double bf16_mb = (double) ((size_t) packed_n * layer_b) / (1024.0 * 1024.0);
+        fprintf(stderr, "qwen4: G9_Q4_ROUTER_BF16=1: %d layers loaded directly as packed BF16 (%.1f MiB vs %.1f MiB FP32 + lazy copy; 0.0 ULP exact)\n",
+                packed_n, bf16_mb, fp32_mb);
+    }
+}
+
 Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) : Qwen35(f, c, o, nullptr) {}
 
 Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o, const TsRankArg * peer_of) : f_(f), c_(qwen_slice(f, c0)), o_(o) {
@@ -4121,21 +4272,45 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
                t.name.find(".ffn_up_exps.weight") != std::string::npos ||
                t.name.find(".ffn_down_exps.weight") != std::string::npos;
     };
-    if (o.share) w_.share(o.share->w_);
-    else w_.load(f, is_mat,
-        [&](const TensorInfo & t) {
-            if (ts_rank_ > 0 && !rs_ && (t.name == "output.weight" || t.name == "token_embd.weight")) return true;   // the head: rank 0
-            if (t.name == "token_embd.weight") return !tied;
-            if (clef_head(t)) return true;
-            if (t.name == "per_layer_token_embd.weight") return true;   // qwen4exp n-gram table: host mmap (a split model's file 2)
-            if (is_ec_tensor(t)) return true;   // loaded into ExpCache after KV / scratch sizing
-            if (t.name.rfind("blk.", 0) == 0) {   // G9_LAYERS: a block outside the slice is not loaded
-                const int b = slice_index(std::stoi(t.name.substr(4)));
-                if (b < 0 || ((!o.load_mtp || ext_head) && b >= n_trunk)) return true;   // ext_head: --mtp-file replaces the built-in head
-            }
-            return far_stage(t) >= 0;
-        }, true, cut, ts_rank_, (split_ || comm_ || use_exp_cache) ? std::set<std::string>{} : q4_r11_names(f, c), nullptr, comm_ ? comm_->n : 2);
-    for (int s = 0; s < home_; ++s) { DevScope d(stages_[s]->dev); stages_[s]->w.load(f, is_mat, [&](const TensorInfo & t) { return far_stage(t) != s; }); }
+    const Q4VramTightCfg vtight = Q4VramTightCfg::from_env();
+    std::function<V4Layout(const TensorInfo &)> hc_layout_fn;
+    if (c.qwen4 && vtight.hc_compact) {
+        hc_layout_fn = [](const TensorInfo & t) -> V4Layout {
+            if (t.name.find("hc_attn_down_inject.weight") != std::string::npos ||
+                t.name.find("hc_ffn_down_inject.weight") != std::string::npos)
+                return row_layout(t.type, t.ne[0], t.ne[1], t.ne[2] * t.ne[3]);
+            return weight_layout(t);
+        };
+        if (!ts_rank_) fprintf(stderr, "qwen4: G9_Q4_HC_COMPACT=1: storing hc_*_down_inject in compact ROW layout (-40.8 MiB/card vs 64-row padded v4)\n");
+    }
+    if (o.share) {
+        w_.share(o.share->w_);
+        q4_rb16_ = o.share->q4_rb16_;
+        q4_rb16_skip_ = o.share->q4_rb16_skip_;
+    } else {
+        q4_load_router_bf16(f, std::max(c.n_layer_all, c.n_layer + (drafter ? 1 : 0)), 0, c.n_layer, o.load_mtp && !ext_head, -1);
+        w_.load(f, is_mat,
+            [&](const TensorInfo & t) {
+                if (ts_rank_ > 0 && !rs_ && (t.name == "output.weight" || t.name == "token_embd.weight")) return true;   // the head: rank 0
+                if (t.name == "token_embd.weight") return !tied;
+                if (clef_head(t)) return true;
+                if (t.name == "per_layer_token_embd.weight") return true;   // qwen4exp n-gram table: host mmap (a split model's file 2)
+                if (is_ec_tensor(t)) return true;   // loaded into ExpCache after KV / scratch sizing
+                if (!q4_rb16_skip_.empty() && q4_rb16_skip_.count(t.name)) return true;   // loaded directly as packed BF16 (G9_Q4_ROUTER_BF16=1)
+                if (t.name.rfind("blk.", 0) == 0) {   // G9_LAYERS: a block outside the slice is not loaded
+                    const int b = slice_index(std::stoi(t.name.substr(4)));
+                    if (b < 0 || ((!o.load_mtp || ext_head) && b >= n_trunk)) return true;   // ext_head: --mtp-file replaces the built-in head
+                }
+                return far_stage(t) >= 0;
+            }, true, cut, ts_rank_, (split_ || comm_ || use_exp_cache) ? std::set<std::string>{} : q4_r11_names(f, c), hc_layout_fn, comm_ ? comm_->n : 2);
+    }
+    for (int s = 0; s < home_; ++s) {
+        DevScope d(stages_[s]->dev);
+        stages_[s]->w.load(f, is_mat, [&](const TensorInfo & t) {
+            if (!q4_rb16_skip_.empty() && q4_rb16_skip_.count(t.name)) return true;
+            return far_stage(t) != s;
+        }, true, nullptr, 0, {}, hc_layout_fn);
+    }
     lm9_load(o.share);
     if (!o.share && !c.moe && !c.qwen4 && !rs_) {   // G9_MV_PK16 (a shared instance copies the layouts, the matrices are the same)
         pk16_load(f, w_, o);
@@ -4226,9 +4401,16 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
         if (!mf_->find(pre + "nextn.eh_proj.weight")) throw std::runtime_error("qwen35: " + o.mtp_path + " has no " + pre + "nextn block");
         kernel_check(*mf_, [&](const TensorInfo & t) { return t.name.rfind(pre, 0) == 0; });
         if (o.share) mw_.share(o.share->mw_);
-        else mw_.load(*mf_, is_mat,   // the trunk rule (qwen4: the router and the hc norm gammas are arrays)
-                 [&](const TensorInfo & t) { return t.name.rfind(pre, 0) != 0; }, true,
-                 rs_ ? cut : std::function<TensorSlice(const TensorInfo &)>(), ts_rank_);
+        else {
+            q4_load_router_bf16(*mf_, nl, c.n_layer, c.n_layer, true, -1);
+            mw_.load(*mf_, is_mat,   // the trunk rule (qwen4: the router and the hc norm gammas are arrays)
+                 [&](const TensorInfo & t) {
+                     if (t.name.rfind(pre, 0) != 0) return true;
+                     if (!q4_rb16_skip_.empty() && q4_rb16_skip_.count(t.name)) return true;
+                     return false;
+                 }, true,
+                 rs_ ? cut : std::function<TensorSlice(const TensorInfo &)>(), ts_rank_, {}, hc_layout_fn);
+        }
         kv_k_[c.n_layer].alloc(kvr * c.n_head_kv * kv_rb_);
         kv_v_[c.n_layer].alloc(kvr * c.n_head_kv * kv_rb_);
         if (kvr_win) { kv_kf_[c.n_layer].alloc(kvr_win); kv_vf_[c.n_layer].alloc(kvr_win); }
@@ -4246,18 +4428,37 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
         }
     }
     const size_t E = c.n_embd, F = c.n_ff, NM = std::max((int) NMAX, (int) VMAX);
+    for (int il = 0; il < c.n_layer; ++il) n_recr_ += c.is_recr[il] ? 1 : 0;
+    mtp_on_ = (o.load_mtp && c.has_mtp) || drafter;
+    attn_old_ = !kvq8_ && !kv_rotor_ && (getenv("G9_ATTN_OLD") != nullptr || c.head_dim != 256 || c.n_head / c.n_head_kv > 8);
+    const size_t ap_nch = kv_rotor_ ? std::max<size_t>((size_t) attn_nch(), (size_t) KV_ROTOR_MAX_CHUNKS) : (size_t) attn_nch();
+    qsa_dense_ = c.qwen4 && getenv("G9_QSA_DENSE") && atoi(getenv("G9_QSA_DENSE"));
+    const bool qsa_will_on = c.qwen4 && c.idx_pool > 0 && o.n_ctx > (c.idx_topk + c.idx_pool - 1) && !qsa_dense_ && !(getenv("G9_QSA") && atoi(getenv("G9_QSA")) == 0);
+    const bool idx_will_on = c.qwen4 && c.idx_pool > 0 && (qsa_will_on || (getenv("G9_QSA_IDX") && atoi(getenv("G9_QSA_IDX"))));
+    const bool kvh_will_on = qsa_will_on && (o.kv_host || qsa_kv_host_env());
+    const size_t qsa_qg_v = (size_t) qsa_group();
+    const int rd_env = getenv("G9_QSA_RD") ? std::max(0, atoi(getenv("G9_QSA_RD"))) : 512;
+    const size_t qsa_ag_v = (kvq8_ || kv_rotor_ || rd_env == 0) ? 0u : (kvh_will_on ? qsa_qg_v : (size_t) std::max(rd_env, (int) qsa_qg_v));
+    auto make_q4_spec = [&](size_t nb_v, size_t pm_v) {
+        Q4ScratchSpec sp{};
+        sp.NB = nb_v; sp.pm = pm_v; sp.NM = NM; sp.BMAX = BMAX;
+        sp.E = E; sp.HW = c.hcw(); sp.hc = (size_t) c.hc; sp.hc_rank = (size_t) c.hc_rank;
+        sp.F = F; sp.FX = (size_t) c.expert_ff; sp.K_exp = (size_t) c.n_expert_used; sp.n_expert = (size_t) c.n_expert;
+        sp.conv_dim = (size_t) c.conv_dim(); sp.ssm_inner = (size_t) c.ssm_inner; sp.key_dim = (size_t) c.key_dim();
+        sp.ssm_v_heads = (size_t) c.ssm_v_heads; sp.ssm_state = (size_t) c.ssm_state;
+        sp.n_head = (size_t) c.n_head; sp.n_head_kv = (size_t) c.n_head_kv; sp.head_dim = (size_t) hd;
+        sp.idx_heads = (size_t) c.idx_heads; sp.idx_dim = (size_t) c.idx_dim; sp.idx_pool = (size_t) c.idx_pool; sp.idx_topk = (size_t) c.idx_topk;
+        sp.n_ctx = (size_t) o.n_ctx; sp.ap_nch = ap_nch; sp.qsa_qg = qsa_qg_v; sp.qsa_ag = qsa_ag_v;
+        sp.rs = rs_; sp.moe = c.moe; sp.gate_up_merged = c.gate_up_merged;
+        sp.has_ple = c.ple_layer >= 0; sp.idx_on = idx_will_on; sp.qsa_on = qsa_will_on;
+        return sp;
+    };
     size_t free0 = 0, tot0 = 0;
     G9_CK(hipMemGetInfo(&free0, &tot0));
     pm_ = getenv("G9_PCHUNK") ? atoi(getenv("G9_PCHUNK")) : o.prefill_chunk;
     if (getenv("G9_PF_MIN")) pf_min_ = atoi(getenv("G9_PF_MIN"));
     if (pm_ > 0 && pm_ <= (int) NMAX) pm_ = 0;
-    if (pm_ > 0 && !o.reader && !getenv("G9_PCHUNK")) {   // (a reader keeps the main instance's chunk: the server checked the room) shrink the chunk until its buffers fit next to the KV cache (+ 1.5 GB spare)
-        const size_t hdz = c.head_dim, row = 4 * (6 * E + c.conv_dim() + 2 * c.ssm_inner + 5 * c.n_head * hdz + 2 * c.n_head_kv * hdz + 3 * F +
-                           2 * c.key_dim() + 2 * c.ssm_v_heads * c.ssm_state) + 2 * q8_bytes(std::max<int64_t>(F, 2 * E)) + 2 * (F + 2 * F);
-        // MoE: K expert rows a token, up to 7 padding rows an expert; the widest GEMM is then an input projection
-        const size_t mrow = (size_t) c.n_expert_used * c.moe_row_bytes() + c.moe_token_bytes();
-        const size_t FW = c.moe ? std::max<size_t>({F, (size_t) c.conv_dim(), (size_t) 2 * c.n_head * hdz}) : F;
-        const size_t fixed = 2 * (2 * FW * E * 2) + (512u << 20) + (size_t) 7 * c.n_expert * c.moe_row_bytes();   // two fp16 weight slots (gate + up) + attention scores
+    if (pm_ > 0 && !o.reader && !getenv("G9_PCHUNK")) {   // (a reader keeps the main instance's chunk: the server checked the room) shrink the chunk until its buffers fit
         size_t fr = 0, tot = 0;
         G9_CK(hipMemGetInfo(&fr, &tot));
         if (stages_.size() > 2 || (split_ && stages_[0]->dev == dev_home_))   // every stage makes these buffers: its card's room, shared by the stages on it
@@ -4267,88 +4468,149 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
                 G9_CK(hipMemGetInfo(&f1, &t1));
                 fr = std::min(fr, f1 / (size_t) std::count_if(stages_.begin(), stages_.end(), [&](const std::unique_ptr<Stage> & x) { return x->dev == T->dev; }));
             }
-        // fit.cpp allows 512 MiB spare + 384 MiB miscellaneous. After the sole
-        // slot's KV allocation keep 1 GiB beyond estimated prefill buffers.
-        const char * fit_chunk = getenv("G9_Q4_FIT_CHUNK");
-        const bool single = c.qwen4 && !split_ && !comm_ && !rs_ && !kvh_ &&
-                            o.n_slots == 1 && o.dflash_path.empty() && !o.load_mtp;
-        const size_t reserve_mb = single && (!fit_chunk || atoi(fit_chunk)) ? 1024 : 1536;
-        while (pm_ > 2 * (int) NMAX && (size_t) pm_ * (row + mrow) + fixed + (reserve_mb << 20) > fr) pm_ /= 2;
-        if (pm_ != o.prefill_chunk || single)
-            fprintf(stderr, "prefill: chunk %d -> %d tokens (free %zu MiB, fixed %zu MiB, %zu bytes/token, reserve %zu MiB)\n",
-                    o.prefill_chunk, pm_, fr >> 20, fixed >> 20, row + mrow, reserve_mb);
+        if (c.qwen4) {
+            const char * fit_chunk = getenv("G9_Q4_FIT_CHUNK");
+            const bool single = !split_ && !comm_ && !rs_ && !kvh_will_on &&
+                                o.n_slots == 1 && o.dflash_path.empty() && !o.load_mtp;
+            const size_t reserve_mb = vtight.vram_tight ? 512 : (single && (!fit_chunk || atoi(fit_chunk)) ? 1024 : 1536);
+            int n_attn_cnt = 0;
+            for (int il = 0; il < nl; ++il) if (kv_k_[il].n) ++n_attn_cnt;
+            const size_t ip_tot = idx_will_on ? q4_ip_total_bytes(n_attn_cnt, o.n_ctx, c.idx_pool, c.idx_dim, qsa_ip_q8_env()) : 0u;
+            const bool ip_host_est = q4_should_use_ip_host(vtight.ip_host, kvh_will_on, fr, ip_tot);
+            const size_t extra_fix = (idx_will_on && !ip_host_est ? ip_tot : 0u) +
+                                     (idx_will_on ? (size_t) n_attn_cnt * (size_t) (kvh_will_on ? 2 * qsa_half(o) : o.n_ctx) * c.idx_dim * 2u : 0u);
+            Q4VramTightCfg pcfg = vtight;
+            if (split_) pcfg.scratch_alias = false;
+            const Q4ChunkBudget cb = q4_choose_prefill_chunk(make_q4_spec((size_t) pm_, (size_t) pm_), pcfg, pm_, fr,
+                                                             reserve_mb << 20, mtp_on_, (size_t) c.n_vocab, (size_t) n_recr_, extra_fix);
+            pm_ = cb.chosen_pm;
+            if (pm_ != o.prefill_chunk || single || vtight.vram_tight)
+                fprintf(stderr, "prefill: chunk %d -> %d tokens (free %zu MiB, scratch %zu MiB [%s], dedicated %zu MiB, gemm %zu MiB, reserve %zu MiB)\n",
+                        o.prefill_chunk, pm_, fr >> 20, cb.scratch_bytes >> 20, pcfg.scratch_alias ? "aliased" : "unaliased",
+                        cb.dedicated_bytes >> 20, cb.gemm_fixed_bytes >> 20, reserve_mb);
+        } else {
+            const size_t hdz = c.head_dim, row = 4 * (6 * E + c.conv_dim() + 2 * c.ssm_inner + 5 * c.n_head * hdz + 2 * c.n_head_kv * hdz + 3 * F +
+                               2 * c.key_dim() + 2 * c.ssm_v_heads * c.ssm_state) + 2 * q8_bytes(std::max<int64_t>(F, 2 * E)) + 2 * (F + 2 * F);
+            const size_t mrow = (size_t) c.n_expert_used * c.moe_row_bytes() + c.moe_token_bytes();
+            const size_t FW = c.moe ? std::max<size_t>({F, (size_t) c.conv_dim(), (size_t) 2 * c.n_head * hdz}) : F;
+            const size_t gslots = vtight.gemm_1slot ? 1u : 2u;
+            const size_t fixed = gslots * (2 * FW * E * 2) + (512u << 20) + (size_t) 7 * c.n_expert * c.moe_row_bytes();
+            const size_t reserve_mb = vtight.vram_tight ? 512 : 1536;
+            while (pm_ > 2 * (int) NMAX && (size_t) pm_ * (row + mrow) + fixed + (reserve_mb << 20) > fr) pm_ /= 2;
+            if (pm_ != o.prefill_chunk)
+                fprintf(stderr, "prefill: chunk %d -> %d tokens (free %zu MiB, fixed %zu MiB, %zu bytes/token, reserve %zu MiB)\n",
+                        o.prefill_chunk, pm_, fr >> 20, fixed >> 20, row + mrow, reserve_mb);
+        }
     }
     if (pm_ > 0) gemm_ = std::make_unique<Gemm>(st_, o.reader);
     const size_t NB = std::max<size_t>(std::max<size_t>(NM, BMAX), pm_);   // rows of the token-row buffers
-    xres_[0].alloc(NB * E * 4); xres_[1].alloc(NB * E * 4); xn_.alloc(NB * E * 4); t_.alloc(NB * E * 4);
+    if (!c.qwen4) { xres_[0].alloc(NB * E * 4); xres_[1].alloc(NB * E * 4); }
+    xn_.alloc(NB * E * 4); t_.alloc(NB * E * 4);
     const int64_t QK = std::max<int64_t>({(int64_t) F, 2 * (int64_t) E, (int64_t) c.n_head * hd, c.qwen4 ? (int64_t) c.hcw() : 0});   // qwen4: the mixers' K = hc E
     q8_.alloc(NB * q8_bytes(QK) + 64);
     q8b_.alloc(NB * q8_bytes(QK) + 64);
-    qkv_.alloc(NB * c.conv_dim() * 4); co_.alloc(c.conv_dim() * 4);
-    z_.alloc(NB * c.ssm_inner * 4); go_.alloc(c.ssm_inner * 4); gn_.alloc(NB * std::max(c.ssm_inner, c.n_head * hd) * 4);
-    if (rs_) rsj_.alloc(NB * 2 * std::max(c.ssm_inner, c.n_head * hd) * 4);
+    co_.alloc(c.conv_dim() * 4);
+    go_.alloc(c.ssm_inner * 4);
     rsg_alloc();   // qwen4_rsgdn.inc (G9_RS_GDN_P4)
     beta_.alloc(16 * c.ssm_v_heads * 4); alpha_.alloc(16 * c.ssm_v_heads * 4);   // up to 16 split-K partials
     g_.alloc(c.ssm_v_heads * 4); b_.alloc(c.ssm_v_heads * 4);
-    qg_.alloc(NB * 2 * c.n_head * hd * 4); kk_.alloc(NB * c.n_head_kv * hd * 4); vv_.alloc(NB * c.n_head_kv * hd * 4);
-    q_.alloc(NB * c.n_head * hd * 4); gate_.alloc(NB * c.n_head * hd * 4); ao_.alloc(NB * c.n_head * hd * 4);
-    fg_.alloc(NB * F * 4); fu_.alloc(NB * F * 4); fh_.alloc(NB * F * 4);
-    if (c.moe) {
-        const size_t K = c.n_expert_used, FX = c.expert_ff;
-        mnb_ = (int) NB;
-        mrows_max_ = (int) (NB * K + (size_t) 7 * c.n_expert);   // a prefill chunk: each expert's rows padded to 8
-        mlog_.alloc(NB * c.n_expert * 4);
-        msel_.alloc((2 * NB * K + NB) * 4 + 64);
-        myq_.alloc(q8_bytes((int64_t) mrows_max_ * E) + 64);
-        if (c.gate_up_merged) mg_.alloc((size_t) mrows_max_ * 2 * FX * 4);   // gate_up rows of 2 F
-        else { mg_.alloc((size_t) mrows_max_ * FX * 4); mu_.alloc((size_t) mrows_max_ * FX * 4); }
-        mhq_.alloc(q8_bytes((int64_t) mrows_max_ * FX) + 64);
-        mdn_.alloc((size_t) mrows_max_ * E * 4);
-        msh_.alloc(NB * E * 4);
-        mrow_.alloc(((size_t) 7 * mrows_max_ + NB * K + 4) * 4);   // + 4 counts (k_moe_group)   // row -> token, slot -> row, 3 item lists (<= 2 mrows_max_ ints each)
-        moe_check_ = getenv("G9_MOE_CHECK") != nullptr;
+    q4_scratch_alias_ = c.qwen4 && !split_ && vtight.scratch_alias;
+    if (q4_scratch_alias_) {
+        // G9_Q4_SCRATCH_ALIAS=1: 256-byte-aligned phase-aliased scratch arena (fixed device addresses -> 100% HIP-graph safe).
+        // Phases 0 (HC mixer), 1 (PLE, excl. pn_), 2a (GDN), 2b (Attn+QSA, sub-aliasing attn_part/qpart), 3 (MoE FFN).
+        q4_scratch_plan_ = q4_plan_scratch_arena(make_q4_spec(NB, (size_t) pm_));
+        const Q4ScratchPlan & P = q4_scratch_plan_;
+        q4_pf_arena_.alloc(P.arena_bytes);
+        uint8_t * const ab = q4_pf_arena_.as<uint8_t>();
+        auto bind = [&](Q4Buf & b, const Q4Slice & sl) { if (sl.bytes) b.alias(ab, sl.off, sl.bytes); };
+        bind(hxn_, P.hxn); bind(hli_, P.hli); bind(hlo2_, P.hlo2); bind(hgate_, P.hgate);
+        bind(pemb_, P.pemb); bind(pkey_, P.pkey); bind(pval_, P.pval); bind(pg_, P.pg);
+        bind(rsj_, P.rsj);
+        bind(qkv_, P.qkv); bind(z_, P.z); bind(gn_, P.gn); bind(gpf_, P.gpf);
+        bind(qg_, P.qg); bind(kk_, P.kk); bind(vv_, P.vv); bind(q_, P.q); bind(gate_, P.gate); bind(ao_, P.ao);
+        bind(kidx_, P.kidx); bind(qir_, P.qir); bind(qiq_, P.qiq); bind(qsc_, P.qsc); bind(qsel_, P.qsel);
+        bind(attn_part_, P.attn_part); bind(qpart_, P.qpart);
+        bind(fg_, P.fg); bind(fu_, P.fu); bind(fh_, P.fh);
+        if (c.moe) {
+            mnb_ = (int) NB;
+            mrows_max_ = (int) (NB * c.n_expert_used + (size_t) 7 * c.n_expert);
+            bind(mlog_, P.mlog); bind(msel_, P.msel); bind(myq_, P.myq); bind(mg_, P.mg); bind(mu_, P.mu);
+            bind(mhq_, P.mhq); bind(mdn_, P.mdn); bind(msh_, P.msh); bind(mrow_, P.mrow);
+            moe_check_ = getenv("G9_MOE_CHECK") != nullptr;
+        }
+        if (!ts_rank_ && !o.reader) {
+            constexpr double M = 1024.0 * 1024.0;
+            fprintf(stderr, "qwen4: G9_Q4_SCRATCH_ALIAS=1: phase arena %.1f MiB (saved %.1f MiB/card vs %.1f MiB unaliased; P0=%.1f P1=%.1f P2a=%.1f P2b=%.1f P3=%.1f MiB)\n",
+                    P.arena_bytes / M, P.saved_bytes / M, P.unaliased_bytes / M,
+                    P.phase0_bytes / M, P.phase1_bytes / M, P.phase2a_bytes / M, P.phase2b_bytes / M, P.phase3_bytes / M);
+        }
+    } else {
+        qkv_.alloc(NB * c.conv_dim() * 4);
+        z_.alloc(NB * c.ssm_inner * 4); gn_.alloc(NB * std::max(c.ssm_inner, c.n_head * hd) * 4);
+        if (rs_) rsj_.alloc(NB * 2 * std::max(c.ssm_inner, c.n_head * hd) * 4);
+        qg_.alloc(NB * 2 * c.n_head * hd * 4); kk_.alloc(NB * c.n_head_kv * hd * 4); vv_.alloc(NB * c.n_head_kv * hd * 4);
+        q_.alloc(NB * c.n_head * hd * 4); gate_.alloc(NB * c.n_head * hd * 4); ao_.alloc(NB * c.n_head * hd * 4);
+        fg_.alloc(NB * F * 4); fu_.alloc(NB * F * 4); fh_.alloc(NB * F * 4);
+        if (c.moe) {
+            const size_t K = c.n_expert_used, FX = c.expert_ff;
+            mnb_ = (int) NB;
+            mrows_max_ = (int) (NB * K + (size_t) 7 * c.n_expert);   // a prefill chunk: each expert's rows padded to 8
+            mlog_.alloc(NB * c.n_expert * 4);
+            msel_.alloc((2 * NB * K + NB) * 4 + 64);
+            myq_.alloc(q8_bytes((int64_t) mrows_max_ * E) + 64);
+            if (c.gate_up_merged) mg_.alloc((size_t) mrows_max_ * 2 * FX * 4);   // gate_up rows of 2 F
+            else { mg_.alloc((size_t) mrows_max_ * FX * 4); mu_.alloc((size_t) mrows_max_ * FX * 4); }
+            mhq_.alloc(q8_bytes((int64_t) mrows_max_ * FX) + 64);
+            mdn_.alloc((size_t) mrows_max_ * E * 4);
+            msh_.alloc(NB * E * 4);
+            mrow_.alloc(((size_t) 7 * mrows_max_ + NB * K + 4) * 4);   // + 4 counts (k_moe_group)   // row -> token, slot -> row, 3 item lists (<= 2 mrows_max_ ints each)
+            moe_check_ = getenv("G9_MOE_CHECK") != nullptr;
+        }
+        if (pm_ > 0) gpf_.alloc((size_t) pm_ * (2 * c.key_dim() + 2 * c.ssm_v_heads * c.ssm_state + 2 * c.ssm_v_heads) * 4);   // GDN prefill q k v g out
+        attn_part_.alloc(ap_nch * std::max<size_t>(NM, BMAX) * c.n_head * (c.head_dim + 2) * 4);   // k_attn_split(q) / kv_rotor: <= ap_nch chunks
     }
     logits_.alloc(std::max<size_t>(NM, BMAX) * c.n_vocab * 4);
     const size_t HW = c.qwen4 ? c.hcw() : E;   // an MTP h row
     hbuf_.alloc(NB * HW * 4);
-    if (pm_ > 0) gpf_.alloc((size_t) pm_ * (2 * c.key_dim() + 2 * c.ssm_v_heads * c.ssm_state + 2 * c.ssm_v_heads) * 4);   // GDN prefill q k v g out
     {   // forward_n / commit scratch: per recurrent layer k / v / gates and the qkv rows of NMAX tokens
         const size_t SV = c.ssm_state, H = c.ssm_v_heads, Hk = c.ssm_k_heads;
         gsv_per_ = NM * (Hk * SV + H * SV + 2 * H); qkvs_per_ = NM * (c.conv_dim() + (c.qwen4 ? c.ssm_inner : 0));
-        for (int il = 0; il < c.n_layer; ++il) n_recr_ += c.is_recr[il] ? 1 : 0;
         gsv_.alloc(gsv_per_ * n_recr_ * 4); qkvs_.alloc(qkvs_per_ * n_recr_ * 4);
         nr_home_ = build_commit_table(ssm_, conv_, cl_, split_, c.n_layer);
     }
-    mtp_on_ = (o.load_mtp && c.has_mtp) || drafter;
     if (mtp_on_) fprintf(stderr, "qwen35: MTP head: %s%s\n", drafter ? o.mtp_path.c_str() : "built-in",
                          ext_head ? " (a separate file; the built-in head is not loaded)" : "");
-    if (mtp_on_) { mtpe_.alloc(NB * E * 4); cat_.alloc(NB * (c.qwen4 ? c.hc : 1) * 2 * E * 4); mtph_.alloc(HW * 4); mtplog_.alloc((size_t) c.n_vocab * 4); }
+    // mtpe_ and cat_ only need max(NM, BMAX) = 24 tokens (-70.3 MiB/card at NB=1024); prefill MTP chunks eh_proj in mtp_cap slices.
+    const size_t mtp_cap = std::max<size_t>(NM, BMAX);
+    if (mtp_on_) { mtpe_.alloc(mtp_cap * E * 4); cat_.alloc(mtp_cap * (c.qwen4 ? c.hc : 1) * 2 * E * 4); mtph_.alloc(HW * 4); mtplog_.alloc((size_t) c.n_vocab * 4); }
     hpend_.alloc(HW * 4); hcat_.alloc(NB * HW * 4);
     tkv_.alloc(((size_t) ((c.n_vocab + 4095) / 4096) + 1) * 512 * 4); tki_.alloc(((size_t) ((c.n_vocab + 4095) / 4096) + 1) * 512 * 4);
     const bool direct_tk = !getenv("G9_DIRECT_COMBO") || atoi(getenv("G9_DIRECT_COMBO"));
     G9_CK(hipHostMalloc((void **) &tk_host_, 1024 * 4, direct_tk ? (hipHostMallocMapped | hipHostMallocCoherent) : hipHostMallocDefault));
     if (direct_tk) G9_CK(hipHostGetDevicePointer((void **) &tk_mapped_, tk_host_, 0));
-    scores_.alloc((size_t) c.n_head * o.n_ctx * 4);
-    const size_t ap_nch = kv_rotor_ ? std::max<size_t>((size_t) attn_nch(), (size_t) KV_ROTOR_MAX_CHUNKS) : (size_t) attn_nch();
-    attn_part_.alloc(ap_nch * std::max<size_t>(NM, BMAX) * c.n_head * (c.head_dim + 2) * 4);   // k_attn_split(q) / kv_rotor: <= ap_nch chunks
-    attn_old_ = !kvq8_ && !kv_rotor_ && (getenv("G9_ATTN_OLD") != nullptr || c.head_dim != 256 || c.n_head / c.n_head_kv > 8);
+    if (attn_old_) scores_.alloc((size_t) c.n_head * o.n_ctx * 4);   // only read when attn_old_ is true (-32 MiB/card at 1M ctx)
     hrow_.resize(NB * E);
     if (c.qwen4) {
         const size_t HC = c.hc, NL = (size_t) (c.hc_rank + c.hc + 63) / 64 * 64;   // down_inject rows (v4: padded to 64)
-        hres_.alloc(NB * HW * 4); hxn_.alloc(NB * HW * 4); hli_.alloc(std::max<size_t>(NB, 16 * std::max<size_t>(NM, BMAX)) * NL * 4); hlo2_.alloc(NB * c.hc_rank * 4);   // hli_: <= 16 split-K partials of NMAX tokens
-        hgate_.alloc(NB * HW * 4); hinj_.alloc(2 * NB * HC * 4);   // 2 halves (q4_inj)
+        hres_.alloc(NB * HW * 4); hinj_.alloc(2 * NB * HC * 4);   // 2 halves (q4_inj)
+        if (!q4_scratch_alias_) {
+            hxn_.alloc(NB * HW * 4); hli_.alloc(std::max<size_t>(NB, 16 * std::max<size_t>(NM, BMAX)) * NL * 4);
+            hlo2_.alloc(NB * c.hc_rank * 4); hgate_.alloc(NB * HW * 4);
+        }
         if (c.ple_layer >= 0) {
             DevScope ds(owner(c.ple_layer));   // PLE buffers and its conv history: the PLE layer's card (not swapped)
             const size_t HN = (size_t) (c.ple_conv - 1) * c.ple_ngram;
-            pemb_.alloc(NB * E * 4); pkey_.alloc(NB * HW * 4); pval_.alloc(NB * E * 4); pg_.alloc(NB * HW * 4); pn_.alloc(NB * HW * 4);
+            if (!q4_scratch_alias_) {
+                pemb_.alloc(NB * E * 4); pkey_.alloc(NB * HW * 4); pval_.alloc(NB * E * 4); pg_.alloc(NB * HW * 4);
+            }
+            pn_.alloc(NB * HW * 4);
             pconv_.alloc(2 * HN * HW * 4);
             prow_.resize(NB * E);
         }
-        qsa_dense_ = getenv("G9_QSA_DENSE") && atoi(getenv("G9_QSA_DENSE"));
         if (c.idx_pool > 0) {
             idx_on_ = getenv("G9_QSA_IDX") && atoi(getenv("G9_QSA_IDX"));
             ik_.resize(nl); ip_.resize(nl);
-            kidx_.alloc(NB * c.idx_dim * 4);
+            if (!q4_scratch_alias_) kidx_.alloc(NB * c.idx_dim * 4);
             qsa_init(o, NB);   // qwen4_qsa.inc: indexer cache, selection buffers, host KV
         }
     }
@@ -4403,7 +4665,14 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
             if (pconv_.n) { DevScope ds(split_ ? owner(c.ple_layer) : -1); S.pconv.alloc(pconv_.n); G9_CK(hipMemset(S.pconv.p, 0, S.pconv.n)); }
             S.pcp = 0;
             S.ptok.assign(std::max(0, c.ple_ngram - 1), -1);
-            same(ik_, S.ik); same(ip_, S.ip);
+            same(ik_, S.ik);
+            if (qsa_ip_host_) {
+                (void) qsa_ip_alloc_host(o.n_ctx, S.hip, S.ip);
+            } else {
+                S.ip.resize(ip_.size());
+                for (size_t i = 0; i < ip_.size(); ++i)
+                    if (ip_[i].n) { DevScope ds(split_ ? owner((int) i) : -1); S.ip[i].alloc(ip_[i].n); G9_CK(hipMemset(S.ip[i].p, 0, S.ip[i].n)); }
+            }
         }
         if (kvh_) { kvh_swap(S); (void) kvh_alloc(o.n_ctx); kvh_swap(S); }   // host KV: each slot its own rows and cache tables
         if (split_) {   // each card's layers in its own table, with that card's scratch
@@ -5341,14 +5610,15 @@ void Qwen35::layer_moe(int il, int nt) {
     // row split: this card's half of the routed experts' rows (the trunk's; the MTP block's when G9_RS_MTP cut them)
     const bool rs = rs_ && (il < c.n_layer || (!c.gate_up_merged && M(L(il, "ffn_gate_exps.weight")).L.N == F / 2));
     if (rs && nt <= mv_cols_) {
-        if (!q4_moe_rs(il, nt)) {
+        if (q4_moe_rs(il, nt)) return;
+        if (il < c.n_layer) {
             auto ty = [&](const char * n) { return std::string(ggml_type_name(M(L(il, n)).L.type)); };
             throw std::runtime_error("row split: these expert types are not supported: " + L(il, "") + " gate " + ty("ffn_gate_exps.weight") + ", up " +
                                      ty("ffn_up_exps.weight") + ", down " + ty("ffn_down_exps.weight"));
         }
-        return;
+        // il >= c.n_layer (MTP block, e.g. non-Q8_0 shared expert): fall through to sharded rs+fcol layer_moe path below.
     }
-    if (c.qwen4 && q4_moe(il, nt)) return;
+    if (!rs && c.qwen4 && q4_moe(il, nt)) return;
     // G9_RS_FFN_COL (tsplit.inc rs_fcol): the down holds this card's half of the columns for every row; its partial
     // outputs are summed (rs_ksum) instead of the SwiGLU halves joined before it and the output halves after it
     const bool fcol = rs && M(L(il, "ffn_down_exps.weight")).L.K == F / 2;
@@ -5356,8 +5626,9 @@ void Qwen35::layer_moe(int il, int nt) {
     // row split: SwiGLU writes this card's half rows to myq_ (free by then), both halves meet in mhq_
     block_q8_1 * hql = (block_q8_1 *) (rs ? myq_.p : mhq_.p);
     auto hjoin = [&](int n) { if (rs && !fcol) { part(PFFN); comm_->join(ts_rank_, myq_.p, Fr / 32 * 9, mhq_.p, F / 32 * 9, Fr / 32 * 9, n, st_); part(PJOIN); } };
-    const float * Wr32 = c.qwen4 ? Vv(L(il, "ffn_gate_inp.weight")) : nullptr;   // qwen4: raw fp32 rows (k_router_f32)
-    const DevMat * Wrp = Wr32 ? nullptr : &M(L(il, "ffn_gate_inp.weight"));
+    const uint4 * Wrb = c.qwen4 ? q4_rb16(il) : nullptr;   // direct packed BF16 router (G9_Q4_ROUTER_BF16=1)
+    const float * Wr32 = (c.qwen4 && !Wrb) ? Vv(L(il, "ffn_gate_inp.weight")) : nullptr;   // qwen4: raw fp32 rows (k_router_f32)
+    const DevMat * Wrp = (Wr32 || Wrb) ? nullptr : &M(L(il, "ffn_gate_inp.weight"));
     if (Wrp && Wrp->quant()) throw std::runtime_error("qwen35: a quantized router (ffn_gate_inp) is not supported");
     // gate / up: separate (Wg, Wu) or merged (Wg = ffn_gate_up_exps, 2 F rows an expert, gate first; Wu unused): one
     // launch writes both, g / u rows 2 F apart in mg_
@@ -5380,7 +5651,12 @@ void Qwen35::layer_moe(int il, int nt) {
     if (q8_src_ != x) { quantize_q8_1(x, q8_.p, E, nt, st_); q8_src_ = x; }
     // 1. router logits in fp32 (the file's fp32 / bf16 weights; an fp16 GEMM could reorder near ties), softmax top K
     static const bool rgemm = !getenv("G9_ROUTER_GEMM") || atoi(getenv("G9_ROUTER_GEMM")) != 0;   // prefill: tiled GEMM router (0: the matvec, A/B)
-    if (Wr32 && rgemm && nt > mv_cols_ && E % 32 == 0)
+    if (Wrb && rgemm && nt > mv_cols_ && E % 512 == 0 && NE % 4 == 0 && !(((uintptr_t) x | (uintptr_t) mlog_.p) & 15)) {
+        const dim3 g64((NE + 63) / 64, (nt + 63) / 64);
+        k_router_gemm_bf16<<<g64, 256, 0, st_>>>(Wrb, x, E, NE, nt, mlog_.as<float>());
+    } else if (Wrb) {
+        k_router_bf16<<<dim3((NE + 3) / 4, nt), 256, 0, st_>>>(Wrb, x, E, NE, mlog_.as<float>());
+    } else if (Wr32 && rgemm && nt > mv_cols_ && E % 32 == 0)
     {   // G9_ROUTER_T=64: 64 x 64 tiles; default 32 x 32 (same sums, 4x the blocks: 256 experts x 512 tokens was 32 blocks)
         static const int rt = getenv("G9_ROUTER_T") ? atoi(getenv("G9_ROUTER_T")) : 32;   // G9_ROUTER_PF=0: no tile prefetch
         static const bool rpf = !getenv("G9_ROUTER_PF") || atoi(getenv("G9_ROUTER_PF")) != 0;
@@ -5414,8 +5690,11 @@ void Qwen35::layer_moe(int il, int nt) {
             if (!mv_q8_ids(Wg, ids, nz, y, yz, gp, GS, st_)) throw nogk(Wg);
             if (!mrg && !mv_q8_ids(Wu, ids, nz, y, yz, up, GS, st_)) throw nogk(Wu);
         }
-        k_swiglu_q8<<<dim3((F + 255) / 256, nz), 256, 0, st_>>>(gp, up, F, GS, (block_q8_1 *) mhq_.p);
-        if (!mv_q8_ids(Wd, ids, nz, mhq_.p, F / QK8, mdn_.as<float>(), E, st_)) throw nogk(Wd);
+        block_q8_1 * const hq_out = (rs && !fcol) ? hql : (block_q8_1 *) mhq_.p;
+        k_swiglu_q8<<<dim3((Fr + 255) / 256, nz), 256, 0, st_>>>(gp, up, Fr, GS, hq_out);
+        if (rs && !fcol) hjoin(nz);
+        const int64_t dk = fcol ? Fr : F;
+        if (!mv_q8_ids(Wd, ids, nz, mhq_.p, dk / QK8, mdn_.as<float>(), Er, st_)) throw nogk(Wd);
         // debug: each slot against one mv_q8 of its expert, same inputs; the first one-token step of each layer (a prompt
         // runs through prefill / forward_n, so n_past_ is never 0 here in practice)
         // (not with ExpCache: mv_q8 reads W.d, which cached experts do not have)
@@ -5565,10 +5844,14 @@ void Qwen35::layer_moe(int il, int nt) {
             shx = true;
         }
     }
+    // G9_RS_SHEXP=1: each card holds half of the shared expert's hidden channels (512->256), so both cards compute
+    // their partial msh_ over all nt tokens and add it before the existing rs_ksum all-reduce (zero extra PCIe sync).
+    const int sh_full_f = c.shexp_ff > 0 ? c.shexp_ff : F;
+    const bool shcol = fcol && M(L(il, "ffn_up_shexp.weight")).L.N == sh_full_f / 2 && M(L(il, "ffn_down_shexp.weight")).L.K == sh_full_f / 2;
     // a prefill chunk whose two partial outputs are summed below: the shared expert of half of the tokens a card (G9_RS_SHX=0: all of them
-    // on both, rank 0's used)
+    // on both, rank 0's used; skipped when shcol already splits shared expert 50/50 by hidden channels across both cards)
     static const bool shh = !getenv("G9_RS_SHX") || atoi(getenv("G9_RS_SHX")) != 0;
-    if (!shx && fcol && shh && nt / 2 > mv_cols_) {
+    if (!shx && !shcol && fcol && shh && nt / 2 > mv_cols_) {
         const int th = nt / 2, t0 = ts_rank_ ? th : 0, nh = ts_rank_ ? nt - th : th;
         const std::string sgn = L(il, "ffn_gate_shexp.weight"), sun = L(il, "ffn_up_shexp.weight"), sdn = L(il, "ffn_down_shexp.weight");
         const int FS = (int) M(sun).L.N, nf = nh * FS;
@@ -5589,10 +5872,11 @@ void Qwen35::layer_moe(int il, int nt) {
     }
     if (!shx) ffn_dense(il, nt, "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight", msh_.as<float>());
     const int eo = rs && !fcol ? ts_rank_ * Er : 0;
+    const float * const sh_ptr = (fcol && !shcol && ts_rank_) ? nullptr : msh_.as<float>() + eo;
     if (moe_glue() && Er % 4 == 0 && E % 4 == 0 && K <= 8)
-        k_moe_out_s7<<<dim3((Er + 1023) / 1024, nt), 256, 0, st_>>>(mdn_.as<float>(), K, Er, wts, srow, fcol && ts_rank_ ? nullptr : msh_.as<float>() + eo, sg,
+        k_moe_out_s7<<<dim3((Er + 1023) / 1024, nt), 256, 0, st_>>>(mdn_.as<float>(), K, Er, wts, srow, sh_ptr, sg,
                                                                     t_.as<float>() + eo, E);
-    else k_moe_out<<<dim3((Er + 255) / 256, nt), 256, 0, st_>>>(mdn_.as<float>(), K, Er, wts, srow, fcol && ts_rank_ ? nullptr : msh_.as<float>() + eo, sg,
+    else k_moe_out<<<dim3((Er + 255) / 256, nt), 256, 0, st_>>>(mdn_.as<float>(), K, Er, wts, srow, sh_ptr, sg,
                                                                 t_.as<float>() + eo, E);
     if (fcol) { rs_ksum(nt); return; }
     if (rs) { part(PFFN); comm_->join(ts_rank_, t_.as<float>() + eo, E, t_.p, E, Er, nt, st_); part(PJOIN); }
@@ -6727,17 +7011,22 @@ const float * Qwen35::mtp(const float * h, const int32_t * toks, int n, int pos0
     if (!mtp_on_) throw std::runtime_error("qwen35: no MTP head loaded");
     if (n < 1 || n > std::max(NMAX, pm_)) throw std::runtime_error("qwen35: mtp 1..NMAX (prefill: chunk) pairs");
     if (!embd) { for (int i = 0; i < n; ++i) embed_row(f_, *emb_, toks[i], hrow_.data() + (size_t) i * E); embd = hrow_.data(); }
-    mtp_upload(embd, n);
     const std::string nx = L(il, "nextn.");
-    // concat [rms(e) * enorm, rms(h) * hnorm] (llama.cpp graph_mtp order), fusing q8_1 emission for eh_proj when quantized
+    // concat [rms(e) * enorm, rms(h) * hnorm] (llama.cpp graph_mtp order), fusing q8_1 emission for eh_proj when quantized;
+    // mtpe_ and cat_ are sized for max(NMAX, BMAX) tokens so prefill MTP chunks eh_proj in mtp_cap slices.
+    const int mtp_cap = std::max<int>(NMAX, BMAX);
     const bool fq_mtp = q4_fuse_q8_on() && n <= mv_cols_ && E % 32 == 0 && M(nx + "eh_proj.weight").quant() &&
                         !pk16_use(c_, o_, rs_, M(nx + "eh_proj.weight"));
     block_q8_1 * q8_cat = fq_mtp ? (block_q8_1 *) q8_.p : nullptr;
-    k_rmsnorm<256><<<n, 256, 0, st_>>>(mtpe_.as<float>(), Vv(nx + "enorm.weight"), cat_.as<float>(), E, c.eps, E, 2 * E, q8_cat, 2 * E / 32);
     h = ts_h(h, (size_t) n * E);
-    k_rmsnorm<256><<<n, 256, 0, st_>>>(h, Vv(nx + "hnorm.weight"), cat_.as<float>() + E, E, c.eps, E, 2 * E, q8_cat ? q8_cat + E / 32 : nullptr, 2 * E / 32);
-    if (fq_mtp) q8_src_ = cat_.as<float>();
-    mv(nx + "eh_proj.weight", cat_.as<float>(), 2 * E, xres_[cur_].as<float>(), n);
+    for (int t0 = 0; t0 < n; t0 += mtp_cap) {
+        const int m = std::min(mtp_cap, n - t0);
+        mtp_upload(embd + (size_t) t0 * E, m);
+        k_rmsnorm<256><<<m, 256, 0, st_>>>(mtpe_.as<float>(), Vv(nx + "enorm.weight"), cat_.as<float>(), E, c.eps, E, 2 * E, q8_cat, 2 * E / 32);
+        k_rmsnorm<256><<<m, 256, 0, st_>>>(h + (size_t) t0 * E, Vv(nx + "hnorm.weight"), cat_.as<float>() + E, E, c.eps, E, 2 * E, q8_cat ? q8_cat + E / 32 : nullptr, 2 * E / 32);
+        if (fq_mtp) q8_src_ = cat_.as<float>();
+        mv(nx + "eh_proj.weight", cat_.as<float>(), 2 * E, xres_[cur_].as<float>() + (size_t) t0 * E, m);
+    }
     int pos4[4] = {pos0 + pos_off_, pos0 + pos_off_, pos0 + pos_off_, pos0 + pos_off_};
     norm_q8(nullptr, Vv(L(il, "attn_norm.weight")), n);
     layer_attn(il, pos4, n, pos0);
@@ -6921,7 +7210,7 @@ void Qwen35::mtp_upload(const float * rows, int n) {
         return;
     }
     if (!mpin_[0] && mpi_ >= 0) {
-        if (pin_upload_pair(mpin_, (size_t) std::max(NMAX, pm_) * c_.n_embd * 4)) {
+        if (pin_upload_pair(mpin_, (size_t) std::max<int>(NMAX, BMAX) * c_.n_embd * 4)) {
             for (auto & ev : mpev_) {
                 G9_CK(hipEventCreateWithFlags(&ev, hipEventDisableTiming));
                 G9_CK(hipEventRecord(ev, st_));

@@ -1082,27 +1082,40 @@ void Qwen35::qsa_init(const QwenOptions & o, size_t NB) {
     qsa_S_ = kvh_ ? qsa_slots() : 0;
     const size_t nblk = (size_t) o.n_ctx / P + 1;
     const size_t ip_rb = qsa_ip_q8_ ? Q4_IP_Q8_BYTES : (size_t) DI * 2;
+    int n_attn_cnt = 0;
+    for (int il = 0; il < nl; ++il) if (kv_k_[il].n) ++n_attn_cnt;
+    size_t free_b = 0, tot_b = 0;
+    G9_CK(hipMemGetInfo(&free_b, &tot_b));
+    const size_t ip_tot = q4_ip_total_bytes(n_attn_cnt, o.reader ? 1 : o.n_ctx, P, DI, qsa_ip_q8_);
+    const Q4VramTightCfg vcfg = Q4VramTightCfg::from_env();
+    qsa_ip_host_ = !o.reader && q4_should_use_ip_host(vcfg.ip_host, kvh_, free_b, ip_tot);
     for (int il = 0; il < nl; ++il)
         if (kv_k_[il].n) {
             DevScope ds(owner(il));
             ik_[il].alloc((size_t) (o.reader ? 1 : qsa_W_) * DI * 2);    // raw keys: a ring of qsa_W_ rows (n_ctx without host KV)
-            ip_[il].alloc((o.reader ? 64 : q4_ip_rows(nblk)) * ip_rb);
+            if (!qsa_ip_host_) ip_[il].alloc((o.reader ? 64 : q4_ip_rows(nblk)) * ip_rb);
         }
+    if (qsa_ip_host_) {
+        const size_t ip_host_b = qsa_ip_alloc_host(o.n_ctx, hip_, ip_);
+        if (!ts_rank_)
+            fprintf(stderr, "qwen4: G9_QSA_IP_HOST=1: pooled indexer keys in zero-copy mapped host RAM (%.1f MiB host RAM, saved %.1f MiB/card VRAM; free before %.2f GiB)\n",
+                    ip_host_b / (1024.0 * 1024.0), ip_host_b / (1024.0 * 1024.0), free_b / (double) (1ULL << 30));
+    }
     if (qsa_ip_q8_ && !o.reader && !ts_rank_)
-        fprintf(stderr, "qwen4: G9_QSA_IP_Q8=1 active (%zu B/block pooled indexer keys, %.2fx vs f16)\n",
-                ip_rb, (double) (DI * 2) / (double) ip_rb);
+        fprintf(stderr, "qwen4: G9_QSA_IP_Q8=1 active (%zu B/block pooled indexer keys, %.2fx vs f16%s)\n",
+                ip_rb, (double) (DI * 2) / (double) ip_rb, qsa_ip_host_ ? ", host-mapped" : "");
     if (!qsa_on_) return;
     if (c.idx_heads != 4 || DI != 128 || c.n_head / c.n_head_kv != 8 || c.head_dim != 256 || P != 4)
         throw std::runtime_error("qwen4: QSA kernels built for 4 indexer heads x 128, gqa 8, head dim 256, blocks of 4");
     const int QG = qsa_group();
     qsa_ldsc_ = (int64_t) ((nblk + 63) / 64 * 64);
     qsa_ldsel_ = qsa_kb_ + 4;
-    qir_.alloc(NB * c.idx_heads * DI * 4);
-    qiq_.alloc(NB * c.idx_heads * DI * 4);
-    qsc_.alloc((size_t) QG * qsa_ldsc_ * 4);
     const int AG = qsa_read_group();
-    qsel_.alloc((size_t) std::max(QG, AG) * qsa_ldsel_ * 4);
-    qpart_.alloc(std::max((size_t) QSA_NCH * QG * c.n_head * (c.head_dim + 2) * 4, (size_t) AG * c.n_head * QS_ROW * 4));
+    if (!qir_.aliased)   qir_.alloc(NB * c.idx_heads * DI * 4);
+    if (!qiq_.aliased)   qiq_.alloc(NB * c.idx_heads * DI * 4);
+    if (!qsc_.aliased)   qsc_.alloc((size_t) QG * qsa_ldsc_ * 4);
+    if (!qsel_.aliased)  qsel_.alloc((size_t) std::max(QG, AG) * qsa_ldsel_ * 4);
+    if (!qpart_.aliased) qpart_.alloc(std::max((size_t) QSA_NCH * QG * c.n_head * (c.head_dim + 2) * 4, (size_t) AG * c.n_head * QS_ROW * 4));
     if (!kvh_) return;
     const auto t0 = std::chrono::steady_clock::now();
     const size_t host = kvh_alloc(o.reader ? 1 : o.n_ctx);
@@ -1231,23 +1244,52 @@ size_t Qwen35::kvh_alloc(int n_ctx) {
     return host;
 }
 
+size_t Qwen35::qsa_ip_alloc_host(int n_ctx, std::vector<uint8_t *> & hip_vec, std::vector<Q4Buf> & ip_vec) {
+    const QwenConfig & c = c_;
+    const int nl = (int) kv_k_.size(), P = c.idx_pool, DI = c.idx_dim;
+    const size_t nblk = (size_t) n_ctx / P + 1;
+    const size_t ip_rb = qsa_ip_q8_ ? Q4_IP_Q8_BYTES : (size_t) DI * 2;
+    const size_t ip_bytes = q4_ip_rows(nblk) * ip_rb;
+    hip_vec.assign(nl, nullptr);
+    ip_vec.resize(nl);
+    size_t host = 0;
+    for (int il = 0; il < nl; ++il) {
+        if (!kv_k_[il].n) continue;
+        void * p = kvh_block(ip_bytes, split_);
+        if (!p) throw std::runtime_error("qwen4: G9_QSA_IP_HOST: no host memory left for pooled indexer keys after " + std::to_string(host >> 20) + " MB");
+        memset(p, 0, ip_bytes);
+        hip_vec[il] = (uint8_t *) p;
+        DevScope ds(owner(il));
+        void * d = nullptr;
+        G9_CK(hipHostGetDevicePointer(&d, p, 0));
+        ip_vec[il].alias((uint8_t *) d, 0, ip_bytes);
+        host += ip_bytes;
+    }
+    return host;
+}
+
 void Qwen35::kvh_swap(SlotState & S) {
     std::swap(hk_, S.hk); std::swap(hv_, S.hv); std::swap(hik_, S.hik); std::swap(hkd_, S.hkd); std::swap(hvd_, S.hvd);
+    std::swap(hip_, S.hip);
     std::swap(kmap_, S.kmap); std::swap(krev_, S.krev); std::swap(kstamp_, S.kstamp); std::swap(hc_, S.hc);
 }
 
 void Qwen35::qsa_free() {
     for (auto & S : park_) {   // the parked slots' host rows
+        for (auto & b : S.ip) if (b.aliased) b.release();
+        for (auto * p : S.hip) if (p) kvh_free(p);
         for (auto * p : S.hk) if (p) kvh_free(p);
         for (auto * p : S.hv) if (p) kvh_free(p);
         for (auto * p : S.hik) if (p) kvh_free(p);
-        S.hk.clear(); S.hv.clear(); S.hik.clear();
+        S.hip.clear(); S.hk.clear(); S.hv.clear(); S.hik.clear();
     }
+    for (auto & b : ip_) if (b.aliased) b.release();
+    for (auto * p : hip_) if (p) kvh_free(p);
     for (auto * p : hk_) if (p) kvh_free(p);
     for (auto * p : hv_) if (p) kvh_free(p);
     for (auto * p : hik_) if (p) kvh_free(p);
     if (kflag_) (void) hipHostFree(kflag_);
-    hk_.clear(); hv_.clear(); hik_.clear(); kflag_ = nullptr;
+    hip_.clear(); hk_.clear(); hv_.clear(); hik_.clear(); kflag_ = nullptr;
 }
 
 void Qwen35::kvh_reset() {
@@ -1324,10 +1366,16 @@ void Qwen35::kvh_rewind(int n) {
 // bench_depth under QSA: n zero rows (K / V, raw and pooled indexer keys; host KV: host RAM too)
 void Qwen35::qsa_bench_depth(int n) {
     for (size_t il = 0; il < ik_.size(); ++il) if (ik_[il].p) G9_CK(hipMemsetAsync(ik_[il].p, 0, ik_[il].n, lst((int) il)));
-    for (size_t il = 0; il < ip_.size(); ++il) if (ip_[il].p) G9_CK(hipMemsetAsync(ip_[il].p, 0, ip_[il].n, lst((int) il)));
+    if (!qsa_ip_host_) {
+        for (size_t il = 0; il < ip_.size(); ++il) if (ip_[il].p) G9_CK(hipMemsetAsync(ip_[il].p, 0, ip_[il].n, lst((int) il)));
+    }
+    if (!kvh_ && !qsa_ip_host_) return;
+    sync_both();
+    if (qsa_ip_host_) {
+        for (size_t il = 0; il < hip_.size(); ++il) if (hip_[il]) memset(hip_[il], 0, ip_[il].n);
+    }
     if (!kvh_) return;
     const size_t rowb = (size_t) c_.n_head_kv * kv_rb_, ib = (size_t) c_.idx_dim * 2;
-    sync_both();
     for (size_t il = 0; il < kv_k_.size(); ++il) {
         if (!hk_[il]) continue;
         memset(hk_[il], 0, (size_t) n * rowb); memset(hv_[il], 0, (size_t) n * rowb); memset(hik_[il], 0, (size_t) n * ib);

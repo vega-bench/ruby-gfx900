@@ -399,8 +399,45 @@ inline void q4_dfl_topk_probs(const int32_t * top_ids, const float * top_vals, i
 #include "mv_gfx900.h"
 #include "dgraph.h"
 #include "kv_rotor.h"
+#include "../qwen4-35b-a3b/qwen4_vram_plan.h"
 
 namespace g9 {
+
+// Drop-in DevBuf subclass supporting non-owning aliases (phase-aliased scratch arena & mapped host ip_).
+// Implicitly converts to DevBuf* / const DevBuf* so graph27.inc, qwen4_graph.inc, and reg_ require zero changes.
+struct Q4Buf : DevBuf {
+    bool aliased = false;
+    Q4Buf() = default;
+    ~Q4Buf() { release(); }
+    Q4Buf(const Q4Buf &) = delete;
+    Q4Buf & operator=(const Q4Buf &) = delete;
+    Q4Buf(Q4Buf && o) noexcept : DevBuf(), aliased(o.aliased) {
+        p = o.p; n = o.n;
+        o.p = nullptr; o.n = 0; o.aliased = false;
+    }
+    Q4Buf & operator=(Q4Buf && o) noexcept {
+        if (this != &o) {
+            release();
+            p = o.p; n = o.n; aliased = o.aliased;
+            o.p = nullptr; o.n = 0; o.aliased = false;
+        }
+        return *this;
+    }
+    void alloc(size_t bytes) {
+        if (aliased) { p = nullptr; n = 0; aliased = false; }
+        DevBuf::alloc(bytes);
+    }
+    void alias(uint8_t * base, size_t off, size_t bytes) {
+        release();
+        aliased = true;
+        p = bytes ? (void *) (base + off) : nullptr;
+        n = bytes;
+    }
+    void release() {
+        if (aliased) { p = nullptr; n = 0; aliased = false; }
+        else DevBuf::release();
+    }
+};
 
 namespace clef { struct Record; }
 class DFlash2;
@@ -637,7 +674,10 @@ private:
     int ts_rank_ = 0, ts_dev_ = 0;
     std::shared_ptr<struct PartProf> parts_;   // G9_PARTS=1 (measurement only): where a Qwen4 pass's time goes, both cards of a row split too
     void part(int kind, bool end = false);
-    DevBuf rsj_;                           // row split: both cards' head outputs, joined
+    DevBuf q4_pf_arena_;                   // G9_Q4_SCRATCH_ALIAS=1: 256B-aligned phase-aliased scratch arena (must outlive all Q4Buf members)
+    bool q4_scratch_alias_ = false;
+    Q4ScratchPlan q4_scratch_plan_{};
+    Q4Buf rsj_;                            // row split: both cards' head outputs, joined
     DevBuf rsg_;                           // qwen4_rsgdn.inc (G9_RS_GDN_P4): k_rsg_head's counters and step outputs
     void rsg_alloc();                      // at load: rsg_ (none unless G9_RS_GDN_P4 and the row split with 16 heads a card)
     bool rsg_head(int il, float * zp);     // layer_gdn's head as k_rsg_head (64 blocks); false: k_gdn_head
@@ -722,7 +762,7 @@ private:
     DevBuf & st_pconv(int s) { return s == slot_ ? pconv_ : park_[s].pconv; }
     int & st_pcp(int s) { return s == slot_ ? pcp_ : park_[s].pcp; }
     std::vector<DevBuf> & st_ik(int s) { return s == slot_ ? ik_ : park_[s].ik; }
-    std::vector<DevBuf> & st_ip(int s) { return s == slot_ ? ip_ : park_[s].ip; }
+    std::vector<Q4Buf> & st_ip(int s) { return s == slot_ ? ip_ : park_[s].ip; }
     std::vector<DevBuf> & st_kmap(int s) { return s == slot_ ? kmap_ : park_[s].kmap; }
     int & st_hc(int s) { return s == slot_ ? hc_ : park_[s].hc; }
     DevBuf & st_pool_pos(int s) { return s == slot_ ? q4_pool_pos_ : park_[s].pool_pos; }
@@ -762,9 +802,10 @@ private:
     std::vector<DevBuf> kv_kf_, kv_vf_;    // G9_KV=rotor4: fp16 sink + recent ring window per attention layer
     std::vector<DevBuf> ssm_, conv_;       // fp32 [v_heads][128][128], [conv_dim][kernel-1], recurrent layers
     // scratch
-    DevBuf xres_[2];                       // residual stream, ping-pong (the fused add+norm writes the other one)
+    DevBuf xres_[2];                       // residual stream, ping-pong (the fused add+norm writes the other one; skipped on qwen4)
     int cur_ = 0;
-    DevBuf xn_, q8_, t_, qkv_, z_, beta_, alpha_, co_, g_, b_, go_, gn_, qg_, kk_, vv_, q_, gate_, ao_, fg_, fu_, fh_, logits_, scores_;
+    DevBuf xn_, q8_, t_, beta_, alpha_, co_, g_, b_, go_, logits_, scores_;
+    Q4Buf qkv_, z_, gn_, qg_, kk_, vv_, q_, gate_, ao_, fg_, fu_, fh_;
     std::vector<float> hrow_;
     // decode_batch_begin / _end: per group its logits rows, pinned top-K (512 values, 512 ids) and input rows, its event
     DevBuf glog_[2], gh_[2];               // gh_: its MTP h rows
@@ -785,7 +826,7 @@ private:
     float * tk_mapped_ = nullptr;          // device alias of tk_host_ for small synchronous results
     float * tk_host_ = nullptr;            // pinned: K values then K ids
     float * ga_host_ = nullptr;            // gather_rows (pinned, made at its first call): GATHER ids, then NMAX rows of values
-    DevBuf attn_part_;                     // split-K attention partials (k_attn_split)
+    Q4Buf attn_part_;                      // split-K attention partials (k_attn_split; sub-aliased with qpart_ in phase arena)
     bool attn_old_ = false;                // G9_ATTN_OLD=1: the one-block-a-head kernel
     bool kvq8_ = false;                    // q8_0 KV rows (QwenOptions::kv_q8)
     bool kv_rotor_ = false;                // G9_KV=rotor4: rotated 4-bit KV rows + fp16 window (kv_rotor.h)
@@ -793,7 +834,7 @@ private:
     int kvr_seed(int il) const { return il + (comm_ ? ts_rank_ * c_.n_head_kv : 0); }
     KvRotorCache kvr_cache(int il, int s = -1) const;
     int64_t kv_rb_ = 0;                    // bytes a (position, kv head) KV row
-    DevBuf gpf_;   // GDN prefill scratch
+    Q4Buf gpf_;   // GDN prefill scratch
     DevBuf hbuf_, gsv_, qkvs_, cl_, mtpe_, cat_, mtph_, mtplog_, hpend_, hcat_;   // forward_n / commit / MTP
     int mtp_nlog_ = 0;
     size_t gsv_per_ = 0, qkvs_per_ = 0;
@@ -808,7 +849,7 @@ private:
     // qwen35moe scratch: router logits [NB][n_expert]; ids [NB][K], weights [NB][K], shared gate [NB] (msel_); expert rows
     // (decode / forward_n: the (token, slot) pairs z = t K + k; a prefill chunk: rows grouped by expert, padded to 8):
     // q8_1 input (myq_), gate / up out, h (q8_1), down out; the shared expert's out; the row tables (prefill)
-    DevBuf mlog_, msel_, myq_, mg_, mu_, mhq_, mdn_, msh_, mrow_;
+    Q4Buf mlog_, msel_, myq_, mg_, mu_, mhq_, mdn_, msh_, mrow_;
     std::vector<int> mids_h_, mrow_h_;
     int mrows_max_ = 0, mnb_ = 0;
     bool moe_check_ = false;               // G9_MOE_CHECK=1 (debug): grouped expert matvecs vs one mv_q8 an expert, first decode step
@@ -822,9 +863,10 @@ private:
         DevBuf pconv, pool_pos;
         int pcp = 0;
         std::vector<int32_t> ptok;
-        std::vector<DevBuf> ik, ip;
+        std::vector<DevBuf> ik;
+        std::vector<Q4Buf> ip;
         // qwen4 host KV: the pinned host rows and their device views, the VRAM block cache tables, rows already on the host
-        std::vector<uint8_t *> hk, hv, hik, hkd, hvd;
+        std::vector<uint8_t *> hk, hv, hik, hkd, hvd, hip;
         std::vector<DevBuf> kmap, krev, kstamp;
         int hc = 0;
         std::unique_ptr<DflState> dst;
@@ -959,14 +1001,23 @@ private:
     void qsa_index(int il, int nt, int pbase, bool defer);       // indexer cache: raw + pooled keys (phase 2 groundwork)
     std::unique_ptr<GGUFFile> pf_;                               // the file holding per_layer_token_embd (null: the model file)
     const TensorInfo * pemb_t_ = nullptr;
-    DevBuf hres_, hxn_, hli_, hlo2_, hgate_, hinj_;              // hc residual [NB][hc E]; mixer: norms, down_inject out, silu(lo), gate, inject
-    DevBuf pemb_, pkey_, pval_, pg_, pn_, pconv_;                // PLE: n-gram rows, key, value, gated value, conv input; conv history (2 halves)
+    DevBuf hres_, hinj_;                                         // hc residual [NB][hc E]; inject (2 halves, q4_inj)
+    Q4Buf hxn_, hli_, hlo2_, hgate_;                             // hc mixer scratch (phase 0 in q4_pf_arena_)
+    Q4Buf pemb_, pkey_, pval_, pg_;                              // PLE phase 1 scratch (layer 0 only)
+    DevBuf pn_, pconv_;                                          // PLE conv input (live until ple_commit); conv history (2 halves)
     int pcp_ = 0;                                                // the current pconv_ half
     std::vector<int32_t> ptok_;                                  // the last ngram - 1 committed tokens, oldest first (-1: none)
     std::vector<int32_t> fwd_toks_;                              // the last forward_n's tokens (commit feeds the PLE history)
     std::vector<float> prow_;                                    // host n-gram rows
-    std::vector<DevBuf> ik_, ip_;                                // per attention layer: raw [n_ctx][DI], pooled [n_ctx / P][DI] indexer keys (f16)
-    DevBuf kidx_;
+    std::vector<DevBuf> ik_;                                     // per attention layer: raw [n_ctx][DI] indexer keys (f16)
+    std::vector<Q4Buf> ip_;                                      // per attention layer: pooled [n_ctx / P] indexer keys (VRAM or mapped host RAM)
+    Q4Buf kidx_;
+    // Direct BF16 router weights (G9_Q4_ROUTER_BF16=1): lossless load-time packed uint4 buffer, skips 80 MiB FP32 upload & lazy RouterB16
+    std::vector<DevBuf> q4_rb16_arenas_;
+    std::vector<const uint4 *> q4_rb16_;
+    std::set<std::string> q4_rb16_skip_;
+    const uint4 * q4_rb16(int il) const { return il >= 0 && il < (int) q4_rb16_.size() ? q4_rb16_[il] : nullptr; }
+    void q4_load_router_bf16(const GGUFFile & f, int nl_total, int lo, int hi, bool include_mtp, int fixed_dev);
     bool idx_on_ = false;                                        // G9_QSA_IDX=1: fill the indexer cache (unused until phase 2)
     bool qsa_dense_ = false;                                     // G9_QSA_DENSE=1: dense past the exact range (not upstream's math)
     // QSA selection past the dense-exact range and the host-RAM KV cache (qwen4_qsa.inc)
@@ -978,6 +1029,7 @@ private:
     bool kvh_get(int il, int a, int n);
     void kvh_reset();
     size_t kvh_alloc(int n_ctx);           // host rows + cache tables of one slot into hk_ .. kstamp_; returns host bytes
+    size_t qsa_ip_alloc_host(int n_ctx, std::vector<uint8_t *> & hip_vec, std::vector<Q4Buf> & ip_vec);
     void kvh_swap(SlotState & S);
     void kvh_flush();
     void kvh_rewind(int n);
@@ -992,15 +1044,17 @@ public:
     bool kv_host() const { return kvh_; }
     bool kv_rotor() const { return kv_rotor_; }
     bool qsa_ip_q8() const { return qsa_ip_q8_; }
+    bool qsa_ip_host() const { return qsa_ip_host_; }
 private:
     bool qsa_on_ = false;                                        // selection past the dense-exact range (n_ctx > top_k + P - 1; G9_QSA=0: off)
     bool kvh_ = false;                                           // host KV (G9_KV_HOST=1, QwenOptions::kv_host)
     bool qsa_ip_q8_ = false;                                     // G9_QSA_IP_Q8=1: symmetric int8 pooled indexer keys (136 B/block)
+    bool qsa_ip_host_ = false;                                   // G9_QSA_IP_HOST=1|auto: pooled indexer keys in zero-copy mapped pinned host RAM
     int qsa_kb_ = 0, qsa_H_ = 0, qsa_W_ = 0, qsa_S_ = 0;         // blocks picked; host KV ring half / ring rows (n_ctx without host KV) / cache slots
     int64_t qsa_ldsc_ = 0;
     int qsa_ldsel_ = 0;
-    DevBuf qir_, qiq_, qsc_, qsel_, qpart_;                      // indexer q (raw, normed + rotated), scores, lists, attention partials
-    std::vector<uint8_t *> hk_, hv_, hik_, hkd_, hvd_;           // host KV: pinned K / V / raw indexer rows (n_ctx), device views
+    Q4Buf qir_, qiq_, qsc_, qsel_, qpart_;                       // indexer q (raw, normed + rotated), scores, lists, attention partials
+    std::vector<uint8_t *> hk_, hv_, hik_, hkd_, hvd_, hip_;     // host KV: pinned K / V / raw indexer / pooled indexer rows (n_ctx), device views
     std::vector<DevBuf> kmap_, krev_, kstamp_;                   // host KV per layer: block -> slot, slot -> block, slot's last step
     DevBuf kneed_, kst_, kmiss_;
     int * kflag_ = nullptr;                                      // pinned copy of kst_

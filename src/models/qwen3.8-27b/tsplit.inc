@@ -594,12 +594,18 @@ static bool rs_fcol(const QwenConfig & c) {
     static const int e = getenv("G9_RS_FFN_COL") ? atoi(getenv("G9_RS_FFN_COL")) : -1;
     return e < 0 ? (c.moe && c.qwen4) : e != 0;
 }
-// G9_RS_MTP: a Q8_0 MTP head's routed experts and attn_output are cut as the trunk's (k_ffn<Q8_0, Q8_0>, rs_ksum), so a draft
-// step reads half of them a card and each card holds half. Default on for qwen4 MoE; it changes the drafts' sum order only
-// (the verify does not read them). Other types (the model file's own MTP block) stay whole on each card. 0: whole.
+// G9_RS_MTP: an MTP head's routed experts (Q4_K / Q5_K / Q6_K / Q8_0) and attn_output are cut as the trunk's
+// (k_ffm/k_ffn or sharded layer_moe, rs_ksum), so a draft step reads half of them a card and each card holds half.
+// Default on for qwen4 MoE; it changes the drafts' sum order only (the verify does not read them). 0: whole.
 static bool rs_mtp(const QwenConfig & c) {
     static const int e = getenv("G9_RS_MTP") ? atoi(getenv("G9_RS_MTP")) : -1;
     return c.moe && c.qwen4 && rs_fcol(c) && rs_ko(c) && e != 0;
+}
+// G9_RS_SHEXP: shard ffn_{gate,up}_shexp by rows (dim=1, 512->256) and ffn_down_shexp by cols (dim=0, 512->256) on
+// G9_RSPLIT=0,1 with G9_RS_FFN_COL=1 (-64 MiB/card, zero extra PCIe sync). Default 1 when G9_VRAM_TIGHT=1, else 0.
+static bool rs_shexp(const QwenConfig & c) {
+    static const bool on = Q4VramTightCfg::from_env().rs_shexp;
+    return c.moe && c.qwen4 && rs_fcol(c) && on;
 }
 static TensorSlice rs_slice(const QwenConfig & c, const TensorInfo & t) {
     TensorSlice s;
@@ -608,10 +614,16 @@ static TensorSlice rs_slice(const QwenConfig & c, const TensorInfo & t) {
     else if (t.name.rfind("blk.", 0) != 0) return {};
     else if (has(".attn_q.weight") || has(".attn_k.weight") || has(".attn_v.weight")) s = ts_slice(c, t);   // the MTP block's too
     else if (!c.moe && (has(".ffn_gate.weight") || has(".ffn_up.weight") || has(".ffn_down.weight"))) s = {1, t.ne[1]};   // Qwen3.8-27B, its MTP block's too
-    else if (std::stoi(t.name.substr(4)) >= c.n_layer && !(rs_mtp(c) && t.type == GGML_TYPE_Q8_0)) return {};
+    else if (std::stoi(t.name.substr(4)) >= c.n_layer && !(rs_mtp(c) && q4_rs_mtp_type_ok((int) t.type))) return {};
     else if (has(".attn_output.weight") || has(".ssm_out.weight")) { if (!rs_ko(c)) return {}; s = ts_slice(c, t); }   // whole rows of heads, or G9_RS_KO
     else if (has(".ffn_down_exps.weight") && rs_fcol(c)) s = {0, t.ne[0]};   // G9_RS_FFN_COL: columns
     else if (has(".ffn_gate_exps.weight") || has(".ffn_up_exps.weight") || has(".ffn_down_exps.weight")) s = {1, t.ne[1]};
+    else if (rs_shexp(c) && (has(".ffn_gate_shexp.weight") || has(".ffn_up_shexp.weight"))) {
+        if (q4_rs_shexp_slice_dim(t.name.c_str(), t.ne[0], t.ne[1], ggml_blck_size(t.type)) == 1) s = {1, t.ne[1]};
+    }
+    else if (rs_shexp(c) && has(".ffn_down_shexp.weight")) {
+        if (q4_rs_shexp_slice_dim(t.name.c_str(), t.ne[0], t.ne[1], ggml_blck_size(t.type)) == 0) s = {0, t.ne[0]};
+    }
     else if (has(".attn_") || has(".ssm_")) s = ts_slice(c, t);
     s.same = true;
     s.full = !c.moe;
