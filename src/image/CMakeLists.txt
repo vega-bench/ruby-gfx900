@@ -1,0 +1,18 @@
+cmake_minimum_required(VERSION 3.21)
+project(g9_image LANGUAGES CXX)
+get_filename_component(ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
+
+add_library(image_core INTERFACE)
+target_compile_features(image_core INTERFACE cxx_std_17)
+target_include_directories(image_core INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_include_directories(image_core SYSTEM INTERFACE "${ROOT}/third_party/llama.cpp/vendor")
+
+include(CTest)
+if(BUILD_TESTING)
+    find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
+    set(TESTS "${ROOT}/tests/image")
+    add_executable(weight_read "${TESTS}/weight_read.cpp")
+    target_link_libraries(weight_read PRIVATE image_core)
+    add_test(NAME image-weights COMMAND weight_read)
+    add_test(NAME image-placement COMMAND "${Python3_EXECUTABLE}" -EB "${TESTS}/test_placement.py")
+endif()
