@@ -87,6 +87,15 @@ public:
     bool ik_q8() const { return ik_q8_; }
     bool ik_host() const { return ik_host_; }
     bool pf_slim() const { return pf_slim_; }
+    int pf_slim_level() const { return pf_slim_level_; }
+    bool router_bf16() const { return router_bf16_layers_ > 0; }
+    int router_bf16_layers() const { return router_bf16_layers_; }
+    bool shard_lat_down() const { return shard_lat_down_; }
+    bool shard_lat_up() const { return shard_lat_up_; }
+    int mtp_hbm_experts() const { return mtp_hbm_experts_; }
+    bool hq_tier_on() const { return hq_tier_on_; }
+    int hq_experts_total() const { return hq_experts_total_; }
+    static bool self_test_hq_tier(double * max_err = nullptr);
 
     void reset();
     // Single-token decode step (HIP-graphed).
@@ -200,7 +209,16 @@ private:
     bool kv_host_ = false;                        // G9_NEMO_KV_HOST: shared mapped pinned host RAM for Sparse-MQA K/V rows
     bool ik_q8_ = false;                          // G9_NEMO_IK_Q8: symmetric int8 (136 B/row) indexer key cache
     bool ik_host_ = false;                        // G9_NEMO_IK_HOST: shared mapped pinned host RAM for indexer key cache
-    bool pf_slim_ = false;                        // G9_NEMO_PF_SLIM: aliased prefill phase arena + 384 MiB EXP_MARGIN
+    bool pf_slim_ = false;                        // G9_NEMO_PF_SLIM: aliased prefill phase arena + 384/160 MiB EXP_MARGIN
+    int pf_slim_level_ = 0;                       // 0=off, 1=slim(384 MiB), 2=tight(160 MiB + ub<=256 + transient Gemm)
+    bool pf_slim_tight_ = false;                  // PF_SLIM>=2 or (PF_SLIM>=1 && G9_VRAM_TIGHT=1)
+    int router_bf16_mode_ = 1;                    // G9_NEMO_ROUTER_BF16: 0=FP32, 1=exact BF16(default), 2=force RNE BF16
+    int router_bf16_layers_ = 0;                  // number of MoE routers packed in compact BF16
+    bool shard_lat_down_ = false;                 // G9_NEMO_SHARD_LAT=1: shard ffn_latent_down dim 1 across n_cards
+    bool shard_lat_up_ = false;                   // G9_NEMO_SHARD_LAT=1|up: shard ffn_latent_up dim 1 across n_cards
+    int mtp_hbm_experts_ = 0;                     // HBM2 expert slots assigned to blk.40 MTP (G9_NEMO_MTP_HBM_FRAC)
+    bool hq_tier_on_ = false;                     // G9_NEMO_HQ_HBM=<overlay.gguf>: two-zone mixed-quant HBM2 hot-expert tier
+    int hq_experts_total_ = 0;                    // total Zone-0 pinned HQ experts across all MoE layers
     bool ver_grp_ = false;                        // G9_NEMO_VER_GRP: bit-exact expert-grouped verify_n (opt-in default 0)
     bool hbm_mtp_ = false;                        // G9_NEMO_HBM_MTP: compound HBM2-only trunk + MTP-3 drafting (opt-in default 0)
     int hbm_mtp_stride_ = 3;                      // G9_NEMO_HBM_MTP_STRIDE: MTP steps per trunk round (default 3, 1..3)
