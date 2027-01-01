@@ -62,8 +62,18 @@
 //                             (136 B/head/tok vs 256 B f16: 1.88x smaller per slot across all decode, verify, tree, batch and prefill paths).
 //   G9_GL_HOST_LAYERS (0)     N or auto: keep FFN matrices (ffn_gate/up/down) of the last N layers in zero-copy mapped pinned host RAM
 //                             (hipHostMallocMapped | hipHostMallocPortable, GPU-readable over GTT) so 30B fits on a single 16 GiB MI25.
+//
+// Wave 24 Track C knobs (all opt-in, default off = 100% bit-identical to baseline):
+//   G9_GL_HOST_PREFETCH (0)       1: zero-stall async ping-pong HBM2 staging for G9_GL_HOST_LAYERS (DMAs offloaded FFN layers on copy_st_
+//                                 into 1 or 2 HBM2 staging slots overlapped behind earlier HBM2 layers; falls back to direct GTT if VRAM is tight).
+//   G9_GL_HOST_PREFETCH_SLOTS (0) 1 | 2 | auto (0): number of HBM2 staging slots for G9_GL_HOST_PREFETCH=1.
+//   G9_GL_HOST_PREFETCH_LEAD (0)  N | auto (0): layers ahead of first offloaded layer to start prefetching (0 = layer 0, max overlap).
+//   G9_GL_KV_PAGED (0)            1: live GPU paged CoW global KV cache across all slots using KvBlockArena (64-token pages, f16/q8_0/f16-q8_0/rotor4).
+//   G9_GL_KV_PAGES (auto)         N | auto: physical 64-token pages in the shared global KV pool when G9_GL_KV_PAGED=1.
 #pragma once
 #include <algorithm>
+#include <array>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -445,6 +455,161 @@ inline bool gl_is_host_ffn_tensor(const std::string & name, int n_layer, int hos
     return il >= 0 && il >= n_layer - host_layers && il < n_layer;
 }
 
+// ---- Wave 24 Track C: Host-Layer Ping-Pong Prefetch & Paged CoW Global KV helpers (host-only safe) ----
+
+// 1. G9_GL_HOST_PREFETCH=0|1, G9_GL_HOST_PREFETCH_SLOTS=1|2|auto, G9_GL_HOST_PREFETCH_LEAD=N|auto
+struct GlHostPrefetchSpec {
+    bool enabled = false;
+    int req_slots = 0;   // 0 = auto (up to 2), 1 = single-slot, 2 = 2-slot ping-pong
+    int req_lead = 0;    // 0 = auto (start at layer 0 for maximum PCIe overlap), >0 = lead layers ahead of first_host
+};
+
+inline bool gl_parse_host_prefetch(const char * v) {
+    if (!v || !*v || std::strcmp(v, "0") == 0) return false;
+    if (std::strcmp(v, "1") == 0) return true;
+    throw std::runtime_error(std::string("G9_GL_HOST_PREFETCH=") + v + ": expected 0 or 1");
+}
+inline int gl_parse_host_prefetch_slots(const char * v) {
+    if (!v || !*v || std::strcmp(v, "auto") == 0 || std::strcmp(v, "0") == 0) return 0;
+    if (std::strcmp(v, "1") == 0) return 1;
+    if (std::strcmp(v, "2") == 0) return 2;
+    throw std::runtime_error(std::string("G9_GL_HOST_PREFETCH_SLOTS=") + v + ": expected 1, 2, or \"auto\"");
+}
+inline int gl_parse_host_prefetch_lead(const char * v) {
+    if (!v || !*v || std::strcmp(v, "auto") == 0 || std::strcmp(v, "0") == 0) return 0;
+    char * end = nullptr;
+    const bool digit0 = v[0] >= '0' && v[0] <= '9';
+    const long val = digit0 ? std::strtol(v, &end, 10) : -1;
+    if (!digit0 || !end || *end != '\0' || end == v || val < 0 || val > 10000)
+        throw std::runtime_error(std::string("G9_GL_HOST_PREFETCH_LEAD=") + v + ": expected non-negative integer or \"auto\"");
+    return (int) val;
+}
+inline GlHostPrefetchSpec gl_env_host_prefetch() {
+    GlHostPrefetchSpec s{};
+    s.enabled = gl_parse_host_prefetch(std::getenv("G9_GL_HOST_PREFETCH"));
+    s.req_slots = gl_parse_host_prefetch_slots(std::getenv("G9_GL_HOST_PREFETCH_SLOTS"));
+    s.req_lead = gl_parse_host_prefetch_lead(std::getenv("G9_GL_HOST_PREFETCH_LEAD"));
+    return s;
+}
+
+struct GlHostPrefetchPlan {
+    bool active = false;
+    bool fallback_oom = false;     // enabled with host_layers > 0, but free_vram < 1 slot + headroom
+    int n_slots = 0;               // 0, 1, or 2 HBM2 staging buffers
+    int first_host = 0;            // n_layer - host_layers
+    int trigger_layer = 0;         // layer index at which initial prefetches are issued (<= first_host)
+    int lead_layers = 0;           // first_host - trigger_layer
+    size_t slot_bytes = 0;         // bytes per staging slot (max single offloaded FFN layer byte size)
+    size_t total_vram_bytes = 0;   // n_slots * slot_bytes
+
+    int slot_for(int il) const { return (active && n_slots > 0 && il >= first_host) ? ((il - first_host) % n_slots) : -1; }
+    int next_after(int il, int n_layer) const {
+        if (!active || il < first_host) return -1;
+        const int nx = il + n_slots;
+        return nx < n_layer ? nx : -1;
+    }
+};
+
+inline GlHostPrefetchPlan gl_plan_host_prefetch(const GlHostPrefetchSpec & spec, int n_layer, int host_layers,
+                                                size_t max_layer_bytes, size_t free_vram,
+                                                size_t vram_headroom = (size_t) 64 << 20) {
+    GlHostPrefetchPlan p{};
+    if (!spec.enabled || host_layers <= 0 || n_layer <= 0 || max_layer_bytes == 0) return p;
+    host_layers = std::min(host_layers, n_layer);
+    p.first_host = n_layer - host_layers;
+    p.slot_bytes = max_layer_bytes;
+
+    const size_t usable = free_vram > vram_headroom ? (free_vram - vram_headroom) : 0;
+    const int max_by_vram = (int) std::min<size_t>(2, usable / max_layer_bytes);
+    const int want = spec.req_slots > 0 ? std::min(spec.req_slots, host_layers) : std::min(2, host_layers);
+    const int granted = std::min(want, max_by_vram);
+    if (granted <= 0) {
+        p.fallback_oom = true;
+        return p;
+    }
+    p.active = true;
+    p.n_slots = granted;
+    p.total_vram_bytes = (size_t) granted * max_layer_bytes;
+    p.trigger_layer = spec.req_lead > 0 ? std::max(0, p.first_host - spec.req_lead) : 0;
+    p.lead_layers = p.first_host - p.trigger_layer;
+    return p;
+}
+
+// 2. G9_GL_KV_PAGED=0|1, G9_GL_KV_PAGES=N|auto: 64-token paged CoW global KV pool
+constexpr int GL_KV_PAGE_SIZE  = 64;
+constexpr int GL_KV_PAGE_SHIFT = 6;
+constexpr int GL_KV_PAGE_MASK  = GL_KV_PAGE_SIZE - 1;
+static_assert((1 << GL_KV_PAGE_SHIFT) == GL_KV_PAGE_SIZE, "GL_KV_PAGE_SIZE must match GL_KV_PAGE_SHIFT");
+
+inline bool gl_parse_kv_paged(const char * v) {
+    if (!v || !*v || std::strcmp(v, "0") == 0) return false;
+    if (std::strcmp(v, "1") == 0) return true;
+    throw std::runtime_error(std::string("G9_GL_KV_PAGED=") + v + ": expected 0 or 1");
+}
+inline bool gl_env_kv_paged() { return gl_parse_kv_paged(std::getenv("G9_GL_KV_PAGED")); }
+
+struct GlKvPagesSpec {
+    bool is_auto = true;
+    size_t explicit_pages = 0;
+    bool was_set = false;
+};
+
+inline GlKvPagesSpec gl_parse_kv_pages(const char * v) {
+    GlKvPagesSpec s{};
+    if (!v || !*v) return s;
+    s.was_set = true;
+    if (std::strcmp(v, "auto") == 0 || std::strcmp(v, "0") == 0) { s.is_auto = true; return s; }
+    char * end = nullptr;
+    const bool digit0 = v[0] >= '0' && v[0] <= '9';
+    const long long val = digit0 ? std::strtoll(v, &end, 10) : -1;
+    if (!digit0 || !end || *end != '\0' || end == v || val < 1 || val > 10000000)
+        throw std::runtime_error(std::string("G9_GL_KV_PAGES=") + v + ": expected positive integer or \"auto\"");
+    s.is_auto = false;
+    s.explicit_pages = (size_t) val;
+    return s;
+}
+inline GlKvPagesSpec gl_env_kv_pages() { return gl_parse_kv_pages(std::getenv("G9_GL_KV_PAGES")); }
+
+inline size_t gl_plan_kv_pages(const GlKvPagesSpec & spec, int n_ctx, int n_slots, size_t bytes_per_page,
+                               size_t free_vram, size_t vram_reserve = (size_t) 256 << 20) {
+    const size_t pages_per_slot = (size_t) ((std::max(1, n_ctx) + GL_KV_PAGE_MASK) >> GL_KV_PAGE_SHIFT);
+    const size_t full_pages = (size_t) std::max(1, n_slots) * pages_per_slot;
+    if (!spec.is_auto) return spec.explicit_pages;
+    if (bytes_per_page == 0 || free_vram == 0) return full_pages;
+    const size_t usable = free_vram > vram_reserve ? (free_vram - vram_reserve) : 0;
+    const size_t fit = usable / bytes_per_page;
+    const size_t min_pages = std::min(full_pages, std::max<size_t>((size_t) std::max(1, n_slots) * 2, 16));
+    return std::max(min_pages, std::min(full_pages, fit));
+}
+
+inline int gl_paged_phys_row(const int32_t * page_tbl, int logical_pos) {
+    return (page_tbl[logical_pos >> GL_KV_PAGE_SHIFT] << GL_KV_PAGE_SHIFT) | (logical_pos & GL_KV_PAGE_MASK);
+}
+
+inline GlCompactPlan gl_compact_plan_paged(const int * accepted_nodes, int n_acc, int pos0, const int32_t * page_tbl) {
+    GlCompactPlan p{};
+    for (int d = 0; d < n_acc; ++d) {
+        const int ls = pos0 + accepted_nodes[d], lt = pos0 + d;
+        if (ls != lt) {
+            const int ps = gl_paged_phys_row(page_tbl, ls);
+            const int pt = gl_paged_phys_row(page_tbl, lt);
+            if (ps != pt) { p.src[p.n_moves] = ps; p.dst[p.n_moves] = pt; ++p.n_moves; }
+        }
+    }
+    return p;
+}
+
+struct GlPagedStats {
+    size_t max_pages = 0;
+    size_t used_pages = 0;
+    size_t cached_pages = 0;
+    size_t free_pages = 0;
+    size_t total_logical_pages = 0;
+    size_t shared_pages_saved = 0;
+    uint64_t lru_hits = 0;
+    uint64_t cow_copies = 0;
+};
+
 } // namespace g9
 
 #ifndef G9_GL_TREE_HEADER_ONLY
@@ -452,6 +617,7 @@ inline bool gl_is_host_ffn_tensor(const std::string & name, int n_layer, int hos
 #include "config.h"
 #include "dgraph.h"
 #include "gguf_file.h"
+#include "kv_arena.h"
 #include "kv_rotor.h"
 #include "model.h"
 #include "gl_w4.h"
@@ -569,6 +735,16 @@ public:
     bool swa_q8() const { return swa_q8_; }        // G9_GL_SWA_KV=q8_0
     int host_layers() const { return host_layers_; }
     size_t host_ffn_bytes() const { return host_ffn_bytes_; }
+    bool host_prefetch() const { return pf_plan_.active; }
+    int host_prefetch_slots() const { return pf_plan_.n_slots; }
+
+    // ---- live GPU paged CoW global KV (G9_GL_KV_PAGED=1, 64-token pages via KvBlockArena)
+    bool kv_paged() const { return kv_paged_; }
+    size_t kv_pool_pages() const { return kv_pool_pages_; }
+    int paged_match_prefix(int slot, const int32_t * tokens, int n);
+    void paged_commit_tokens(int slot, const int32_t * tokens, int n_start, int n_count);
+    bool paged_fork_slot(int dst_slot, int src_slot);
+    GlPagedStats paged_stats() const;
 
     // ---- checkpoints (ckpt.h) of a state at n_past(): what a rewind cannot get back, the sliding-window rings. rank 0: this
     // card's; 1: those of ALL the other cards, one after the other, each region with its stream (empty without a tensor split)
@@ -633,7 +809,7 @@ public:
     std::function<void(int rank, const float * rows, int n, int pos0)> on_tap_rank;
 
 private:
-    struct RankArg { GlTsComm * comm; GlTsCommN * commn; int rank, n, dev; };
+    struct RankArg { GlTsComm * comm; GlTsCommN * commn; int rank, n, dev; size_t kv_pool_pages = 0; };
     Glimmer(const GGUFFile & f, const GlimmerConfig & c, const GlimmerOptions & o, const RankArg * peer_of);
     template <class F> auto ts_run(F f);
     template <class F> void ts_each(F f);     // f(rank, its object) on every rank's thread
@@ -697,12 +873,50 @@ private:
     void * ffn_host_ = nullptr;               // pinned mapped host slab for G9_GL_HOST_LAYERS (freed with hipHostFree)
     int host_layers_ = 0;                     // trailing layers whose FFN matrices live in pinned GTT
     size_t host_ffn_bytes_ = 0;
+    struct HostLayerInfo {
+        size_t host_off = 0;                  // contiguous layer start byte offset in ffn_host_
+        size_t bytes = 0;                     // total contiguous bytes (gate + up + down + alignment/slack)
+        size_t rel[3] = {};                   // relative byte offsets for {gate, up, down}
+        V4Layout L[3] = {};
+    };
+    std::vector<HostLayerInfo> host_layer_info_;      // [host_layers_] for layers [n_layer - host_layers_, n_layer)
+    GlHostPrefetchPlan pf_plan_{};
+    hipStream_t copy_st_ = nullptr;
+    DevBuf pf_slots_[2];                              // 1 or 2 HBM2 staging buffers
+    hipEvent_t pf_ready_ev_[2] = {};                  // copy_st_ -> st_
+    hipEvent_t pf_done_ev_[2] = {};                   // st_ -> copy_st_
+    std::vector<std::array<DevMat, 3>> pf_mats_;      // persistent staged DevMats [host_layers_][gate,up,down]
+    void prefetch_enqueue(int il);
     bool lm_split_ = false;
     int64_t v_loc_ = 0, v_off_ = 0;           // this rank's lm_head rows (n_vocab / n_ranks() under lm_split_) and vocab offset
 
-    // KV: per layer K, V, the slots' one after the other; SWA layers a ring of W_ rows
+    // KV: per layer K, V, the slots' one after the other; SWA layers a ring of W_ rows (or shared global physical page pool when kv_paged_)
     std::vector<DevBuf> kc_, vc_;
     bool swa_q8_ = false;                     // G9_GL_SWA_KV=q8_0: 39 SWA layers in symmetric q8_0 (136 B/head/tok)
+    bool kv_paged_ = false;                   // G9_GL_KV_PAGED=1: paged 64-token global KV via KvBlockArena
+    size_t kv_pool_pages_ = 0;
+    int max_pages_per_slot_ = 0;
+    KvBlockArena arena_;
+    DevBuf d_page_tbl_;                       // [n_slots][max_pages_per_slot_] int32_t physical page IDs
+    int32_t * pin_ptbl_ = nullptr;            // pinned host mirror [n_slots][max_pages_per_slot_]
+    hipEvent_t ptbl_ev_ = nullptr;
+    struct PagedSlotMeta {
+        std::vector<uint64_t> page_hashes;    // chained hashes of committed full 64-token pages 0..k-1
+        int32_t tail_toks[GL_KV_PAGE_SIZE] = {};
+        int tail_len = 0;
+        int dirty_lo = INT_MAX, dirty_hi = 0;
+    };
+    std::vector<PagedSlotMeta> paged_meta_;
+    uint64_t paged_lru_hits_ = 0;
+    uint64_t paged_cow_copies_ = 0;
+    int32_t * d_page_tbl_of(int s) const {
+        return kv_paged_ ? (d_page_tbl_.as<int32_t>() + (size_t) s * (size_t) max_pages_per_slot_) : nullptr;
+    }
+    void paged_mark_dirty(int s, int lp_lo, int lp_hi);
+    void paged_sync_ptbl(int s);
+    void paged_copy_phys_page(int32_t old_phys, int32_t new_phys);
+    void paged_prepare_write(int s, int p0, int nt);
+    void paged_rollback(int s, int n_tokens);
     int64_t kv_slot(int il) const { return (int64_t) (c_.is_swa[il] ? W_ : o_.n_ctx) * kvrow_; }   // halves a slot (fp16 rows)
     size_t k_row_bytes(int il) const {
         return (size_t) c_.n_head_kv * (c_.is_swa[il] && swa_q8_ ? gl_swa_q8_row_bytes(c_.head_dim)
@@ -714,8 +928,8 @@ private:
     }
     size_t k_bytes(int il) const { return (size_t) (c_.is_swa[il] ? W_ : o_.n_ctx) * k_row_bytes(il); }   // a slot
     size_t v_bytes(int il) const { return (size_t) (c_.is_swa[il] ? W_ : o_.n_ctx) * v_row_bytes(il); }
-    void * Kc(int il) const { return kc_[il].as<char>() + slot_ * k_bytes(il); }                          // the active slot's
-    void * Vc(int il) const { return vc_[il].as<char>() + slot_ * v_bytes(il); }
+    void * Kc(int il) const { return (kv_paged_ && !c_.is_swa[il]) ? kc_[il].p : (void *) (kc_[il].as<char>() + slot_ * k_bytes(il)); }
+    void * Vc(int il) const { return (kv_paged_ && !c_.is_swa[il]) ? vc_[il].p : (void *) (vc_[il].as<char>() + slot_ * v_bytes(il)); }
     // low-bit rows in the global layers (kvq_)
     KvQuantType kvq_ = KvQuantType::F16;
     bool lowbit() const { return kvq_ != KvQuantType::F16; }
