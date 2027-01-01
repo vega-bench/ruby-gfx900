@@ -186,7 +186,7 @@ static FitPlan fit_est(const GGUFFile & f, const QwenConfig & c0, bool load_mtp,
     // weights: the same tensors and layouts as Weights::load in the Qwen35 constructor (layer split: blk.<lo..hi-1> here,
     // everything else, the MTP block included, with the head)
     const bool tied = f.find("output.weight") == nullptr;
-    const bool ts_lm = ts_rank >= 0 && !tied && vcap.ts_lm && (c0.n_vocab % n == 0);
+    const bool ts_lm = ts_rank >= 0 && !tied && vcap.ts_lm && ts_lm_div(c0.n_vocab, n);
     const ExpCacheCfg ecfg = exp_cache_cfg();
     bool has_merged_exps = false;
     for (auto & t : f.tensors()) if (t.name.find(".ffn_gate_up_exps.weight") != std::string::npos) { has_merged_exps = true; break; }
@@ -207,7 +207,7 @@ static FitPlan fit_est(const GGUFFile & f, const QwenConfig & c0, bool load_mtp,
                 p.weights += mat_bytes(h);
                 continue;
             }
-            const TensorSlice s = ts_slice(c0, t);
+            const TensorSlice s = ts_slice(c0, t, n);
             if (s.dim >= 0) {
                 if (s.dim == 0) want_blocks(t, s.chunk, n);
                 TensorInfo h = t;
@@ -995,7 +995,7 @@ static int nemo_experts_hbm(const NemoChonkConfig & c, int n_cards, size_t left,
 }
 
 // the dimension the split over cards cuts (the constructor's `slice`), -1: the tensor is whole on every card
-static int nemo_cut(const NemoChonkConfig & c, const TensorInfo & t) {
+static int nemo_cut(const NemoChonkConfig & c, const TensorInfo & t, bool shard_lat = false) {
     auto has = [&](const char * n) { return t.name.find(n) != std::string::npos; };
     if (t.name == "output.weight") return 1;
     const int b = blk_index(t.name);
@@ -1012,6 +1012,7 @@ static int nemo_cut(const NemoChonkConfig & c, const TensorInfo & t) {
     if (c.ffn_exp[b] > 0) {
         if (has("ffn_up_shexp.weight")) return 1;
         if (has("ffn_down_shexp.weight")) return 0;
+        if (shard_lat && (has("ffn_latent_down.weight") || has("ffn_latent_up.weight"))) return 1;
     }
     return -1;
 }
@@ -1049,6 +1050,8 @@ FitPlan fit_nemo_est(const GGUFFile & f, const NemoChonkConfig & c, int n_ubatch
                                              : (size_t) t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3] * elem_b;
         p.weights += ((n + 255) & ~(size_t) 255) + 256;
     };
+    const char * sle = env_set("G9_NEMO_SHARD_LAT");
+    const bool shard_lat = sle ? (atoi(sle) != 0 || strcmp(sle, "up") == 0) : (vcap.vram_tight || vcap.nemo_pf_slim_level >= 2);
     // weights: Weights::load with v4_layout for every matrix; the sliced ssm_conv1d of a split has a buffer of its own
     for (auto & t0 : f.tensors()) {
         if (t0.name == "token_embd.weight") continue;   // embedded on the host
@@ -1060,7 +1063,7 @@ FitPlan fit_nemo_est(const GGUFFile & f, const NemoChonkConfig & c, int n_ubatch
             continue;
         }
         if (n_cards >= 2 && t0.name.find("ssm_conv1d") != std::string::npos) continue;
-        load(t0, n_cards >= 2 ? nemo_cut(c, t0) : -1);
+        load(t0, n_cards >= 2 ? nemo_cut(c, t0, shard_lat) : -1);
     }
     if (mtp) {   // the MTP block without its experts, cut as a trunk layer's (the constructor's `mslice`)
         GGUFFile m;

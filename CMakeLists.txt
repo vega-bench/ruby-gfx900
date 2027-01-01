@@ -377,4 +377,25 @@ if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests)
     add_executable(test_cascade3_plan EXCLUDE_FROM_ALL tests/test_cascade3_plan.cpp)
     target_include_directories(test_cascade3_plan PRIVATE src/core src/models/nemotron-cascade3)
     set_target_properties(test_cascade3_plan PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+
+    # Wave 25 CPU-only unit tests (Tracks A-F: High-Quant VRAM Ceiling)
+    add_executable(test_qwen4_vram_tight EXCLUDE_FROM_ALL tests/test_qwen4_vram_tight.cpp)
+    target_include_directories(test_qwen4_vram_tight PRIVATE src src/core src/models/qwen4-35b-a3b)
+    set_target_properties(test_qwen4_vram_tight PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+
+    add_executable(test_glimmer_highquant EXCLUDE_FROM_ALL tests/test_glimmer_highquant.cpp)
+    target_include_directories(test_glimmer_highquant PRIVATE src/core src/models/muse-glimmer)
+    set_target_properties(test_glimmer_highquant PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+
+    add_executable(test_ts_lm_shard EXCLUDE_FROM_ALL tests/test_ts_lm_shard.cpp)
+    target_include_directories(test_ts_lm_shard PRIVATE src/core src/kernels ${LCPP}/ggml/include)
+    set_target_properties(test_ts_lm_shard PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+
+    add_executable(test_vram_tight_fit EXCLUDE_FROM_ALL tests/test_vram_tight_fit.cpp)
+    target_include_directories(test_vram_tight_fit PRIVATE src/core)
+    set_target_properties(test_vram_tight_fit PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+
+    add_executable(test_nemo_hq_tier EXCLUDE_FROM_ALL tests/test_nemo_hq_tier.cpp)
+    target_include_directories(test_nemo_hq_tier PRIVATE src/core src/models/nemochonk)
+    set_target_properties(test_nemo_hq_tier PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 endif()

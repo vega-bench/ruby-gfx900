@@ -340,12 +340,16 @@ int main(int argc, char ** argv) {
                 ++cut;
                 cut_ok += s.dim <= 1 && s.chunk >= 2 && s.chunk % 2 == 0 && t.ne[s.dim] % s.chunk == 0 && (s.dim || (s.chunk / 2) % ggml_blck_size(t.type) == 0);
             }
-            check(cut == 18 && cut_ok == cut, "fit, tensor split: the crafted model's 18 cut tensors all halve (" + std::to_string(cut_ok) + " of " + std::to_string(cut) + ")");
+            const bool sharded_lm = ts_lm_active(c.n_vocab, 2, false);
+            const int expect_cut = sharded_lm ? 19 : 18;
+            check(cut == expect_cut && cut_ok == cut, "fit, tensor split: the crafted model's " + std::to_string(expect_cut) + " cut tensors all halve (" + std::to_string(cut_ok) + " of " + std::to_string(cut) + ")");
             const FitPlan w = fit_qwen_est(f, c, false, false, 0, "", 0, c.n_layer, true);
             const FitPlan h = fit_qwen_est(f, c, false, false, 0, "", 0, 0, true);   // the head alone: output.weight + output_norm
             const FitPlan r0 = fit_qwen_ts_est(f, c, false, false, 0, "", 0), r1 = fit_qwen_ts_est(f, c, false, false, 0, "", 1);
             const size_t norm = ((size_t) E * 4 + 255) / 256 * 256 + 256;
-            check(r0.weights - r1.weights == h.weights - norm, "fit, tensor split: rank 0 holds output.weight, rank 1 does not");
+            check(sharded_lm ? (r0.weights == r1.weights) : (r0.weights - r1.weights == h.weights - norm),
+                  sharded_lm ? "fit, tensor split: G9_TS_LM=1 shards output.weight evenly across ranks"
+                             : "fit, tensor split: rank 0 holds output.weight, rank 1 does not");
             check(r1.weights < w.weights * 0.6 && r1.weights > w.weights * 0.4 && r0.weights < w.weights,
                   "fit, tensor split: a rank holds about half the weights (" + std::to_string(r0.weights) + " / " + std::to_string(r1.weights) +
                   " of " + std::to_string(w.weights) + ")");
