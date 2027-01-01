@@ -4462,7 +4462,7 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
     ik_q8_        = env_on("G9_NEMO_IK_Q8", false);
     ik_host_      = env_on("G9_NEMO_IK_HOST", false);
     pf_slim_      = env_on("G9_NEMO_PF_SLIM", false);
-    ver_grp_      = env_on("G9_NEMO_VER_GRP", false);
+    ver_grp_      = env_on("G9_NEMO_VER_GRP", gfx900_def);
     hbm_mtp_      = env_on("G9_NEMO_HBM_MTP", false);
     if (const char * e = getenv("G9_NEMO_HBM_MTP_STRIDE"); e && *e) {
         hbm_mtp_stride_ = std::max(1, std::min(3, atoi(e)));

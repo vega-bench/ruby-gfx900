@@ -64,7 +64,7 @@
 //                             (hipHostMallocMapped | hipHostMallocPortable, GPU-readable over GTT) so 30B fits on a single 16 GiB MI25.
 //
 // Wave 24 Track C knobs (all opt-in, default off = 100% bit-identical to baseline):
-//   G9_GL_HOST_PREFETCH (0)       1: zero-stall async ping-pong HBM2 staging for G9_GL_HOST_LAYERS (DMAs offloaded FFN layers on copy_st_
+//   G9_GL_HOST_PREFETCH (1 on gfx900, else 0) 1: zero-stall async ping-pong HBM2 staging for G9_GL_HOST_LAYERS (DMAs offloaded FFN layers on copy_st_
 //                                 into 1 or 2 HBM2 staging slots overlapped behind earlier HBM2 layers; falls back to direct GTT if VRAM is tight).
 //   G9_GL_HOST_PREFETCH_SLOTS (0) 1 | 2 | auto (0): number of HBM2 staging slots for G9_GL_HOST_PREFETCH=1.
 //   G9_GL_HOST_PREFETCH_LEAD (0)  N | auto (0): layers ahead of first offloaded layer to start prefetching (0 = layer 0, max overlap).
@@ -465,7 +465,12 @@ struct GlHostPrefetchSpec {
 };
 
 inline bool gl_parse_host_prefetch(const char * v) {
-    if (!v || !*v || std::strcmp(v, "0") == 0) return false;
+#ifdef G9_GFX900
+    if (!v || !*v) return true;
+#else
+    if (!v || !*v) return false;
+#endif
+    if (std::strcmp(v, "0") == 0) return false;
     if (std::strcmp(v, "1") == 0) return true;
     throw std::runtime_error(std::string("G9_GL_HOST_PREFETCH=") + v + ": expected 0 or 1");
 }
