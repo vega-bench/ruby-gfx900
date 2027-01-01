@@ -52,6 +52,65 @@ constexpr int GLW4_TILE16_RED_BLK = 4;    // columns reduced per LDS barrier (ke
 // Host-safe env parser & LDS budget helpers for G9_GL_W4_TILE16 (default 0: baseline test_glimmer_state 0-ULP checks untouched)
 inline bool gl_parse_w4_tile16(const char * v) { return v && *v && std::atoi(v) != 0; }
 inline bool gl_env_w4_tile16() { return gl_parse_w4_tile16(std::getenv("G9_GL_W4_TILE16")); }
+
+// Wave 25 Track B: Native High-Quant packed-FP16 kernels (Q5_K, Q6_K including odd rem=1, Q8_0).
+// G9_GL_WHQ=1 (default ON): enables Q5_K/Q6_K/Q8_0 in gl_w4_ok() and Glimmer's v4 loader; 0 restores Q4_K-only for A/B.
+inline bool gl_parse_w4_hq(const char * v) { return !v || !*v || std::atoi(v) != 0; }
+inline bool gl_env_w4_hq() { return gl_parse_w4_hq(std::getenv("G9_GL_WHQ")); }
+
+// Type tags matching ggml_type enum values (header-only safe without ggml.h; static_assert-verified in gl_w4.hip)
+constexpr int GLW4_TYPE_Q8_0 = 8;
+constexpr int GLW4_TYPE_Q4_K = 12;
+constexpr int GLW4_TYPE_Q5_K = 13;
+constexpr int GLW4_TYPE_Q6_K = 14;
+
+// Pure host-safe layout eligibility check (used by gl_w4_ok() and unit tests)
+inline bool gl_w4_layout_ok(int type, int64_t K, int64_t n_mat, int g, int W, int64_t nsb_full, int rem, int W_tail,
+                            bool row, int r4, bool r11, size_t row_bytes, bool use_f16, bool use_hq) {
+    if (n_mat != 1 || r4 || r11 || K <= 0) return false;
+    if (type == GLW4_TYPE_Q4_K) {
+        if (rem || (K % 256) != 0 || K / 256 > 0x0fffffff) return false;
+        if (row && use_f16) return false;
+        return row ? (row_bytes == (size_t) (K / 256) * 144) : (g == 1 && W == 36 && nsb_full == K / 256);
+    }
+    if (!use_hq || !use_f16 || row) return false;
+    if (type == GLW4_TYPE_Q5_K) {
+        return !rem && (K % 256) == 0 && K / 256 <= 0x0fffffff && g == 1 && W == 44 && nsb_full == K / 256;
+    }
+    if (type == GLW4_TYPE_Q6_K) {
+        if ((K % 256) != 0 || K / 256 > 0x0fffffff || g != 2 || W != 105) return false;
+        const bool tail_ok = (rem == 0 && W_tail == 0) || (rem == 1 && W_tail == 53);
+        return tail_ok && (nsb_full * 2 + rem == K / 256);
+    }
+    if (type == GLW4_TYPE_Q8_0) {
+        return !rem && (K % 64) == 0 && K / 64 <= 0x0fffffff && g == 2 && W == 17 && nsb_full == K / 64;
+    }
+    return false;
+}
+
+// Mixed-type multi-job grouper: partitions nw (1..GLW4_JOBS) jobs by quant type while preserving original order.
+struct GlW4TypeGroup {
+    int type = 0;
+    int count = 0;
+    int idx[GLW4_JOBS] = {};
+};
+inline int gl_w4_group_by_type(const int * types, int nw, GlW4TypeGroup (&groups)[GLW4_JOBS]) {
+    int ng = 0;
+    bool done[GLW4_JOBS] = {};
+    for (int i = 0; i < nw && i < GLW4_JOBS; ++i) {
+        if (done[i]) continue;
+        GlW4TypeGroup & g = groups[ng++];
+        g.type = types[i];
+        g.count = 0;
+        for (int k = i; k < nw && k < GLW4_JOBS; ++k) {
+            if (!done[k] && types[k] == g.type) {
+                g.idx[g.count++] = k;
+                done[k] = true;
+            }
+        }
+    }
+    return ng;
+}
 constexpr size_t gl_w4_tile16_lds_bytes(int act, int S) {
     return (size_t) (act * 64 + GLW4_TILE16_RED_BLK * S * 64) * sizeof(float);
 }
@@ -79,8 +138,9 @@ bool gl_w4_use_glu();
 bool gl_w4_use_fast16();
 // true when Wave 24 register-tiled wide-verify micro-GEMM (k_gl_w4_tile16 / k_gl_w4_tile16_glu, nt=9..16) is enabled (G9_GL_W4_TILE16, default 0)
 bool gl_w4_use_tile16();
-// Q4_K, one matrix, whole 256-weight superblocks, in v4 with one block a superblock (g 1, W 36), or in ROW (ggml rows) while
-// gl_w4_use_f16() is off: k_gl_w4_f16 reads v4 only (gl_w4_mv_f32, and gl_w4_mv_y with fp16 records, throw on a ROW matrix)
+// true when Wave 25 native high-quant packed-FP16 kernels (Q5_K, Q6_K including rem=1, Q8_0) are enabled (G9_GL_WHQ, default 1)
+bool gl_w4_use_hq();
+// Q4_K (v4 or ROW when !f16), or Q5_K / Q6_K (including odd K with rem=1, W_tail=53) / Q8_0 in v4 when gl_w4_use_hq() is on.
 bool gl_w4_ok(const DevMat & W);
 // scratch for the packed activations of nt columns at row length K (gl_w4_mv grows a smaller one, which syncs the device)
 size_t gl_w4_rec_bytes(int64_t K, int nt);
@@ -240,6 +300,353 @@ inline void tile16_row_host(const uint32_t * row_sbs, int nsb, const uint32_t * 
             float s = 0.0f;
             for (int w = 0; w < W_TOT; ++w) s += chunk_red[t][w];
             out_cols[t] += s;
+        }
+    }
+}
+
+// ---- Wave 25 Track B: Exact CPU reference emulators for Q5_K, Q6_K (incl. rem=1 W_tail=53), and Q8_0 packed-FP16 kernels ----
+
+inline uint32_t pk_add_f16_host(uint32_t a, uint32_t b) {
+    return pack_h2(f16_to_f32((uint16_t) (a & 0xFFFFu)) + f16_to_f32((uint16_t) (b & 0xFFFFu)),
+                   f16_to_f32((uint16_t) (a >> 16))      + f16_to_f32((uint16_t) (b >> 16)));
+}
+inline uint32_t pk_mul_f16_host(uint32_t a, uint32_t b) {
+    return pack_h2(f16_to_f32((uint16_t) (a & 0xFFFFu)) * f16_to_f32((uint16_t) (b & 0xFFFFu)),
+                   f16_to_f32((uint16_t) (a >> 16))      * f16_to_f32((uint16_t) (b >> 16)));
+}
+inline uint32_t cut_u32_host(uint32_t a, uint32_t b) { return (a >> 16) | (b << 16); }
+
+// Pack 64 rows (or N <= 64, zero-padded) of raw ggml bytes into exact v4_layout bytes for one 64-row group.
+// Matches src/core/repack.cpp v4_pack() / v4_word_offset() byte-for-byte, including partial tail superblocks (sb == nsb_full).
+inline void pack_v4_rg_host(const uint8_t * raw_rows, int N_rows, size_t row_bytes, int W, int nsb_full, int W_tail, uint8_t * dst_rg) {
+    const size_t rg_bytes = ((size_t) nsb_full * (size_t) W + (size_t) W_tail) * 256;
+    std::memset(dst_rg, 0, rg_bytes);
+    const int Q = W / 4;
+    const int nsb_tot = nsb_full + (W_tail > 0 ? 1 : 0);
+    for (int lane = 0; lane < N_rows && lane < 64; ++lane) {
+        const uint8_t * row = raw_rows + (size_t) lane * row_bytes;
+        for (int sb = 0; sb < nsb_tot; ++sb) {
+            const int nw = (sb < nsb_full) ? W : W_tail;
+            const size_t sb_base = (size_t) sb * (size_t) W * 256;
+            for (int w = 0; w < nw; ++w) {
+                const size_t src_off = ((size_t) sb * (size_t) W + (size_t) w) * 4;
+                uint32_t val = 0u;
+                if (src_off + 4 <= row_bytes) std::memcpy(&val, row + src_off, 4);
+                else if (src_off < row_bytes) std::memcpy(&val, row + src_off, row_bytes - src_off);
+                size_t dst_off;
+                if (sb >= nsb_full) dst_off = sb_base + (size_t) w * 256 + (size_t) lane * 4;
+                else if (w < 4 * Q) dst_off = sb_base + (size_t) (w / 4) * 1024 + (size_t) lane * 16 + (size_t) (w % 4) * 4;
+                else                dst_off = sb_base + (size_t) Q * 1024 + (size_t) (w - 4 * Q) * 256 + (size_t) lane * 4;
+                std::memcpy(dst_rg + dst_off, &val, 4);
+            }
+        }
+    }
+}
+
+// Read quad q (4 dwords) or single dword from a packed v4 row group for `lane`.
+inline void v4_ld_quad_host(const uint8_t * sb_p, int q, int lane, uint32_t out[4]) {
+    std::memcpy(out, sb_p + (size_t) q * 1024 + (size_t) lane * 16, 16);
+}
+inline uint32_t v4_ld_u32_host(const uint8_t * p) {
+    uint32_t v;
+    std::memcpy(&v, p, 4);
+    return v;
+}
+
+// Dequantize one half (16 weights -> 8 half2 pairs) of a Q5_K sub-block sb (0..7).
+inline void dequant_q5_half_f16_host(const uint32_t qs4[4], const uint32_t qh4[4],
+                                     uint32_t dsc_h2, uint32_t ndm_h2, int sb, int u, uint32_t wq[8]) {
+    const uint32_t neg1024 = 0xE400E400u;
+    for (int c = 0; c < 4; ++c) {
+        const uint32_t h = qh4[c];
+        const uint32_t hb = (sb <= 4 ? (h << (4 - sb)) : (h >> (sb - 4))) & 0x10101010u;
+        const uint32_t v = ((qs4[c] >> (4 * u)) & 0x0F0F0F0Fu) | hb;
+        const uint32_t a = pk_add_f16_host((v & 0x00FF00FFu) | 0x64006400u, neg1024);
+        const uint32_t b = pk_add_f16_host(((v >> 8) & 0x00FF00FFu) | 0x64006400u, neg1024);
+        wq[2 * c]     = pk_fma_f16_host(a, dsc_h2, ndm_h2);
+        wq[2 * c + 1] = pk_fma_f16_host(b, dsc_h2, ndm_h2);
+    }
+}
+
+// Exact CPU emulation of k_gl_w5_f16 for lane `lane` in a v4 Q5_K row group (W=44, g=1, nsb = K/256).
+inline void w5_f16_row_host(const uint8_t * rg_v4, int lane, int nsb, const uint32_t * ylg, int nt, int W_TOT, float * out_cols) {
+    const int ntl = gl_w4_ntl(nt);
+    constexpr size_t SBS = 44 * 256;
+    float wave_sum[GLW4_NT][8] = {};
+    for (int wv = 0; wv < W_TOT; ++wv) {
+        for (int j = wv; j < nsb; j += W_TOT) {
+            const uint8_t * sb_p = rg_v4 + (size_t) j * SBS;
+            uint32_t hdr[4], qh0[4], qh1[4];
+            v4_ld_quad_host(sb_p, 0, lane, hdr);
+            v4_ld_quad_host(sb_p, 1, lane, qh0);
+            v4_ld_quad_host(sb_p, 2, lane, qh1);
+            const float dx = f16_to_f32((uint16_t) (hdr[0] & 0xFFFFu));
+            const float dy = f16_to_f32((uint16_t) (hdr[0] >> 16));
+            uint32_t hacc[GLW4_NT] = {};
+            const uint32_t * q = ylg + (size_t) j * 8 * (size_t) ntl * GLW4_REC_H;
+            for (int p = 0; p < 4; ++p) {
+                uint32_t qs0[4], qs1[4];
+                v4_ld_quad_host(sb_p, 3 + 2 * p, lane, qs0);
+                v4_ld_quad_host(sb_p, 4 + 2 * p, lane, qs1);
+                for (int u = 0; u < 2; ++u) {
+                    const int sb = 2 * p + u;
+                    int sc = 0, mm = 0;
+                    scale_min(hdr, sb, sc, mm);
+                    const uint32_t dsc_h2 = pack_h2(dx * (float) sc, dx * (float) sc);
+                    const uint32_t ndm_h2 = pack_h2(-(dy * (float) mm), -(dy * (float) mm));
+                    uint32_t wq[8];
+                    dequant_q5_half_f16_host(qs0, qh0, dsc_h2, ndm_h2, sb, u, wq);
+                    for (int t = 0; t < nt; ++t) {
+                        const uint32_t * yp = q + (size_t) (sb * ntl + t) * GLW4_REC_H;
+                        for (int k = 0; k < 8; ++k) hacc[t] = pk_fma_f16_host(wq[k], yp[k], hacc[t]);
+                    }
+                    dequant_q5_half_f16_host(qs1, qh1, dsc_h2, ndm_h2, sb, u, wq);
+                    for (int t = 0; t < nt; ++t) {
+                        const uint32_t * yp = q + (size_t) (sb * ntl + t) * GLW4_REC_H + 8;
+                        for (int k = 0; k < 8; ++k) hacc[t] = pk_fma_f16_host(wq[k], yp[k], hacc[t]);
+                    }
+                }
+            }
+            for (int t = 0; t < nt; ++t)
+                wave_sum[t][wv] += f16_to_f32((uint16_t) (hacc[t] & 0xFFFFu)) + f16_to_f32((uint16_t) (hacc[t] >> 16));
+        }
+    }
+    for (int t = 0; t < nt; ++t) {
+        float s = 0.0f;
+        for (int wv = 0; wv < W_TOT; ++wv) s += wave_sum[t][wv];
+        out_cols[t] = s;
+    }
+}
+
+// Dequantize one half (16 weights -> 8 half2 pairs) of a Q6_K sub-block (hs = 2*(sb&3), u = (sb>>1)&1).
+inline void dequant_q6_half_f16_host(const uint32_t ql4[4], const uint32_t qh4[4],
+                                     uint32_t s_h2, int hs, int u, uint32_t wq[8]) {
+    const uint32_t neg1056 = 0xE420E420u;   // -(1024 + 32)
+    for (int c = 0; c < 4; ++c) {
+        const uint32_t h = qh4[c];
+        const uint32_t hb = (hs <= 4 ? (h << (4 - hs)) : (h >> (hs - 4))) & 0x30303030u;
+        const uint32_t v = ((ql4[c] >> (4 * u)) & 0x0F0F0F0Fu) | hb;
+        const uint32_t a = pk_add_f16_host((v & 0x00FF00FFu) | 0x64006400u, neg1056);
+        const uint32_t b = pk_add_f16_host(((v >> 8) & 0x00FF00FFu) | 0x64006400u, neg1056);
+        wq[2 * c]     = pk_mul_f16_host(a, s_h2);
+        wq[2 * c + 1] = pk_mul_f16_host(b, s_h2);
+    }
+}
+
+// Exact CPU emulation of k_gl_w6_f16 for lane `lane` in a v4 Q6_K row group (W=105, g=2, nblk = 2*nsb_full + rem; handles rem=1 W_tail=53!).
+inline void w6_f16_row_host(const uint8_t * rg_v4, int lane, int nsb_full, int rem, const uint32_t * ylg, int nt, int W_TOT, float * out_cols) {
+    const int ntl = gl_w4_ntl(nt);
+    constexpr size_t SBS = 105 * 256;
+    const int nblk_even = 2 * nsb_full;
+    const int nblk = nblk_even + rem;
+    float wave_sum[GLW4_NT][8] = {};
+    auto run_block = [&](const uint8_t * sb_p, int B, bool is_tail, int j, int wv) {
+        auto ld_q = [&](int qidx, uint32_t out[4]) {
+            if (is_tail) {
+                const uint8_t * p = sb_p + (size_t) (4 * qidx) * 256 + (size_t) lane * 4;
+                for (int k = 0; k < 4; ++k) out[k] = v4_ld_u32_host(p + (size_t) k * 256);
+            } else {
+                v4_ld_quad_host(sb_p, qidx, lane, out);
+            }
+        };
+        uint32_t sc[4];
+        float d = 0.0f;
+        uint32_t w100 = 0u;
+        if (B == 0) {
+            ld_q(12, sc);
+            const uint32_t dw = is_tail
+                ? v4_ld_u32_host(sb_p + (size_t) 52 * 256 + (size_t) lane * 4)
+                : v4_ld_u32_host(sb_p + (size_t) 13 * 1024 + (size_t) lane * 16);
+            d = f16_to_f32((uint16_t) (dw & 0xFFFFu));
+        } else {
+            uint32_t scv[4];
+            v4_ld_quad_host(sb_p, 25, lane, scv);
+            const uint32_t w104 = v4_ld_u32_host(sb_p + (size_t) 26 * 1024 + (size_t) lane * 4);
+            sc[0] = cut_u32_host(scv[0], scv[1]);
+            sc[1] = cut_u32_host(scv[1], scv[2]);
+            sc[2] = cut_u32_host(scv[2], scv[3]);
+            sc[3] = cut_u32_host(scv[3], w104);
+            d = f16_to_f32((uint16_t) (w104 >> 16));
+            w100 = scv[0];
+        }
+        uint32_t hacc[GLW4_NT] = {};
+        const uint32_t * q = ylg + (size_t) j * 8 * (size_t) ntl * GLW4_REC_H;
+        for (int half128 = 0; half128 < 2; ++half128) {
+            uint32_t qh0[4], qh1[4];
+            if (B == 0) {
+                ld_q(8 + 2 * half128, qh0);
+                ld_q(9 + 2 * half128, qh1);
+            } else {
+                uint32_t h0[4], h1[4];
+                v4_ld_quad_host(sb_p, 21 + 2 * half128, lane, h0);
+                v4_ld_quad_host(sb_p, 22 + 2 * half128, lane, h1);
+                const uint32_t hc = (half128 == 0) ? v4_ld_u32_host(sb_p + (size_t) 23 * 1024 + (size_t) lane * 16) : w100;
+                qh0[0] = cut_u32_host(h0[0], h0[1]); qh0[1] = cut_u32_host(h0[1], h0[2]);
+                qh0[2] = cut_u32_host(h0[2], h0[3]); qh0[3] = cut_u32_host(h0[3], h1[0]);
+                qh1[0] = cut_u32_host(h1[0], h1[1]); qh1[1] = cut_u32_host(h1[1], h1[2]);
+                qh1[2] = cut_u32_host(h1[2], h1[3]); qh1[3] = cut_u32_host(h1[3], hc);
+            }
+            for (int qh_idx = 0; qh_idx < 2; ++qh_idx) {
+                const int p = 2 * half128 + qh_idx;
+                uint32_t ql0[4], ql1[4];
+                if (B == 0) {
+                    ld_q(2 * p, ql0);
+                    ld_q(2 * p + 1, ql1);
+                } else {
+                    uint32_t l0[4], l1[4];
+                    v4_ld_quad_host(sb_p, 13 + 2 * p, lane, l0);
+                    v4_ld_quad_host(sb_p, 14 + 2 * p, lane, l1);
+                    const uint32_t lc = v4_ld_u32_host(sb_p + (size_t) (15 + 2 * p) * 1024 + (size_t) lane * 16);
+                    ql0[0] = cut_u32_host(l0[0], l0[1]); ql0[1] = cut_u32_host(l0[1], l0[2]);
+                    ql0[2] = cut_u32_host(l0[2], l0[3]); ql0[3] = cut_u32_host(l0[3], l1[0]);
+                    ql1[0] = cut_u32_host(l1[0], l1[1]); ql1[1] = cut_u32_host(l1[1], l1[2]);
+                    ql1[2] = cut_u32_host(l1[2], l1[3]); ql1[3] = cut_u32_host(l1[3], lc);
+                }
+                for (int u = 0; u < 2; ++u) {
+                    const int sb = 4 * half128 + qh_idx + 2 * u;
+                    const int hs = 2 * (sb & 3);
+                    const uint32_t sc_w = sc[sb >> 1];
+                    const int sc_lo = (int) (int8_t) ((sc_w >> ((sb & 1) * 16)) & 0xFFu);
+                    const int sc_hi = (int) (int8_t) ((sc_w >> ((sb & 1) * 16 + 8)) & 0xFFu);
+                    uint32_t wq[8];
+                    const uint32_t s0_h2 = pack_h2(d * (float) sc_lo, d * (float) sc_lo);
+                    dequant_q6_half_f16_host(ql0, qh0, s0_h2, hs, u, wq);
+                    for (int t = 0; t < nt; ++t) {
+                        const uint32_t * yp = q + (size_t) (sb * ntl + t) * GLW4_REC_H;
+                        for (int k = 0; k < 8; ++k) hacc[t] = pk_fma_f16_host(wq[k], yp[k], hacc[t]);
+                    }
+                    const uint32_t s1_h2 = pack_h2(d * (float) sc_hi, d * (float) sc_hi);
+                    dequant_q6_half_f16_host(ql1, qh1, s1_h2, hs, u, wq);
+                    for (int t = 0; t < nt; ++t) {
+                        const uint32_t * yp = q + (size_t) (sb * ntl + t) * GLW4_REC_H + 8;
+                        for (int k = 0; k < 8; ++k) hacc[t] = pk_fma_f16_host(wq[k], yp[k], hacc[t]);
+                    }
+                }
+            }
+        }
+        for (int t = 0; t < nt; ++t)
+            wave_sum[t][wv] += f16_to_f32((uint16_t) (hacc[t] & 0xFFFFu)) + f16_to_f32((uint16_t) (hacc[t] >> 16));
+    };
+    for (int wv = 0; wv < W_TOT; ++wv) {
+        if (wv >= nblk) continue;
+        const int B = wv & 1;
+        for (int j = wv; j < nblk_even; j += W_TOT) {
+            run_block(rg_v4 + (size_t) (j >> 1) * SBS, B, false, j, wv);
+        }
+        if (rem && wv == (nblk_even % W_TOT)) {
+            run_block(rg_v4 + (size_t) nsb_full * SBS, 0, true, nblk_even, wv);
+        }
+    }
+    for (int t = 0; t < nt; ++t) {
+        float s = 0.0f;
+        for (int wv = 0; wv < W_TOT; ++wv) s += wave_sum[t][wv];
+        out_cols[t] = s;
+    }
+}
+
+// Dequantize 16 int8 Q8_0 weights (4 dwords) into 8 half2 pairs of exact (qs[i] / 128.0) via the 0x4800 - 9.0h trick.
+inline void dequant_q8_half_f16_host(const uint32_t qs4[4], uint32_t wq[8]) {
+    const uint32_t c80 = 0x80808080u;
+    const uint32_t neg9 = 0xC880C880u;   // -9.0h
+    for (int c = 0; c < 4; ++c) {
+        const uint32_t q4 = qs4[c] ^ c80;
+        const uint32_t a = (q4 & 0x00FF00FFu) | 0x48004800u;
+        const uint32_t b = ((q4 >> 8) & 0x00FF00FFu) | 0x48004800u;
+        wq[2 * c]     = pk_add_f16_host(a, neg9);
+        wq[2 * c + 1] = pk_add_f16_host(b, neg9);
+    }
+}
+
+// Exact CPU emulation of k_gl_w8_f16 for lane `lane` in a v4 Q8_0 row group (W=17, g=2, nsb = K/64).
+inline void w8_f16_row_host(const uint8_t * rg_v4, int lane, int nsb, const uint32_t * ylg, int nt, int W_TOT, float * out_cols) {
+    const int ntl = gl_w4_ntl(nt);
+    constexpr size_t SBS = 17 * 256;
+    float wave_sum[GLW4_NT][8] = {};
+    for (int wv = 0; wv < W_TOT; ++wv) {
+        for (int j = wv; j < nsb; j += W_TOT) {
+            const uint8_t * sb_p = rg_v4 + (size_t) j * SBS;
+            uint32_t a0[4], a1[4], b0[4], b1[4];
+            v4_ld_quad_host(sb_p, 0, lane, a0);
+            v4_ld_quad_host(sb_p, 1, lane, a1);
+            v4_ld_quad_host(sb_p, 2, lane, b0);
+            v4_ld_quad_host(sb_p, 3, lane, b1);
+            const uint32_t b2 = v4_ld_u32_host(sb_p + 4096 + (size_t) lane * 4);
+            const uint32_t * q = ylg + (size_t) j * 2 * (size_t) ntl * GLW4_REC_H;
+
+            // Block 0 (bytes 0..33)
+            {
+                const float dw0 = f16_to_f32((uint16_t) (a0[0] & 0xFFFFu)) * 128.0f;
+                const uint32_t qs0[4] = {cut_u32_host(a0[0], a0[1]), cut_u32_host(a0[1], a0[2]),
+                                         cut_u32_host(a0[2], a0[3]), cut_u32_host(a0[3], a1[0])};
+                const uint32_t qs1[4] = {cut_u32_host(a1[0], a1[1]), cut_u32_host(a1[1], a1[2]),
+                                         cut_u32_host(a1[2], a1[3]), cut_u32_host(a1[3], b0[0])};
+                uint32_t hacc[GLW4_NT] = {}, wq[8];
+                dequant_q8_half_f16_host(qs0, wq);
+                for (int t = 0; t < nt; ++t) {
+                    const uint32_t * yp = q + (size_t) t * GLW4_REC_H;
+                    for (int k = 0; k < 8; ++k) hacc[t] = pk_fma_f16_host(wq[k], yp[k], hacc[t]);
+                }
+                dequant_q8_half_f16_host(qs1, wq);
+                for (int t = 0; t < nt; ++t) {
+                    const uint32_t * yp = q + (size_t) t * GLW4_REC_H + 8;
+                    for (int k = 0; k < 8; ++k) hacc[t] = pk_fma_f16_host(wq[k], yp[k], hacc[t]);
+                }
+                for (int t = 0; t < nt; ++t) {
+                    const float s = f16_to_f32((uint16_t) (hacc[t] & 0xFFFFu)) + f16_to_f32((uint16_t) (hacc[t] >> 16));
+                    wave_sum[t][wv] = std::fmaf(dw0, s, wave_sum[t][wv]);
+                }
+            }
+            // Block 1 (bytes 34..67)
+            {
+                const float dw1 = f16_to_f32((uint16_t) (b0[0] >> 16)) * 128.0f;
+                const uint32_t qs0[4] = {b0[1], b0[2], b0[3], b1[0]};
+                const uint32_t qs1[4] = {b1[1], b1[2], b1[3], b2};
+                uint32_t hacc[GLW4_NT] = {}, wq[8];
+                dequant_q8_half_f16_host(qs0, wq);
+                for (int t = 0; t < nt; ++t) {
+                    const uint32_t * yp = q + (size_t) (ntl + t) * GLW4_REC_H;
+                    for (int k = 0; k < 8; ++k) hacc[t] = pk_fma_f16_host(wq[k], yp[k], hacc[t]);
+                }
+                dequant_q8_half_f16_host(qs1, wq);
+                for (int t = 0; t < nt; ++t) {
+                    const uint32_t * yp = q + (size_t) (ntl + t) * GLW4_REC_H + 8;
+                    for (int k = 0; k < 8; ++k) hacc[t] = pk_fma_f16_host(wq[k], yp[k], hacc[t]);
+                }
+                for (int t = 0; t < nt; ++t) {
+                    const float s = f16_to_f32((uint16_t) (hacc[t] & 0xFFFFu)) + f16_to_f32((uint16_t) (hacc[t] >> 16));
+                    wave_sum[t][wv] = std::fmaf(dw1, s, wave_sum[t][wv]);
+                }
+            }
+        }
+    }
+    for (int t = 0; t < nt; ++t) {
+        float s = 0.0f;
+        for (int wv = 0; wv < W_TOT; ++wv) s += wave_sum[t][wv];
+        out_cols[t] = s;
+    }
+}
+
+// Host fused SwiGLU -> packed GLW4_REC_H activation records (shared parity reference for Q5_K, Q6_K, Q8_0).
+inline void pack_glu_to_w4y_h_host(const float * g_rows, const float * u_rows, int N, int nt, uint32_t * ylg_out) {
+    const int ntl = gl_w4_ntl(nt);
+    const int nb = N / 32;
+    for (int b = 0; b < nb; ++b) {
+        for (int t = 0; t < ntl; ++t) {
+            uint32_t * dst = ylg_out + (size_t) (b * ntl + t) * GLW4_REC_H;
+            if (t < nt) {
+                float vals[32];
+                for (int i = 0; i < 32; ++i) {
+                    const float g = g_rows[(size_t) t * (size_t) N + (size_t) (b * 32 + i)];
+                    const float u = u_rows[(size_t) t * (size_t) N + (size_t) (b * 32 + i)];
+                    vals[i] = (g / (1.0f + std::exp(-g))) * u;
+                }
+                for (int c = 0; c < 8; ++c) {
+                    dst[2 * c]     = pack_h2(vals[4 * c + 0], vals[4 * c + 2]);
+                    dst[2 * c + 1] = pack_h2(vals[4 * c + 1], vals[4 * c + 3]);
+                }
+            } else {
+                for (int w = 0; w < GLW4_REC_H; ++w) dst[w] = 0u;
+            }
         }
     }
 }

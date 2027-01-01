@@ -615,6 +615,222 @@ struct GlPagedStats {
     uint64_t cow_copies = 0;
 };
 
+// ---- Wave 25 Track B: High-Quant VRAM Savings, Phase-Aliased Scratch & Accurate Budget Planner (host-only safe) ----
+
+inline bool gl_parse_vram_tight(const char * v) { return v && *v && std::atoi(v) != 0; }
+inline bool gl_env_vram_tight() { return gl_parse_vram_tight(std::getenv("G9_VRAM_TIGHT")); }
+
+inline bool gl_parse_gemm_1slot(const char * v, bool vram_tight) {
+    if (!v || !*v) return vram_tight;
+    return std::atoi(v) != 0;
+}
+inline bool gl_env_gemm_1slot() { return gl_parse_gemm_1slot(std::getenv("G9_GEMM_1SLOT"), gl_env_vram_tight()); }
+
+inline bool gl_parse_gemm_transient(const char * v) { return v && *v && std::atoi(v) != 0; }
+inline bool gl_env_gemm_transient() { return gl_parse_gemm_transient(std::getenv("G9_GEMM_TRANSIENT")); }
+
+// G9_GL_GEMM_NOFUSE=0|1 (default: 1 when G9_VRAM_TIGHT=1, else 0):
+// Splits prefill FFN gate+up (2*F*E) into two separate Gemm calls (F*E each), halving peak Gemm weight slot bytes.
+inline bool gl_parse_gemm_nofuse(const char * v, bool vram_tight) {
+    if (!v || !*v) return vram_tight;
+    return std::atoi(v) != 0;
+}
+inline bool gl_env_gemm_nofuse() { return gl_parse_gemm_nofuse(std::getenv("G9_GL_GEMM_NOFUSE"), gl_env_vram_tight()); }
+
+// G9_GL_SCRATCH_ALIAS=0|1 (default: 1):
+// Aliases attention scratch {q_, g_, ao_, k_, v_} with FFN up-buffer fu_ inside one 256B-aligned phase arena
+// (disjoint from fg_, which holds qkvg during pf_f16 attention; fixed pointers -> 100% HIP-graph safe),
+// and right-sizes q8_ to max(T * q8(E), NMAX * q8(max(E, F, HQ))).
+inline bool gl_parse_scratch_alias(const char * v) {
+    if (!v || !*v) return true;
+    return std::atoi(v) != 0;
+}
+inline bool gl_env_scratch_alias() { return gl_parse_scratch_alias(std::getenv("G9_GL_SCRATCH_ALIAS")); }
+
+constexpr size_t gl_align256(size_t n) { return (n + 255u) & ~(size_t) 255u; }
+constexpr size_t gl_q8_row_bytes(int64_t width) { return (size_t) ((width + 31) / 32) * 36u; }
+
+struct GlScratchLayout {
+    size_t q_off = 0, q_bytes = 0;
+    size_t g_off = 0, g_bytes = 0;
+    size_t ao_off = 0, ao_bytes = 0;
+    size_t k_off = 0, k_bytes = 0;
+    size_t v_off = 0, v_bytes = 0;
+    size_t fg_bytes = 0;
+    size_t fu_bytes = 0;       // logical fu_ byte size (stored at offset 0 of arena when aliased)
+    size_t arena_bytes = 0;    // max(align256(fu_bytes), end of {q_, g_, ao_, k_, v_})
+    size_t q8_bytes = 0;
+    size_t total_bytes = 0;    // total allocated bytes for {q_, g_, ao_, k_, v_, fg_, fu_, q8_}
+    size_t baseline_bytes = 0; // unaliased original glimmer.hip allocation
+    bool aliased = false;
+};
+
+inline GlScratchLayout gl_plan_scratch_layout(size_t T, size_t E, size_t F, size_t HQ, size_t HK, size_t nmax,
+                                              size_t w4y_f_bytes, bool all_pf_f16, bool gemm_nofuse, bool scratch_alias) {
+    GlScratchLayout L{};
+    L.aliased = scratch_alias;
+    const size_t q8_max = gl_q8_row_bytes((int64_t) std::max({E, F, HQ}));
+    const size_t base_q = T * HQ * 4, base_g = T * HQ * 4, base_ao = T * HQ * 4;
+    const size_t base_k = T * HK * 4, base_v = T * HK * 4;
+    const size_t base_fg = std::max(T * F * 4, w4y_f_bytes);
+    const size_t base_fu = T * F * 4;
+    const size_t base_q8 = T * q8_max;
+    L.baseline_bytes = base_q + base_g + base_ao + base_k + base_v + base_fg + base_fu + base_q8;
+
+    if (!scratch_alias) {
+        L.q_bytes = base_q; L.g_bytes = base_g; L.ao_bytes = base_ao;
+        L.k_bytes = base_k; L.v_bytes = base_v;
+        L.fg_bytes = base_fg; L.fu_bytes = base_fu; L.q8_bytes = base_q8;
+        L.arena_bytes = base_fu;
+        L.total_bytes = L.baseline_bytes;
+        return L;
+    }
+
+    L.q_bytes  = all_pf_f16 ? std::max(T * HQ * 2, nmax * HQ * 4) : base_q;
+    L.g_bytes  = all_pf_f16 ? (nmax * HQ * 4) : base_g;
+    L.ao_bytes = all_pf_f16 ? std::max(T * HQ * 2, nmax * HQ * 4) : base_ao;
+    L.k_bytes  = base_k;
+    L.v_bytes  = base_v;
+    if (all_pf_f16 && gemm_nofuse) {
+        const size_t qkvg_h = T * (2 * HQ + 2 * HK) * 2;
+        const size_t ffn_h  = T * F * 2;
+        const size_t emb_h  = T * E * 2;
+        L.fg_bytes = std::max({qkvg_h, ffn_h, emb_h, nmax * F * 4, w4y_f_bytes});
+    } else {
+        L.fg_bytes = base_fg;
+    }
+    L.fu_bytes = all_pf_f16 ? std::max(T * F * 2, nmax * F * 4) : base_fu;
+
+    L.q_off  = 0;
+    L.g_off  = gl_align256(L.q_off + L.q_bytes);
+    L.ao_off = gl_align256(L.g_off + L.g_bytes);
+    L.k_off  = gl_align256(L.ao_off + L.ao_bytes);
+    L.v_off  = gl_align256(L.k_off + L.k_bytes);
+    const size_t attn_end = gl_align256(L.v_off + L.v_bytes);
+    L.arena_bytes = std::max(gl_align256(L.fu_bytes), attn_end);
+    L.q8_bytes = std::max(T * gl_q8_row_bytes((int64_t) E), nmax * q8_max);
+    L.total_bytes = gl_align256(L.fg_bytes) + L.arena_bytes + gl_align256(L.q8_bytes);
+    return L;
+}
+
+// Verify that all Attention buffers inside the phase arena are 256B-aligned, strictly non-overlapping, and within arena_bytes.
+inline bool gl_scratch_layout_valid(const GlScratchLayout & L) {
+    if (!L.aliased) return L.total_bytes == L.baseline_bytes;
+    struct Span { size_t lo, hi; };
+    const Span attn[5] = {
+        {L.q_off, L.q_off + L.q_bytes}, {L.g_off, L.g_off + L.g_bytes}, {L.ao_off, L.ao_off + L.ao_bytes},
+        {L.k_off, L.k_off + L.k_bytes}, {L.v_off, L.v_off + L.v_bytes}
+    };
+    for (int i = 0; i < 5; ++i) {
+        if ((attn[i].lo & 255u) != 0 || attn[i].hi > L.arena_bytes) return false;
+        for (int j = i + 1; j < 5; ++j)
+            if (attn[i].lo < attn[j].hi && attn[j].lo < attn[i].hi) return false;
+    }
+    return L.fu_bytes <= L.arena_bytes;
+}
+
+// Unified accurate VRAM estimator for Glimmer internal planners (auto-shrink T_, host_layers_, kv_pool_pages_).
+struct GlVramBudgetInput {
+    size_t E = 6656, F = 19968, HQ = 4096, HK = 256;
+    int n_layer = 52, n_swa_layers = 39, n_swa = 2048;
+    int n_ctx = 4096, n_slots = 1, T = 1024, nmax = 24;
+    size_t v_loc = 202048;
+    int nchmax = 128;
+    bool has_lm = true;
+    bool swa_q8 = false;
+    bool lowbit = false;
+    size_t gkv_k_row_bytes = 512, gkv_v_row_bytes = 512;   // global layer K/V bytes per token (all kv heads on this rank)
+    bool kv_paged = false;
+    size_t kv_pool_pages = 0;                              // 0 = exclude global KV (for kv_pool_pages_ sizing) or use linear n_ctx
+    bool include_global_kv = true;
+    bool attn_fa_active = true;                            // FlashAttention-2 active -> att_budget_ = 0 & lazy blas_ = 0
+    size_t att_budget_fallback = (size_t) 256 << 20;
+    bool all_pf_f16 = true;
+    bool gemm_1slot = false;
+    bool gemm_nofuse = false;
+    bool gemm_transient = false;
+    bool scratch_alias = true;
+    bool vram_tight = false;
+    size_t w4y_max_bytes = 0;                              // gl_w4_rec_bytes(max(E, F, HQ), 16)
+    size_t w4y_f_bytes = 0;                                // gl_w4_rec_bytes(F, 16)
+};
+
+struct GlVramBudget {
+    size_t swa_kv_bytes = 0;
+    size_t global_kv_bytes = 0;
+    size_t lowbit_win_bytes = 0;
+    size_t pass_buf_bytes = 0;
+    size_t logits_part_bytes = 0;
+    size_t gemm_slot_bytes = 0;
+    size_t attn_fallback_bytes = 0;
+    size_t runtime_spare_bytes = 0;
+    size_t total_non_weight = 0;
+};
+
+inline GlVramBudget gl_estimate_vram_budget(const GlVramBudgetInput & in) {
+    GlVramBudget b{};
+    const size_t Tp = (size_t) ((in.T + 3) & ~3);
+    const size_t W = (size_t) std::min(in.n_ctx, in.n_swa - 1 + in.T);
+    const size_t n_global = (size_t) std::max(0, in.n_layer - in.n_swa_layers);
+    const size_t n_kvh = in.HK / 128;
+    const size_t swa_rb = in.swa_q8 ? (n_kvh * GL_SWA_Q8_ROW_BYTES) : (in.HK * 2);
+    b.swa_kv_bytes = (size_t) in.n_slots * (size_t) in.n_swa_layers * 2 * W * swa_rb;
+
+    if (in.include_global_kv) {
+        const size_t gkv_tok = n_global * (in.gkv_k_row_bytes + in.gkv_v_row_bytes);
+        if (in.kv_paged) {
+            const size_t pages = in.kv_pool_pages > 0 ? in.kv_pool_pages
+                                                      : (size_t) ((in.n_ctx + GL_KV_PAGE_MASK) >> GL_KV_PAGE_SHIFT);
+            b.global_kv_bytes = pages * (size_t) GL_KV_PAGE_SIZE * gkv_tok;
+        } else {
+            b.global_kv_bytes = (size_t) in.n_slots * (size_t) in.n_ctx * gkv_tok;
+        }
+    }
+    if (in.lowbit) {
+        constexpr size_t LB_ROWS_C = 8 + 96;
+        b.lowbit_win_bytes = 2 * (size_t) in.n_slots * n_global * 2 * LB_ROWS_C * in.HK * 2 + 2 * (size_t) in.T * in.HK * 2;
+    }
+
+    const GlScratchLayout sl = gl_plan_scratch_layout(Tp, in.E, in.F, in.HQ, in.HK, (size_t) in.nmax,
+                                                      in.w4y_f_bytes, in.all_pf_f16, in.gemm_nofuse, in.scratch_alias);
+    b.pass_buf_bytes = Tp * 4 * in.E * 4 + sl.total_bytes + in.w4y_max_bytes;
+
+    b.logits_part_bytes = (in.has_lm ? (size_t) in.nmax * in.v_loc * 4 : 0) +
+                          (size_t) in.nmax * (in.HQ / 128) * (size_t) in.nchmax * 130 * 4;
+
+    const size_t big = in.gemm_nofuse
+        ? std::max({(2 * in.HQ + 2 * in.HK) * in.E, in.F * in.E})
+        : std::max({2 * in.F * in.E, (2 * in.HQ + 2 * in.HK) * in.E, in.F * in.E});
+    const size_t slots = in.gemm_1slot ? 1u : 2u;
+    const size_t gemm_act = in.gemm_transient ? 0u : (Tp * in.F * 2);
+    b.gemm_slot_bytes = slots * big * 2 + gemm_act;
+
+    // FlashAttention-2 active -> zero att_budget_ and zero eager rocBLAS handle (-32 MiB)
+    b.attn_fallback_bytes = in.attn_fa_active ? 0u : (in.att_budget_fallback + ((size_t) 32 << 20));
+    b.runtime_spare_bytes = in.vram_tight ? ((size_t) 128 << 20) : ((size_t) 256 << 20);
+    b.total_non_weight = b.swa_kv_bytes + b.global_kv_bytes + b.lowbit_win_bytes + b.pass_buf_bytes +
+                         b.logits_part_bytes + b.gemm_slot_bytes + b.attn_fallback_bytes + b.runtime_spare_bytes;
+    return b;
+}
+
+// Auto-shrink prefill chunk T_ (req -> 512 -> 256) when G9_PCHUNK is unset and free VRAM is tight.
+inline int gl_auto_shrink_pchunk(int req_chunk, bool pchunk_explicit, size_t free_vram, size_t total_weight_bytes,
+                                 const GlVramBudgetInput & base_in) {
+    if (pchunk_explicit || req_chunk <= 256 || free_vram == 0) return req_chunk;
+    const int cands[3] = {req_chunk, 512, 256};
+    int best = req_chunk;
+    for (int i = 0; i < 3; ++i) {
+        const int c = cands[i];
+        if (c > req_chunk || (i > 0 && c == cands[i - 1])) continue;
+        GlVramBudgetInput in = base_in;
+        in.T = c;
+        const GlVramBudget b = gl_estimate_vram_budget(in);
+        best = c;
+        if (total_weight_bytes + b.total_non_weight <= free_vram) return c;
+    }
+    return best;
+}
+
 } // namespace g9
 
 #ifndef G9_GL_TREE_HEADER_ONLY
@@ -814,8 +1030,10 @@ public:
     std::function<void(int rank, const float * rows, int n, int pos0)> on_tap_rank;
 
 private:
-    struct RankArg { GlTsComm * comm; GlTsCommN * commn; int rank, n, dev; size_t kv_pool_pages = 0; };
+    struct RankArg { GlTsComm * comm; GlTsCommN * commn; int rank, n, dev; size_t kv_pool_pages = 0; int prefill_chunk = 0; };
+    struct GlPtrView { void * p = nullptr; size_t n = 0; template <class T> T * as() const { return (T *) p; } };
     Glimmer(const GGUFFile & f, const GlimmerConfig & c, const GlimmerOptions & o, const RankArg * peer_of);
+    void * ensure_blas();
     template <class F> auto ts_run(F f);
     template <class F> void ts_each(F f);     // f(rank, its object) on every rank's thread
     const Glimmer & at(int rank) const;       // rank's object
@@ -967,7 +1185,10 @@ private:
 
     // pass buffers, T_ rows
     int T_ = 0;
-    DevBuf xres_[2], xn_, t_, q8_, q_, k_, v_, g_, ao_, fg_, fu_, logits_, part_;
+    DevBuf xres_[2], xn_, t_, q8_, logits_, part_;
+    DevBuf scratch_own_[7];                   // owns {q, g, ao, k, v, fg, fu} (unaliased) or {fg, phase_arena} (aliased)
+    GlPtrView q_, k_, v_, g_, ao_, fg_, fu_;
+    bool gemm_nofuse_ = false, scratch_alias_ = true, all_pf_f16_ = false;
     int nchmax_ = 128;                        // split-K attention: chunks a token at most (G9_GL_NCH); part_ has room for these
     int nch2_ = 128;                          // k_gl_attn_v2's (<= nchmax_)
     bool attn_v2_ = false;                    // G9_GL_ATTN_V2: decode / verify attention through k_gl_attn_v2
