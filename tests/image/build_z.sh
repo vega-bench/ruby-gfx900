@@ -60,3 +60,9 @@ for name in z_block z_transformer vae_checkpoint; do
     fi
 done
 "$out/z_block"
+if [ -n "${Z_BLAS_LIB:-}" ]; then
+    "$cxx" "$@" tests/image/z_hip_host.cpp "$Z_BLAS_LIB" "-Wl,-rpath,$(dirname "$Z_BLAS_LIB")" -o "$out/z_hip_host"
+else
+    "$cxx" "$@" tests/image/z_hip_host.cpp -o "$out/z_hip_host"
+fi
+"$out/z_hip_host"
