@@ -237,8 +237,8 @@ static void test_vram_tight_cfg_precedence() {
           "G9_VRAM_TIGHT=1 activates full tight suite (qsa_ip_host remains opt-in off)");
     check(vram_cap_gemm_slot_factor(tight) == 1 && vram_cap_gemm_persistent_factor(tight) == 0 &&
           vram_cap_spare_bytes(tight) == 256 * kMiB && vram_cap_misc_bytes(tight) == 192 * kMiB &&
-          vram_cap_nemo_margin_bytes(tight) == 160 * kMiB,
-          "tight mode factors & margins: 1slot, transient, SPARE=256, MISC=192, NEMO=160 MiB");
+          vram_cap_nemo_margin_bytes(tight) == 256 * kMiB,
+          "tight mode factors & margins: 1slot, transient, SPARE=256, MISC=192, NEMO=256 MiB");
 
     // 1c. Explicit user overrides (=0 / =f16 / custom chunk / custom ws) ALWAYS beat G9_VRAM_TIGHT=1!
     const VramCapCfg overridden = cfg_of({
@@ -494,20 +494,20 @@ static void test_weight_sharding_and_nemo_accounting() {
               "MTP ffn_down_exps (expert_ff=512, n=2) divides cleanly for block size " + std::to_string(blck));
     }
 
-    // 4e. NemoChonk margin tiers: default 640 MiB -> G9_NEMO_PF_SLIM=1 384 MiB -> G9_NEMO_PF_SLIM=2 / tight 160 MiB
+    // 4e. NemoChonk margin tiers: default 640 MiB -> G9_NEMO_PF_SLIM=1 384 MiB -> G9_NEMO_PF_SLIM=2 / tight 256 MiB
     const VramCapCfg n0 = cfg_of({});
     const VramCapCfg n1 = cfg_of({{"G9_NEMO_PF_SLIM", "1"}});
     const VramCapCfg n2 = cfg_of({{"G9_NEMO_PF_SLIM", "2"}});
     const VramCapCfg nt = cfg_of({{"G9_VRAM_TIGHT", "1"}});
     check(vram_cap_nemo_margin_bytes(n0) == 640 * kMiB &&
           vram_cap_nemo_margin_bytes(n1) == 384 * kMiB &&
-          vram_cap_nemo_margin_bytes(n2) == 160 * kMiB &&
-          vram_cap_nemo_margin_bytes(nt) == 160 * kMiB,
-          "NemoChonk margin tiers exact: 640 -> 384 -> 160 MiB");
+          vram_cap_nemo_margin_bytes(n2) == 256 * kMiB &&
+          vram_cap_nemo_margin_bytes(nt) == 256 * kMiB,
+          "NemoChonk margin tiers exact: 640 -> 384 -> 256 MiB");
 
-    // Extra HBM2 expert slots gained by slim=2 (640 - 160 = 480 MiB reclaimed per card)
+    // Extra HBM2 expert slots gained by slim=2 (640 - 256 = 384 MiB reclaimed per card)
     const size_t nemo_reclaimed = vram_cap_nemo_margin_bytes(n0) - vram_cap_nemo_margin_bytes(n2);
-    check(nemo_reclaimed == 480 * kMiB, "G9_NEMO_PF_SLIM=2 reclaims 480 MiB/card for hot HBM2 experts");
+    check(nemo_reclaimed == 384 * kMiB, "G9_NEMO_PF_SLIM=2 reclaims 384 MiB/card for hot HBM2 experts");
 }
 
 // ------------------------------------------------------------------ 5. Backward compatibility with g9-loader-test shapes

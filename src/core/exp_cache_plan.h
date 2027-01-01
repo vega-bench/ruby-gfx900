@@ -938,7 +938,7 @@ struct VramCapCfg {
     bool nemo_ik_q8 = false;     // G9_NEMO_IK_Q8=1 (default 0): quantize NemoChonk indexer keys to q8_0
     bool nemo_ik_host = false;   // G9_NEMO_IK_HOST=1 (default 0): offload NemoChonk indexer keys to host RAM
     bool nemo_pf_slim = false;   // G9_NEMO_PF_SLIM=1|2 (default 0): slim NemoChonk prefill scratch buffers
-    int nemo_pf_slim_level = 0;  // G9_NEMO_PF_SLIM level: 0=off (640 MiB), 1=slim (384 MiB), 2=ultra-slim (160 MiB)
+    int nemo_pf_slim_level = 0;  // G9_NEMO_PF_SLIM level: 0=off (640 MiB), 1=slim (384 MiB), 2=ultra-slim (256 MiB)
     bool qsa_ip_q8 = false;      // G9_QSA_IP_Q8=1 (default 0): quantize Qwen4 QSA indexer projections/keys to q8_0
 
     // Wave 25 unified auto-tight VRAM controls
@@ -1125,7 +1125,7 @@ inline size_t vram_cap_misc_bytes(const VramCapCfg & cfg) {
 }
 
 inline size_t vram_cap_nemo_margin_bytes(const VramCapCfg & cfg) {
-    if (cfg.nemo_pf_slim_level >= 2) return 160ULL << 20;
+    if (cfg.nemo_pf_slim_level >= 2) return 256ULL << 20;
     if (cfg.nemo_pf_slim || cfg.nemo_pf_slim_level == 1) return 384ULL << 20;
     return 640ULL << 20;
 }

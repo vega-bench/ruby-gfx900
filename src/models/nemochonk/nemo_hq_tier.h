@@ -108,8 +108,8 @@ NEMO_HQ_HD inline constexpr size_t nemo_exp_slab_bytes(NemoExpQuant up_qt, NemoE
 
 constexpr size_t NEMO_EXP_MARGIN_STD   = (size_t) 640 << 20;
 constexpr size_t NEMO_EXP_MARGIN_SLIM  = (size_t) 384 << 20;
-constexpr size_t NEMO_EXP_MARGIN_TIGHT = (size_t) 160 << 20;
-constexpr size_t NEMO_EXP_MARGIN_1SLOT = (size_t) 112 << 20;   // tight + G9_GEMM_1SLOT=1
+constexpr size_t NEMO_EXP_MARGIN_TIGHT = (size_t) 256 << 20;   // measured MI25 safe floor above 248 MiB peak prefill Gemm
+constexpr size_t NEMO_EXP_MARGIN_1SLOT = (size_t) 256 << 20;   // tight + G9_GEMM_1SLOT=1 (matches live 248 MiB MI25 prefill peak)
 constexpr size_t NEMO_EXP_MARGIN_FLOOR = (size_t) 96 << 20;
 constexpr int    NEMO_TIGHT_DEFAULT_UB = 128;
 constexpr int    NEMO_TIGHT_MTP_EXPS   = 64;

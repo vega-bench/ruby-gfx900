@@ -147,13 +147,13 @@ static void test_residency_reclaim_planner() {
                out.trunk_hbm_experts, out.trunk_residency_pct(), out.mtp_hbm_experts);
 
         CHECK(out.saved_router_bf16 == (size_t) 29u * 3072u * 512u * 2u); // 87.0 MiB
-        CHECK(out.saved_margin == ((size_t) 224u << 20));                 // 224.0 MiB
+        CHECK(out.saved_margin == ((size_t) 128u << 20));                 // 128.0 MiB (384 -> 256 MiB safe MI25 floor)
         CHECK(out.effective_ubatch == 128);
         CHECK(out.saved_pf_scratch > ((size_t) 75u << 20));
         CHECK(out.saved_staging == 26u * out.slab_bytes);                 // (16-4)+(16-2) = 26 slabs = 41.4 MiB
-        CHECK(out.saved_non_expert_total >= ((size_t) 510u << 20));       // 510+ MiB/card reclaimed (558+ MiB w/ 1SLOT)!
+        CHECK(out.saved_non_expert_total >= ((size_t) 410u << 20));       // 414+ MiB/card reclaimed safely above 248 MiB Gemm peak
         CHECK(out.mtp_hbm_experts == 64);                                 // blk.40 stays 100% HBM2-only!
-        CHECK(out.trunk_hbm_experts >= 302);                              // >= 59.0% with MTP=64
+        CHECK(out.trunk_hbm_experts >= 300);                              // >= 58.6% with MTP=64 (verified live on 2x MI25)
     }
 
     // 2d. Tight reclaim with BF16/F16 moe_latent + G9_GEMM_1SLOT=1 (MTP=64, MTP_GTT=1, and 96 MiB floor -> 60%+!)
@@ -173,8 +173,8 @@ static void test_residency_reclaim_planner() {
                (double) out.saved_non_expert_total / (double) (1 << 20),
                (double) out.saved_mtp_rebalance / (double) (1 << 20),
                out.trunk_hbm_experts, out.trunk_residency_pct(), out.mtp_hbm_experts);
-        CHECK(out.saved_non_expert_total >= ((size_t) 615u << 20));
-        CHECK(out.trunk_hbm_experts >= 304);
+        CHECK(out.saved_non_expert_total >= ((size_t) 470u << 20));
+        CHECK(out.trunk_hbm_experts >= 301);
 
         // With MTP in GTT (G9_NEMO_MTP_GTT=1) + 96 MiB floor margin -> crosses 60.0% (307+/512)!
         in.cfg.mtp_gtt = true;

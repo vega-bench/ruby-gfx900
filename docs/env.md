@@ -470,6 +470,31 @@ Two and more: every split takes 2 to 8 cards. See [multi-gpu.md](multi-gpu.md). 
 | `G9_CASCADE_AUTO_SPLIT` | `1` | Nemotron-Cascade-3: automatically selects minimum visible GPUs (`2..8`, balanced layer cut) when a single card lacks VRAM for the 22.83 GiB model and `G9_SPLIT` is unset (`0`: disable auto-split). | `0` to force single-card error. | default |
 | `G9_CASCADE_GRAPH` | `1` | Nemotron-Cascade-3: per-card HIP decode graphs (`0` diffs vs `0`, `76.37 tok/s` plain / `148.68 tok/s` `W=8` spec on 2× MI25 @ 75 W cap). | `0` for graph A/B debugging. | default |
 
+## Wave 25 / v0.24 (`gfx900` High-Quant VRAM Ceiling Controls)
+
+| Variable | Default | What it does | When to change | Status |
+|---|---|---|---|---|
+| `G9_VRAM_TIGHT` | unset (`0`/`1`/`auto`) | Unified tight-VRAM composer: enables 1-slot transient `Gemm`, `G9_GEMM_WORKSPACE_MB=8`, `G9_GL_GEMM_NOFUSE=1`, `G9_GL_VISION_LAZY=1`, `G9_GL_SWA_KV=q8_0`, `G9_Q4_SCRATCH_ALIAS=1`, `G9_RS_SHEXP=1`, `G9_NEMO_PF_SLIM=2`, `G9_PCHUNK=256`, and tight `SPARE`/`MISC` (`256/192 MiB`) without overriding explicit user flags. Unset auto-retries tight mode in `fit_qwen_ctx`/`fit_glimmer_ctx` when headroom is tight (`< 2.0 GiB` or `max_ctx < 4096`); `0`/`off` forbids auto-tight. | `1` for `UD-Q6_K_XL` / `Q8_0` on `2× 16 GiB MI25` or 30B on `1× 16 GiB MI25`. | opt-in |
+| `G9_VRAM_AUDIT` | `0` (opt-in) | Logs per-phase `hipMemGetInfo` deltas and `Gemm` `peak_scratch`/`ws_cap` telemetry to stderr (`0` overhead when unset). | Diagnosing VRAM allocations and headroom. | debug |
+| `G9_GEMM_WORKSPACE_MB` | `0` (`8` in tight mode) | Caps `rocBLAS` workspace via `rocblas_set_workspace` in MiB (`0`: rocBLAS default; `8`: verified `peak_scratch=8.0 MiB` on MI25). | Tight VRAM fits to prevent lazy rocBLAS workspace spikes. | opt-in |
+| `G9_Q4_ROUTER_BF16` | `1` | Qwen4: loads `blk.*.ffn_gate_inp.weight` directly as packed BF16 (`0.0 ULP` exact, `40.2` vs `80.0 MiB` FP32 + lazy copy). `0`: FP32 upload. | A/B only. | default |
+| `G9_Q4_SCRATCH_ALIAS` | `1` | Qwen4: aliases disjoint prefill activation buffers into a 256B-aligned 5-phase arena (`-394.9 MiB/card` @ `NB=1024`, `-142.9 MiB/card` @ `NB=256`; 100% HIP-graph safe). `0`: dedicated buffers. | A/B only. | default |
+| `G9_RS_SHEXP` | `0` (`1` in tight mode) | Qwen4 `G9_RSPLIT`: shards `ffn_{gate,up,down}_shexp.weight` 50/50 across cards (`-63.8 MiB/card` trunk, `-65.3 MiB/card` w/ MTP, zero extra PCIe syncs). | `1` (or `G9_VRAM_TIGHT=1`) for `UD-Q6_K_XL` / `Q8_0`. | opt-in |
+| `G9_QSA_IP_HOST` | `0` (`auto` in tight mode) | Qwen4 QSA: stores pooled indexer keys `ip_` in zero-copy mapped pinned host RAM (`-374.1 MiB/card` @ 1M ctx Q8 when `auto` detects `< 1.5 GiB` free VRAM). | `1` or `auto` for 1M-ctx `UD-Q6_K_XL`. | opt-in |
+| `G9_Q4_HC_COMPACT` | `0` (opt-in) | Qwen4: stores `hc_*_down_inject.weight` in unpadded ROW (`260` vs `320` padded v4 rows, `-40.8 MiB/card`, bypasses `k_hcfn`/`hc_own_`). | Extreme VRAM squeeze. | opt-in |
+| `G9_GL_WHQ` | `1` | Muse Glimmer 1.5: enables native zero-spill packed-FP16 `Q5_K`/`Q6_K`/`Q8_0` + fused SwiGLU `gl_w4` kernels sharing `GLW4_REC_H` (`W=1..16` full speed). `0`: `Q4_K`-only. | A/B only. | default |
+| `G9_GL_GEMM_NOFUSE` | `0` (`1` in tight mode) | Muse Glimmer 1.5: splits prefill FFN `gate+up` GEMM into separate `Wfg`/`Wfu` calls (`-253.5 MiB` 1-card / `-126.75 MiB/card` 2-card per weight slot). | `1` on `1× 16 GiB MI25` or `Q8_0` 2-card. | opt-in |
+| `G9_GL_SCRATCH_ALIAS` | `1` | Muse Glimmer 1.5: aliases Attention & FFN prefill activation buffers into one phase arena (`-142.6 MiB` 1-card / `-67.7 MiB/card` 2-card). `0`: dedicated buffers. | A/B only. | default |
+| `G9_TS_LM` | `1` | Qwen3.8-27B `G9_TSPLIT`: shards `output.weight` evenly across ranks (`-644 MiB` on Card 0 for `Q8_0`, `-674 MiB` for `UD-Q6_K`, `+12.8%` MTP decode, bit-exact). `0`: unsharded rank-0 LM head. | A/B only. | default |
+| `G9_CASCADE_HOST_EMBD` | `1` | Nemotron-Cascade-3: stores `token_embd.weight` in zero-copy pinned host RAM (`-231 MiB` `Q4_K_M` / `-357 MiB` `Q8_0` on Stage 0, HIP-graph safe). `0`: VRAM embed. | A/B only. | default |
+| `G9_CASCADE_HOST_BAK` | `0` (`1` in tight mode) | Nemotron-Cascade-3: keeps speculative `state_bak` in pinned host RAM (`-25 MiB/card`). | Tight VRAM fits. | opt-in |
+| `G9_CASCADE_RESERVE_MB` / `G9_CASCADE_CHUNK` | `512` / `128` (`160` / `64` in tight mode) | Nemotron-Cascade-3: per-stage VRAM reserve (MiB) and prefill chunk size (`16..128`; `64` saves `24 MiB/card` scratch). | Tight high-quant fits (`Q6_K`/`UD-Q6_K_XL`). | opt-in |
+| `G9_NEMO_ROUTER_BF16` | `1` | NemoChonk-95B: packs `blk.*.ffn_gate_inp.weight` directly as BF16 (`-87.0 MiB/card` across 29 MoE layers, `0` spills). `0`: FP32; `2`: RNE BF16. | A/B only. | default |
+| `G9_NEMO_SHARD_LAT` | `0` (`1` in tight mode) | NemoChonk-95B: shards `ffn_latent_{down,up}` across cards (`1`: both; `up`: `lat_up` only folded into `sh_out` with 0 extra exchanges; `-69` to `-130 MiB/card`). | `1` for maximum HBM2 expert residency. | opt-in |
+| `G9_NEMO_MTP_HBM_FRAC` / `G9_NEMO_MTP_HBM_EXPS` | auto (`64` in `PF_SLIM=2`) | NemoChonk-95B: caps `blk.40` MTP experts in HBM2 (returning remaining slots to trunk layers while keeping `blk.40` HBM2-only). `G9_NEMO_MTP_GTT=1` gives all slots to trunk (`303/512 = 59.2%` @ 1M ctx). | Balancing trunk vs MTP expert residency. | opt-in |
+| `G9_NEMO_EXP_MARGIN_MB` | `640` / `384` (`PF_SLIM=1`) / `256` (`PF_SLIM=2`) | NemoChonk-95B: overrides HBM2 margin reserved above expert pool (minimum floor `96 MiB`; `256 MiB` verified OOM-free on MI25). | Tuning HBM2 expert headroom. | tuning |
+| `G9_NEMO_HQ_HBM` | unset (off) | NemoChonk-95B: path to a higher-quant (`Q5_K`/`Q6_K`/`Q8_0`) overlay GGUF for Two-Zone Mixed-Quant HBM2 hot experts (pinned HQ Zone 0 + dynamic MXFP4 Zone 1 + cold MXFP4 GTT). Tunables: `G9_NEMO_HQ_PCT`, `G9_NEMO_HQ_EXPS`. | Mixed-quant quality boost on 95B. | experimental |
+
 ## Kept only for A/B tests
 
 These select an older or alternative path that measured slower or equal. They stay so a regression can be bisected without a rebuild:
