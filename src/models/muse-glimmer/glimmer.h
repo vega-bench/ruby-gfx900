@@ -637,6 +637,59 @@ inline bool gl_parse_gemm_nofuse(const char * v, bool vram_tight) {
 }
 inline bool gl_env_gemm_nofuse() { return gl_parse_gemm_nofuse(std::getenv("G9_GL_GEMM_NOFUSE"), gl_env_vram_tight()); }
 
+// Wave 26 Track E: Glimmer prefill crossover & fused dequant-in-register GEMM controls (host-only safe).
+//   G9_GL_PF_MIN=N (fallback: G9_PF_MIN, default: 25 = NMAX + 1):
+//     Prompts shorter than pf_min run through gl_w4 decode/verify matvecs (chunked at 16 when all_w4);
+//     prompts >= pf_min run through prefill GEMM (including 16..24 when G9_GL_PF_MIN <= 24).
+//   G9_GL_PF_FUSED=0|1|auto (default: auto -> honors G9_GEMM_FUSED if set, else 1 under G9_VRAM_TIGHT=1, else 0):
+//     Uses gemm_f16_fused (Q4_K/Q5_K/Q6_K/Q8_0, zero FP16 dequant weight slots & zero rocBLAS workspace).
+inline int gl_parse_pf_min(const char * gl_v, const char * global_v, int default_v = 25) {
+    const char * v = (gl_v && *gl_v) ? gl_v : ((global_v && *global_v) ? global_v : nullptr);
+    const char * name = (gl_v && *gl_v) ? "G9_GL_PF_MIN" : "G9_PF_MIN";
+    if (!v) return default_v;
+    char * end = nullptr;
+    const bool digit0 = v[0] >= '0' && v[0] <= '9';
+    const long val = digit0 ? std::strtol(v, &end, 10) : -1;
+    if (!digit0 || !end || *end != '\0' || end == v || val < 0 || val > 65536)
+        throw std::runtime_error(std::string(name) + "=" + v + ": expected integer in 0..65536");
+    return (int) val;
+}
+inline int gl_env_pf_min(int default_v = 25) {
+    return gl_parse_pf_min(std::getenv("G9_GL_PF_MIN"), std::getenv("G9_PF_MIN"), default_v);
+}
+
+inline bool gl_parse_pf_fused(const char * gl_v, const char * global_v, bool vram_tight) {
+    if (gl_v && *gl_v && std::strcmp(gl_v, "auto") != 0) {
+        if (std::strcmp(gl_v, "0") == 0) return false;
+        if (std::strcmp(gl_v, "1") == 0) return true;
+        throw std::runtime_error(std::string("G9_GL_PF_FUSED=") + gl_v + ": expected 0, 1, or \"auto\"");
+    }
+    if (global_v && *global_v) return std::strcmp(global_v, "0") != 0;
+    return vram_tight;
+}
+inline bool gl_env_pf_fused(bool vram_tight) {
+    return gl_parse_pf_fused(std::getenv("G9_GL_PF_FUSED"), std::getenv("G9_GEMM_FUSED"), vram_tight);
+}
+
+struct GlPrefillChunkPlan {
+    bool use_gemm = false;
+    int chunk = 24;
+    bool chunk_gemm(int nt, int pf_min, int nmax) const {
+        return use_gemm && (nt >= pf_min || nt > nmax);
+    }
+};
+inline GlPrefillChunkPlan gl_prefill_chunk_plan(int n, int pf_min, int pm, int nmax, bool all_w4_active) {
+    GlPrefillChunkPlan p{};
+    if (n < pf_min) {
+        p.use_gemm = false;
+        p.chunk = all_w4_active ? std::min(16, nmax) : nmax;
+    } else {
+        p.use_gemm = true;
+        p.chunk = std::max(1, pm);
+    }
+    return p;
+}
+
 // G9_GL_SCRATCH_ALIAS=0|1 (default: 1):
 // Aliases attention scratch {q_, g_, ao_, k_, v_} with FFN up-buffer fu_ inside one 256B-aligned phase arena
 // (disjoint from fg_, which holds qkvg during pf_f16 attention; fixed pointers -> 100% HIP-graph safe),
@@ -746,6 +799,7 @@ struct GlVramBudgetInput {
     bool attn_fa_active = true;                            // FlashAttention-2 active -> att_budget_ = 0 & lazy blas_ = 0
     size_t att_budget_fallback = (size_t) 256 << 20;
     bool all_pf_f16 = true;
+    bool pf_fused = false;                                 // G9_GL_PF_FUSED=1 -> zero FP16 dequant weight slots
     bool gemm_1slot = false;
     bool gemm_nofuse = false;
     bool gemm_transient = false;
@@ -798,12 +852,16 @@ inline GlVramBudget gl_estimate_vram_budget(const GlVramBudgetInput & in) {
     b.logits_part_bytes = (in.has_lm ? (size_t) in.nmax * in.v_loc * 4 : 0) +
                           (size_t) in.nmax * (in.HQ / 128) * (size_t) in.nchmax * 130 * 4;
 
-    const size_t big = in.gemm_nofuse
-        ? std::max({(2 * in.HQ + 2 * in.HK) * in.E, in.F * in.E})
-        : std::max({2 * in.F * in.E, (2 * in.HQ + 2 * in.HK) * in.E, in.F * in.E});
-    const size_t slots = in.gemm_1slot ? 1u : 2u;
-    const size_t gemm_act = in.gemm_transient ? 0u : (Tp * in.F * 2);
-    b.gemm_slot_bytes = slots * big * 2 + gemm_act;
+    if (in.pf_fused && in.all_pf_f16) {
+        b.gemm_slot_bytes = 0u;
+    } else {
+        const size_t big = in.gemm_nofuse
+            ? std::max({(2 * in.HQ + 2 * in.HK) * in.E, in.F * in.E})
+            : std::max({2 * in.F * in.E, (2 * in.HQ + 2 * in.HK) * in.E, in.F * in.E});
+        const size_t slots = in.gemm_1slot ? 1u : 2u;
+        const size_t gemm_act = in.gemm_transient ? 0u : (Tp * in.F * 2);
+        b.gemm_slot_bytes = slots * big * 2 + gemm_act;
+    }
 
     // FlashAttention-2 active -> zero att_budget_ and zero eager rocBLAS handle (-32 MiB)
     b.attn_fallback_bytes = in.attn_fa_active ? 0u : (in.att_budget_fallback + ((size_t) 32 << 20));
@@ -897,6 +955,8 @@ public:
     int n_ctx() const { return o_.n_ctx; }
     int n_past() const { return n_past_; }
     int pchunk() const { return pm_; }
+    int pf_min() const { return pf_min_; }
+    bool pf_fused() const { return pf_fused_; }
     hipStream_t stream() const { return st_; }
     bool tsplit() const { return ranks_ > 1; }
     int n_ranks() const { return ranks_; }            // cards of the tensor split (1: one card)
@@ -1045,8 +1105,8 @@ private:
     void ts_sum_h(const void * x_in, float * out, size_t n);
 
     // the pass: nt rows of input embeddings (host) at n_past_ .., n_past_ unchanged; lm: which rows get logits (0 none,
-    // 1 the last into row 0, 2 all; host: copied there too). Returns the last row's device logits (rank 0).
-    const float * pass(const float * rows, int nt, int lm, float * host);
+    // 1 the last into row 0, 2 all; host: copied there too). pf_gemm: prefill chunk >= pf_min_ uses GEMM even when nt <= NMAX.
+    const float * pass(const float * rows, int nt, int lm, float * host, bool pf_gemm = false);
     const float * pass_head(int nt, int lm, float * host, bool w4y_ready);
     const float * prefill_any(const int32_t * toks, const float * rows, int n, float * all_logits);
     void upload_rows(const float * rows, int nt);
@@ -1200,7 +1260,7 @@ private:
     DevBuf ml_, ao_acc_, tile_w_;             // K-tiled online softmax scratch
     size_t att_budget_ = 0;
     int attn_bk_ = 1024;                      // G9_GL_ATTN_BK: key tile size for prefill attention
-    bool attn_f16_ = true, pf_f16_ = true, attn_dec_f16_ = true, attn_fa_ = true;
+    bool attn_f16_ = true, pf_f16_ = true, pf_fused_ = false, attn_dec_f16_ = true, attn_fa_ = true;
     DevBuf lmq8_;                             // lm_head_raw: q8_1 rows of its input
     int lmq8_rows_ = 0;
     DevBuf lmraw_;                            // lm_head_raw on a rank past 0: its part of the logits (never clobbers logits_)

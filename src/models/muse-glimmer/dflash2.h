@@ -602,6 +602,243 @@ inline int smv_split(int64_t N, int nb, int want, int & nbk) {
     return (nb + nbk - 1) / nbk;
 }
 
+// ---- Wave 26 Track E: Single-16 GiB MI25 DFlash-2 Host Offload & Async Ping-Pong Prefetch (host-only safe) ----
+// Env vars:
+//   G9_DFL_HOST=0|1|auto               (default: auto -> 100% VRAM when free_vram >= all_vram + 256 MiB; progressive offload otherwise)
+//   G9_DFL_HOST_LAYERS=N|auto          (default: auto -> 0..5 trailing layers' Q4_K weights in zero-copy mapped pinned host RAM)
+//   G9_DFL_HOST_PREFETCH=0|1|auto      (default: auto -> 1 on gfx900 when host_layers > 0 and >=1 HBM2 staging slot fits, else 0)
+//   G9_DFL_HOST_PREFETCH_SLOTS=1|2|auto (default: auto -> up to min(2, host_layers) HBM2 staging slots)
+enum class HostMode : uint8_t { Off = 0, On = 1, Auto = 2 };
+
+struct HostSpec {
+    HostMode mode = HostMode::Auto;
+    int explicit_layers = -1;                  // -1 = auto, 0..NL = explicit trailing layer count
+    HostMode prefetch_mode = HostMode::Auto;
+    int req_prefetch_slots = 0;                // 0 = auto (up to 2), 1 or 2
+    bool host_was_set = false;
+    bool layers_was_set = false;
+};
+
+inline HostMode parse_host_mode(const char * v) {
+    if (!v || !*v || std::strcmp(v, "auto") == 0) return HostMode::Auto;
+    if (std::strcmp(v, "0") == 0) return HostMode::Off;
+    if (std::strcmp(v, "1") == 0) return HostMode::On;
+    throw std::runtime_error(std::string("G9_DFL_HOST=") + v + ": expected 0, 1, or \"auto\"");
+}
+
+inline int parse_host_layers(const char * v) {
+    if (!v || !*v || std::strcmp(v, "auto") == 0) return -1;
+    char * end = nullptr;
+    const bool digit0 = v[0] >= '0' && v[0] <= '9';
+    const long val = digit0 ? std::strtol(v, &end, 10) : -1;
+    if (!digit0 || !end || *end != '\0' || end == v || val < 0 || val > NL)
+        throw std::runtime_error(std::string("G9_DFL_HOST_LAYERS=") + v + ": expected 0.." + std::to_string(NL) + " or \"auto\"");
+    return (int) val;
+}
+
+inline HostMode parse_host_prefetch(const char * v) {
+    if (!v || !*v || std::strcmp(v, "auto") == 0) return HostMode::Auto;
+    if (std::strcmp(v, "0") == 0) return HostMode::Off;
+    if (std::strcmp(v, "1") == 0) return HostMode::On;
+    throw std::runtime_error(std::string("G9_DFL_HOST_PREFETCH=") + v + ": expected 0, 1, or \"auto\"");
+}
+
+inline int parse_host_prefetch_slots(const char * v) {
+    if (!v || !*v || std::strcmp(v, "auto") == 0 || std::strcmp(v, "0") == 0) return 0;
+    if (std::strcmp(v, "1") == 0) return 1;
+    if (std::strcmp(v, "2") == 0) return 2;
+    throw std::runtime_error(std::string("G9_DFL_HOST_PREFETCH_SLOTS=") + v + ": expected 1, 2, or \"auto\"");
+}
+
+inline HostSpec env_host_spec() {
+    HostSpec s{};
+    const char * eh = std::getenv("G9_DFL_HOST");
+    const char * el = std::getenv("G9_DFL_HOST_LAYERS");
+    s.host_was_set = eh && *eh;
+    s.layers_was_set = el && *el;
+    s.mode = parse_host_mode(eh);
+    s.explicit_layers = parse_host_layers(el);
+    s.prefetch_mode = parse_host_prefetch(std::getenv("G9_DFL_HOST_PREFETCH"));
+    s.req_prefetch_slots = parse_host_prefetch_slots(std::getenv("G9_DFL_HOST_PREFETCH_SLOTS"));
+    return s;
+}
+
+struct HostVramInput {
+    size_t fixed_bytes = 0;                       // norms + cbase + selector_hidden + scratch_bytes + 1 ctx ring
+    size_t fc_bytes = 0;                          // fc.weight Q4_K bytes (~119 MiB on 1 card)
+    size_t sel_bytes = 0;                         // selector_predecessor + selector_successor (~197 MiB on card 0)
+    size_t conv_bytes = 0;                        // 10 layer conv_proj matrices (~211 MiB on 1 card)
+    size_t layer_bytes[NL] = {};                  // per-layer 7 Q4_K matrices (~250.5 MiB/layer on 1 card)
+    size_t free_vram = 0;                         // free VRAM before DFlash-2 allocs (0 = unknown/unlimited)
+    size_t vram_headroom = (size_t) 256 << 20;    // auto trigger & safety reserve (default 256 MiB)
+    size_t prefetch_headroom = (size_t) 64 << 20; // minimum reserve left after prefetch staging slots
+#ifdef G9_GFX900
+    bool prefetch_auto_default = true;
+#else
+    bool prefetch_auto_default = false;
+#endif
+};
+
+struct HostPlan {
+    bool active = false;
+    bool host_fc = false;
+    bool host_sel = false;
+    bool host_conv = false;
+    int host_layers = 0;
+    int first_host = NL;
+    bool prefetch_wanted = false;
+    bool prefetch_active = false;
+    bool prefetch_fallback_oom = false;
+    int prefetch_slots = 0;
+    size_t prefetch_slot_bytes = 0;
+    size_t prefetch_vram_bytes = 0;
+    size_t vram_weights_bytes = 0;
+    size_t host_weights_bytes = 0;
+    size_t est_total_vram_bytes = 0;
+
+    int slot_for(int l) const {
+        return (prefetch_active && prefetch_slots > 0 && l >= first_host && l < NL) ? ((l - first_host) % prefetch_slots) : -1;
+    }
+    int next_after(int l) const {
+        if (!prefetch_active || l < first_host) return -1;
+        const int nx = l + prefetch_slots;
+        return nx < NL ? nx : -1;
+    }
+};
+
+// Plan HBM2 staging slot count for already-chosen host_layers against available free VRAM (leaving reserve_bytes untouched).
+inline void plan_host_prefetch_slots(HostPlan & p, const HostSpec & spec, size_t max_layer_bytes,
+                                     size_t free_vram, size_t reserve_bytes, bool auto_default) {
+    p.prefetch_wanted = false;
+    p.prefetch_active = false;
+    p.prefetch_fallback_oom = false;
+    p.prefetch_slots = 0;
+    p.prefetch_slot_bytes = 0;
+    p.prefetch_vram_bytes = 0;
+    if (p.host_layers <= 0 || max_layer_bytes == 0) return;
+    p.prefetch_wanted = (spec.prefetch_mode == HostMode::On) ||
+                        (spec.prefetch_mode == HostMode::Auto && auto_default);
+    if (!p.prefetch_wanted) return;
+    p.prefetch_slot_bytes = max_layer_bytes;
+    const size_t usable = free_vram > reserve_bytes ? (free_vram - reserve_bytes) : 0;
+    const int max_by_vram = (int) std::min<size_t>(2, usable / max_layer_bytes);
+    const int want = spec.req_prefetch_slots > 0 ? std::min(spec.req_prefetch_slots, p.host_layers)
+                                                 : std::min(2, p.host_layers);
+    const int granted = std::min(want, max_by_vram);
+    if (granted <= 0) {
+        p.prefetch_fallback_oom = true;
+        return;
+    }
+    p.prefetch_active = true;
+    p.prefetch_slots = granted;
+    p.prefetch_vram_bytes = (size_t) granted * max_layer_bytes;
+}
+
+inline HostPlan plan_host_offload(const HostSpec & spec, const HostVramInput & in) {
+    HostPlan p{};
+    size_t layers_sum = 0;
+    for (int l = 0; l < NL; ++l) layers_sum += in.layer_bytes[l];
+    const size_t all_weights = in.fc_bytes + in.sel_bytes + in.conv_bytes + layers_sum;
+    const size_t all_vram = in.fixed_bytes + all_weights;
+
+    auto finalize = [&] {
+        p.first_host = NL - p.host_layers;
+        p.host_weights_bytes = (p.host_fc ? in.fc_bytes : 0) + (p.host_sel ? in.sel_bytes : 0) + (p.host_conv ? in.conv_bytes : 0);
+        size_t max_lb = 0;
+        for (int l = p.first_host; l < NL; ++l) {
+            p.host_weights_bytes += in.layer_bytes[l];
+            if (in.layer_bytes[l] > max_lb) max_lb = in.layer_bytes[l];
+        }
+        p.vram_weights_bytes = all_weights - p.host_weights_bytes;
+        p.active = p.host_fc || p.host_sel || p.host_conv || p.host_layers > 0;
+        const size_t base_vram = in.fixed_bytes + p.vram_weights_bytes;
+        const size_t rem_vram = (in.free_vram == 0)
+            ? ((size_t) 4 << 30)
+            : (in.free_vram > base_vram ? (in.free_vram - base_vram) : 0);
+        plan_host_prefetch_slots(p, spec, max_lb, rem_vram, in.prefetch_headroom, in.prefetch_auto_default);
+        p.est_total_vram_bytes = base_vram + p.prefetch_vram_bytes;
+    };
+
+    if (spec.mode == HostMode::Off) {
+        finalize();
+        return p;
+    }
+
+    const size_t budget = in.free_vram > in.vram_headroom ? (in.free_vram - in.vram_headroom) : 0;
+
+    if (spec.mode == HostMode::Auto && spec.explicit_layers < 0) {
+        // Ample VRAM (e.g. 2x MI25): keep 100% of DFlash-2 in VRAM with zero overhead.
+        if (in.free_vram == 0 || all_vram <= budget) {
+            finalize();
+            return p;
+        }
+        size_t need = all_vram;
+        // Stage 1: selector tables (~197 MiB, k_lattice reads < 256 KiB/draft -> ~0 ms penalty)
+        if (need > budget && in.sel_bytes > 0) { p.host_sel = true; need -= in.sel_bytes; }
+        // Stage 2: fc.weight (~119 MiB, ingest-only -> 0 ms draft penalty)
+        if (need > budget && in.fc_bytes > 0) { p.host_fc = true; need -= in.fc_bytes; }
+        // Stage 3: trailing layers' Q4_K weights (~250.5 MiB/layer)
+        for (int l = NL - 1; l >= 0 && need > budget; --l) {
+            ++p.host_layers;
+            need -= in.layer_bytes[l];
+        }
+        // Stage 4: conv_proj small matrices (~211 MiB) when VRAM is ultra-tight (< ~400 MiB free)
+        if (need > budget && in.conv_bytes > 0) { p.host_conv = true; need -= in.conv_bytes; }
+        finalize();
+        return p;
+    }
+
+    if (spec.mode == HostMode::Auto && spec.explicit_layers >= 0) {
+        p.host_layers = std::max(0, std::min(NL, spec.explicit_layers));
+        if (in.free_vram > 0) {
+            size_t need = all_vram;
+            for (int l = NL - p.host_layers; l < NL; ++l) need -= in.layer_bytes[l];
+            if (need > budget && in.sel_bytes > 0) { p.host_sel = true; need -= in.sel_bytes; }
+            if (need > budget && in.fc_bytes > 0)  { p.host_fc = true; need -= in.fc_bytes; }
+            if (need > budget && in.conv_bytes > 0) { p.host_conv = true; need -= in.conv_bytes; }
+        }
+        finalize();
+        return p;
+    }
+
+    // Forced G9_DFL_HOST=1
+    p.host_fc = (in.fc_bytes > 0);
+    p.host_sel = (in.sel_bytes > 0);
+    p.host_layers = spec.explicit_layers >= 0 ? std::max(0, std::min(NL, spec.explicit_layers)) : NL;
+    if (in.free_vram > 0) {
+        size_t need = all_vram - (p.host_fc ? in.fc_bytes : 0) - (p.host_sel ? in.sel_bytes : 0);
+        for (int l = NL - p.host_layers; l < NL; ++l) need -= in.layer_bytes[l];
+        if (need > budget && in.conv_bytes > 0) p.host_conv = true;
+    }
+    finalize();
+    return p;
+}
+
+// Classify a DFlash-2 Q4_K tensor: returns layer index 0..NL-1 (with kind 0..6), -2 for fc.weight, -1 otherwise.
+inline int q4k_tensor_layer(const std::string & name, int & kind) {
+    kind = -1;
+    if (name == "fc.weight") return -2;
+    if (name.rfind("blk.", 0) != 0) return -1;
+    const size_t dot = name.find('.', 4);
+    if (dot == std::string::npos || dot == 4) return -1;
+    int l = 0;
+    for (size_t i = 4; i < dot; ++i) {
+        if (name[i] < '0' || name[i] > '9') return -1;
+        l = l * 10 + (name[i] - '0');
+    }
+    if (l < 0 || l >= NL) return -1;
+    const std::string suf = name.substr(dot + 1);
+    if (suf == "attn_q.weight") kind = 0;
+    else if (suf == "attn_k.weight") kind = 1;
+    else if (suf == "attn_v.weight") kind = 2;
+    else if (suf == "attn_output.weight") kind = 3;
+    else if (suf == "ffn_gate.weight") kind = 4;
+    else if (suf == "ffn_up.weight") kind = 5;
+    else if (suf == "ffn_down.weight") kind = 6;
+    else return -1;
+    return l;
+}
+
 } // namespace dfl2
 } // namespace g9
 
@@ -729,6 +966,11 @@ public:
     const int * taps() const { return spec_.taps; }   // target layers whose INPUT rows to tap, in fc order
     int mask_token() const { return spec_.mask_token; }
     size_t weight_bytes() const;
+    size_t host_weight_bytes() const { return host_slab_bytes_; }
+    int host_layers() const { return host_plan_.host_layers; }
+    bool host_offload() const { return host_plan_.active; }
+    bool host_prefetch() const { return pf_plan_.prefetch_active; }
+    int host_prefetch_slots() const { return pf_plan_.prefetch_slots; }
     // VRAM besides the weights: pass buffers + logits; each context adds DFlash2Ctx::bytes()
     static size_t scratch_bytes(int64_t n_vocab);
     // What the split over two cards (tsplit()) puts where, for the fit check (no card, no file: the shapes are the manifest's): off0:
@@ -818,6 +1060,10 @@ private:
     void mvq_n(const std::string * names, int nw, const void * q8, int K, float * const * out, int nt);
     void mvq_y(const std::string & name, float * out, int nt);
     void mvq_n_y(const std::string * names, int nw, int K, float * const * out, int nt);
+    void mvq_mat(const DevMat & W, const void * q8, int K, float * out, int nt);
+    void mvq_n_mat(const DevMat * const * W, int nw, const void * q8, int K, float * const * out, int nt);
+    void mvq_y_mat(const DevMat & W, float * out, int nt);
+    void mvq_n_y_mat(const DevMat * const * W, int nw, int K, float * const * out, int nt);
     void smv(const std::string & name, const float * x, float * out, int nt, const uint32_t * xh = nullptr);   // a BF16 / TQ1R small matrix on fp32 (or fp16) rows
     const DevMat & M(const std::string & n) const;
     const float * V(const std::string & n) const;
@@ -827,7 +1073,8 @@ private:
     std::unique_ptr<Graphs> gg_;
     bool gr_on_ = true;
     bool graph_ok();                        // this rank's draft has a graph form
-    void load_q4k(const GGUFFile & f);   // the Q4_K matrices in v4 layout (qm_), whatever pick_layout would choose
+    void load_q4k(const GGUFFile & f, const DFlash2Host & h);   // the Q4_K matrices in v4 layout (qm_), plus optional host offload slab
+    void prefetch_enqueue(int l);           // async DMA host layer l into its HBM2 staging slot on copy_st_
 
     // G9_DFL_PROF=N (N >= 1; default off): GPU time of every stage of every draft and ingest (hip events between the
     // kernels, nothing recorded when off), averages printed every N drafts
@@ -856,8 +1103,31 @@ private:
     int * cand_h_ = nullptr;                // rank 0 pinned staging for rank 1 top-K merge when !p2p_
     float * cval_h_ = nullptr;
     std::unique_ptr<Weights> w_;            // the F32 vectors (norms)
-    std::map<std::string, DevMat> qm_;      // the Q4_K matrices, v4 layout (load_q4k)
-    DevBuf q4_;                             // their arena
+    std::map<std::string, DevMat> qm_;      // the Q4_K matrices, v4 layout (VRAM or mapped pinned GTT via load_q4k)
+    DevBuf q4_;                             // VRAM arena for resident Q4_K matrices
+    // Wave 26 Track E: G9_DFL_HOST mapped pinned host slab & async HBM2 ping-pong prefetch
+    dfl2::HostSpec host_spec_{};
+    dfl2::HostPlan host_plan_{};
+    dfl2::HostPlan pf_plan_{};
+    void * host_slab_ = nullptr;            // hipHostMallocMapped | hipHostMallocPortable | hipHostMallocNonCoherent
+    uint8_t * host_dev_ = nullptr;          // GPU-addressable device pointer for host_slab_
+    size_t host_slab_bytes_ = 0;
+    size_t host_conv_off_ = 0;              // byte offset in host_slab_ reserved for host_conv small matrices
+    size_t host_sel_off_ = 0;               // byte offset in host_slab_ reserved for host_sel tables
+    struct HostLayerInfo {
+        size_t host_off = 0;                // contiguous layer start offset in host_slab_
+        size_t bytes = 0;                   // contiguous bytes for all 7 Q4_K matrices of this layer
+        size_t rel[7] = {};                 // relative offsets: {q, k, v, output, gate, up, down}
+        V4Layout L[7] = {};
+    };
+    std::vector<HostLayerInfo> host_layer_info_;      // [host_layers] for layers [first_host .. NL-1]
+    hipStream_t copy_st_ = nullptr;
+    DevBuf pf_slots_[2];                              // 1 or 2 HBM2 staging buffers
+    hipEvent_t pf_ready_ev_[2] = {};                  // copy_st_ -> st_
+    hipEvent_t pf_done_ev_[2] = {};                   // st_ -> copy_st_
+    std::vector<std::array<DevMat, 7>> pf_mats_;      // persistent staged DevMats [host_layers][7]
+    const uint8_t * sel_dev_ = nullptr;               // device pointer to sel_pred + sel_succ (VRAM or mapped host)
+    size_t sel_bytes_ = 0;
     bool pk_ = false;                       // mvq on mmqk_pk_items
     bool w4_ = false;                       // mvq on k_gl_w4 (G9_DFL_W4, default 1; ahead of pk_)
     DevBuf w4y_;                            // k_gl_w4's packed activations (this stream's)

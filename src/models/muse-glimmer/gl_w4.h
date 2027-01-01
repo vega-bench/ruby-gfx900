@@ -53,6 +53,19 @@ constexpr int GLW4_TILE16_RED_BLK = 4;    // columns reduced per LDS barrier (ke
 inline bool gl_parse_w4_tile16(const char * v) { return v && *v && std::atoi(v) != 0; }
 inline bool gl_env_w4_tile16() { return gl_parse_w4_tile16(std::getenv("G9_GL_W4_TILE16")); }
 
+// Wave 26 Track E: 0-ULP bit-exact wide-verify acceleration (G9_GL_W4_WIDE, default 1 on gfx900, 0 elsewhere).
+// Uses FLUSH_SB=1 + S=4/PARTS=2 up to nrg<=256 (Q4_K/Q5_K/Q6_K/Q8_0) and S=4/K_PHASES=2 (W_TOT=8) in k_gl_w4_f16_glu
+// at ntl>=12, with exact 4+4 wave split-sum matching S=8/PARTS=1 decode() 0-ULP bit-for-bit.
+inline bool gl_parse_w4_wide(const char * v) {
+#ifdef G9_GFX900
+    if (!v || !*v) return true;
+#else
+    if (!v || !*v) return false;
+#endif
+    return std::atoi(v) != 0;
+}
+inline bool gl_env_w4_wide() { return gl_parse_w4_wide(std::getenv("G9_GL_W4_WIDE")); }
+
 // Wave 25 Track B: Native High-Quant packed-FP16 kernels (Q5_K, Q6_K including odd rem=1, Q8_0).
 // G9_GL_WHQ=1 (default ON): enables Q5_K/Q6_K/Q8_0 in gl_w4_ok() and Glimmer's v4 loader; 0 restores Q4_K-only for A/B.
 inline bool gl_parse_w4_hq(const char * v) { return !v || !*v || std::atoi(v) != 0; }
@@ -134,8 +147,10 @@ inline int gl_w4_ntl(int cw) { return cw == 1 ? 1 : (cw + 1) & ~1; }
 bool gl_w4_use_f16();
 // true when fused gate + up + SwiGLU -> w4y_out (k_gl_w4_f16_glu) is enabled (G9_GL_W4_GLU, default 1 on gfx900)
 bool gl_w4_use_glu();
-// true when wide-verify (W=12..16) LDS & flush optimization is enabled (G9_GL_W4_FAST16, default 0)
+// true when wide-verify (W=12..16) LDS & flush optimization is enabled (G9_GL_W4_FAST16, default 0; non-0-ULP FLUSH_SB=2)
 bool gl_w4_use_fast16();
+// true when 0-ULP bit-exact wide-verify acceleration (S=4/PARTS=2 nrg<=256 & GLU S=4/K_PHASES=2, FLUSH_SB=1) is enabled (G9_GL_W4_WIDE, default 1 on gfx900)
+bool gl_w4_use_wide();
 // true when Wave 24 register-tiled wide-verify micro-GEMM (k_gl_w4_tile16 / k_gl_w4_tile16_glu, nt=9..16) is enabled (G9_GL_W4_TILE16, default 0)
 bool gl_w4_use_tile16();
 // true when Wave 25 native high-quant packed-FP16 kernels (Q5_K, Q6_K including rem=1, Q8_0) are enabled (G9_GL_WHQ, default 1)
@@ -269,6 +284,57 @@ inline void dequant_half_f16_host(const uint32_t * r, int sb, int h, uint32_t (&
         wq[2 * c + 1] = pk_fma_f16_host(b_nib, dsc_h2, ndm_h2);
     }
 }
+// Exact 4+4 split wave reduction for W_TOT=8 matching GPU gl_reduce_waves<8>, S=4/PARTS=2, and S=4/K_PHASES=2 bit-for-bit.
+inline float reduce_waves_host(const float * w, int W_TOT) {
+    if (W_TOT == 8) {
+        float s0 = 0.0f, s1 = 0.0f;
+        for (int v = 0; v < 4; ++v) s0 += w[v];
+        for (int v = 4; v < 8; ++v) s1 += w[v];
+        return s0 + s1;
+    }
+    float s = 0.0f;
+    for (int v = 0; v < W_TOT; ++v) s += w[v];
+    return s;
+}
+
+// Exact CPU reference model of k_gl_w4_f16 (FLUSH_SB=1) for S=8/PARTS=1, S=4/PARTS=2, or S=4/K_PHASES=2 (all W_TOT=8).
+inline void w4_f16_row_host(const uint32_t * row_sbs, int nsb, const uint32_t * ylg, int nt, int S, int PARTS, float * out_cols) {
+    const int ntl = gl_w4_ntl(nt);
+    const int W_TOT = S * PARTS;
+    float wave_sum[GLW4_NT][8] = {};
+    for (int pt = 0; pt < PARTS; ++pt) {
+        for (int wv = 0; wv < S; ++wv) {
+            const int wave = pt * S + wv;
+            for (int j = wave; j < nsb; j += W_TOT) {
+                const uint32_t * r = row_sbs + (size_t) j * 36;
+                const uint32_t * q = ylg + (size_t) j * 8 * (size_t) ntl * GLW4_REC_H;
+                uint32_t hacc[GLW4_NT] = {};
+                for (int sb = 0; sb < 8; ++sb) {
+                    uint32_t wq[16];
+                    dequant_half_f16_host(r, sb, 0, *(uint32_t (*)[8]) &wq[0]);
+                    dequant_half_f16_host(r, sb, 1, *(uint32_t (*)[8]) &wq[8]);
+                    for (int t = 0; t < nt; ++t) {
+                        const uint32_t * yp = q + (size_t) (sb * ntl + t) * GLW4_REC_H;
+                        for (int k = 0; k < 16; ++k) hacc[t] = pk_fma_f16_host(wq[k], yp[k], hacc[t]);
+                    }
+                }
+                for (int t = 0; t < nt; ++t)
+                    wave_sum[t][wave] += f16_to_f32((uint16_t) (hacc[t] & 0xFFFFu)) + f16_to_f32((uint16_t) (hacc[t] >> 16));
+            }
+        }
+    }
+    for (int t = 0; t < nt; ++t) {
+        if (PARTS == 2 && S == 4) {
+            float p0 = 0.0f, p1 = 0.0f;
+            for (int v = 0; v < 4; ++v) p0 += wave_sum[t][v];
+            for (int v = 4; v < 8; ++v) p1 += wave_sum[t][v];
+            out_cols[t] = p0 + p1;
+        } else {
+            out_cols[t] = reduce_waves_host(wave_sum[t], W_TOT);
+        }
+    }
+}
+
 // Exact CPU reference model of k_gl_w4_tile16 for one row (nsb superblocks of 36 dwords) across nt columns (1..16).
 inline void tile16_row_host(const uint32_t * row_sbs, int nsb, const uint32_t * ylg, int nt, int W_TOT, int flush_sb, float * out_cols) {
     const int ntl = gl_w4_ntl(nt);
@@ -411,11 +477,7 @@ inline void w5_f16_row_host(const uint8_t * rg_v4, int lane, int nsb, const uint
                 wave_sum[t][wv] += f16_to_f32((uint16_t) (hacc[t] & 0xFFFFu)) + f16_to_f32((uint16_t) (hacc[t] >> 16));
         }
     }
-    for (int t = 0; t < nt; ++t) {
-        float s = 0.0f;
-        for (int wv = 0; wv < W_TOT; ++wv) s += wave_sum[t][wv];
-        out_cols[t] = s;
-    }
+    for (int t = 0; t < nt; ++t) out_cols[t] = reduce_waves_host(wave_sum[t], W_TOT);
 }
 
 // Dequantize one half (16 weights -> 8 half2 pairs) of a Q6_K sub-block (hs = 2*(sb&3), u = (sb>>1)&1).
@@ -537,11 +599,7 @@ inline void w6_f16_row_host(const uint8_t * rg_v4, int lane, int nsb_full, int r
             run_block(rg_v4 + (size_t) nsb_full * SBS, 0, true, nblk_even, wv);
         }
     }
-    for (int t = 0; t < nt; ++t) {
-        float s = 0.0f;
-        for (int wv = 0; wv < W_TOT; ++wv) s += wave_sum[t][wv];
-        out_cols[t] = s;
-    }
+    for (int t = 0; t < nt; ++t) out_cols[t] = reduce_waves_host(wave_sum[t], W_TOT);
 }
 
 // Dequantize 16 int8 Q8_0 weights (4 dwords) into 8 half2 pairs of exact (qs[i] / 128.0) via the 0x4800 - 9.0h trick.
@@ -619,11 +677,7 @@ inline void w8_f16_row_host(const uint8_t * rg_v4, int lane, int nsb, const uint
             }
         }
     }
-    for (int t = 0; t < nt; ++t) {
-        float s = 0.0f;
-        for (int wv = 0; wv < W_TOT; ++wv) s += wave_sum[t][wv];
-        out_cols[t] = s;
-    }
+    for (int t = 0; t < nt; ++t) out_cols[t] = reduce_waves_host(wave_sum[t], W_TOT);
 }
 
 // Host fused SwiGLU -> packed GLW4_REC_H activation records (shared parity reference for Q5_K, Q6_K, Q8_0).
