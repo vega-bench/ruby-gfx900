@@ -8,6 +8,7 @@
 #include "gguf_file.h"
 #include "config.h"
 #include "qwen35.h"
+#include "../src/models/qwen4-35b-a3b/qwen4_tree_runner.h"
 #include "inkling.h"
 #include "gemma4.h"
 #include "glimmer.h"
@@ -427,7 +428,7 @@ int main(int argc, char ** argv) {
     std::string prompt = "The capital of France is";
     bool chat = false, think = true, show = false;
     int n_gen = 128, n_ctx = 4096, mtp_d = -1;   // -1: not given (the head file's depth, else off); -2: --mtp auto
-    bool check_n = false, check_tree = false, check_pf_ = false;
+    bool check_n = false, check_tree = false, tree_bench = false, check_pf_ = false;
     float mtp_gap = -1;
     int draft_vocab = -1;
     std::string mtp_file, image, mmproj, dflash;
@@ -461,6 +462,7 @@ int main(int argc, char ** argv) {
         else if (a == "--draft-vocab") draft_vocab = std::stoi(next());   // the draft lm_head scores ids 0 .. N - 1 (as G9_MTP_VOCAB)
         else if (a == "--check-n") check_n = true;
         else if (a == "--check-tree") check_tree = true;   // Qwen4: verify_tree / commit_tree vs decode(), bit for bit
+        else if (a == "--tree-bench") tree_bench = true;   // Qwen4: paired linear vs graphed-tree A/B benchmark (MTP or DFlash-2)
         else if (a == "--check-pf") check_pf_ = true;   // decode vs batched prefill logits (KLD), every prompt position
         else if (a == "--check-copy") g_check_copy = true;   // Muse Glimmer: copy_seq vs source slot, bit for bit
         else if (a == "--depth") depth = std::stoi(next());
@@ -1236,7 +1238,7 @@ int main(int argc, char ** argv) {
         printf("check-n: %d of %d columns differ from decode() (max |diff| %.3g) -> %s\n", bad, cols, md, bad ? "FAIL" : "PASS");
         return bad ? 1 : 0;
     }
-    if (check_tree) {   // Qwen4 Wave 24 Track A: verify_tree + commit_tree vs sequential decode(), bit for bit across branching trees
+    if (check_tree) {   // Qwen4 Wave 24/26: verify_tree (plain + graphed multi-topology replay) + commit_tree vs sequential decode(), bit for bit
         if (!m.cfg().qwen4) { fprintf(stderr, "g9-gen: --check-tree is for Qwen4-35B-A3B\n"); return 1; }
         const int P = (int) toks.size();
         if (P < 12) { fprintf(stderr, "g9-gen: --check-tree needs a prompt of >= 12 tokens\n"); return 1; }
@@ -1253,36 +1255,76 @@ int main(int argc, char ** argv) {
         const int rem = P - base;
         const int len_a = std::min(5, rem - 1);
         std::vector<int32_t> br_a(toks.begin() + base + 1, toks.begin() + base + 1 + len_a);
-        std::vector<int32_t> br_b = {(toks[base + 1] + 17) % V, (toks[base + 1] + 31) % V, (toks[base + 1] + 47) % V};
-        std::vector<int32_t> br_c = {br_a[0], (toks[base + 1] + 73) % V, (toks[base + 1] + 89) % V};
-        TokenTree tt;
-        tt.add_root(toks[base]);
-        int cur = 0;
-        for (int32_t tk : br_a) cur = tt.add_child(cur, tk, 0.9f, TokenTree::SRC_NEURAL);
-        merge_hybrid_branch(tt, br_b.data(), (int) br_b.size(), 16, 0.8f);
-        merge_hybrid_branch(tt, br_c.data(), (int) br_c.size(), 16, 0.7f);
-        const Q4TreeSpec tree = Q4TreeSpec::from_token_tree_clamped(tt, 16);
-        if (!tree.valid() || tree.n < 8) { fprintf(stderr, "check-tree: failed to build multi-branch tree\n"); return 1; }
-        std::vector<std::vector<float>> node_ref(tree.n, std::vector<float>(V));
-        for (int nid = 0; nid < tree.n; ++nid) {
-            std::vector<int32_t> ptoks;
-            for (int x = nid; x >= 0; x = tree.parent[x]) ptoks.push_back(tree.tokens[x]);
-            std::reverse(ptoks.begin(), ptoks.end());
-            auto res = eval_path_ref(base, ptoks);
-            node_ref[nid] = std::move(res.back());
+        // Build 3 distinct branching topologies of the EXACT SAME width W to exercise plain -> capture -> graph replay across topologies!
+        auto make_tree = [&](int variant, int target_w) {
+            TokenTree tt;
+            tt.add_root(toks[base]);
+            int cur = 0;
+            for (int32_t tk : br_a) cur = tt.add_child(cur, tk, 0.9f, TokenTree::SRC_NEURAL);
+            if (variant == 0) {
+                std::vector<int32_t> b1 = {(toks[base + 1] + 17) % V, (toks[base + 1] + 31) % V, (toks[base + 1] + 47) % V};
+                std::vector<int32_t> b2 = {br_a[0], (toks[base + 1] + 73) % V, (toks[base + 1] + 89) % V};
+                merge_hybrid_branch(tt, b1.data(), (int) b1.size(), target_w, 0.8f);
+                merge_hybrid_branch(tt, b2.data(), (int) b2.size(), target_w, 0.7f);
+            } else if (variant == 1) {
+                // Deeper alt branch off root + shallow alt off depth 2
+                std::vector<int32_t> b1 = {(toks[base + 1] + 23) % V, (toks[base + 1] + 41) % V, (toks[base + 1] + 59) % V, (toks[base + 1] + 79) % V};
+                std::vector<int32_t> b2 = {br_a[0], br_a.size() > 1 ? br_a[1] : (toks[base + 1] + 3) % V, (toks[base + 1] + 97) % V};
+                merge_hybrid_branch(tt, b1.data(), (int) b1.size(), target_w, 0.8f);
+                merge_hybrid_branch(tt, b2.data(), (int) b2.size(), target_w, 0.7f);
+            } else {
+                // 3-way fork at root + second fork at depth 1
+                std::vector<int32_t> b1 = {(toks[base + 1] + 11) % V, (toks[base + 1] + 29) % V};
+                std::vector<int32_t> b2 = {(toks[base + 1] + 61) % V, (toks[base + 1] + 83) % V};
+                std::vector<int32_t> b3 = {br_a[0], (toks[base + 1] + 101) % V};
+                merge_hybrid_branch(tt, b1.data(), (int) b1.size(), target_w, 0.8f);
+                merge_hybrid_branch(tt, b2.data(), (int) b2.size(), target_w, 0.75f);
+                merge_hybrid_branch(tt, b3.data(), (int) b3.size(), target_w, 0.7f);
+            }
+            // Pad deterministically to exact target_w if any sibling collision occurred
+            int pad_tok = (toks[base] + 131) % V;
+            while (tt.n < target_w) {
+                int p = tt.n - 1;
+                if (tt.add_child(p, pad_tok, 0.5f, TokenTree::SRC_NEURAL) < 0) pad_tok = (pad_tok + 7) % V;
+                else pad_tok = (pad_tok + 13) % V;
+            }
+            return Q4TreeSpec::from_token_tree_clamped(tt, target_w);
+        };
+        const int W = std::min(11, 1 + len_a + 5);
+        const Q4TreeSpec trees[3] = {make_tree(0, W), make_tree(1, W), make_tree(2, W)};
+        for (int ti = 0; ti < 3; ++ti) {
+            if (!trees[ti].valid() || trees[ti].n != W) { fprintf(stderr, "check-tree: failed to build multi-branch tree %d\n", ti); return 1; }
+        }
+        std::vector<std::vector<std::vector<float>>> node_ref(3);
+        for (int ti = 0; ti < 3; ++ti) {
+            node_ref[ti].resize(trees[ti].n, std::vector<float>(V));
+            for (int nid = 0; nid < trees[ti].n; ++nid) {
+                std::vector<int32_t> ptoks;
+                for (int x = nid; x >= 0; x = trees[ti].parent[x]) ptoks.push_back(trees[ti].tokens[x]);
+                std::reverse(ptoks.begin(), ptoks.end());
+                auto res = eval_path_ref(base, ptoks);
+                node_ref[ti][nid] = std::move(res.back());
+            }
         }
         m.reset();
         for (int i = 0; i < base; ++i) m.decode(toks[i]);
-        m.verify_tree(tree);
-        G9_CK(hipStreamSynchronize(m.stream()));
+        const int64_t rep0 = m.tree_graph_replays();
         std::vector<float> row(V);
-        int bad_nodes = 0; double max_d = 0.0;
-        for (int nid = 0; nid < tree.n; ++nid) {
-            m.row_to_host(m.logits_n(nid), row.data());
-            int nb = 0;
-            for (int v = 0; v < V; ++v) if (row[v] != node_ref[nid][v]) { ++nb; max_d = std::max(max_d, (double) std::fabs(row[v] - node_ref[nid][v])); }
-            if (nb) ++bad_nodes;
+        int bad_nodes = 0, total_nodes = 0; double max_d = 0.0;
+        // Run all 3 distinct topologies of width W without resetting between them: pass 0 plain, pass 1 capture, pass 2 graph replay!
+        for (int ti = 0; ti < 3; ++ti) {
+            m.verify_tree(trees[ti]);
+            G9_CK(hipStreamSynchronize(m.stream()));
+            for (int nid = 0; nid < trees[ti].n; ++nid) {
+                m.row_to_host(m.logits_n(nid), row.data());
+                int nb = 0;
+                for (int v = 0; v < V; ++v) if (row[v] != node_ref[ti][nid][v]) { ++nb; max_d = std::max(max_d, (double) std::fabs(row[v] - node_ref[ti][nid][v])); }
+                if (nb) ++bad_nodes;
+                ++total_nodes;
+            }
         }
+        const int64_t rep_delta = m.tree_graph_replays() - rep0;
+        const Q4TreeSpec & tree = trees[2];
         std::vector<int> acc_path = {0};
         for (int32_t tk : br_a) {
             int nxt_n = -1;
@@ -1300,9 +1342,298 @@ int main(int argc, char ** argv) {
             if (nb) ++bad_post;
             ++post_n;
         }
-        printf("check-tree: %d nodes (%d forks), verify diffs %d/%d, post-commit diffs %d/%d (max |diff| %.3g) -> %s\n",
-               tree.n, tree.n_forks, bad_nodes, tree.n, bad_post, post_n, max_d, (bad_nodes || bad_post) ? "FAIL" : "PASS");
+        printf("check-tree: W=%d (%d forks, 3 topologies, graph_replays=%lld), verify diffs %d/%d, post-commit diffs %d/%d (max |diff| %.3g) -> %s\n",
+               W, tree.n_forks, (long long) rep_delta, bad_nodes, total_nodes, bad_post, post_n, max_d, (bad_nodes || bad_post) ? "FAIL" : "PASS");
         return (bad_nodes || bad_post) ? 1 : 0;
+    }
+    if (tree_bench) {   // Qwen4 Wave 26 Track C: paired linear vs graphed hybrid-tree A/B benchmark (MTP or DFlash-2) with 0-diff hash check
+        if (!m.cfg().qwen4) { fprintf(stderr, "g9-gen: --tree-bench is for Qwen4-35B-A3B\n"); return 1; }
+        const bool use_dfl = !dflash.empty();
+        if (!use_dfl && mtp_d <= 0) {
+            if (!m.has_mtp()) { fprintf(stderr, "g9-gen: --tree-bench needs --dflash FILE or --mtp N\n"); return 1; }
+            mtp_d = 2;
+        }
+        auto ms_of = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+        auto fnv_toks = [](const std::vector<int32_t> & tv) {
+            uint64_t h = 1469598103934665603ull;
+            for (int32_t t : tv) h = (h ^ (uint32_t) t) * 1099511628211ull;
+            return h;
+        };
+        const int P = (int) toks.size();
+        const int dv = draft_vocab >= 0 ? draft_vocab : 98304;
+        Q4TreeCfg tcfg = Q4TreeCfg::from_env();
+        tcfg.enabled = true;
+        std::vector<int32_t> lin_out, tree_out;
+        double lin_ms = 0.0, tree_ms = 0.0;
+        int64_t lin_cy = 0, lin_acc = 0;
+        Q4HybridTreeBuilder builder(tcfg);
+        int64_t tree_rep_v = 0, tree_rep_d = 0;
+
+        if (use_dfl) {
+            // --- Pass A: Linear DFlash-2 baseline ---
+            m.reset();
+            if (depth > 0) m.bench_depth(depth);
+            m.prefill(toks.data(), P, false);
+            int32_t y; float yv;
+            m.topk_rows(m.logits_n(0), 0, 1, 1, &y, &yv);
+            auto t0 = clk::now();
+            bool done = false;
+            auto emit_lin = [&](int32_t t) {
+                if (done) return;
+                if (tx.is_eog(t) || (int) lin_out.size() >= n_gen) { done = true; return; }
+                lin_out.push_back(t);
+            };
+            emit_lin(y);
+            DflCtl ctl;
+            int32_t d[8], in[8], ys[16]; float conf[8], vs[16];
+            const int s0 = 0;
+            while (!done && m.n_past() + NM < n_ctx) {
+                const auto a0 = clk::now();
+                m.dfl_draft(&s0, &y, 1, d, conf, dv);
+                const auto a1 = clk::now();
+                const int w = ctl.pick(conf);
+                in[0] = y; std::copy(d, d + w, in + 1);
+                m.forward_n(in, w + 1);
+                m.topk_rows(m.logits_n(0), V, w + 1, 1, ys, vs);
+                int a = 0;
+                while (a < w && d[a] == ys[a]) ++a;
+                m.commit(a + 1);
+                const auto a2 = clk::now();
+                ctl.time(w + 1, (float) ms_of(a0, a1), (float) ms_of(a1, a2));
+                ctl.seen(conf, w, a);
+                ++lin_cy; lin_acc += a;
+                for (int k = 0; k < a; ++k) emit_lin(d[k]);
+                y = ys[a]; emit_lin(y);
+            }
+            lin_ms = ms_of(t0, clk::now());
+
+            // --- Pass B: Graphed Hybrid Token-Tree DFlash-2 ---
+            m.reset();
+            if (depth > 0) m.bench_depth(depth);
+            m.prefill(toks.data(), P, false);
+            m.topk_rows(m.logits_n(0), 0, 1, 1, &y, &yv);
+            const int64_t vr0 = m.tree_graph_replays(), dr0 = m.dfl_graph_replays();
+            auto t1 = clk::now();
+            done = false;
+            auto emit_tr = [&](int32_t t) {
+                if (done) return;
+                if (tx.is_eog(t) || (int) tree_out.size() >= n_gen) { done = true; return; }
+                tree_out.push_back(t);
+            };
+            emit_tr(y);
+            LookupIndex ix, ia;
+            for (int32_t t : toks) ix.push(t);
+            std::vector<int32_t> hist(toks.begin(), toks.end());
+            hist.push_back(y);
+            NgramStack ngs;
+            ngs.begin_reply(toks);
+            int32_t tids[DflCtl::P * 4], lk_buf[16];
+            float tprobs[DflCtl::P * 4];
+            while (!done && m.n_past() + Q4TreeSpec::MAX_NODES < n_ctx) {
+                const auto a0 = clk::now();
+                m.dfl_draft_tree(s0, y, tcfg.branch_k, tids, tprobs, dv);
+                int lk_n = 0;
+                if (tcfg.hybrid) {
+                    (void) ngs.offer_stacked(ix, ia, [&](int i) { return hist[(size_t) i]; }, (int) hist.size(), lk_buf, 12, lk_n);
+                }
+                const Q4TreeBuildResult built = builder.build_dflash(y, tids, tprobs, DflCtl::P, tcfg.branch_k,
+                                                                     lk_n > 0 ? lk_buf : nullptr, lk_n);
+                const auto a1 = clk::now();
+                m.verify_tree(built.spec);
+                m.topk_rows(m.logits_n(0), V, built.spec.n, 1, ys, vs);
+                const Q4TreeVerifyOut ver = Q4HybridTreeBuilder::verify_greedy(built, ys);
+                const auto a2 = clk::now();
+                m.commit_tree(built.spec, ver.res.accepted_nodes, ver.res.n_nodes);
+                const auto a3 = clk::now();
+                builder.stats.record_cycle(built, ver, ms_of(a0, a1), ms_of(a1, a2), ms_of(a2, a3));
+                const auto em = ver.res.emitted_tokens();
+                for (int32_t t : em) {
+                    ix.push(hist.back());
+                    hist.push_back(t);
+                }
+                ngs.observe_tokens(em);
+                for (int32_t t : em) emit_tr(t);
+                y = ver.res.bonus_token;
+            }
+            tree_ms = ms_of(t1, clk::now());
+            tree_rep_v = m.tree_graph_replays() - vr0;
+            tree_rep_d = m.dfl_graph_replays() - dr0;
+            builder.stats.graph_replays = tree_rep_v + tree_rep_d;
+        } else {
+            // --- Pass A: Linear MTP baseline ---
+            const hipStream_t st = m.stream();
+            const int HW = m.h_width();
+            auto prefill_mtp = [&]() -> int32_t {
+                m.reset();
+                if (depth > 0) m.bench_depth(depth);
+                int nl = 0;
+                const float * lg0 = nullptr;
+                if (m.pchunk() > 0 && P > NM && !getenv("G9_PREFILL_N")) lg0 = m.prefill(toks.data(), P, true);
+                for (int s = lg0 ? P : 0; s < P;) {
+                    const int n = std::min(NM, P - s);
+                    m.forward_n(&toks[s], n);
+                    m.commit(n);
+                    G9_CK(hipMemcpyAsync(m.hcat(), m.hpend(), HW * 4, hipMemcpyDeviceToDevice, st));
+                    if (n > 1) G9_CK(hipMemcpyAsync(m.hcat() + HW, m.h_n(0), (size_t) (n - 1) * HW * 4, hipMemcpyDeviceToDevice, st));
+                    G9_CK(hipMemcpyAsync(m.hpend(), m.h_n(n - 1), HW * 4, hipMemcpyDeviceToDevice, st));
+                    m.mtp(m.hcat(), &toks[s], n, s, false);
+                    nl = n; s += n;
+                }
+                int32_t y0; float yv0;
+                m.topk_rows(lg0 ? lg0 : m.logits_n(nl - 1), 0, 1, 1, &y0, &yv0);
+                return y0;
+            };
+            int32_t y = prefill_mtp();
+            auto t0 = clk::now();
+            bool done = false;
+            auto emit_lin = [&](int32_t t) {
+                if (done) return;
+                if (tx.is_eog(t) || (int) lin_out.size() >= n_gen) { done = true; return; }
+                lin_out.push_back(t);
+            };
+            emit_lin(y);
+            const float * ph = m.hpend();
+            std::vector<int32_t> pt{y};
+            std::vector<int32_t> d(NM), in(NM), ys(NM), nd(NM);
+            std::vector<float> vs(NM);
+            SpecCtl ctl;
+            ctl.init(mtp_d, mc.qwen.qwen4 && ms.spec, ms.vocab);
+            ctl.toks(toks.begin(), toks.end()); ctl.tok(y);
+            std::vector<int32_t> hs;
+            if (ctl.ngk > 0) { hs.assign(toks.begin(), toks.end()); hs.push_back(y); }
+            const float gap = ms.gap;
+            DraftStop stop; stop.init(joint);
+            int32_t tk2[2]; float tv2[2];
+            auto draft_lin = [&](const float * lg, int k) {
+                if (gap <= 0) { m.topk_rows(lg, 0, 1, 1, &d[k], &vs[0], m.mtp_nlog()); return 2; }
+                m.topk_rows(lg, 0, 1, 2, tk2, tv2, m.mtp_nlog()); d[k] = tk2[0];
+                const float lead = tv2[0] - tv2[1];
+                return stop.on ? stop.see(k, lead) : lead >= gap ? 2 : 1;
+            };
+            while (!done && m.n_past() + mtp_d + 1 <= n_ctx) {
+                const int np = (int) pt.size();
+                int ng = ctl.lookup([&](int i) { return hs[i]; }, (int) hs.size(), nd.data(), NL);
+                if (ng > 0 && m.n_past() + ng + 1 > n_ctx) ng = 0;
+                const bool d0 = ng == 0 || ctl.mtp_first();
+                m.mtp_vocab = ctl.draft_vocab();
+                const float * lgd = m.mtp(ph, pt.data(), np, m.n_past() - np + 1, d0);
+                int more = d0 ? draft_lin(lgd, 0) : 0;
+                const int32_t md0 = d0 ? d[0] : -1;
+                ng = ctl.take(ng, nd.data(), md0);
+                if (ng > 0) std::copy(nd.begin(), nd.begin() + ng, d.begin());
+                int dd = ng > 0 ? ng : more > 0;
+                for (int k = 1; ng == 0 && k < ctl.mtp_depth() && more == 2; ++k) {
+                    lgd = m.mtp(m.mtp_h(), &d[k - 1], 1, m.n_past() + k, true);
+                    more = draft_lin(lgd, k); dd += more > 0;
+                }
+                in[0] = y;
+                for (int k = 0; k < dd; ++k) in[k + 1] = d[k];
+                m.forward_n(in.data(), dd + 1);
+                m.topk_rows(m.logits_n(0), V, dd + 1, 1, ys.data(), vs.data());
+                int a = 0;
+                while (a < dd && d[a] == ys[a]) ++a;
+                m.commit(a + 1);
+                ctl.seen(md0, md0 >= 0 && md0 == ys[0], ng, a);
+                ++lin_cy; lin_acc += a;
+                for (int k = 0; k < a; ++k) emit_lin(d[k]);
+                y = ys[a]; emit_lin(y);
+                if (ctl.ngk > 0) { for (int k = 0; k < a; ++k) hs.push_back(d[k]); hs.push_back(y); }
+                for (int k = 0; k < a; ++k) ctl.tok(d[k]);
+                ctl.tok(y);
+                ph = m.h_n(0);
+                pt.assign(d.begin(), d.begin() + a); pt.push_back(y);
+            }
+            lin_ms = ms_of(t0, clk::now());
+
+            // --- Pass B: Graphed Hybrid Token-Tree MTP + top-2 alt forks + Lookup Branch B ---
+            y = prefill_mtp();
+            const int64_t vr0 = m.tree_graph_replays();
+            auto t1 = clk::now();
+            done = false;
+            auto emit_tr = [&](int32_t t) {
+                if (done) return;
+                if (tx.is_eog(t) || (int) tree_out.size() >= n_gen) { done = true; return; }
+                tree_out.push_back(t);
+            };
+            emit_tr(y);
+            ph = m.hpend();
+            pt.assign(1, y);
+            LookupIndex ix, ia;
+            for (int32_t t : toks) ix.push(t);
+            std::vector<int32_t> hist(toks.begin(), toks.end());
+            hist.push_back(y);
+            NgramStack ngs;
+            ngs.begin_reply(toks);
+            int32_t lk_buf[16];
+            Q4MtpStepCand msteps[8];
+            const int m_depth = std::max(1, std::min(mtp_d, 6));
+            while (!done && m.n_past() + Q4TreeSpec::MAX_NODES <= n_ctx) {
+                const auto a0 = clk::now();
+                const int np = (int) pt.size();
+                m.mtp_vocab = ms.vocab > 0 ? ms.vocab : dv;
+                const float * lgd = m.mtp(ph, pt.data(), np, m.n_past() - np + 1, true);
+                m.topk_rows(lgd, 0, 1, 2, tk2, tv2, m.mtp_nlog());
+                msteps[0] = Q4MtpStepCand::from_top2_logits(tk2[0], tv2[0], tk2[1], tv2[1]);
+                int ns = 1;
+                for (int k = 1; k < m_depth; ++k) {
+                    lgd = m.mtp(m.mtp_h(), &msteps[k - 1].tok0, 1, m.n_past() + k, true);
+                    m.topk_rows(lgd, 0, 1, 2, tk2, tv2, m.mtp_nlog());
+                    msteps[ns++] = Q4MtpStepCand::from_top2_logits(tk2[0], tv2[0], tk2[1], tv2[1]);
+                }
+                int lk_n = 0;
+                if (tcfg.hybrid) {
+                    (void) ngs.offer_stacked(ix, ia, [&](int i) { return hist[(size_t) i]; }, (int) hist.size(), lk_buf, 12, lk_n);
+                }
+                const Q4TreeBuildResult built = builder.build_mtp(y, msteps, ns, lk_n > 0 ? lk_buf : nullptr, lk_n);
+                const auto a1 = clk::now();
+                m.verify_tree(built.spec);
+                m.topk_rows(m.logits_n(0), V, built.spec.n, 1, ys.data(), vs.data());
+                const Q4TreeVerifyOut ver = Q4HybridTreeBuilder::verify_greedy(built, ys.data());
+                const auto a2 = clk::now();
+                m.commit_tree(built.spec, ver.res.accepted_nodes, ver.res.n_nodes);
+                // Gather winning path h_n rows contiguously into hcat() for the next MTP step
+                for (int k = 0; k < ver.res.n_nodes; ++k) {
+                    G9_CK(hipMemcpyAsync(m.hcat() + (size_t) k * HW, m.h_n(ver.res.accepted_nodes[k]),
+                                         (size_t) HW * sizeof(float), hipMemcpyDeviceToDevice, st));
+                }
+                const auto a3 = clk::now();
+                builder.stats.record_cycle(built, ver, ms_of(a0, a1), ms_of(a1, a2), ms_of(a2, a3));
+                const auto em = ver.res.emitted_tokens();
+                for (int32_t t : em) {
+                    ix.push(hist.back());
+                    hist.push_back(t);
+                }
+                ngs.observe_tokens(em);
+                for (int32_t t : em) emit_tr(t);
+                y = ver.res.bonus_token;
+                ph = m.hcat();
+                pt = em;
+            }
+            tree_ms = ms_of(t1, clk::now());
+            tree_rep_v = m.tree_graph_replays() - vr0;
+            builder.stats.graph_replays = tree_rep_v;
+        }
+
+        const size_t n_cmp = std::max(lin_out.size(), tree_out.size());
+        int diffs = 0;
+        for (size_t i = 0; i < n_cmp; ++i) {
+            if (i >= lin_out.size() || i >= tree_out.size() || lin_out[i] != tree_out[i]) ++diffs;
+        }
+        const uint64_t h_lin = fnv_toks(lin_out), h_tree = fnv_toks(tree_out);
+        const double lin_tps = lin_ms > 0 ? lin_out.size() * 1e3 / lin_ms : 0.0;
+        const double tree_tps = tree_ms > 0 ? tree_out.size() * 1e3 / tree_ms : 0.0;
+        const double lin_tpp = lin_cy > 0 ? (double) (lin_acc + lin_cy) / (double) lin_cy : 0.0;
+        const double speedup = lin_tps > 0 ? tree_tps / lin_tps : 0.0;
+        printf("tree-bench (%s, n=%zu, hybrid=%d):\n", use_dfl ? "dflash" : "mtp", lin_out.size(), (int) tcfg.hybrid);
+        printf("  linear: %.2f s (%.1f tok/s), %.2f tok/pass, %lld cycles, hash=%016llx\n",
+               lin_ms / 1e3, lin_tps, lin_tpp, (long long) lin_cy, (unsigned long long) h_lin);
+        printf("  tree:   %.2f s (%.1f tok/s, %.2fx), %.2f tok/pass, %.2f nodes/cyc, %lld cycles, alt_recoveries=%lld (lookup=%lld), graph_replays=%lld (verify=%lld, dfl=%lld), hash=%016llx\n",
+               tree_ms / 1e3, tree_tps, speedup, builder.stats.tok_per_pass(), builder.stats.mean_nodes(),
+               (long long) builder.stats.cycles, (long long) builder.stats.alt_recoveries, (long long) builder.stats.lookup_recoveries,
+               (long long) builder.stats.graph_replays, (long long) tree_rep_v, (long long) tree_rep_d, (unsigned long long) h_tree);
+        printf("  parity: diffs=%d/%zu (%s) -> %s\n", diffs, n_cmp, h_lin == h_tree ? "hash-match" : "hash-mismatch",
+               (diffs == 0 && h_lin == h_tree) ? "PASS" : "FAIL");
+        return (diffs == 0 && h_lin == h_tree) ? 0 : 1;
     }
     if (!dflash.empty()) {   // greedy: a DFlash2 block of drafts a cycle, verified in one forward_n (or verify_tree when G9_Q4_TREE=1)
         if (sp.temp > 0) fprintf(stderr, "g9-gen: --dflash decodes greedy (temp ignored)\n");
@@ -1322,44 +1653,51 @@ int main(int argc, char ** argv) {
             printf("%s", tx.piece(t).c_str()); fflush(stdout); ++n_out;
         };
         emit(y);
-        const Q4TreeEnv tenv = Q4TreeEnv::from_env();
-        const bool use_tree = tenv.enabled && m.cfg().qwen4 && !m.split();
+        const Q4TreeCfg tcfg = Q4TreeCfg::from_env();
+        const bool use_tree = tcfg.enabled && m.cfg().qwen4 && !m.split();
+        Q4HybridTreeBuilder tree_builder(tcfg);
+        LookupIndex tree_ix, tree_ia;
+        std::vector<int32_t> tree_hist;
+        NgramStack tree_ngs;
+        if (use_tree && tcfg.hybrid) {
+            for (int32_t t : toks) tree_ix.push(t);
+            tree_hist.assign(toks.begin(), toks.end());
+            tree_hist.push_back(y);
+            tree_ngs.begin_reply(toks);
+        }
+        const int64_t tree_vr0 = m.tree_graph_replays(), tree_dr0 = m.dfl_graph_replays();
         DflCtl ctl;
         int32_t d[8], in[8], ys[16]; float conf[8], vs[16];
         const int s0 = 0;
         double msd = 0, msv = 0;
-        long tree_cy = 0, tree_nodes = 0, tree_acc = 0;
         while (!done && m.n_past() + NM < n_ctx) {
             if (use_tree) {
-                const int K = tenv.branch_k;
-                const int W = tenv.width > 0 ? tenv.width : 12;
-                int32_t tids[DflCtl::P * 4]; float tprobs[DflCtl::P * 4];
+                int32_t tids[DflCtl::P * 4], lk_buf[16];
+                float tprobs[DflCtl::P * 4];
                 const auto a0 = clk::now();
-                m.dfl_draft_tree(s0, y, K, tids, tprobs, dv);
-                const auto a1 = clk::now();
-                const Q4TreeSpec tree = Q4TreeSpec::from_dflash_topk(y, tids, tprobs, DflCtl::P, K, W);
-                m.verify_tree(tree);
-                m.topk_rows(m.logits_n(0), V, tree.n, 1, ys, vs);
-                int acc_nodes[Q4TreeSpec::MAX_NODES];
-                int n_acc = 1, cur = 0;
-                acc_nodes[0] = 0;
-                int32_t next_y = ys[0];
-                while (n_acc < tree.n) {
-                    int match = -1;
-                    for (int i = cur + 1; i < tree.n; ++i) {
-                        if (tree.parent[i] == cur && tree.tokens[i] == next_y) { match = i; break; }
-                    }
-                    if (match < 0) break;
-                    acc_nodes[n_acc++] = match;
-                    cur = match;
-                    next_y = ys[cur];
+                m.dfl_draft_tree(s0, y, tcfg.branch_k, tids, tprobs, dv);
+                int lk_n = 0;
+                if (tcfg.hybrid) {
+                    (void) tree_ngs.offer_stacked(tree_ix, tree_ia, [&](int i) { return tree_hist[(size_t) i]; },
+                                                  (int) tree_hist.size(), lk_buf, 12, lk_n);
                 }
-                m.commit_tree(tree, acc_nodes, n_acc);
+                const Q4TreeBuildResult built = tree_builder.build_dflash(y, tids, tprobs, DflCtl::P, tcfg.branch_k,
+                                                                          lk_n > 0 ? lk_buf : nullptr, lk_n);
+                const auto a1 = clk::now();
+                m.verify_tree(built.spec);
+                m.topk_rows(m.logits_n(0), V, built.spec.n, 1, ys, vs);
+                const Q4TreeVerifyOut ver = Q4HybridTreeBuilder::verify_greedy(built, ys);
+                m.commit_tree(built.spec, ver.res.accepted_nodes, ver.res.n_nodes);
                 const auto a2 = clk::now();
                 msd += ms_of(a0, a1); msv += ms_of(a1, a2);
-                ++tree_cy; tree_nodes += tree.n; tree_acc += (n_acc - 1);
-                for (int k = 1; k < n_acc; ++k) emit(tree.tokens[acc_nodes[k]]);
-                y = next_y; emit(y);
+                tree_builder.stats.record_cycle(built, ver, ms_of(a0, a1), ms_of(a1, a2), 0.0);
+                const auto em = ver.res.emitted_tokens();
+                if (tcfg.hybrid) {
+                    for (int32_t t : em) { tree_ix.push(tree_hist.back()); tree_hist.push_back(t); }
+                    tree_ngs.observe_tokens(em);
+                }
+                for (int32_t t : em) emit(t);
+                y = ver.res.bonus_token;
                 continue;
             }
             const auto a0 = clk::now();
@@ -1383,9 +1721,13 @@ int main(int argc, char ** argv) {
         const double tp = ms_of(t0, t1) / 1e3, tg = ms_of(t1, t2) / 1e3;
         fprintf(stderr, "\n\nprefill %d tokens %.2f s (%.1f tok/s)   decode %d tokens %.2f s (%.1f tok/s)\n", P, tp, P / tp, n_out, tg, n_out / tg);
         if (use_tree) {
-            const double cy = std::max(1L, tree_cy);
-            fprintf(stderr, "dflash-tree: %ld cycles, %.2f nodes/cyc, %.2f accepted/cyc (%.2f tok/pass), draft %.2f ms, verify %.2f ms\n",
-                    tree_cy, tree_nodes / cy, tree_acc / cy, (tree_acc + tree_cy) / cy, msd / cy, msv / cy);
+            const double cy = std::max(1.0, (double) tree_builder.stats.cycles);
+            const int64_t v_rep = m.tree_graph_replays() - tree_vr0;
+            const int64_t d_rep = m.dfl_graph_replays() - tree_dr0;
+            fprintf(stderr, "dflash-tree: %lld cycles, %.2f nodes/cyc, %.2f accepted/cyc (%.2f tok/pass), alt_recoveries=%lld (lookup=%lld), graph_replays=%lld (verify=%lld, dfl=%lld), draft %.2f ms, verify %.2f ms\n",
+                    (long long) tree_builder.stats.cycles, tree_builder.stats.mean_nodes(), tree_builder.stats.mean_accepted(),
+                    tree_builder.stats.tok_per_pass(), (long long) tree_builder.stats.alt_recoveries, (long long) tree_builder.stats.lookup_recoveries,
+                    (long long) (v_rep + d_rep), (long long) v_rep, (long long) d_rep, msd / cy, msv / cy);
             return 0;
         }
         const double cy = std::max(1L, ctl.n_cyc);

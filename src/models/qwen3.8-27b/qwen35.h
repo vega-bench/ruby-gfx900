@@ -55,6 +55,19 @@ struct Q4PathDev {
     int8_t idx[16];
 };
 
+// Fixed-address device metadata for HIP-graphed Qwen4 verify_tree (allocated lazily on first verify_tree call).
+struct Q4TreeMetaDev {
+    Q4TreeDev tr;       // n, parent[16], depth[16], fork_slot[16], reload_slot[16], anc_mask[16]
+    int pbase;          // committed KV length (n_past_)
+    int pos0;           // RoPE base position (n_past_ + pos_off_)
+    int pos_off;        // pos_off_
+    int conv_half;      // n_past_ & 1 (GDN conv window half)
+    int pcp;            // PLE conv history half (pcp_)
+    int hcb;            // host KV flushed blocks (kvh_ ? hc_ / P : 0)
+    int nb_pre;         // committed QSA blocks (pbase / P)
+    int n_forks;        // tree.n_forks (0..4)
+};
+
 // DFS-preorder sparse token tree for Qwen4-35B-A3B (N <= 16 nodes, depth <= 15, <= MAX_FORKS live GDN fork states).
 // Invariants (enforced by finalize() / valid()):
 //   - 1 <= n <= MAX_NODES (16)
@@ -558,6 +571,8 @@ public:
     void commit_tree(const Q4TreeSpec & tree, const int * accepted_nodes, int n_acc);
     static Q4TreeEnv tree_env() { return Q4TreeEnv::from_env(); }
     bool tree_enabled() const { return c_.qwen4 && Q4TreeEnv::from_env().enabled; }
+    int64_t tree_graph_replays() const;
+    int64_t dfl_graph_replays() const;
     const float * logits_n(int i) const { return logits_.as<float>() + (size_t) i * c_.n_vocab; }
     const float * h_n(int i) const { return hbuf_.as<float>() + (size_t) i * h_width(); }
     int h_width() const { return c_.qwen4 ? c_.hcw() : c_.n_embd; }   // floats an MTP h row (qwen4exp: the hc-wide residual)
@@ -704,6 +719,7 @@ private:
     std::unique_ptr<Q4Graphs, Q4GraphsDel> q4g_;
     bool q4g_begin(int mode, int n, int row);
     bool q4g_begin_batch(const int * slots, int B);
+    bool q4g_begin_tree(const Q4TreeSpec & tree, int row);
     void q4g_end();
     template <class F> void q4g_run(F f);
     bool q4g_on() const;                                         // between q4g_begin and q4g_end of a pass with a graph form
@@ -957,6 +973,8 @@ private:
     int ple_B_ = 0;                                              // > 0: ple_gather reads ple_bat_ (B columns), else ple_all_
     void q4_forward_n(const int32_t * toks, int n);
     void q4_verify_tree(const Q4TreeSpec & tree);
+    void q4_verify_tree_g(const Q4TreeSpec & tree);
+    void q4_tree_meta_upload(const Q4TreeSpec & tree, int pbase);
     void layer_gdn_tree(int il, const Q4TreeSpec & tree);
     void layer_attn_tree(int il, const int pos4[4], int pbase, const Q4TreeSpec & tree);
     bool q4_attn_tree_qsa(int il, const int pos4[4], int pbase, const Q4TreeSpec & tree);
@@ -967,6 +985,10 @@ private:
     Q4TreeSpec last_tree_{};
     bool last_tree_valid_ = false;
     DevBuf gdn_tree_fork_s_, gdn_tree_fork_c_;   // lazy transient per-layer GDN fork stack (~2-8 MiB total, 0 when unused)
+    DevBuf d_tree_meta_;                         // lazy fixed-address device Q4TreeMetaDev (0 bytes when G9_Q4_TREE=0)
+    Q4TreeMetaDev * tree_meta_h_ = nullptr;      // lazy 4-slot pinned host ring for async H2D before graph replay
+    int tree_meta_i_ = 0;
+    int64_t tree_graph_replays_ = 0;
     const float * q4_prefill(const int32_t * toks, int n, bool mtp_pairs, float * all_logits);
     const float * q4_mtp(const float * h, const int32_t * toks, int n, int pos0, bool want_logits, const float * embd);
     void q4_embed(const float * rows, int nt);                   // host embedding rows -> hres_ (hc copies)

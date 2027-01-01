@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 #include "device.h"
+#include "dgraph.h"
 #include "gguf_file.h"
 #include "model.h"
 
@@ -24,6 +25,17 @@ public:
     static constexpr int T = 8, P = T - 1, E = 2048, F = 6144, NL = 5, NH = 16, NKV = 2, HD = 128, WIN = 2048, RK = 256, TOP = 16, GRP = 128;
     static constexpr int NTAP = 5, ZMAX = 4, NSPL = 15;
     static constexpr int TW = NTAP * E;                 // floats a tap row
+    // Fixed-address device metadata for HIP-graphed DFlash2::body() (G9_Q4_DFL_GRAPH=1).
+    struct StepMeta {
+        const void * ring[ZMAX];
+        int pos[ZMAX];
+        int lo[ZMAX];
+        int hist_len[ZMAX];
+        int cks[ZMAX];
+    };
+    static bool graph_enabled();
+    int64_t graph_replays() const { return dg_.replays(); }
+    int graph_captures() const { return dg_.captures(); }
     // share: another instance's weights (a reader on the same card). n_vocab: the target's
     DFlash2(const std::string & path, int n_vocab, hipStream_t st, const DFlash2 * share = nullptr);
     ~DFlash2();
@@ -58,9 +70,14 @@ private:
     DevBuf x_, xn_, qa_, qb_, dyn_, q_, k_, v_, junk_, part_, o_, g_, u_, fx_, fq_, fk_, fv_, mrow_;
     std::shared_ptr<DevBuf> cb_;                            // conv bases [layer][attention, FFN][side][tap][E]
     bool mask_up_ = false;
+    const float * last_mask_ = nullptr;
     float * gate_h_ = nullptr, * erow_h_ = nullptr;         // pinned
     DevBuf gate_;
     int eri_ = 0;
+    DGraphs dg_;
+    DevBuf d_meta_;                                         // fixed-address StepMeta on device (lazy)
+    StepMeta * meta_h_ = nullptr;                           // 4-slot pinned host ring for async H2D
+    int metai_ = 0;
 };
 
 } // namespace g9

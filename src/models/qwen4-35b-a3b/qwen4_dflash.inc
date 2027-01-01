@@ -47,6 +47,10 @@ bool Qwen35::dfl_ready(int s) {
     return d && d->hi > d->lo && d->hi == st_np(s);
 }
 
+int64_t Qwen35::dfl_graph_replays() const {
+    return dfl_ ? dfl_->graph_replays() : 0;
+}
+
 void Qwen35::dfl_draft(const int * slots, const int32_t * last, int Z, int32_t * out, float * conf, int nv) {
     constexpr int P = DFlash2::P, K = DFlash2::TOP;
     if (!dfl_ || Z < 1 || Z > DFlash2::ZMAX) throw std::runtime_error("dflash2: draft");
@@ -98,11 +102,13 @@ void Qwen35::dfl_top(const int * slots, const int32_t * last, int Z, int nv) {
     }
     const int64_t N = Wr.L.N;
     for (int z = 0; z < Z; ++z) {   // the stream orders block z's top-K before the next block's logits
+        const block_q8_1 * hq = (const block_q8_1 *) dfl_->hq8() + (size_t) z * T * (E / 32);
 #ifdef G9_GFX900
-        if (lm9_) lm9(m9_, Wr.d, N / 64, (const block_q8_1 *) dfl_->hq8() + (size_t) z * T * (E / 32), E / QK8, dlog_.as<float>(), N, T, st_);
+        if (lm9_) lm9(m9_, Wr.d, N / 64, hq, E / QK8, dlog_.as<float>(), N, T, st_);
+        else if (mv9_q8_on(Wr, T)) { const Mv9Job j{&Wr, dlog_.as<float>(), N, 0}; mv9(m9_, &j, 1, hq, E / QK8, nullptr, 0, nullptr, 0, T, st_); }
         else
 #endif
-        mv_q8(Wr, 0, (const block_q8_1 *) dfl_->hq8() + (size_t) z * T * (E / 32), E / QK8, dlog_.as<float>(), N, T, st_);
+        mv_q8(Wr, 0, hq, E / QK8, dlog_.as<float>(), N, T, st_);
         topk_enqueue(dlog_.as<float>() + N, N, P, K, dtk_ + (size_t) z * 1024, (int) N);
     }
     G9_CK(hipStreamSynchronize(st_));
