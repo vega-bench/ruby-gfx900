@@ -93,9 +93,12 @@ struct Stats {
     double draft_ms = 0, verify_ms = 0;
     long passes = 0, plain = 0;                   // verify passes, plain decode steps
     long lk_n = 0, lk_dr = 0, lk_acc = 0;         // lookups taken, their drafts, the accepted ones
+    long ext_n = 0;                               // short lookups extended with compound HBM_MTP
     long hbm_n = 0, hbm_dr = 0, hbm_acc = 0;      // HBM2 self-draft bursts, drafts, accepted ones
     long mtp_n = 0, mtp_dr = 0, mtp_acc = 0;      // MTP drafts when stacked with HBM2
     long d_n[NEMO_SPEC_COLS] = {}, d_acc[NEMO_SPEC_COLS] = {};   // draft and accepted counts by position
+    double adapt_avg_k = 0.0;
+    int adapt_end_k = 0;
     NemoHbmDraftStats hbm_stats{};
     NemoVerGrpStats vg_stats{};
 };
@@ -173,7 +176,10 @@ struct Test {
     }
 
     // HBM2-only self-speculation ("Resident-Expert Drafting") + exact verify_n, optionally stacked with lookup and/or MTP-3.
-    std::vector<int32_t> hbm_spec(bool lookup, bool mtp, int depth, int hbm_k, int width, Stats & S, bool compound_mtp = false) {
+    // When `use_hybrid` is true (or `compound_mtp && lookup`), routes through NemoChonk::draft_hybrid_burst() up to W = width - 1 (<= 15)
+    // and feeds acceptance back into NemoChonk::observe_hbm_accept() for G9_NEMO_HBM_ADAPT=1.
+    std::vector<int32_t> hbm_spec(bool lookup, bool mtp, int depth, int hbm_k, int width, Stats & S,
+                                  bool compound_mtp = false, bool use_hybrid = false) {
         std::vector<int32_t> out{start()};
         LookupIndex ix;
         ix.extend(prompt);
@@ -181,44 +187,62 @@ struct Test {
         const int np = (int) prompt.size();
         auto h = [&](int i) { return i < np ? prompt[i] : out[i - np]; };
         std::vector<int32_t> drafts;
+        NemoHybridBurst hb;
         m.reset_hbm_draft_stats();
         m.reset_ver_grp_stats();
+        m.reset_hbm_adapt();
+        const bool adapt_on = m.hbm_adapt_enabled();
         const auto t0 = clk::now();
         while ((int) out.size() < n_gen) {
-            int32_t t[NEMO_SPEC_COLS], am[NEMO_SPEC_COLS];
+            int32_t t[NEMO_SPEC_COLS], am[NEMO_SPEC_COLS], lk_buf[NEMO_SPEC_COLS];
             const int room = std::min(width - 1, n_gen - (int) out.size() - 1), n = np + (int) out.size();
             t[0] = out.back();
-            int nd = 0;
-            bool lk = false, used_mtp = false;
+            int nd = 0, n_lk = 0;
+            bool lk = false, used_mtp = false, used_hybrid_hbm = false;
             if (lookup) {
                 while ((int) ix.tok.size() < n - 1) ix.push(h((int) ix.tok.size()));
-                if (room > 0) lk = trail.offer(ix, alt, h, n, t + 1, room, nd) > 0;
-                if (!lk) nd = 0;
+                if (room > 0 && trail.offer(ix, alt, h, n, lk_buf, room, n_lk) <= 0) n_lk = 0;
             }
-            if (!lk && room > 0) {
+            if (use_hybrid && room > 0) {
                 const auto td0 = clk::now();
-                if (compound_mtp) {
-                    const int kd = std::min(hbm_k, room);
-                    nd = m.draft_hbm_mtp_burst(t[0], kd, drafts);
-                    for (int k = 0; k < nd; ++k) t[1 + k] = drafts[(size_t) k];
-                } else {
-                    if (mtp) {
-                        float mlead[NEMO_SPEC_COLS] = {};
-                        const int md = std::min(depth, room);
-                        const int got = m.mtp_draft(t[0], md, t + 1, mlead);
-                        // Use MTP-3 when confident (lead[0] >= 2.0), else fall back to deeper 40-layer HBM2 self-draft + oracle prefetch.
-                        if (got > 0 && mlead[0] >= 2.0f) {
-                            nd = got;
-                            used_mtp = true;
+                const int k_ovr = adapt_on ? 0 : hbm_k;
+                nd = m.draft_hybrid_burst(t[0], room, n_lk > 0 ? lk_buf : nullptr, n_lk, hb,
+                                          compound_mtp, /*want_leads=*/false, k_ovr);
+                S.draft_ms += since(td0) * 1000.0;
+                for (int k = 0; k < nd; ++k) t[1 + k] = hb.drafts[(size_t) k];
+                lk = (hb.n_lookup > 0 && hb.n_hbm == 0);
+                used_hybrid_hbm = (hb.n_hbm > 0);
+                if (hb.extended_lookup) ++S.ext_n;
+            } else {
+                if (n_lk > 0) {
+                    lk = true;
+                    nd = n_lk;
+                    for (int k = 0; k < nd; ++k) t[1 + k] = lk_buf[k];
+                }
+                if (!lk && room > 0) {
+                    const auto td0 = clk::now();
+                    const int k_req = adapt_on ? m.hbm_draft_k_eff(room) : std::min(hbm_k, room);
+                    if (compound_mtp) {
+                        nd = m.draft_hbm_mtp_burst(t[0], k_req, drafts);
+                        for (int k = 0; k < nd; ++k) t[1 + k] = drafts[(size_t) k];
+                    } else {
+                        if (mtp) {
+                            float mlead[NEMO_SPEC_COLS] = {};
+                            const int md = std::min(depth, room);
+                            const int got = m.mtp_draft(t[0], md, t + 1, mlead);
+                            // Use MTP-3 when confident (lead[0] >= 2.0), else fall back to deeper 40-layer HBM2 self-draft + oracle prefetch.
+                            if (got > 0 && mlead[0] >= 2.0f) {
+                                nd = got;
+                                used_mtp = true;
+                            }
+                        }
+                        if (!used_mtp) {
+                            nd = m.draft_hbm_burst(t[0], k_req, drafts);
+                            for (int k = 0; k < nd; ++k) t[1 + k] = drafts[(size_t) k];
                         }
                     }
-                    if (!used_mtp) {
-                        const int kd = std::min(hbm_k, room);
-                        nd = m.draft_hbm_burst(t[0], kd, drafts);
-                        for (int k = 0; k < nd; ++k) t[1 + k] = drafts[(size_t) k];
-                    }
+                    S.draft_ms += since(td0) * 1000.0;
                 }
-                S.draft_ms += since(td0) * 1000.0;
             }
             if (nd == 0) { m.decode(t[0]); out.push_back(best()); ++S.plain; continue; }
             const auto tv0 = clk::now();
@@ -231,16 +255,29 @@ struct Test {
             out.insert(out.end(), t + 1, t + 1 + a);
             out.push_back(am[a]);
             ++S.passes;
-            if (lk) { ++S.lk_n; S.lk_dr += nd; S.lk_acc += a; }
-            else if (used_mtp) { ++S.mtp_n; S.mtp_dr += nd; S.mtp_acc += a; }
-            else {
+            if (use_hybrid && used_hybrid_hbm) {
+                const int lk_acc = std::min(a, hb.n_lookup);
+                const int hbm_acc = std::max(0, a - hb.n_lookup);
+                if (hb.n_lookup > 0) { ++S.lk_n; S.lk_dr += hb.n_lookup; S.lk_acc += lk_acc; }
+                ++S.hbm_n; S.hbm_dr += hb.n_hbm; S.hbm_acc += hbm_acc;
+                for (int k = 0; k < nd; ++k) { ++S.d_n[k]; S.d_acc[k] += k < a; }
+                // Feed acceptance back into adaptive K controller when HBM drafted tokens were evaluated.
+                if (hb.n_lookup == 0 || lk_acc == hb.n_lookup) m.observe_hbm_accept(hb.n_hbm, hbm_acc);
+            } else if (lk) {
+                ++S.lk_n; S.lk_dr += nd; S.lk_acc += a;
+            } else if (used_mtp) {
+                ++S.mtp_n; S.mtp_dr += nd; S.mtp_acc += a;
+            } else {
                 ++S.hbm_n; S.hbm_dr += nd; S.hbm_acc += a;
                 for (int k = 0; k < nd; ++k) { ++S.d_n[k]; S.d_acc[k] += k < a; }
+                m.observe_hbm_accept(nd, a);
             }
         }
         S.sec = since(t0);
         S.hbm_stats = m.hbm_draft_stats();
         S.vg_stats = m.ver_grp_stats();
+        S.adapt_avg_k = m.hbm_adapt().avg_k();
+        S.adapt_end_k = m.hbm_adapt().k_eff;
         return out;
     }
 
@@ -601,6 +638,7 @@ int main(int argc, char ** argv) {
     std::string model, mtp_file, text, save_ref, cmp_file;
     bool raw = false, need_bits = false, t_topk = false, t_ckpt = false;
     bool hbm_draft_cli = false, ver_grp_cli = false, hbm_mtp_cli = false;
+    bool ver_graph_check_cli = false, hbm_adapt_cli = false;
     int n_gen = 256, n_ctx = 0, depth = 3, width = NEMO_SPEC_COLS, n_stress = -1, hbm_k_cli = 0, hbm_topk_cli = -1, hbm_mtp_stride_cli = 0;
     uint32_t seed = 1;
     for (int i = 1; i < argc; ++i) {
@@ -627,6 +665,8 @@ int main(int argc, char ** argv) {
         else if (a == "--hbm-k") hbm_k_cli = atoi(next());
         else if (a == "--hbm-topk") hbm_topk_cli = atoi(next());
         else if (a == "--ver-grp") ver_grp_cli = true;
+        else if (a == "--ver-graph-check") ver_graph_check_cli = true;
+        else if (a == "--hbm-adapt") hbm_adapt_cli = true;
         else if (a == "--hbm-mtp") hbm_mtp_cli = true;
         else if (a == "--hbm-mtp-stride") hbm_mtp_stride_cli = atoi(next());
         else if (a == "--n-gen") n_gen = atoi(next());
@@ -642,7 +682,13 @@ int main(int argc, char ** argv) {
     if (hbm_k_cli > 0) setenv("G9_NEMO_HBM_DRAFT_K", std::to_string(hbm_k_cli).c_str(), 1);
     if (hbm_topk_cli >= 0) setenv("G9_NEMO_HBM_TOPK", std::to_string(hbm_topk_cli).c_str(), 1);
     if (ver_grp_cli) setenv("G9_NEMO_VER_GRP", "1", 0);
+    if (ver_graph_check_cli) setenv("G9_NEMO_VER_GRAPH", "1", 0);
     if (hbm_mtp_cli) setenv("G9_NEMO_HBM_MTP", "1", 0);
+    if (hbm_adapt_cli) {
+        setenv("G9_NEMO_HBM_ADAPT", "1", 1);
+        if (!mtp_file.empty()) setenv("G9_NEMO_HBM_MTP", "1", 0);
+        else                   setenv("G9_NEMO_HBM_DRAFT", "1", 0);
+    }
     if (hbm_mtp_stride_cli > 0) setenv("G9_NEMO_HBM_MTP_STRIDE", std::to_string(hbm_mtp_stride_cli).c_str(), 1);
     if (model.empty() && t_topk && !t_ckpt) {
         const int bad = topk_kernels(seed);
@@ -653,7 +699,8 @@ int main(int argc, char ** argv) {
         (!save_ref.empty() && !cmp_file.empty()) || (need_bits && cmp_file.empty())) {
         fprintf(stderr, "usage: g9-nemo-spec-test MODEL.gguf [--mtp-file F] [--prompt TEXT | --prompt-file F] [--raw] [--n-gen N >= 2] [--ctx N]\n"
                         "       [--depth D < K] [--width K 2..%d] [--stress N tokens, 0: skip] [--seed S]\n"
-                        "       [--ver-grp] [--hbm-draft [--hbm-k K] [--hbm-topk K]] [--hbm-mtp [--hbm-mtp-stride 1..3]]\n"
+                        "       [--ver-grp] [--ver-graph-check] [--hbm-draft [--hbm-k K] [--hbm-topk K]]\n"
+                        "       [--hbm-mtp [--hbm-mtp-stride 1..3]] [--hbm-adapt]\n"
                         "       [--save-ref F | --cmp-ref F [--need-bits]] | [--test-topk] [--test-ckpt]\n"
                         "       g9-nemo-spec-test --test-topk (the kernels alone, no model)\n", NEMO_SPEC_COLS);
         return 2;
@@ -667,7 +714,7 @@ int main(int argc, char ** argv) {
         std::vector<std::string> texts;
         if (!text.empty()) texts = {text};
         else if (t_topk || t_ckpt) texts = {builtin_edit(), builtin_long(tx, mc.nemo.idx_topk + 300)};
-        else if (ver_grp_cli || hbm_mtp_cli) texts = {builtin_edit(), builtin_long(tx, std::max(mc.nemo.idx_topk + 1200, 3300))};
+        else if (ver_grp_cli || hbm_mtp_cli || ver_graph_check_cli || hbm_adapt_cli) texts = {builtin_edit(), builtin_long(tx, std::max(mc.nemo.idx_topk + 1200, 3300))};
         else texts = {builtin_edit(), "Explain in a few paragraphs why the sky is blue at noon and red at sunset."};
         std::vector<std::vector<int32_t>> prompts;
         int longest = 0;
@@ -695,9 +742,11 @@ int main(int argc, char ** argv) {
             if (get_ints(ref_in, head.size()) != head) throw std::runtime_error("--cmp-ref: " + cmp_file + " is not of this model and these prompts");
         }
         NemoChonk m(f, mc.nemo, o);
-        printf("%d card%s, exchange: %s, graphs %s, ver_grp %s, hbm_draft %s, hbm_mtp %s\n",
+        printf("%d card%s, exchange: %s, graphs %s, ver_graph %s, ver_grp %s, hbm_draft %s, hbm_mtp %s, hbm_adapt %s [%d..%d]\n",
                m.n_cards(), m.n_cards() > 1 ? "s" : "", m.exchange(), m.graphs_on() ? "on" : "off",
-               m.ver_grp_enabled() ? "on" : "off", m.hbm_draft_enabled() ? "on" : "off", m.hbm_mtp_enabled() ? "on" : "off");
+               m.ver_graph_enabled() ? "on" : "off", m.ver_grp_enabled() ? "on" : "off",
+               m.hbm_draft_enabled() ? "on" : "off", m.hbm_mtp_enabled() ? "on" : "off",
+               m.hbm_adapt_enabled() ? "on" : "off", m.hbm_adapt().cfg.min_k, m.hbm_adapt().cfg.max_k);
 
         int bad = t_topk ? topk_kernels(seed) : 0;
         for (size_t p = 0; p < prompts.size(); ++p) {
@@ -728,9 +777,32 @@ int main(int argc, char ** argv) {
             bad += d0 + d1 + dh;
             if (ref_in.is_open()) bad += !cmp_ref(T, ref_in, need_bits, p);
 
-            const bool hbm_only_cli = (hbm_draft_cli || hbm_mtp_cli) && !ver_grp_cli;
+            const bool hbm_only_cli = (hbm_draft_cli || hbm_mtp_cli || hbm_adapt_cli) && !ver_grp_cli && !ver_graph_check_cli;
             const int ns = hbm_only_cli ? 0 : (n_stress < 0 ? n_gen : std::min(n_stress, n_gen));
-            if (ver_grp_cli && ns >= 2) {
+            if (ver_graph_check_cli && ns >= 2) {
+                // Paired A/B stress test: G9_NEMO_VER_GRAPH=0 vs G9_NEMO_VER_GRAPH=1 bit-exact logit + argmax parity across widths 1..width
+                const bool orig_vgr = m.ver_graph_enabled();
+                double ms_ab[2] = {};
+                for (int vgr = 0; vgr <= 1; ++vgr) {
+                    m.set_ver_graph(vgr != 0);
+                    m.reset_ver_grp_stats();
+                    long rows = 0;
+                    const auto ts0 = clk::now();
+                    const int b = T.stress({ref.begin(), ref.begin() + ns}, h1, width, seed, m.has_mtp(), rows);
+                    ms_ab[vgr] = since(ts0) * 1000.0;
+                    const NemoVerGrpStats vgs = m.ver_grp_stats();
+                    printf("prompt %zu stress[vgr=%d] %d/%ld logits rows differ from plain decode (bits)   %.1f ms   ver_graph_replays=%llu (cap=%llu)",
+                           p + 1, vgr, b, rows, ms_ab[vgr],
+                           (unsigned long long) vgs.ver_graph_replays, (unsigned long long) vgs.ver_graph_captures);
+                    if (vgs.total_groups > 0)
+                        printf("   grp=%.2fx", vgs.compression());
+                    if (vgr == 1 && ms_ab[1] > 0.0 && ms_ab[0] > 0.0)
+                        printf("   A/B=%.2fx", ms_ab[0] / ms_ab[1]);
+                    printf("\n");
+                    bad += b;
+                }
+                m.set_ver_graph(orig_vgr);
+            } else if (ver_grp_cli && ns >= 2) {
                 // Paired A/B stress test: ver_grp=0 vs ver_grp=1 bit-exact logit + argmax parity across widths 1..width
                 const bool orig_vg = m.ver_grp_enabled();
                 for (int vg = 0; vg <= 1; ++vg) {
@@ -766,7 +838,25 @@ int main(int argc, char ** argv) {
                 struct Mode { const char * name; bool lk, mtp; };
                 for (const Mode & M : {Mode{"lookup", true, false}, Mode{"mtp", false, true}, Mode{"mtp+lookup", true, true}}) {
                     if (M.mtp && !m.has_mtp()) continue;
-                    if (ver_grp_cli) {
+                    if (ver_graph_check_cli) {
+                        // Paired A/B: G9_NEMO_VER_GRAPH=0 vs G9_NEMO_VER_GRAPH=1
+                        const bool orig_vgr = m.ver_graph_enabled();
+                        double ts_ab[2] = {};
+                        for (int vgr = 0; vgr <= 1; ++vgr) {
+                            m.set_ver_graph(vgr != 0);
+                            int d = 0;
+                            Stats S;
+                            for (int it = 0; it < 2; ++it) { S = Stats(); d += diffs(ref, T.spec(M.lk, M.mtp, depth, width, S), M.name); }
+                            bad += d;
+                            ts_ab[vgr] = (n_gen - 1) / S.sec;
+                            printf("prompt %zu %-10s[vgr=%d] %d/%d token diffs   %.1f tok/s (%.2fx)   draft=%.1fms verify=%.1fms   ver_graph_replays=%llu (cap=%llu)",
+                                   p + 1, M.name, vgr, d, 2 * n_gen, ts_ab[vgr], ts_ab[vgr] / tps, S.draft_ms, S.verify_ms,
+                                   (unsigned long long) S.vg_stats.ver_graph_replays, (unsigned long long) S.vg_stats.ver_graph_captures);
+                            if (vgr == 1 && ts_ab[0] > 0.0) printf("   A/B=%.2fx", ts_ab[1] / ts_ab[0]);
+                            printf("\n");
+                        }
+                        m.set_ver_graph(orig_vgr);
+                    } else if (ver_grp_cli) {
                         // Paired A/B: ver_grp=0 vs ver_grp=1
                         const bool orig_vg = m.ver_grp_enabled();
                         double ts_ab[2] = {};
@@ -802,7 +892,7 @@ int main(int argc, char ** argv) {
                     }
                 }
             }
-            if (hbm_draft_cli || m.hbm_draft_enabled() || hbm_mtp_cli || m.hbm_mtp_enabled()) {
+            if (hbm_draft_cli || m.hbm_draft_enabled() || hbm_mtp_cli || m.hbm_mtp_enabled() || hbm_adapt_cli || m.hbm_adapt_enabled()) {
                 const int hbm_k = std::min(m.hbm_draft_cfg().draft_k, width - 1);
                 if (m.has_mtp() && (hbm_mtp_cli || m.hbm_mtp_enabled())) {
                     long crow = 0, cmtp = 0;
@@ -811,43 +901,59 @@ int main(int argc, char ** argv) {
                            p + 1, pb, crow, cmtp);
                     bad += pb;
                 }
-                struct HMode { const char * name; bool lk, mtp, compound; };
+                struct HMode { const char * name; bool lk, mtp, compound, hybrid; };
                 std::vector<HMode> hmodes;
-                if (hbm_draft_cli || m.hbm_draft_enabled() || hbm_mtp_cli || m.hbm_mtp_enabled()) {
-                    hmodes.push_back({"hbm-draft", false, false, false});
-                    if (m.has_mtp() && (hbm_mtp_cli || m.hbm_mtp_enabled())) {
-                        hmodes.push_back({"hbm-mtp", false, false, true});
-                        hmodes.push_back({"hbm-mtp+lk", true, false, true});
-                    } else {
-                        hmodes.push_back({"hbm+lookup", true, false, false});
-                        if (m.has_mtp()) hmodes.push_back({"hbm+mtp", true, true, false});
-                    }
+                hmodes.push_back({"hbm-draft", false, false, false, false});
+                if (m.has_mtp() && (hbm_mtp_cli || m.hbm_mtp_enabled() || hbm_adapt_cli)) {
+                    hmodes.push_back({"hbm-mtp", false, false, true, false});
+                    hmodes.push_back({"hbm-mtp+lk", true, false, true, true});
+                } else {
+                    hmodes.push_back({"hbm+lookup", true, false, false, true});
+                    if (m.has_mtp()) hmodes.push_back({"hbm+mtp", true, true, false, false});
                 }
                 for (const HMode & M : hmodes) {
-                    const int vg_lo = ver_grp_cli ? 0 : (m.ver_grp_enabled() ? 1 : 0);
-                    const int vg_hi = ver_grp_cli ? 1 : vg_lo;
+                    const bool ab_vgr = ver_graph_check_cli;
+                    const bool ab_adapt = !ab_vgr && hbm_adapt_cli;
+                    const bool ab_vg = !ab_vgr && !ab_adapt && ver_grp_cli;
+                    const int lo = (ab_vgr || ab_adapt || ab_vg) ? 0 : 1;
+                    const int hi = 1;
                     const bool orig_vg = m.ver_grp_enabled();
+                    const bool orig_vgr = m.ver_graph_enabled();
+                    const bool orig_ad = m.hbm_adapt_enabled();
                     double ts_ab[2] = {};
-                    for (int vg = vg_lo; vg <= vg_hi; ++vg) {
-                        if (ver_grp_cli) m.set_ver_grp(vg != 0);
+                    for (int arm = lo; arm <= hi; ++arm) {
+                        if (ab_vgr) m.set_ver_graph(arm != 0);
+                        else if (ab_adapt) m.set_hbm_adapt(arm != 0);
+                        else if (ab_vg) m.set_ver_grp(arm != 0);
                         int d = 0;
                         Stats S;
-                        for (int it = 0; it < 2; ++it) { S = Stats(); d += diffs(ref, T.hbm_spec(M.lk, M.mtp, depth, hbm_k, width, S, M.compound), M.name); }
+                        for (int it = 0; it < 2; ++it) {
+                            S = Stats();
+                            d += diffs(ref, T.hbm_spec(M.lk, M.mtp, depth, hbm_k, width, S, M.compound, M.hybrid), M.name);
+                        }
                         bad += d;
                         const double ts = (n_gen - 1) / S.sec;
-                        ts_ab[vg] = ts;
+                        ts_ab[arm] = ts;
                         const double avg_acc = S.hbm_n ? (double) S.hbm_acc / (double) S.hbm_n : 0.0;
                         const double tok_per_pass = S.passes ? (double) (S.hbm_acc + S.lk_acc + S.mtp_acc + S.passes) / (double) S.passes : 0.0;
-                        if (ver_grp_cli)
-                            printf("prompt %zu %-10s[vg=%d] %d/%d token diffs   %.1f tok/s (%.2fx)", p + 1, M.name, vg, d, 2 * n_gen, ts, ts / tps);
+                        if (ab_vgr)
+                            printf("prompt %zu %-10s[vgr=%d] %d/%d token diffs   %.1f tok/s (%.2fx)", p + 1, M.name, arm, d, 2 * n_gen, ts, ts / tps);
+                        else if (ab_adapt)
+                            printf("prompt %zu %-10s[adp=%d] %d/%d token diffs   %.1f tok/s (%.2fx)", p + 1, M.name, arm, d, 2 * n_gen, ts, ts / tps);
+                        else if (ab_vg)
+                            printf("prompt %zu %-10s[vg=%d] %d/%d token diffs   %.1f tok/s (%.2fx)", p + 1, M.name, arm, d, 2 * n_gen, ts, ts / tps);
                         else
                             printf("prompt %zu %-12s %d/%d token diffs   %.1f tok/s (%.2fx)", p + 1, M.name, d, 2 * n_gen, ts, ts / tps);
-                        printf("   avg_acc=%.2f (%.2f tok/pass)   draft=%.1fms verify=%.1fms   cold_saved=%llu oracle=%llu/%llu/%llu",
+                        printf("   avg_acc=%.2f (%.2f tok/pass)   draft=%.1fms verify=%.1fms   ver_graph_replays=%llu   cold_saved=%llu oracle=%llu/%llu/%llu/%llu",
                                avg_acc, tok_per_pass, S.draft_ms, S.verify_ms,
+                               (unsigned long long) S.vg_stats.ver_graph_replays,
                                (unsigned long long) S.hbm_stats.draft_cold_saved,
                                (unsigned long long) S.hbm_stats.oracle_enqueued,
+                               (unsigned long long) S.hbm_stats.oracle_reused,
                                (unsigned long long) S.hbm_stats.oracle_bound,
                                (unsigned long long) S.hbm_stats.oracle_hits);
+                        if (m.hbm_adapt_enabled())
+                            printf("   avg_k=%.2f(end=%d)", S.adapt_avg_k, S.adapt_end_k);
                         if (M.compound)
                             printf("   trunk_batches=%llu mtp_steps=%llu",
                                    (unsigned long long) S.hbm_stats.trunk_batches,
@@ -855,14 +961,16 @@ int main(int argc, char ** argv) {
                         if (S.vg_stats.total_groups > 0)
                             printf("   grp=%.2fx (%llu->%llu)", S.vg_stats.compression(),
                                    (unsigned long long) S.vg_stats.total_items, (unsigned long long) S.vg_stats.total_groups);
-                        if (ver_grp_cli && vg == 1 && ts_ab[0] > 0.0)
+                        if ((ab_vgr || ab_adapt || ab_vg) && arm == 1 && ts_ab[0] > 0.0)
                             printf("   A/B=%.2fx", ts_ab[1] / ts_ab[0]);
-                        if (S.lk_n) printf("   lookup=%ld/%ld", S.lk_acc, S.lk_dr);
+                        if (S.lk_n) printf("   lookup=%ld/%ld%s", S.lk_acc, S.lk_dr, S.ext_n ? ("(ext=" + std::to_string(S.ext_n) + ")").c_str() : "");
                         if (S.mtp_n) printf("   mtp=%ld/%ld", S.mtp_acc, S.mtp_dr);
                         for (int k = 0; k < NEMO_SPEC_COLS && S.d_n[k]; ++k) printf(", d%d %.1f%% (%ld/%ld)", k, 100.0 * (double) S.d_acc[k] / (double) S.d_n[k], S.d_acc[k], S.d_n[k]);
                         printf("\n");
                     }
-                    if (ver_grp_cli) m.set_ver_grp(orig_vg);
+                    if (ab_vgr) m.set_ver_graph(orig_vgr);
+                    else if (ab_adapt) m.set_hbm_adapt(orig_ad);
+                    else if (ab_vg) m.set_ver_grp(orig_vg);
                 }
             }
             fflush(stdout);

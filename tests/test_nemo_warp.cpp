@@ -1,12 +1,15 @@
-// Standalone C++17 host unit test for Wave 24 Track D:
-//   NemoChonk-95B "Warp-Drive" Cold Decode — Bit-Exact Expert-Grouped verify_n (G9_NEMO_VER_GRP=1)
-//   + Compound HBM2-Only MTP-3 Self-Speculation (G9_NEMO_HBM_MTP=1)
+// Standalone C++17 host unit test for Wave 24/26 Track D:
+//   NemoChonk-95B "Warp-Drive" Cold Decode — Bit-Exact Expert-Grouped verify_n (G9_NEMO_VER_GRP=1),
+//   Device-Side HIP-Graphed Fixed-Grid verify_n (G9_NEMO_VER_GRAPH=1), Compound HBM2-MTP3 (G9_NEMO_HBM_MTP=1),
+//   Adaptive HBM_DRAFT_K Controller (G9_NEMO_HBM_ADAPT=1), and Persistent Zero-Copy Oracle Prefetch Pool.
 //
 // Build & run on macOS/Linux (no ROCm required):
 //   clang++ -std=c++17 -O2 -Wall -Wextra -Werror tests/test_nemo_warp.cpp -o /tmp/test_nemo_warp && /tmp/test_nemo_warp
 //   clang++ -std=c++17 -O2 -g -fsanitize=address,undefined -Wall -Wextra -Werror tests/test_nemo_warp.cpp -o /tmp/test_nemo_warp_asan && /tmp/test_nemo_warp_asan
 
+#define G9_NEMO_HOST_ONLY
 #include "../src/core/exp_cache_plan.h"
+#include "../src/models/nemochonk/nemochonk.h"
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -889,12 +892,443 @@ static void test_suite_env_parsing() {
     }
 }
 
+// ---- Suite 4: Adaptive HBM_DRAFT_K Controller (g9::NemoHbmAdapt, G9_NEMO_HBM_ADAPT=1) ----
+
+static void test_suite_hbm_adapt() {
+    printf("[Suite 4] Adaptive HBM_DRAFT_K Controller (NemoHbmAdapt, G9_NEMO_HBM_ADAPT)\n");
+
+    // 4a. High-agreement convergence up to max_k=15 (both plain and compound HBM_MTP)
+    {
+        g9::NemoHbmAdaptCfg cfg;
+        cfg.enabled = true;
+        cfg.min_k = 2;
+        cfg.max_k = 15;
+        cfg.init_k = 6;
+
+        g9::NemoHbmAdapt plain_ctl, comp_ctl;
+        plain_ctl.init(cfg, /*is_compound=*/false);
+        comp_ctl.init(cfg, /*is_compound=*/true);
+
+        int steps_plain_15 = -1, steps_comp_15 = -1;
+        bool bounds_ok = true;
+        for (int i = 1; i <= 20; ++i) {
+            const int kp = plain_ctl.next_k(15);
+            const int kc = comp_ctl.next_k(15);
+            plain_ctl.observe(kp, kp, 0.25f);
+            comp_ctl.observe(kc, kc, 0.25f);
+            if (plain_ctl.k_eff < 2 || plain_ctl.k_eff > 15 || comp_ctl.k_eff < 2 || comp_ctl.k_eff > 15) bounds_ok = false;
+            if (steps_plain_15 < 0 && plain_ctl.k_eff == 15) steps_plain_15 = i;
+            if (steps_comp_15 < 0 && comp_ctl.k_eff == 15) steps_comp_15 = i;
+        }
+        check(bounds_ok && plain_ctl.k_eff == 15 && comp_ctl.k_eff == 15 &&
+              steps_plain_15 > 0 && steps_plain_15 <= 10 && steps_comp_15 > 0 && steps_comp_15 <= steps_plain_15,
+              "high-acceptance (100%, warm cache) converges cleanly to max_k=15 (plain in " +
+              std::to_string(steps_plain_15) + " bursts, compound in " + std::to_string(steps_comp_15) + " bursts)");
+    }
+
+    // 4b. Low-agreement / cold-divergence convergence down to min_k=2
+    {
+        g9::NemoHbmAdaptCfg cfg;
+        cfg.enabled = true;
+        cfg.init_k = 10;
+        g9::NemoHbmAdapt ctl;
+        ctl.init(cfg, false);
+        int steps_to_2 = -1;
+        for (int i = 1; i <= 15; ++i) {
+            const int k = ctl.next_k(15);
+            ctl.observe(k, 0, 0.72f);   // 0 accepted, high cold miss pressure
+            if (steps_to_2 < 0 && ctl.k_eff == 2) steps_to_2 = i;
+        }
+        check(ctl.k_eff == 2 && steps_to_2 > 0 && steps_to_2 <= 6 && ctl.shrinks > 0 && ctl.grows == 0,
+              "cold-divergence (0% acc, 72% cold miss) rapidly shrinks to min_k=2 in " + std::to_string(steps_to_2) + " bursts");
+    }
+
+    // 4c. Cold-to-warm recovery: drops to 2 under cold start, then recovers to 15 once cache warms up
+    {
+        g9::NemoHbmAdaptCfg cfg;
+        cfg.enabled = true;
+        cfg.init_k = 8;
+        g9::NemoHbmAdapt ctl;
+        ctl.init(cfg, true);
+        for (int i = 0; i < 8; ++i) ctl.observe(ctl.next_k(15), 0, 0.75f);
+        const int cold_k = ctl.k_eff;
+        for (int i = 0; i < 16; ++i) {
+            const int k = ctl.next_k(15);
+            ctl.observe(k, k, 0.20f);
+        }
+        const int warm_k = ctl.k_eff;
+        check(cold_k == 2 && warm_k == 15 && ctl.shrinks > 0 && ctl.grows > 0,
+              "cold-to-warm regime shift recovers cleanly from min_k=2 -> max_k=15");
+    }
+
+    // 4d. Hysteresis deadband stability: ~55% acceptance stays flat without flapping
+    {
+        g9::NemoHbmAdaptCfg cfg;
+        cfg.enabled = true;
+        cfg.init_k = 6;
+        g9::NemoHbmAdapt ctl;
+        ctl.init(cfg, false);
+        for (int i = 0; i < 30; ++i) {
+            const int k = ctl.next_k(15);
+            ctl.observe(k, (i % 2 == 0) ? 3 : 4, 0.40f);   // 50% / 67% -> mean ~58% inside [0.42, 0.68]
+        }
+        check(ctl.k_eff == 6 && ctl.grows == 0 && ctl.shrinks == 0,
+              "hysteresis deadband holds k_eff=6 steady (0 grows, 0 shrinks) at ~58% acceptance");
+    }
+
+    // 4e. Cold-miss pressure damping: 70% acceptance grows when warm (20% cold), holds back when cold (80% cold)
+    {
+        g9::NemoHbmAdaptCfg cfg;
+        cfg.enabled = true;
+        cfg.init_k = 6;
+        g9::NemoHbmAdapt warm_ctl, cold_ctl;
+        warm_ctl.init(cfg, false);
+        cold_ctl.init(cfg, false);
+        for (int i = 0; i < 12; ++i) {
+            // Exact 70% acceptance (7/10): >= up_thresh (0.68) when warm, damped to ~0.625 < 0.68 when cold_miss=0.80!
+            warm_ctl.observe(10, 7, 0.20f);
+            cold_ctl.observe(10, 7, 0.80f);
+        }
+        check(warm_ctl.k_eff > cold_ctl.k_eff && warm_ctl.k_eff > 6 && cold_ctl.k_eff <= 6,
+              "cold-miss pressure damps over-drafting (warm k_eff=" + std::to_string(warm_ctl.k_eff) +
+              " > cold k_eff=" + std::to_string(cold_ctl.k_eff) + ")");
+    }
+
+    // 4f. Bounds, edge cases, disabled static mode, and env var parsing
+    {
+        std::map<std::string, std::string> env = {
+            {"G9_NEMO_HBM_ADAPT", "1"},
+            {"G9_NEMO_HBM_MIN_K", "3"},
+            {"G9_NEMO_HBM_MAX_K", "12"},
+        };
+        auto get = [&](const char * k) -> const char * {
+            auto it = env.find(k);
+            return it != env.end() ? it->second.c_str() : nullptr;
+        };
+        const g9::NemoHbmAdaptCfg c = g9::nemo_hbm_adapt_cfg_from(get, /*default_init_k=*/20);
+        g9::NemoHbmAdapt ctl;
+        ctl.init(c, false);
+        const bool env_ok = c.enabled && c.min_k == 3 && c.max_k == 12 && c.init_k == 12 && ctl.k_eff == 12;
+        const int before = ctl.k_eff;
+        ctl.observe(0, 0, 0.5f);         // no-op
+        ctl.observe(10, 999, 0.1f);      // clamped to 10/10
+        ctl.observe(10, -5, 0.9f);       // clamped to 0/10
+        const bool edge_ok = (before == 12) && (ctl.k_eff >= 3 && ctl.k_eff <= 12) &&
+                             (ctl.next_k(0) == 0) && (ctl.next_k(1) == 1) && (ctl.next_k(2) == 2);
+
+        g9::NemoHbmAdaptCfg off_cfg;
+        off_cfg.enabled = false;
+        off_cfg.init_k = 7;
+        g9::NemoHbmAdapt off_ctl;
+        off_ctl.init(off_cfg, false);
+        for (int i = 0; i < 10; ++i) off_ctl.observe(7, 7, 0.1f);
+        const bool off_ok = (off_ctl.next_k(15) == 7 && off_ctl.k_eff == 7 && off_ctl.grows == 0 && off_ctl.shrinks == 0);
+
+        check(env_ok && edge_ok && off_ok,
+              "env parsing (min/max/init clamp), edge inputs (0/OOB/room=0..2), and disabled static fallback exact");
+    }
+}
+
+// ---- Suite 5: Fixed-Grid ver_grp Early-Exit Indexing Invariants (G9_NEMO_VER_GRAPH=1) ----
+
+static void test_suite_ver_graph_fixed_grid() {
+    printf("[Suite 5] Fixed-Grid ver_grp Early-Exit Indexing Invariants (G9_NEMO_VER_GRAPH=1)\n");
+
+    // 5a. Exactness of nemo_ver_grp_max_groups(T, ku, n_exp) across exhaustive & randomized shapes
+    {
+        bool bound_ok = true;
+        int checked = 0;
+        std::mt19937 rng(2026);
+        for (int n_exp : {8, 16, 64, 512}) {
+            for (int T : {1, 2, 4, 8, 9, 12, 16}) {
+                for (int ku : {1, 4, 8, 10}) {
+                    if (ku > n_exp) continue;
+                    const int max_g = g9::nemo_ver_grp_max_groups(T, ku, n_exp);
+                    // Worst-case Zipfian, uniform, full-collision, and all-pruned routes
+                    for (int mode = 0; mode < 4; ++mode) {
+                        std::vector<int> ids((size_t) T * ku, -1);
+                        std::vector<float> wts((size_t) T * ku, 0.1f);
+                        if (mode == 0) {
+                            gen_zipf_routes(T, ku, n_exp, 1.1, 0.0, rng, ids, wts);
+                        } else if (mode == 1) {
+                            // Maximize unique experts (round-robin across n_exp)
+                            for (int i = 0; i < T * ku; ++i) ids[(size_t) i] = i % n_exp;
+                        } else if (mode == 2) {
+                            // All tokens pick same ku experts (forces 2 groups per expert when T > 8)
+                            for (int t = 0; t < T; ++t) for (int k = 0; k < ku; ++k) ids[(size_t) t * ku + k] = k % n_exp;
+                        } else {
+                            // All pruned (-1) -> 0 groups
+                            std::fill(ids.begin(), ids.end(), -1);
+                        }
+                        const GroupResult gr = run_moe_group_ver(ids, ku, n_exp, nullptr);
+                        if ((int) gr.total_groups > max_g) bound_ok = false;
+                        ++checked;
+                    }
+                }
+            }
+        }
+        check(bound_ok && g9::nemo_ver_grp_max_groups(0, 10, 512) == 0 && g9::nemo_ver_grp_max_groups(16, 10, 512) == 160,
+              "nemo_ver_grp_max_groups >= actual total_groups across " + std::to_string(checked) + " exhaustive/adversarial cases");
+    }
+
+    // 5b. Poisoned fixed-grid launch (blockIdx.y in [0, max_grps) with `if (by >= *d_ngrp) return;`) vs dynamic-grid launch
+    {
+        constexpr int LAT_D = 256;
+        constexpr int FF_8W = 1280;
+        constexpr int FF_4W = 768;
+        constexpr int OUT_D = 8;
+        constexpr float CLAMP_C = 16.0f;
+        SyntheticExpWeights Wup8, Wdn8, Wup4, Wdn4;
+        Wup8.init(64, LAT_D, FF_8W, 501);
+        Wdn8.init(64, FF_8W, OUT_D, 502);
+        Wup4.init(64, LAT_D, FF_4W, 503);
+        Wdn4.init(64, FF_4W, OUT_D, 504);
+
+        auto fixed_grid_up = [&](const SyntheticExpWeights & W, const std::vector<HostExpGrp> & padded_grps, int d_ngrp,
+                                 const std::vector<float> & lat, std::vector<float> & out_h, int T, int ku) {
+            const int K = W.K, N = W.N, nsb = W.nsb;
+            const float inv_c = 1.0f / CLAMP_C;
+            out_h.assign((size_t) T * ku * N, -777.0f);
+            std::vector<uint16_t> xs((size_t) NEMO_GRP * K);
+            const int grid_y = (int) padded_grps.size();
+            for (int by = 0; by < grid_y; ++by) {
+                if (by >= d_ngrp) continue;   // exact GPU uniform SGPR early exit!
+                const HostExpGrp & g = padded_grps[(size_t) by];
+                for (int c = 0; c < g.cnt; ++c)
+                    for (int i = 0; i < K; ++i)
+                        xs[(size_t) c * K + i] = f32_to_f16(lat[(size_t) g.tok[c] * K + i]);
+                for (int row = 0; row < N; ++row) {
+                    float red[NEMO_GRP][4] = {};
+                    for (int w = 0; w < 4; ++w) {
+                        float acc[NEMO_GRP] = {};
+                        for (int sb = 0; sb < nsb; ++sb) {
+                            const Mx4Blk32 & blk = W.at(g.eid, row, sb, w);
+                            const float sc = e8m0_to_f32(blk.e8m0);
+                            for (int c = 0; c < g.cnt; ++c)
+                                acc[c] = std::fmaf(sc, mx4_dot32_host(blk, &xs[(size_t) c * K + (size_t) (sb * 4 + w) * 32]), acc[c]);
+                        }
+                        for (int c = 0; c < g.cnt; ++c) red[c][w] = acc[c];
+                    }
+                    for (int c = 0; c < g.cnt; ++c) {
+                        const float sum = (red[c][0] + red[c][1]) + (red[c][2] + red[c][3]);
+                        out_h[(size_t) g.item[c] * N + row] = clamp_relu_sqr(sum, CLAMP_C, inv_c);
+                    }
+                }
+            }
+        };
+
+        auto fixed_grid_down_8w = [&](const SyntheticExpWeights & W, const std::vector<int> & ids,
+                                      const std::vector<HostExpGrp> & padded_grps, int d_ngrp,
+                                      const std::vector<float> & wts, const std::vector<float> & h,
+                                      std::vector<float> & out_part, int T, int ku) {
+            const int K = W.K, N = W.N, nsb = W.nsb;
+            out_part.assign((size_t) T * ku * N, 12345.678f);
+            for (int item = 0; item < T * ku; ++item)
+                if (ids[(size_t) item] < 0)
+                    for (int row = 0; row < N; ++row) out_part[(size_t) item * N + row] = 0.0f;
+            std::vector<uint16_t> xs((size_t) NEMO_GRP * 128);
+            const int grid_y = (int) padded_grps.size();
+            for (int by = 0; by < grid_y; ++by) {
+                if (by >= d_ngrp) continue;   // exact GPU uniform SGPR early exit!
+                const HostExpGrp & g = padded_grps[(size_t) by];
+                for (int row = 0; row < N; ++row) {
+                    float red[8][NEMO_GRP] = {};
+                    for (int w = 0; w < 8; ++w) {
+                        float acc[NEMO_GRP] = {};
+                        for (int sb = w; sb < nsb; sb += 8) {
+                            for (int c = 0; c < g.cnt; ++c)
+                                for (int i = 0; i < 128; ++i)
+                                    xs[(size_t) c * 128 + i] = f32_to_f16(h[(size_t) g.item[c] * K + (size_t) sb * 128 + i]);
+                            for (int b = 0; b < 4; ++b) {
+                                const Mx4Blk32 & blk = W.at(g.eid, row, sb, b);
+                                const float sc = e8m0_to_f32(blk.e8m0);
+                                for (int c = 0; c < g.cnt; ++c)
+                                    acc[c] = std::fmaf(sc, mx4_dot32_host(blk, &xs[(size_t) c * 128 + (size_t) b * 32]), acc[c]);
+                            }
+                        }
+                        for (int c = 0; c < g.cnt; ++c) red[w][c] = acc[c];
+                    }
+                    for (int c = 0; c < g.cnt; ++c) {
+                        const int item = g.item[c];
+                        const float s = ((red[0][c] + red[1][c]) + (red[2][c] + red[3][c])) +
+                                        ((red[4][c] + red[5][c]) + (red[6][c] + red[7][c]));
+                        out_part[(size_t) item * N + row] = s * wts[(size_t) item];
+                    }
+                }
+            }
+        };
+
+        std::mt19937 rng(777);
+        std::normal_distribution<float> nd(0.0f, 0.7f);
+        bool all_ok = true;
+        int idle_blocks_tested = 0;
+        for (int T : {2, 6, 9, 16}) {
+            std::vector<int> ids;
+            std::vector<float> wts;
+            gen_zipf_routes(T, 10, 64, 1.35, 0.20, rng, ids, wts);
+            std::vector<float> lat((size_t) T * LAT_D);
+            for (float & v : lat) v = nd(rng);
+            const GroupResult gr = run_moe_group_ver(ids, 10, 64, nullptr);
+            const int max_g = g9::nemo_ver_grp_max_groups(T, 10, 64);
+            std::vector<HostExpGrp> padded = gr.grps;
+            HostExpGrp poison;
+            poison.eid = -999;
+            poison.cnt = 999;
+            for (int c = 0; c < NEMO_GRP; ++c) { poison.tok[c] = -999; poison.item[c] = -999; }
+            padded.resize((size_t) max_g, poison);
+            idle_blocks_tested += max_g - (int) gr.total_groups;
+
+            std::vector<float> h_ref, h_fix, p_ref, p_fix;
+            ref_up_act(Wup8, ids, lat, h_ref, T, 10, CLAMP_C);
+            ref_down_w<8>(Wdn8, ids, wts, h_ref, p_ref, T, 10);
+            fixed_grid_up(Wup8, padded, (int) gr.total_groups, lat, h_fix, T, 10);
+            fixed_grid_down_8w(Wdn8, ids, padded, (int) gr.total_groups, wts, h_fix, p_fix, T, 10);
+            if (std::memcmp(p_ref.data(), p_fix.data(), p_ref.size() * sizeof(float)) != 0) all_ok = false;
+        }
+        check(all_ok && idle_blocks_tested > 0,
+              "fixed-grid early-exit ver_grp is 100% bit-exact (0 ULP, 0 OOB across " +
+              std::to_string(idle_blocks_tested) + " poisoned idle blocks)");
+    }
+}
+
+// ---- Suite 6: NemoOraclePool Dedup Priority Ordering, Step-0 Overlap & Persistent Zero-Copy Reuse ----
+
+static void test_suite_oracle_pool() {
+    printf("[Suite 6] Persistent Oracle Prefetch Pool (NemoOraclePool)\n");
+
+    constexpr int NL = 3, NE = 64, KU = 4;
+    std::vector<int8_t> in_hbm((size_t) NL * NE, 0);
+    // Experts 0..19 are resident in permanent HBM2; 20..63 are cold in GTT.
+    for (int m = 0; m < NL; ++m)
+        for (int e = 0; e < 20; ++e) in_hbm[(size_t) m * NE + e] = 1;
+
+    // 6a. Two-phase overlap + >=2x repeat priority: step 0 uses <= cap/2 slots, steps 1..2 promote >=2x repeats first!
+    {
+        g9::NemoOraclePool pool;
+        pool.init(/*cap=*/4, NL, NE);
+        pool.begin_burst();
+
+        // Step 0: L0={20,21,0,1}, L1={30,31,0,1}, L2={40,41,0,1} (6 cold experts, all cnt=1)
+        const int s0[NL * KU] = {
+            20, 21, 0, 1,
+            30, 31, 0, 1,
+            40, 41, 0, 1
+        };
+        const auto a0 = pool.observe_steps(s0, /*n_keep=*/1, KU, /*step_base=*/0, in_hbm.data(), /*max_new_dma=*/2, /*repeat_only=*/false);
+        // Should pick top-rank (k=0) from L0 (20) and L1 (30) immediately (2 slots <= cap/2)
+        const bool step0_ok = (a0.size() == 2 &&
+                               a0[0].m == 0 && a0[0].e == 20 && a0[0].needs_dma &&
+                               a0[1].m == 1 && a0[1].e == 30 && a0[1].needs_dma &&
+                               pool.active_count == 2);
+
+        // Step 1: L2={41, 50, 0, 1}, L0={51, 52, 0, 1}, L1={53, 54, 0, 1}
+        // Notice (L2, 41) now has count=2 (appeared in step 0 rank 1 AND step 1 rank 0)!
+        // With repeat_only=true, ONLY (L2, 41) should be promoted immediately!
+        const int s1[NL * KU] = {
+            51, 52, 0, 1,
+            53, 54, 0, 1,
+            41, 50, 0, 1
+        };
+        const auto a1 = pool.observe_steps(s1, 1, KU, 1, in_hbm.data(), 4, /*repeat_only=*/true);
+        const bool step1_ok = (a1.size() == 1 && a1[0].m == 2 && a1[0].e == 41 && a1[0].needs_dma && pool.active_count == 3);
+
+        // Step 2: L1={54, 55, 0, 1} -> (L1, 54) hits count=2 -> takes the 4th slot BEFORE single-appearance step-0 (L2, 40)!
+        const int s2[NL * KU] = {
+            0, 1, 2, 3,
+            54, 55, 0, 1,
+            0, 1, 2, 3
+        };
+        const auto a2 = pool.observe_steps(s2, 1, KU, 2, in_hbm.data(), 4, /*repeat_only=*/true);
+        const bool step2_ok = (a2.size() == 1 && a2[0].m == 1 && a2[0].e == 54 && a2[0].needs_dma && pool.active_count == 4);
+
+        // Backfill at end: pool is full (active_count == 4) -> 0 extra actions
+        const auto ab = pool.backfill(in_hbm.data());
+        check(step0_ok && step1_ok && step2_ok && ab.empty(),
+              "two-phase overlap: step-0 takes cap/2 slots, >=2x repeated experts (L2:41, L1:54) win reserved slots ahead of cnt=1");
+
+        // 6b. Persistent zero-copy reuse across bursts!
+        pool.clear_active();   // simulates commit_verify / unbind_oracle_slots (tags stay resident!)
+        pool.begin_burst();
+        // Burst 2 sees (L0, 20) and (L2, 41) again, plus a brand-new cold expert (L0, 60)
+        const int b2[NL * KU] = {
+            20, 60, 0, 1,
+            0,  1,  2, 3,
+            41, 0,  1, 2
+        };
+        const auto a_b2 = pool.observe_steps(b2, 1, KU, 0, in_hbm.data(), 4, /*repeat_only=*/false);
+        int reused = 0, dmad = 0;
+        bool slots_match = true;
+        for (const auto & act : a_b2) {
+            if (!act.needs_dma) {
+                ++reused;
+                if (act.m == 0 && act.e == 20 && act.slot != a0[0].slot) slots_match = false;
+                if (act.m == 2 && act.e == 41 && act.slot != a1[0].slot) slots_match = false;
+            } else {
+                ++dmad;
+            }
+        }
+        check(reused == 2 && dmad == 1 && slots_match && pool.active_count == 3,
+              "persistent oracle_pool reuses (L0:20, L2:41) with 0 PCIe DMA (needs_dma=false) and DMAs only new (L0:60)");
+
+        // 6c. Permanent HBM2 promotion skips & recycles slot, and active slots are never evicted
+        pool.clear_active();
+        in_hbm[(size_t) 0 * NE + 20] = 1;   // (L0, 20) permanently promoted into HBM2!
+        const int promoted_slot = a0[0].slot;
+        pool.begin_burst();
+        // Request (L0, 20) [now in HBM2 -> must be skipped!] and (L0, 61) [new cold -> should recycle promoted_slot!]
+        const int b3[NL * KU] = {
+            20, 61, 0, 1,
+            0,  1,  2, 3,
+            0,  1,  2, 3
+        };
+        const auto a_b3 = pool.observe_steps(b3, 1, KU, 0, in_hbm.data(), 4, /*repeat_only=*/false);
+        check(a_b3.size() == 1 && a_b3[0].m == 0 && a_b3[0].e == 61 &&
+              a_b3[0].needs_dma && a_b3[0].slot == promoted_slot,
+              "permanently promoted expert (L0:20) is skipped and its oracle slot is recycled immediately");
+    }
+
+    // 6d. Batch dedup priority ordering: >=2x experts sorted by (count DESC, first_step ASC, rank ASC, layer ASC)
+    {
+        g9::NemoOraclePool pool;
+        pool.init(/*cap=*/3, NL, NE);
+        pool.begin_burst();
+        // 3 steps in one batch:
+        //   (L2, 45) appears in steps 0,1,2 -> count=3, first=0
+        //   (L1, 35) appears in steps 0,2   -> count=2, first=0, rank=1
+        //   (L0, 25) appears in steps 1,2   -> count=2, first=1, rank=0
+        //   (L0, 22) appears in step 0 only -> count=1, first=0, rank=0 (must lose to all three >=2x experts!)
+        const int batch[3 * NL * KU] = {
+            // step 0
+            22, 0,  1, 2,
+            0,  35, 1, 2,
+            45, 0,  1, 2,
+            // step 1
+            25, 0,  1, 2,
+            0,  1,  2, 3,
+            45, 0,  1, 2,
+            // step 2
+            25, 0,  1, 2,
+            0,  35, 1, 2,
+            45, 0,  1, 2,
+        };
+        const auto acts = pool.observe_steps(batch, /*n_keep=*/3, KU, 0, in_hbm.data(), 3, /*repeat_only=*/false);
+        check(acts.size() == 3 &&
+              acts[0].m == 2 && acts[0].e == 45 &&
+              acts[1].m == 1 && acts[1].e == 35 &&
+              acts[2].m == 0 && acts[2].e == 25,
+              "batch oracle dedup strictly orders count=3 (L2:45) > count=2/first=0 (L1:35) > count=2/first=1 (L0:25) > count=1 (L0:22)");
+    }
+}
+
 } // namespace
 
 int main() {
     test_suite_ver_grp();
     test_suite_compound_planner();
     test_suite_env_parsing();
+    test_suite_hbm_adapt();
+    test_suite_ver_graph_fixed_grid();
+    test_suite_oracle_pool();
     printf("\n%s (%d failures)\n", g_fail ? "FAIL" : "PASS", g_fail);
     return g_fail ? 1 : 0;
 }
