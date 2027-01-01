@@ -1316,6 +1316,11 @@ void DFlash2Drafter::load_q4k(const GGUFFile & f, const DFlash2Host & h) {
     const size_t ctx_bytes = (size_t) NL * nkv_ * 2 * CAP * HD * 2;
     const size_t scr_est = ts_ ? (scratch_bytes(spec_.n_vocab) * 3 / 4) : scratch_bytes(spec_.n_vocab);
     vin.fixed_bytes = w_->bytes() + h.conv_base.size() * 4 + sel_hid_bytes + scr_est + ctx_bytes;
+    if (!ts_) {
+        // Leave room for Glimmer::set_tap_layers() (~130-260 MiB) allocated right after DFlash2Drafter on 1x 16 GiB MI25.
+        vin.vram_headroom = (size_t) 448 << 20;
+        vin.prefetch_headroom = (size_t) 256 << 20;
+    }
     vin.free_vram = device_free_bytes();
     host_plan_ = dfl2::plan_host_offload(host_spec_, vin);
     pf_plan_ = host_plan_;
@@ -1592,7 +1597,7 @@ void DFlash2Drafter::init_rank(const GGUFFile & f, const DFlash2Host & h) {
         size_t max_lb = 0;
         for (const HostLayerInfo & hi : host_layer_info_) max_lb = std::max(max_lb, hi.bytes);
         const size_t free_v = device_free_bytes();
-        const size_t ctx_res = (size_t) NL * nkv_ * 2 * CAP * HD * 2 + ((size_t) 64 << 20);
+        const size_t ctx_res = (size_t) NL * nkv_ * 2 * CAP * HD * 2 + (ts_ ? ((size_t) 64 << 20) : ((size_t) 256 << 20));
 #ifdef G9_GFX900
         constexpr bool pf_auto_def = true;
 #else

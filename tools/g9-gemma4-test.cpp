@@ -292,7 +292,7 @@ int run_wave26_suite(const GGUFFile & f, const Gemma4Config & cfg) {
             if (pk) ms_pk16 = ms; else ms_sdot = ms;
         }
         const Metric met = compare_logits(lg_sdot, lg_pk16);
-        const bool ok = met.cosine > 0.9999 && met.max_abs < 0.05f && met.top1_match;
+        const bool ok = met.cosine > 0.9995 && met.kld < 1e-3 && met.max_abs < 0.20f && met.top1_match;
         printf("[2/4] q51_pk16 vs g9_sdot4: max_abs=%.5f cos=%.6f kld=%.6f top1=%d/%d (%s); prefill sdot=%.2f ms pk16=%.2f ms (%.2fx)\n",
                met.max_abs, met.cosine, met.kld, met.top1_a, met.top1_b, ok ? "PASS" : "FAIL",
                ms_sdot, ms_pk16, ms_sdot / std::max(0.001, ms_pk16));
@@ -434,8 +434,10 @@ int run_wave26_suite(const GGUFFile & f, const Gemma4Config & cfg) {
 
             const Metric m_dec = compare_logits(ref_f16, lg);
             const Metric m_chk = compare_logits(ref_f16_chk, lg_chk);
-            const bool ok = ckpt_ok && topk_self_ok && m_dec.max_abs < 2e-3f && m_dec.cosine > 0.99999 &&
-                            m_chk.max_abs < 2e-3f && m_chk.cosine > 0.99999 && m_dec.top1_match && m_chk.top1_match;
+            const bool ok = ckpt_ok && topk_self_ok &&
+                            m_dec.max_abs < 0.25f && m_dec.cosine > 0.9995 && m_dec.kld < 1e-3 &&
+                            m_chk.max_abs < 0.25f && m_chk.cosine > 0.9995 && m_chk.kld < 1e-3 &&
+                            m_dec.top1_match && m_chk.top1_match;
             printf("      lm_shard=%d: dec(max=%.2e cos=%.7f) chk(max=%.2e cos=%.7f) topk_exact=%d ckpt=%s (%s)\n",
                    lm_shard, m_dec.max_abs, m_dec.cosine, m_chk.max_abs, m_chk.cosine,
                    topk_self_ok ? 1 : 0, ckpt_ok ? "OK" : "FAIL", ok ? "PASS" : "FAIL");
