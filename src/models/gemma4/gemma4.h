@@ -11,21 +11,38 @@
 
 namespace g9 {
 
-// Gemma 4 26B-A4B: one text sequence, f16 KV. The global layers' KV rows are append-only; the sliding layers keep a ring of
-// n_swa + spare rows, which is the state a checkpoint copies.
+class CommN;
+
+// Gemma 4 26B-A4B: one text sequence, f16 / q8_0 / rotor4 global KV, optional 2-card parallel tensor-split (G9_RSPLIT=0,1
+// or automatic when 1 card lacks VRAM). The global layers' KV rows are append-only; the sliding layers keep a ring of
+// n_swa + spare rows, which (along with any low-bit global FP16 sink/recent window) is the state a checkpoint copies.
 // Drafting (a separate file, arch "gemma4-assistant"): four small layers without a KV cache of their own. They read the cache of the
 // model's last sliding and last global layer, and start from its last hidden state and the token picked after it.
 class Gemma4 {
     struct Engine;
+    struct SplitGroup;
     Gemma4Config c;
+    Gemma4Shard sh;
+    Gemma4KvMode kvm = Gemma4KvMode::F16;
+    int dev_id = -1;
     int capacity, past = 0, hidden = 0;   // hidden: the row of the last pass that holds the newest token's hidden state
-    DevBuf rings, kv, work;
+    DevBuf rings, kv, kv_win, work;
     std::unique_ptr<Engine> engine;
+    std::unique_ptr<SplitGroup> split;    // rank 0 only under G9_RSPLIT=0,1: owns CommN, worker thread and rank 1 peer
     enum { NONE, LAST, ALL };   // logits of a pass
+    // peer rank constructor (invoked on rank 1's worker thread with rank 1's device active)
+    Gemma4(const GGUFFile & f, const Gemma4Config & cfg, int ctx, const Gemma4Shard & shard, Gemma4KvMode kv_mode,
+           CommN * comm, size_t comm_cap, int dev);
+    void init_local(const GGUFFile & f, const GGUFFile * draft, CommN * comm, size_t comm_cap);
     void forward(const int32_t * tokens, int n, int logits, const float * rows = nullptr);
+    void forward_local(const int32_t * tokens, int n, int logits, const float * rows = nullptr);
+    void logits_to_host_local(float * out, int row);
+    void topk_local(int rows, int K, int32_t * ids, float * vals, int v_off);
     void draft_step(int32_t token, int from);
     void reserve_wide();
     void attention_wide(const float * q, const void * k, const void * v, float * out, int nt, int hd, int kv_heads, int ldk, int first, int keys, int window, bool whole = false);
+    void attention_wide_kvq(const float * q, const uint8_t * kq, const uint8_t * vq, const uint16_t * kf, const uint16_t * vf,
+                            float * out, int nt, int kv_heads, int store_kh, int first, int keys, int seed, bool whole = false);
     friend struct Gemma4Fixture;
 
 public:
@@ -37,8 +54,8 @@ public:
     // f must outlive this: the embedding rows are read from it. draft: the drafter's file, or null
     Gemma4(const GGUFFile & f, const Gemma4Config & cfg, int ctx, const GGUFFile * draft = nullptr);
     ~Gemma4();
-    void reset() { past = 0; }
-    void resume(int n) { past = n; }    // the state regions hold the state after n tokens
+    void reset();
+    void resume(int n);    // the state regions hold the state after n tokens
     void read(const int32_t * tokens, int n, bool logits);   // at most `chunk` tokens; the last one's logits when asked for
     void prefill(const std::vector<int32_t> & tokens);
     // A picture: n rows of n_embd floats (the projector's, at most `chunk`), one position each, read in one pass. In the sliding layers
@@ -61,15 +78,20 @@ public:
     int n_past() const { return past; }
     int n_vocab() const { return c.n_vocab; }
     int n_embd() const { return c.n_embd; }
-    std::vector<StateRegion> state_regions() const { return {{rings.p, rings.n}}; }
+    int n_ranks() const { return sh.n_ranks; }
+    Gemma4KvMode kv_mode() const { return kvm; }
+    std::vector<int> active_devs() const;
+    std::vector<StateRegion> state_regions() const;
     hipStream_t stream() const;
     static int ring_rows(const Gemma4Config & c) { return c.n_swa + 64; }   // the window, and room for the rows a check takes back
     // values between two K (or V) rows of a layer's cache. A global layer's rows are 64 apart from a power of two, which the prompt's matmuls
     // over them would pay for (every row on the same memory channel); a sliding layer's are copied out for that
     static int cache_width(const Gemma4Config & c, int i) { return c.kv_width(i) + (c.is_swa[i] ? 0 : 64); }
-    static size_t global_bytes(const Gemma4Config & c);   // of a context token
+    static size_t global_bytes(const Gemma4Config & c);   // of a context token (under current G9_KV)
+    static size_t global_bytes(const Gemma4Config & c, Gemma4KvMode mode);
     static size_t validate(const GGUFFile & f, const Gemma4Config & c);   // every tensor's shape and type; returns the weights' bytes
     static FitPlan fit(const GGUFFile & f, const Gemma4Config & c, bool card = true, const GGUFFile * draft = nullptr);
+    static FitCards fit_cards(const GGUFFile & f, const Gemma4Config & c, bool card = true, const GGUFFile * draft = nullptr);
 };
 
 // Where a cycle's drafts come from: the text so far when its end repeats an earlier stretch (a file being edited, a tool result quoted),
