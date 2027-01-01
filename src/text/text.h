@@ -21,6 +21,8 @@ struct common_chat_msg;
 
 namespace g9 {
 
+struct GrammarStepper;
+
 struct ChatMsg {
     std::string role, content;
 };
@@ -162,8 +164,15 @@ public:
     // A grammar that is not lazy (response_format) holds from the first token after any thinking. The thinking's tags are
     // the template's (thinking_start_tag, thinking_end_tags), <think> </think> when it names none.
     bool set_tool_grammar(const Text & tx, const common_chat_params & p);   // false: no grammar, or it did not parse
+    bool has_grammar() const { return gmr_ != nullptr; }
     bool constrained() const { return gmr_ && !in_think_; }
     bool allowed(int32_t tok) const;
+    // Wave 24 Track B: deterministic grammar forced-span drafting, draft filtering, and finite branch extraction.
+    // Forced multi-token BPE spans are returned as speculative drafts (all_unique=false) for lossless verify_n;
+    // all_unique is set true ONLY when mathematically proven single-token (e.g. <[token_id]>).
+    bool grammar_forced_draft(std::vector<int32_t> & out, int max_toks, bool * all_unique = nullptr) const;
+    int grammar_filter_draft(int32_t * drafts, int n) const;
+    int grammar_branch_drafts(std::vector<std::vector<int32_t>> & branches, int max_branches, int max_len) const;
     int topk_allowed(const float * logits, int k, int32_t * ids, float * vals);   // returns how many (<= k)
     // After a refusal: the sampler's pick over every token the grammar allows; `refused` when it allows none. Without
     // penalties and with a top_k of 64 or less the 64 largest are enough. G9_GRAMMAR_FULL=0: always those 64.
@@ -177,6 +186,7 @@ private:
     std::string tail_;   // the last bytes of the reply
     bool xml_ = false, in_call_ = false;   // the grammar has XML tool calls (Qwen's); the reply is inside one
     llama_sampler * gmr_ = nullptr;
+    std::unique_ptr<GrammarStepper> gspec_;   // pure-C++17 GBNF stepper, active only when G9_GRAMMAR_JUMP/FILTER/BRANCH is enabled
     bool in_think_ = false;
     bool think_first_ = false;   // a grammar that is not lazy: <think> is allowed until the first constrained token
     int32_t think_start_ = -1;
@@ -210,8 +220,13 @@ private:
         int att = 0;
         std::string tail;
         llama_sampler * gmr = nullptr;   // the grammar at the mark, once it has changed since (gmr_kept)
+        std::unique_ptr<GrammarStepper> gspec;
         bool gmr_kept = false;
         int released = -1;               // release_if_cut dropped the grammar before this one of toks
+        Checkpoint();
+        ~Checkpoint();
+        Checkpoint(Checkpoint &&) noexcept;
+        Checkpoint & operator=(Checkpoint &&) noexcept;
     } ck_;
     void drop_checkpoint();
     void unwind_penalties(size_t n);     // hist_ back to its first n tokens

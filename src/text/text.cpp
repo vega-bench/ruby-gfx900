@@ -1,5 +1,6 @@
 #include <random>
 #include "text.h"
+#include "grammar_spec.h"
 #include "llama.h"
 #include "common.h"
 #include "prompt_runs.h"
@@ -598,6 +599,11 @@ Sampler::Sampler(const SamplerParams & p, int n_vocab)
     if (getenv("G9_NO_TOPK") || pen_) k_need_ = 0;   // a penalty can drop a top-k token, so the chain needs them all
 }
 
+Sampler::Checkpoint::Checkpoint() = default;
+Sampler::Checkpoint::~Checkpoint() = default;
+Sampler::Checkpoint::Checkpoint(Checkpoint &&) noexcept = default;
+Sampler::Checkpoint & Sampler::Checkpoint::operator=(Checkpoint &&) noexcept = default;
+
 Sampler::~Sampler() { drop_checkpoint(); if (chain_) llama_sampler_free(chain_); if (gmr_) llama_sampler_free(gmr_); }
 
 // llama.cpp refuses a grammar with a repeat of more than 2000 as a minimum (a JSON schema's minLength 3000): x{3000,} is written
@@ -647,6 +653,8 @@ static std::string split_repeats(const std::string & g) {
 bool Sampler::set_tool_grammar(const Text & tx, const common_chat_params & p) {
     if (p.grammar.empty()) return false;
     drop_checkpoint();
+    gspec_.reset();
+    if (gmr_) { llama_sampler_free(gmr_); gmr_ = nullptr; }
     const std::string grammar = split_repeats(p.grammar);
     if (!p.grammar_lazy) {   // response_format: the whole answer (after any thinking) follows the grammar
         gmr_ = llama_sampler_init_grammar(llama_model_get_vocab(tx.model()), grammar.c_str(), "root");
@@ -701,7 +709,147 @@ bool Sampler::set_tool_grammar(const Text & tx, const common_chat_params & p) {
     tx_ = &tx;
     xml_ = p.grammar.find("<parameter=") != std::string::npos;
     in_call_ = false;
+    if (GrammarSpecCfg::from_env().any()) {
+        auto st = std::make_unique<GrammarStepper>();
+        auto resolve = [&tx](const std::string & s) -> int32_t {
+            const auto v = tx.tokenize(s, false, true);
+            return v.size() == 1 ? v[0] : -1;
+        };
+        if (st->parse(grammar, "root", resolve)) {
+            if (p.grammar_lazy) st->set_lazy(toks, pats);
+            gspec_ = std::move(st);
+        }
+    }
     return true;
+}
+
+bool Sampler::grammar_forced_draft(std::vector<int32_t> & out, int max_toks, bool * all_unique) const {
+    out.clear();
+    if (all_unique) *all_unique = false;
+    if (!constrained() || !gspec_ || !gspec_->active() || !tx_ || max_toks <= 0) return false;
+
+    const ForcedSpan span = grammar_forced_span(*gspec_, std::min(max_toks * 12, 96), true);
+    if (span.forced_token >= 0) {
+        if (!allowed(span.forced_token)) return false;
+        out.push_back(span.forced_token);
+        if (all_unique) *all_unique = span.strict_unique && !think_first_;
+        return true;
+    }
+    if (span.text.empty()) return false;
+
+    llama_sampler * cg = llama_sampler_clone(gmr_);
+    if (!cg) return false;
+
+    const Text * tx = tx_;
+    auto tok_fn = [tx](const std::string & s) { return tx->tokenize(s, false, true); };
+    auto piece_fn = [tx](int32_t tok) { return tx->piece(tok, true); };
+    auto check_and_accept = [cg](int32_t tok) -> bool {
+        llama_token_data d{tok, 0.f, 0.f};
+        llama_token_data_array a{&d, 1, -1, false};
+        llama_sampler_apply(cg, &a);
+        if (!(d.logit > -INFINITY)) return false;
+        try { llama_sampler_accept(cg, tok); }
+        catch (const std::exception &) { return false; }
+        return true;
+    };
+    grammar_tokenize_verified_span(span.text, max_toks, tok_fn, piece_fn, check_and_accept, out);
+    llama_sampler_free(cg);
+    // Multi-token BPE spans can have alternate valid segmentations: keep all_unique=false so callers confirm via verify_n.
+    return !out.empty();
+}
+
+int Sampler::grammar_filter_draft(int32_t * drafts, int n) const {
+    if (n <= 0 || !drafts) return 0;
+    if (!constrained()) return n;
+    if (drafts[0] < 0 || !allowed(drafts[0])) return 0;
+    if (n == 1) return 1;
+
+    llama_sampler * cg = llama_sampler_clone(gmr_);
+    if (!cg) return 1;
+
+    bool local_think = in_think_;
+    bool local_first = think_first_;
+    auto in_vec = [](int32_t tok, const std::vector<int32_t> & v) {
+        return std::find(v.begin(), v.end(), tok) != v.end();
+    };
+
+    int valid = 0;
+    for (int i = 0; i < n; ++i) {
+        const int32_t tok = drafts[i];
+        if (tok < 0) break;
+        if (local_think) {
+            ++valid;
+            if (in_vec(tok, think_call_)) {
+                local_think = false;
+                llama_token_data d{tok, 0.f, 0.f};
+                llama_token_data_array a{&d, 1, -1, false};
+                llama_sampler_apply(cg, &a);
+                if (!(d.logit > -INFINITY)) { --valid; break; }
+                try { llama_sampler_accept(cg, tok); } catch (const std::exception &) { break; }
+            } else if (in_vec(tok, think_end_)) {
+                local_think = false;
+            }
+            if (tx_ && tx_->is_eog(tok)) break;
+            continue;
+        }
+        if (local_first && tok == think_start_) {
+            local_think = true;
+            local_first = false;
+            ++valid;
+            if (tx_ && tx_->is_eog(tok)) break;
+            continue;
+        }
+        llama_token_data d{tok, 0.f, 0.f};
+        llama_token_data_array a{&d, 1, -1, false};
+        llama_sampler_apply(cg, &a);
+        if (!(d.logit > -INFINITY)) break;
+        local_first = false;
+        ++valid;
+        if (tx_ && tx_->is_eog(tok)) break;
+        try { llama_sampler_accept(cg, tok); }
+        catch (const std::exception &) { break; }
+    }
+    llama_sampler_free(cg);
+    return valid;
+}
+
+int Sampler::grammar_branch_drafts(std::vector<std::vector<int32_t>> & branches, int max_branches, int max_len) const {
+    branches.clear();
+    if (!constrained() || !gspec_ || !gspec_->active() || !tx_ || max_branches < 2 || max_len <= 0) return 0;
+
+    const auto raw = grammar_branch_extract(*gspec_, max_branches, std::min(max_len * 12, 64), true);
+    if (raw.size() < 2) return 0;
+
+    const Text * tx = tx_;
+    auto tok_fn = [tx](const std::string & s) { return tx->tokenize(s, false, true); };
+    auto piece_fn = [tx](int32_t tok) { return tx->piece(tok, true); };
+
+    for (const auto & b : raw) {
+        std::vector<int32_t> toks;
+        if (b.forced_token >= 0) {
+            if (allowed(b.forced_token)) toks.push_back(b.forced_token);
+        } else if (!b.text.empty()) {
+            llama_sampler * cg = llama_sampler_clone(gmr_);
+            if (!cg) continue;
+            auto check_and_accept = [cg](int32_t tok) -> bool {
+                llama_token_data d{tok, 0.f, 0.f};
+                llama_token_data_array a{&d, 1, -1, false};
+                llama_sampler_apply(cg, &a);
+                if (!(d.logit > -INFINITY)) return false;
+                try { llama_sampler_accept(cg, tok); }
+                catch (const std::exception &) { return false; }
+                return true;
+            };
+            grammar_tokenize_verified_span(b.text, max_len, tok_fn, piece_fn, check_and_accept, toks);
+            llama_sampler_free(cg);
+        }
+        if (toks.empty()) continue;
+        if (std::find(branches.begin(), branches.end(), toks) == branches.end()) {
+            branches.push_back(std::move(toks));
+            if (static_cast<int>(branches.size()) >= max_branches) break;
+        }
+    }
+    return static_cast<int>(branches.size());
 }
 
 bool Sampler::allowed(int32_t tok) const {
@@ -847,8 +995,8 @@ bool Sampler::release_if_cut(int32_t wanted) {
     }
     fprintf(stderr, "g9: a parameter value holds a </parameter> line: tool-call grammar off for this reply\n");
     if (ck_.on && ck_.released < 0) ck_.released = (int) ck_.toks.size();
-    if (ck_.on && !ck_.gmr_kept) { ck_.gmr = gmr_; ck_.gmr_kept = true; }   // a rollback brings it back
-    else llama_sampler_free(gmr_);
+    if (ck_.on && !ck_.gmr_kept) { ck_.gmr = gmr_; ck_.gspec = std::move(gspec_); ck_.gmr_kept = true; }   // a rollback brings it back
+    else { llama_sampler_free(gmr_); gspec_.reset(); }
     gmr_ = nullptr;
     return true;
 }
@@ -876,9 +1024,16 @@ void Sampler::accept(int32_t tok) {
         else if (tok == think_start_) { in_think_ = true; think_first_ = false; }
         else if (!in_think_ && allowed(tok)) {
             think_first_ = false;
-            if (ck_.on && !ck_.gmr_kept) { ck_.gmr = llama_sampler_clone(gmr_); ck_.gmr_kept = true; }
-            try { llama_sampler_accept(gmr_, tok); }
-            catch (const std::exception & e) { fprintf(stderr, "g9: tool-call grammar dropped: %s\n", e.what()); llama_sampler_free(gmr_); gmr_ = nullptr; }
+            if (ck_.on && !ck_.gmr_kept) {
+                ck_.gmr = llama_sampler_clone(gmr_);
+                ck_.gspec = gspec_ ? std::make_unique<GrammarStepper>(*gspec_) : nullptr;
+                ck_.gmr_kept = true;
+            }
+            try {
+                llama_sampler_accept(gmr_, tok);
+                if (gspec_ && !gspec_->accept_token(tok, tx_->piece(tok, true), tx_->is_eog(tok))) gspec_.reset();
+            }
+            catch (const std::exception & e) { fprintf(stderr, "g9: tool-call grammar dropped: %s\n", e.what()); llama_sampler_free(gmr_); gmr_ = nullptr; gspec_.reset(); }
         }
     }
     llama_sampler_accept(chain_, tok);
@@ -936,13 +1091,14 @@ void Sampler::rollback(int keep) {
         if (gmr_) llama_sampler_free(gmr_);
         gmr_ = ck_.gmr;
         ck_.gmr = nullptr;
+        gspec_ = std::move(ck_.gspec);
     }
     in_think_ = ck_.in_think; think_first_ = ck_.think_first; in_call_ = ck_.in_call;
     pos_ = ck_.pos; att_ = ck_.att;
     tail_ = ck_.tail;
     drop_checkpoint();
     for (int i = 0; i < keep; ++i) {
-        if (i == released && gmr_) { llama_sampler_free(gmr_); gmr_ = nullptr; }
+        if (i == released && gmr_) { llama_sampler_free(gmr_); gmr_ = nullptr; gspec_.reset(); }
         accept(toks[i]);
     }
 }
