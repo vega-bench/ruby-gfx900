@@ -8,7 +8,7 @@
 
 <br/>
 
-[![Latest Release](https://img.shields.io/badge/release-v0.22-10b981.svg)](https://github.com/vega-bench/ruby-gfx900/releases/latest)
+[![Latest Release](https://img.shields.io/badge/release-v0.23-10b981.svg)](https://github.com/vega-bench/ruby-gfx900/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![GPU: gfx900](https://img.shields.io/badge/GPU-MI25%20%2F%20WX%209100%20%2F%20Vega%2010-e11d48.svg)](#hardware-tested)
 [![ROCm 6.3.4](https://img.shields.io/badge/ROCm-6.3.4%20GHCR%20Docker-6366f1.svg)](#quickstart-prebuilt-docker--rocm-634)
@@ -39,7 +39,7 @@
 
 | Qwen4-35B-A3B (MoE + MTP) | Muse Glimmer 1.5 30B (Dense + DFlash-2) | NemoChonk-Nano-95B (95B MXFP4 MoE) | Qwen3.8-27B (Dense + MTP) | Total GPU Cost & Memory |
 | :---: | :---: | :---: | :---: | :---: |
-| **179–230 tok/s** cold code (`Q4_K_XL`, **+2.1%** fused `q8_1`)<br/>**161.6 tok/s** `UD-Q5_K_XL` (**1M ctx** in `6.3 GB` RAM w/ `G9_KV=rotor4`)<br/>**453–485 tok/s** Claude Code edits (**+6.2%** `W=16` `G9_MV9_PK16=1`)<br/>**1,689–1,961 tok/s** prefill · **~500K** in-VRAM `rotor4` | **104.7 tok/s** cold code · **70.1 tok/s** chat<br/>**+23% tok/pass** Token-Tree (`G9_GL_TREE=1`, `6.20×` plain w/ `FAST16=1`)<br/>**980K f16 / 3.46M 4-slot `rotor4`** (`G9_GL_VISION_LAZY=1` + `SWA_Q8`)<br/>**Runs on 1× 16 GiB MI25** (`G9_GL_HOST_LAYERS=auto`) · **560 tok/s** prefill | **98.8–148.1 tok/s** MTP-3 + lookup (`3.61×`, **+7.1%** cold `G9_NEMO_MTP_HBM=1`)<br/>**55.3% HBM2 experts @ 1M ctx** (`+5.08 GiB/card` via `KV_HOST`+`IK_Q8`+`PF_SLIM`)<br/>**2.16–2.18× faster** FP16 prefill (`529 tok/s` @ 75 W)<br/>*(async `ExpCache` + oracle prefetch + AVX-512 `G9_CPU_TIER` + `rotor4` KV)* | **41–42 tok/s** MTP decode (**+4.5–6.5%** `graph27`)<br/>**324 tok/s** `pp2048` prefill (`FA2` + `rotor4` KV)<br/>**1.33×–3.08×** `IQ3_XXS`/`IQ2_S` LDS-LUT (`G9_MV_IQ_LDS=1`)<br/>**178.4 tok/s** Inkling `IQ3_S` prefill (`2.13×`) *(also 1× 16 GiB)* | **~$240–$300** for 2× MI25<br/>*(32 GiB HBM2 · 968 GB/s)*<br/>**1M ctx across all flagships** |
+| **179–230 tok/s** cold code (`Q4_K_XL`, **+2.1%** fused `q8_1`)<br/>**161.6 tok/s** `UD-Q5_K_XL` (**1M ctx** in `6.3 GB` RAM w/ `G9_KV=rotor4`)<br/>**453–485 tok/s** Claude Code edits (**+6.2%** `W=16` `G9_MV9_PK16=1`)<br/>**Hybrid-SSM + QSA Token-Tree** (`G9_Q4_TREE=1`, `0` diffs) · **Grammar Jump-Forward** | **104.7 tok/s** cold code · **70.1 tok/s** chat<br/>**+23% tok/pass** Token-Tree (`G9_GL_TREE=1`, **+3.6%** `G9_DFL_PEARL=1`)<br/>**Live GPU Paged CoW KV** (`G9_GL_KV_PAGED=1`, `4×` shared prefix, `0.44 ms` fork)<br/>**1× 16 GiB MI25 +31.7%** (`G9_GL_HOST_PREFETCH=1`) · **980K f16 / 3.46M `rotor4`** | **98.8–148.1 tok/s** MTP-3 + lookup (**+11.3%** `G9_NEMO_VER_GRP=1`, **+43.6%** `G9_NEMO_HBM_MTP=1`)<br/>**55.3% HBM2 experts @ 1M ctx** (`+5.08 GiB/card` via `KV_HOST`+`IK_Q8`+`PF_SLIM`)<br/>**2.16–2.18× faster** FP16 prefill (`529 tok/s` @ 75 W)<br/>*(grouped verify + compound HBM-MTP3 + grammar spec + AVX-512 `G9_CPU_TIER`)* | **41–42 tok/s** Qwen3.8-27B MTP (**324 tok/s** `pp2048`)<br/>**Nemotron-Cascade-3 30B-A3B** on 2× 16 GiB MI25 (**76.4 tok/s** plain · **148.7 tok/s** `W=8` spec, `0` diffs)<br/>**1.33×–3.08×** `IQ3_XXS`/`IQ2_S` LDS-LUT (`G9_MV_IQ_LDS=1`)<br/>**178.4 tok/s** Inkling `IQ3_S` prefill (`2.13×`) *(also 1× 16 GiB)* | **~$240–$300** for 2× MI25<br/>*(32 GiB HBM2 · 968 GB/s)*<br/>**1M ctx across all flagships** |
 
 ---
 
