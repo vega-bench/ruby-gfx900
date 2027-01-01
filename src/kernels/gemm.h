@@ -60,12 +60,16 @@ public:
     // Opt into the fused dequant-in-register v_pk_fma_f16 prefill GEMM (G9_GEMM_FUSED, default 0; gemm_f16_fused.inc).
     void set_fused(bool on) { fused_ = on; }
     void set_stream(hipStream_t s);   // the old one must be idle
-    // Exact sum of currently allocated transient DevBuf scratch bytes in Gemm.
+    // Exact sum of currently allocated transient DevBuf scratch bytes in Gemm (including managed rocBLAS workspace).
     size_t scratch_bytes() const;
+    // Peak transient DevBuf scratch bytes observed over the lifetime of this Gemm instance.
+    size_t peak_scratch_bytes() const { return peak_scratch_bytes_; }
+    // Configured rocBLAS workspace cap in bytes (0 = rocBLAS default).
+    size_t workspace_cap_bytes() const { return ws_cap_bytes_; }
     // Syncs active streams (if any scratch is allocated), frees all transient scratch DevBufs, resets schedule/slot
     // state, and returns the bytes freed. Subsequent GEMM/attn calls reallocate lazily with identical results.
     size_t release_scratch();
-    // Releases scratch automatically when G9_GEMM_TRANSIENT=1 is enabled.
+    // Releases scratch automatically when G9_GEMM_TRANSIENT=1 (or G9_VRAM_TIGHT=1) is enabled.
     void end_prefill();
     bool transient() const { return transient_; }
     bool single_slot() const { return single_slot_; }
@@ -91,8 +95,14 @@ private:
     const void * take(const Grp & g, bool trans, int & slot);   // the next matmul's fp16 weights: prefetched (slot) or dequantised here (-1)
     void run_i8(const Grp & g, const float * x, int64_t ldx, float * const * out, int nt);
     void dq_group(const Grp & g, void * dst, bool trans, hipStream_t s);
+    void ensure_workspace();
+    void note_scratch();
+    void grow_buf(DevBuf & b, size_t bytes, hipStream_t s);
     hipStream_t st_, sdq_ = nullptr;
     void * h_ = nullptr;           // rocblas_handle
+    DevBuf ws_buf_;                // capped rocBLAS workspace (G9_GEMM_WORKSPACE_MB / G9_VRAM_TIGHT)
+    size_t ws_cap_bytes_ = 0;
+    size_t peak_scratch_bytes_ = 0;
     DevBuf xh_, oh_;               // fp16 activation / output scratch
     DevBuf aq_, as_, ap_, ao_;
     DevBuf part_;                  // int8 path: split-K partials [ks][T][N] (k_mmq)

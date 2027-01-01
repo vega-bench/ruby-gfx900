@@ -192,6 +192,24 @@ CopyProbe make_probe_result(const DeviceScope & sc, double gibs_per_s, const std
 size_t device_free_bytes();
 size_t device_total_bytes();
 
+// G9_VRAM_AUDIT=1: lightweight per-device hipMemGetInfo delta telemetry (zero overhead when off).
+bool vram_audit_enabled();
+void vram_audit_mark(const char * tag, int dev = -1);
+void vram_audit_reset(int dev = -1);
+
+struct VramAuditScope {
+    const char * tag;
+    int dev;
+    explicit VramAuditScope(const char * label, int device = -1) : tag(label), dev(device) {
+        if (vram_audit_enabled()) vram_audit_mark(tag, dev);
+    }
+    ~VramAuditScope() {
+        if (vram_audit_enabled()) vram_audit_mark(tag, dev);
+    }
+    VramAuditScope(const VramAuditScope &) = delete;
+    VramAuditScope & operator=(const VramAuditScope &) = delete;
+};
+
 // True iff two distinct cards have bidirectional peer access (and G9_RS_P2P != 0).
 // Direct cross-GPU copies (hipMemcpyPeerAsync / hipMemcpyDefault) fault on ROCm when
 // only one card can reach the other's VRAM (e.g. asymmetric BAR size), so require both

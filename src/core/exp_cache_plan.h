@@ -912,6 +912,21 @@ struct ExpLayerMajorPlan {
 // ---- unified VRAM capacity & elastic prefill/KV coordination planner ----
 
 constexpr int VRAM_CAP_MAX_HOST_LAYERS = 256;
+constexpr int VRAM_CAP_MAX_WORKSPACE_MB = 512;
+constexpr size_t VRAM_CAP_AUTO_TIGHT_THRESHOLD = 2048ULL << 20;   // 2.0 GiB headroom floor for auto-tight
+
+// Explicit-override bitmask recorded by vram_cap_cfg_from() so vram_cap_apply_tight()
+// never overrides a knob the user explicitly configured (e.g. G9_GEMM_1SLOT=0).
+constexpr uint32_t VRAM_CAP_SET_GEMM_TRANSIENT  = 1u << 0;
+constexpr uint32_t VRAM_CAP_SET_GEMM_1SLOT      = 1u << 1;
+constexpr uint32_t VRAM_CAP_SET_GEMM_NOFUSE_FFN = 1u << 2;
+constexpr uint32_t VRAM_CAP_SET_GL_VISION_LAZY  = 1u << 3;
+constexpr uint32_t VRAM_CAP_SET_GL_SWA_KV       = 1u << 4;
+constexpr uint32_t VRAM_CAP_SET_NEMO_PF_SLIM    = 1u << 5;
+constexpr uint32_t VRAM_CAP_SET_RS_SHEXP        = 1u << 6;
+constexpr uint32_t VRAM_CAP_SET_Q4_SCRATCH_ALIAS = 1u << 7;
+constexpr uint32_t VRAM_CAP_SET_PCHUNK          = 1u << 8;
+constexpr uint32_t VRAM_CAP_SET_ROCBLAS_WS      = 1u << 9;
 
 struct VramCapCfg {
     bool gemm_transient = false; // G9_GEMM_TRANSIENT=1 (default 0): release Gemm prefill scratch after prefill
@@ -922,8 +937,24 @@ struct VramCapCfg {
     bool nemo_kv_host = false;   // G9_NEMO_KV_HOST=1 (default 0): offload NemoChonk KV cache to host RAM
     bool nemo_ik_q8 = false;     // G9_NEMO_IK_Q8=1 (default 0): quantize NemoChonk indexer keys to q8_0
     bool nemo_ik_host = false;   // G9_NEMO_IK_HOST=1 (default 0): offload NemoChonk indexer keys to host RAM
-    bool nemo_pf_slim = false;   // G9_NEMO_PF_SLIM=1 (default 0): slim NemoChonk prefill scratch buffers
+    bool nemo_pf_slim = false;   // G9_NEMO_PF_SLIM=1|2 (default 0): slim NemoChonk prefill scratch buffers
+    int nemo_pf_slim_level = 0;  // G9_NEMO_PF_SLIM level: 0=off (640 MiB), 1=slim (384 MiB), 2=ultra-slim (160 MiB)
     bool qsa_ip_q8 = false;      // G9_QSA_IP_Q8=1 (default 0): quantize Qwen4 QSA indexer projections/keys to q8_0
+
+    // Wave 25 unified auto-tight VRAM controls
+    bool vram_tight = false;         // G9_VRAM_TIGHT=1 (or activated via auto-tight)
+    bool vram_tight_auto = false;    // G9_VRAM_TIGHT=auto (auto-detect tight headroom)
+    bool vram_tight_explicit_off = false; // G9_VRAM_TIGHT=0|off (forbid auto-tight)
+    bool gemm_nofuse_ffn = false;    // G9_GL_GEMM_NOFUSE / G9_GEMM_NOFUSE_FFN (auto-ON when vram_tight)
+    bool qsa_ip_host = false;        // G9_QSA_IP_HOST=1 (off by default unless explicitly set)
+    bool q4_router_bf16 = true;      // G9_Q4_ROUTER_BF16 (default 1 on Qwen4)
+    bool q4_scratch_alias = false;   // G9_Q4_SCRATCH_ALIAS=1 (auto-ON when vram_tight)
+    bool rs_shexp = false;           // G9_RS_SHEXP (auto-ON when vram_tight)
+    bool ts_lm = true;               // G9_TS_LM (default 1 matching G9_GL_TS_LM)
+    int prefill_chunk_override = 0;  // G9_PCHUNK, or 256 when vram_tight and G9_PCHUNK unset
+    int rocblas_ws_mb = 0;           // G9_GEMM_WORKSPACE_MB: 0 = rocBLAS default, 8 when vram_tight
+
+    uint32_t explicit_mask = 0;      // VRAM_CAP_SET_* bits for user-specified overrides
 };
 
 inline bool vram_cap_ieq(const char * a, const char * b) {
@@ -946,6 +977,14 @@ inline bool vram_cap_parse_bool(const char * e) {
     return vram_cap_ieq(e, "true") || vram_cap_ieq(e, "on") || vram_cap_ieq(e, "yes");
 }
 
+inline int vram_cap_parse_nonneg_int(const char * e, int max_val) {
+    if (!e || !*e) return 0;
+    char * end = nullptr;
+    const long v = strtol(e, &end, 10);
+    if (end == e || *end != '\0' || v <= 0) return 0;
+    return (int) std::min<long>(v, max_val);
+}
+
 inline int vram_cap_parse_host_layers(const char * e) {
     if (!e || !*e) return 0;
     if (vram_cap_ieq(e, "auto")) return -1;
@@ -957,6 +996,33 @@ inline int vram_cap_parse_host_layers(const char * e) {
     return (int) std::min<long>(v, VRAM_CAP_MAX_HOST_LAYERS);
 }
 
+// Composes tight-VRAM defaults ONLY for knobs the user did not explicitly set.
+inline void vram_cap_apply_tight(VramCapCfg & c) {
+    c.vram_tight = true;
+    if (!(c.explicit_mask & VRAM_CAP_SET_GEMM_TRANSIENT))   c.gemm_transient = true;
+    if (!(c.explicit_mask & VRAM_CAP_SET_GEMM_1SLOT))       c.gemm_1slot = true;
+    if (!(c.explicit_mask & VRAM_CAP_SET_GEMM_NOFUSE_FFN))  c.gemm_nofuse_ffn = true;
+    if (!(c.explicit_mask & VRAM_CAP_SET_GL_VISION_LAZY))   c.gl_vision_lazy = true;
+    if (!(c.explicit_mask & VRAM_CAP_SET_GL_SWA_KV))        c.gl_swa_q8 = true;
+    if (!(c.explicit_mask & VRAM_CAP_SET_NEMO_PF_SLIM)) {
+        c.nemo_pf_slim = true;
+        if (c.nemo_pf_slim_level < 2) c.nemo_pf_slim_level = 2;
+    }
+    if (!(c.explicit_mask & VRAM_CAP_SET_RS_SHEXP))         c.rs_shexp = true;
+    if (!(c.explicit_mask & VRAM_CAP_SET_Q4_SCRATCH_ALIAS)) c.q4_scratch_alias = true;
+    if (!(c.explicit_mask & VRAM_CAP_SET_PCHUNK))           c.prefill_chunk_override = 256;
+    if (!(c.explicit_mask & VRAM_CAP_SET_ROCBLAS_WS))       c.rocblas_ws_mb = 8;
+}
+
+// Returns true when free VRAM headroom above weights is below threshold_bytes (default 2.0 GiB).
+// Returns false when free_bytes == 0 (offline/no-GPU estimation).
+inline bool vram_cap_should_auto_tight(size_t weights_bytes, size_t free_bytes,
+                                       size_t threshold_bytes = VRAM_CAP_AUTO_TIGHT_THRESHOLD) {
+    if (free_bytes == 0) return false;
+    if (weights_bytes >= free_bytes) return true;
+    return (free_bytes - weights_bytes) < threshold_bytes;
+}
+
 inline VramCapCfg vram_cap_cfg_from(const std::function<const char * (const char *)> & get) {
     VramCapCfg c;
     auto env = [&](const char * name) -> const char * {
@@ -964,16 +1030,77 @@ inline VramCapCfg vram_cap_cfg_from(const std::function<const char * (const char
         const char * e = get(name);
         return e && *e ? e : nullptr;
     };
-    if (const char * e = env("G9_GEMM_TRANSIENT")) c.gemm_transient = vram_cap_parse_bool(e);
-    if (const char * e = env("G9_GEMM_1SLOT"))     c.gemm_1slot     = vram_cap_parse_bool(e);
-    if (const char * e = env("G9_GL_VISION_LAZY")) c.gl_vision_lazy = vram_cap_parse_bool(e);
-    if (const char * e = env("G9_GL_SWA_KV"))      c.gl_swa_q8      = vram_cap_ieq(e, "q8_0");
+    if (const char * e = env("G9_GEMM_TRANSIENT")) {
+        c.gemm_transient = vram_cap_parse_bool(e);
+        c.explicit_mask |= VRAM_CAP_SET_GEMM_TRANSIENT;
+    }
+    if (const char * e = env("G9_GEMM_1SLOT")) {
+        c.gemm_1slot = vram_cap_parse_bool(e);
+        c.explicit_mask |= VRAM_CAP_SET_GEMM_1SLOT;
+    }
+    if (const char * e = env("G9_GEMM_NOFUSE_FFN")) {
+        c.gemm_nofuse_ffn = vram_cap_parse_bool(e);
+        c.explicit_mask |= VRAM_CAP_SET_GEMM_NOFUSE_FFN;
+    }
+    if (const char * e = env("G9_GL_GEMM_NOFUSE")) {
+        c.gemm_nofuse_ffn = vram_cap_parse_bool(e);
+        c.explicit_mask |= VRAM_CAP_SET_GEMM_NOFUSE_FFN;
+    }
+    if (const char * e = env("G9_GL_VISION_LAZY")) {
+        c.gl_vision_lazy = vram_cap_parse_bool(e);
+        c.explicit_mask |= VRAM_CAP_SET_GL_VISION_LAZY;
+    }
+    if (const char * e = env("G9_GL_SWA_KV")) {
+        c.gl_swa_q8 = vram_cap_ieq(e, "q8_0");
+        c.explicit_mask |= VRAM_CAP_SET_GL_SWA_KV;
+    }
     if (const char * e = env("G9_GL_HOST_LAYERS")) c.gl_host_layers = vram_cap_parse_host_layers(e);
     if (const char * e = env("G9_NEMO_KV_HOST"))   c.nemo_kv_host   = vram_cap_parse_bool(e);
     if (const char * e = env("G9_NEMO_IK_Q8"))     c.nemo_ik_q8     = vram_cap_parse_bool(e);
     if (const char * e = env("G9_NEMO_IK_HOST"))   c.nemo_ik_host   = vram_cap_parse_bool(e);
-    if (const char * e = env("G9_NEMO_PF_SLIM"))   c.nemo_pf_slim   = vram_cap_parse_bool(e);
+    if (const char * e = env("G9_NEMO_PF_SLIM")) {
+        char * end = nullptr;
+        const long v = strtol(e, &end, 10);
+        if (end != e && *end == '\0') {
+            c.nemo_pf_slim_level = v > 0 ? (int) std::min<long>(v, 2) : 0;
+            c.nemo_pf_slim = c.nemo_pf_slim_level > 0;
+        } else {
+            c.nemo_pf_slim = vram_cap_parse_bool(e);
+            c.nemo_pf_slim_level = c.nemo_pf_slim ? 1 : 0;
+        }
+        c.explicit_mask |= VRAM_CAP_SET_NEMO_PF_SLIM;
+    }
     if (const char * e = env("G9_QSA_IP_Q8"))      c.qsa_ip_q8      = vram_cap_parse_bool(e);
+    if (const char * e = env("G9_QSA_IP_HOST"))    c.qsa_ip_host    = vram_cap_parse_bool(e);
+    if (const char * e = env("G9_Q4_ROUTER_BF16")) c.q4_router_bf16 = vram_cap_parse_bool(e);
+    if (const char * e = env("G9_Q4_SCRATCH_ALIAS")) {
+        c.q4_scratch_alias = vram_cap_parse_bool(e);
+        c.explicit_mask |= VRAM_CAP_SET_Q4_SCRATCH_ALIAS;
+    }
+    if (const char * e = env("G9_RS_SHEXP")) {
+        c.rs_shexp = vram_cap_parse_bool(e);
+        c.explicit_mask |= VRAM_CAP_SET_RS_SHEXP;
+    }
+    if (const char * e = env("G9_TS_LM")) c.ts_lm = vram_cap_parse_bool(e);
+    if (const char * e = env("G9_PCHUNK")) {
+        c.prefill_chunk_override = vram_cap_parse_nonneg_int(e, 1 << 20);
+        c.explicit_mask |= VRAM_CAP_SET_PCHUNK;
+    }
+    if (const char * e = env("G9_GEMM_WORKSPACE_MB")) {
+        c.rocblas_ws_mb = vram_cap_parse_nonneg_int(e, VRAM_CAP_MAX_WORKSPACE_MB);
+        c.explicit_mask |= VRAM_CAP_SET_ROCBLAS_WS;
+    }
+    if (const char * e = env("G9_VRAM_TIGHT")) {
+        if (vram_cap_ieq(e, "auto")) {
+            c.vram_tight_auto = true;
+        } else if (vram_cap_parse_bool(e)) {
+            vram_cap_apply_tight(c);
+        } else {
+            c.vram_tight = false;
+            c.vram_tight_auto = false;
+            c.vram_tight_explicit_off = true;
+        }
+    }
     return c;
 }
 
@@ -987,6 +1114,59 @@ inline int vram_cap_gemm_slot_factor(const VramCapCfg & cfg) {
 
 inline int vram_cap_gemm_persistent_factor(const VramCapCfg & cfg) {
     return cfg.gemm_transient ? 0 : 1;
+}
+
+inline size_t vram_cap_spare_bytes(const VramCapCfg & cfg) {
+    return cfg.vram_tight ? (256ULL << 20) : (512ULL << 20);
+}
+
+inline size_t vram_cap_misc_bytes(const VramCapCfg & cfg) {
+    return cfg.vram_tight ? (192ULL << 20) : (384ULL << 20);
+}
+
+inline size_t vram_cap_nemo_margin_bytes(const VramCapCfg & cfg) {
+    if (cfg.nemo_pf_slim_level >= 2) return 160ULL << 20;
+    if (cfg.nemo_pf_slim || cfg.nemo_pf_slim_level == 1) return 384ULL << 20;
+    return 640ULL << 20;
+}
+
+inline int vram_cap_adaptive_chunk(int requested_chunk, const VramCapCfg & cfg, size_t headroom_bytes = SIZE_MAX) {
+    if (cfg.explicit_mask & VRAM_CAP_SET_PCHUNK) {
+        return cfg.prefill_chunk_override > 0 ? cfg.prefill_chunk_override : requested_chunk;
+    }
+    if (cfg.prefill_chunk_override > 0) return std::min(requested_chunk, cfg.prefill_chunk_override);
+    if (cfg.vram_tight) return std::min(requested_chunk, 256);
+    if (headroom_bytes < (1536ULL << 20)) return std::min(requested_chunk, 256);
+    if (headroom_bytes < (2560ULL << 20)) return std::min(requested_chunk, 512);
+    return requested_chunk;
+}
+
+// Export non-overriding env vars (overwrite=0) when auto-tight activates so engine constructors
+// (Qwen35, Glimmer, NemoChonk, Gemm) immediately inherit the exact same tight configuration.
+inline void vram_cap_export_tight_env(const VramCapCfg & cfg) {
+    if (!cfg.vram_tight) return;
+    auto put_if = [](const char * name, const char * val, bool cond) {
+        if (cond) (void) setenv(name, val, 0);
+    };
+    put_if("G9_GEMM_TRANSIENT", "1", cfg.gemm_transient && !(cfg.explicit_mask & VRAM_CAP_SET_GEMM_TRANSIENT));
+    put_if("G9_GEMM_1SLOT", "1", cfg.gemm_1slot && !(cfg.explicit_mask & VRAM_CAP_SET_GEMM_1SLOT));
+    put_if("G9_GEMM_NOFUSE_FFN", "1", cfg.gemm_nofuse_ffn && !(cfg.explicit_mask & VRAM_CAP_SET_GEMM_NOFUSE_FFN));
+    put_if("G9_GL_GEMM_NOFUSE", "1", cfg.gemm_nofuse_ffn && !(cfg.explicit_mask & VRAM_CAP_SET_GEMM_NOFUSE_FFN));
+    put_if("G9_GL_VISION_LAZY", "1", cfg.gl_vision_lazy && !(cfg.explicit_mask & VRAM_CAP_SET_GL_VISION_LAZY));
+    put_if("G9_GL_SWA_KV", "q8_0", cfg.gl_swa_q8 && !(cfg.explicit_mask & VRAM_CAP_SET_GL_SWA_KV));
+    if (cfg.nemo_pf_slim && !(cfg.explicit_mask & VRAM_CAP_SET_NEMO_PF_SLIM)) {
+        (void) setenv("G9_NEMO_PF_SLIM", cfg.nemo_pf_slim_level >= 2 ? "2" : "1", 0);
+    }
+    put_if("G9_RS_SHEXP", "1", cfg.rs_shexp && !(cfg.explicit_mask & VRAM_CAP_SET_RS_SHEXP));
+    put_if("G9_Q4_SCRATCH_ALIAS", "1", cfg.q4_scratch_alias && !(cfg.explicit_mask & VRAM_CAP_SET_Q4_SCRATCH_ALIAS));
+    if (cfg.prefill_chunk_override > 0 && !(cfg.explicit_mask & VRAM_CAP_SET_PCHUNK)) {
+        const std::string s = std::to_string(cfg.prefill_chunk_override);
+        (void) setenv("G9_PCHUNK", s.c_str(), 0);
+    }
+    if (cfg.rocblas_ws_mb > 0 && !(cfg.explicit_mask & VRAM_CAP_SET_ROCBLAS_WS)) {
+        const std::string s = std::to_string(cfg.rocblas_ws_mb);
+        (void) setenv("G9_GEMM_WORKSPACE_MB", s.c_str(), 0);
+    }
 }
 
 struct VramElasticTarget {

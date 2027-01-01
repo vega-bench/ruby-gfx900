@@ -28,6 +28,69 @@ size_t device_total_bytes() {
     return t;
 }
 
+namespace {
+constexpr int kVramAuditMaxDevs = 16;
+struct VramAuditState {
+    std::mutex mu;
+    bool has_prev[kVramAuditMaxDevs] = {};
+    size_t prev_used[kVramAuditMaxDevs] = {};
+};
+VramAuditState & vram_audit_state() {
+    static VramAuditState s;
+    return s;
+}
+} // namespace
+
+bool vram_audit_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("G9_VRAM_AUDIT");
+        return e && *e && atoi(e) != 0;
+    }();
+    return on;
+}
+
+void vram_audit_reset(int dev) {
+    if (!vram_audit_enabled()) return;
+    VramAuditState & st = vram_audit_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    if (dev < 0) {
+        for (int i = 0; i < kVramAuditMaxDevs; ++i) {
+            st.has_prev[i] = false;
+            st.prev_used[i] = 0;
+        }
+    } else if (dev < kVramAuditMaxDevs) {
+        st.has_prev[dev] = false;
+        st.prev_used[dev] = 0;
+    }
+}
+
+void vram_audit_mark(const char * tag, int dev) {
+    if (!vram_audit_enabled()) return;
+    DeviceScope sc(dev, "vram-audit");
+    if (!sc.ok) return;
+    size_t free_b = 0, total_b = 0;
+    if (hipMemGetInfo(&free_b, &total_b) != hipSuccess) {
+        (void) hipGetLastError();
+        sc.restore();
+        return;
+    }
+    const int card = sc.dev;
+    sc.restore();
+    const size_t used_b = total_b >= free_b ? (total_b - free_b) : 0;
+    double delta_mib = 0.0;
+    if (card >= 0 && card < kVramAuditMaxDevs) {
+        VramAuditState & st = vram_audit_state();
+        std::lock_guard<std::mutex> lk(st.mu);
+        if (st.has_prev[card]) {
+            delta_mib = ((double) used_b - (double) st.prev_used[card]) / 1048576.0;
+        }
+        st.prev_used[card] = used_b;
+        st.has_prev[card] = true;
+    }
+    fprintf(stderr, "[vram-audit] card %d | %s: used=%.1f MiB (delta=%+.1f MiB) | free=%.1f / %.1f MiB\n",
+            card, tag ? tag : "", used_b / 1048576.0, delta_mib, free_b / 1048576.0, total_b / 1048576.0);
+}
+
 // "gfx908:sramecc+:xnack-" / "gfx906" / "gfx90a:xnack-:sramecc-": the arch token, then the features in any order. A
 // feature the driver did not state stays unknown: it is left out of the target string, not reported as off.
 static void parse_target(const std::string & raw, DeviceCaps & c) {

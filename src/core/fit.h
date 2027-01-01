@@ -73,6 +73,7 @@ struct FitCards {
     std::vector<int> split_cuts;      // layer split: the stages' first layers from the second stage on; else empty
     std::vector<int> devs;            // the card of each rank or stage, as listed
     int n_layer = 0;                  // layer split: trunk layers
+    bool auto_tight = false;          // true when G9_VRAM_TIGHT auto-tight mode activated during planning
     int n_ranks() const { return (int) std::max(devs.size(), c.size()); }
     std::string layers(const FitCard & x) const;   // layer split: "[0, 16)", the layers x holds; else ""
     int tight(int n_slots) const;     // the card with the least room (ties: the first)

@@ -3,6 +3,7 @@
 // gemm_i8.hip; shared internals in gemm_common.cuh). The per-type value formulas are ggml's dequantize_row_*
 // (ggml-quants.c, MIT), one 32-weight sub-block a thread.
 #include "gemm_common.cuh"
+#include "exp_cache_plan.h"
 #include <rocblas/rocblas.h>
 #include <mutex>
 #include <set>
@@ -515,11 +516,14 @@ Gemm::Gemm(hipStream_t s, bool own_queue) : st_(s) {
 #endif
     const char * fused = getenv("G9_GEMM_FUSED");
     fused_ = fused && *fused && strcmp(fused, "0") != 0;
-    const char * tr = getenv("G9_GEMM_TRANSIENT");
-    transient_ = tr && *tr && atoi(tr) != 0;
-    const char * s1 = getenv("G9_GEMM_1SLOT");
-    single_slot_ = s1 && *s1 && atoi(s1) != 0;
+    const VramCapCfg vcap = vram_cap_cfg();
+    transient_ = vcap.gemm_transient;
+    single_slot_ = vcap.gemm_1slot;
     pipe_ = getenv("G9_GEMM_SYNC") == nullptr && !prof_ && !single_slot_;
+    if (vcap.rocblas_ws_mb > 0) {
+        ws_cap_bytes_ = (size_t) vcap.rocblas_ws_mb << 20;
+        ensure_workspace();
+    }
     {
 #ifdef G9_GFX900
         static const int dq_cus_def = 16;
@@ -540,7 +544,26 @@ void Gemm::set_stream(hipStream_t s) {
 }
 
 size_t Gemm::scratch_bytes() const {
-    return xh_.n + oh_.n + aq_.n + as_.n + ap_.n + ao_.n + part_.n + qx_.n + qh_.n + slot_[0].n + slot_[1].n;
+    return xh_.n + oh_.n + aq_.n + as_.n + ap_.n + ao_.n + part_.n + qx_.n + qh_.n + slot_[0].n + slot_[1].n + ws_buf_.n;
+}
+
+void Gemm::note_scratch() {
+    const size_t cur = scratch_bytes();
+    if (cur > peak_scratch_bytes_) peak_scratch_bytes_ = cur;
+}
+
+void Gemm::ensure_workspace() {
+    if (ws_cap_bytes_ == 0 || ws_buf_.p != nullptr || !h_) return;
+    ws_buf_.alloc(ws_cap_bytes_);
+    G9_RB(rocblas_set_workspace((rocblas_handle) h_, ws_buf_.p, ws_cap_bytes_));
+    note_scratch();
+}
+
+void Gemm::grow_buf(DevBuf & b, size_t bytes, hipStream_t s) {
+    if (b.n >= bytes) return;
+    G9_CK(hipStreamSynchronize(s));
+    b.alloc(bytes);
+    note_scratch();
 }
 
 size_t Gemm::release_scratch() {
@@ -548,6 +571,8 @@ size_t Gemm::release_scratch() {
     if (freed > 0) {
         if (st_) G9_CK(hipStreamSynchronize(st_));
         if (sdq_) G9_CK(hipStreamSynchronize(sdq_));
+        if (h_ && ws_buf_.p) (void) rocblas_set_workspace((rocblas_handle) h_, nullptr, 0);
+        ws_buf_.release();
         xh_.release();
         oh_.release();
         aq_.release();
@@ -566,6 +591,9 @@ size_t Gemm::release_scratch() {
     cur_.clear();
     pos_ = 0;
     off_ = false;
+    if (freed > 0 && vram_audit_enabled()) {
+        vram_audit_mark("gemm.release_scratch");
+    }
     return freed;
 }
 
@@ -577,15 +605,14 @@ Gemm::~Gemm() {
     if (getenv("G9_GEMM_SKINNY_TRACE")) {
         std::fprintf(stderr, "gemm: fused skinny launches %llu\n", skinny_dispatches_);
     }
+    if (vram_audit_enabled() && peak_scratch_bytes_ > 0) {
+        std::fprintf(stderr, "[vram-audit] gemm: peak_scratch=%.1f MiB (idle=%.1f MiB, ws_cap=%.1f MiB)\n",
+                     peak_scratch_bytes_ / 1048576.0, scratch_bytes() / 1048576.0, ws_cap_bytes_ / 1048576.0);
+    }
+    if (h_ && ws_buf_.p) (void) rocblas_set_workspace((rocblas_handle) h_, nullptr, 0);
     if (h_) rocblas_destroy_handle((rocblas_handle) h_);
     for (int i = 0; i < 2; ++i) { (void) hipEventDestroy(ev_dq_[i]); (void) hipEventDestroy(ev_mm_[i]); }
     if (sdq_) (void) hipStreamDestroy(sdq_);
-}
-
-static void grow(DevBuf & b, size_t bytes, hipStream_t s) {
-    if (b.n >= bytes) return;
-    G9_CK(hipStreamSynchronize(s));
-    b.alloc(bytes);
 }
 
 size_t Gemm::Grp::bytes() const {
@@ -639,6 +666,7 @@ void Gemm::prefetch(int i) {
     if (slot_[s].n < bytes) {   // grow: both streams idle first
         G9_CK(hipStreamSynchronize(st_)); G9_CK(hipStreamSynchronize(sdq_));
         slot_[s].alloc(bytes);
+        note_scratch();
     }
     G9_CK(hipStreamWaitEvent(sdq_, ev_mm_[s], 0));
     dq_group(g, slot_[s].p, true, sdq_);
@@ -658,7 +686,7 @@ const void * Gemm::take(const Grp & g, bool trans, int & slot) {
     }
     // off the schedule (first chunk, or a different order): dequantise here into slot 0, no more prefetch this chunk
     if (!off_) { off_ = true; if (pipe_ && sdq_) G9_CK(hipStreamSynchronize(sdq_)); slot_pos_[0] = slot_pos_[1] = -1; }
-    grow(slot_[0], g.bytes(), st_);
+    grow_buf(slot_[0], g.bytes(), st_);
     dq_group(g, slot_[0].p, trans, st_);
     return slot_[0].p;
 }
@@ -841,8 +869,9 @@ void Gemm::run_multi(const DevMat * const * W, int nw, const float * x, int64_t 
             return;
         }
     }
-    grow(xh_, (size_t) nt * K * 2, st_);
-    if (!f32out) grow(oh_, (size_t) nt * N * 2, st_);
+    ensure_workspace();
+    grow_buf(xh_, (size_t) nt * K * 2, st_);
+    if (!f32out) grow_buf(oh_, (size_t) nt * N * 2, st_);
     hipEvent_t e0 = nullptr, e1 = nullptr, e2 = nullptr;
     if (prof_) { G9_CK(hipEventCreate(&e0)); G9_CK(hipEventCreate(&e1)); G9_CK(hipEventCreate(&e2)); G9_CK(hipEventRecord(e0, st_)); }
     const int64_t nx = (int64_t) nt * K;
@@ -862,7 +891,7 @@ void Gemm::run_multi(const DevMat * const * W, int nw, const float * x, int64_t 
     else if (const int64_t kc = gemm_kc(); kc > 0 && !gemm_f16(K) && K > kc && K % kc == 0 && (nw == 1 || gemm_kcg()) && !notrans) {
         const int nc = (int) (K / kc);
         const int64_t ps = (int64_t) nt * N;
-        if (nw == 1) grow(oh_, (size_t) nc * ps * 2, st_);
+        if (nw == 1) grow_buf(oh_, (size_t) nc * ps * 2, st_);
         if (nw > 1) {
             SplitOut so{};
             so.n = nw; so.c0[0] = 0;
@@ -985,6 +1014,7 @@ void Gemm::run_multi_h(const DevMat * const * W, int nw, const void * x, void * 
             return;
         }
     }
+    ensure_workspace();
     int slot = -1;
     const __half * wp = (const __half *) take(g, true, slot), * xh = (const __half *) x;
     const uint16_t ah = 0x3C00, bh = 0;
@@ -1004,13 +1034,13 @@ void Gemm::run_multi_h(const DevMat * const * W, int nw, const void * x, void * 
         else g_nn_refused.add(N, nt, K);   // not for this shape (or this ROCm / GPU): it falls back below, the others keep it
     }
     const bool use_nt = !ran_nn_sol && !ch && (x_trans || wants_nt_h(N, K, nt));
-    if (ch) grow(oh_, (size_t) nc * ps * 2, st_);
+    if (ch) grow_buf(oh_, (size_t) nc * ps * 2, st_);
     if (ran_nn_sol) {
         // already executed above
     } else if (use_nt) {
         const void * xb = xh;
         if (!x_trans) {
-            grow(xh_, (size_t) nt * K * 2, st_);
+            grow_buf(xh_, (size_t) nt * K * 2, st_);
             h_trans(xh, xh_.p, nt, (int) K, st_);
             xb = xh_.p;
         }
@@ -1034,14 +1064,14 @@ void Gemm::run_multi_h(const DevMat * const * W, int nw, const void * x, void * 
 void Gemm::run_i8(const Grp & g, const float * x, int64_t ldx, float * const * out, int nt) {
     const int64_t N = g.N(), K = g.w[0]->L.K;
     const size_t xqb = (size_t) nt * K, xdb = (size_t) nt * (K / 32) * 4, xsb = g.mn ? (size_t) nt * (K / 16) * 4 : 0;
-    grow(qx_, xqb + xdb + xsb + 64, st_);
+    grow_buf(qx_, xqb + xdb + xsb + 64, st_);
     int8_t * xq = qx_.as<int8_t>();
     float * xd = (float *) (xq + xqb), * xs = g.mn ? (float *) ((uint8_t *) xd + xdb) : nullptr;
     hipEvent_t e0 = nullptr, e1 = nullptr, e2 = nullptr;
     if (prof_) { G9_CK(hipEventCreate(&e0)); G9_CK(hipEventCreate(&e1)); G9_CK(hipEventCreate(&e2)); G9_CK(hipEventRecord(e0, st_)); }
     const int64_t nb = (int64_t) nt * (K / 32);
     if (xjoin) {
-        grow(qh_, (xqb + xdb + xsb) / 2 + 64, st_);
+        grow_buf(qh_, (xqb + xdb + xsb) / 2 + 64, st_);
         int8_t * hq = qh_.as<int8_t>();
         float * hd = (float *) (hq + xqb / 2), * hs = g.mn ? (float *) ((uint8_t *) hd + xdb / 2) : nullptr;
         gemm_i8_qx(x, K / 2, K / 2, nb / 2, hq, hd, hs, st_);
@@ -1064,7 +1094,7 @@ void Gemm::run_i8(const Grp & g, const float * x, int64_t ldx, float * const * o
         prefetch(i + 1);
     } else {
         if (!off_) { off_ = true; if (pipe_ && sdq_) G9_CK(hipStreamSynchronize(sdq_)); slot_pos_[0] = slot_pos_[1] = -1; }
-        grow(slot_[0], g.bytes(), st_);
+        grow_buf(slot_[0], g.bytes(), st_);
         dq_group(g, slot_[0].p, true, st_);
         wp = slot_[0].p;
     }
@@ -1101,7 +1131,7 @@ void Gemm::run_i8(const Grp & g, const float * x, int64_t ldx, float * const * o
         if (ks > 1) { const int spl = (nsl + ks - 1) / ks; kc = spl * 128; ks = (nsl + spl - 1) / spl; }
     }
     float * part = nullptr;
-    if (ks > 1) { grow(part_, (size_t) ks * nt * N * 4, st_); part = part_.as<float>(); }
+    if (ks > 1) { grow_buf(part_, (size_t) ks * nt * N * 4, st_); part = part_.as<float>(); }
     const dim3 grk(gr.x, gr.y, (unsigned) ks);
     if (g.v3) {
         const int8_t * wsi = (const int8_t *) (ws + (g.mn ? (size_t) N * (K / 16) : 0));
@@ -1114,6 +1144,7 @@ void Gemm::run_i8(const Grp & g, const float * x, int64_t ldx, float * const * o
     }
     if (part) gemm_i8_mmq_red(part, ks, (int) N, nt, so, st_);
     if (g.mn) {   // + sum_k16 wm[n][k16] xs[t][k16], per affine member
+        ensure_workspace();
         rocblas_handle h = (rocblas_handle) h_;
         const float one = 1.0f;
         for (int j = 0; j < g.n; ++j) {
@@ -1345,12 +1376,13 @@ void Gemm::attn(const float * q, const void * kc, const void * vc, const float *
         return;
     }
 #endif
+    ensure_workspace();
     static const size_t budget = (getenv("G9_ATTN_PF_MB") ? atoll(getenv("G9_ATTN_PF_MB")) : 512) << 20;   // S + P bytes
     int tb = (int) std::min<int64_t>(nt, std::max<int64_t>(1, (int64_t) (budget / ((size_t) G * nkmax * 6))));
-    grow(aq_, (size_t) G * tb * hd * 2, st_);
-    grow(as_, (size_t) G * tb * nkmax * 4, st_);
-    grow(ap_, (size_t) G * tb * nkmax * 2, st_);
-    grow(ao_, (size_t) G * tb * hd * 4, st_);
+    grow_buf(aq_, (size_t) G * tb * hd * 2, st_);
+    grow_buf(as_, (size_t) G * tb * nkmax * 4, st_);
+    grow_buf(ap_, (size_t) G * tb * nkmax * 2, st_);
+    grow_buf(ao_, (size_t) G * tb * hd * 4, st_);
     rocblas_handle h = (rocblas_handle) h_;
     const float one = 1.0f, zero = 0.0f;
     for (int g = 0; g < n_head_kv; ++g)
