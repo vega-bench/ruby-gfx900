@@ -375,7 +375,8 @@ static bool test_verify_n_bitexact(Cascade &m, const std::vector<int32_t> &seed,
            full_k_diffs == 0 && state_eq;
 }
 
-static bool bench_lookup_spec(Cascade &m, Text &tx, int steps, int max_k) {
+static bool bench_lookup_spec(Cascade &m, Text &tx, int steps, int max_k, double *out_plain_tok_s = nullptr,
+                              double *out_spec_tok_s = nullptr) {
     max_k = std::max(2, std::min(max_k, m.spec_max()));
     const std::string code_block =
         "struct ServerConfig {\n"
@@ -470,6 +471,10 @@ static bool bench_lookup_spec(Cascade &m, Text &tx, int steps, int max_k) {
     }
     const double spec_sec = seconds(t1);
     const double spec_tok_s = spec_ids.size() > 1 ? double(spec_ids.size() - 1) / spec_sec : 0.0;
+    if (out_plain_tok_s)
+        *out_plain_tok_s = plain_tok_s;
+    if (out_spec_tok_s)
+        *out_spec_tok_s = spec_tok_s;
 
     const bool exact = (plain_ids == spec_ids);
     const double mean_accept = verify_calls > 0 ? double(spec_ids.size() - 1) / double(verify_calls) : 0.0;
@@ -503,6 +508,154 @@ static void print_vram_cards(const Cascade &m) {
         (void)hipSetDevice(prev);
 }
 
+struct ScopedEnvVar {
+    std::string key;
+    bool had = false;
+    std::string prev;
+    explicit ScopedEnvVar(const char *k) : key(k) {
+        const char *v = getenv(k);
+        if (v) {
+            had = true;
+            prev = v;
+        }
+    }
+    void set(const char *v) {
+        if (v)
+            setenv(key.c_str(), v, 1);
+        else
+            unsetenv(key.c_str());
+    }
+    ~ScopedEnvVar() {
+        if (had)
+            setenv(key.c_str(), prev.c_str(), 1);
+        else
+            unsetenv(key.c_str());
+    }
+};
+
+static double compute_kl(const std::vector<float> &ref, const std::vector<float> &act, double &max_abs_diff) {
+    const int a = int(std::max_element(ref.begin(), ref.end()) - ref.begin());
+    const int b = int(std::max_element(act.begin(), act.end()) - act.begin());
+    double p = 0.0, q = 0.0, s = 0.0;
+    max_abs_diff = 0.0;
+    for (size_t j = 0; j < ref.size(); ++j) {
+        const double u = double(ref[j]) - double(ref[size_t(a)]);
+        const double v = double(act[j]) - double(act[size_t(b)]);
+        p += std::exp(u);
+        q += std::exp(v);
+        s += std::exp(u) * (u - v);
+        max_abs_diff = std::max(max_abs_diff, std::fabs(double(ref[j]) - double(act[j])));
+    }
+    return s / p + std::log(q / p);
+}
+
+static bool test_rsplit_check(GGUFFile &f, Text &tx, const std::vector<int32_t> &tokens, int ctxSize, int bench_steps,
+                              int max_k, const std::string &devs_str, bool run_rotor4) {
+    ScopedEnvVar e_split("G9_SPLIT");
+    ScopedEnvVar e_rsplit("G9_RSPLIT");
+    ScopedEnvVar e_graph("G9_CASCADE_GRAPH");
+    ScopedEnvVar e_kv("G9_KV");
+
+    const std::string init_kv = e_kv.had ? e_kv.prev : "f16";
+    const int parity_steps = 32;
+
+    std::vector<int32_t> ref_ids, rs_ids;
+    std::vector<float> ref_logits0(CASCADE_N_VOCAB), rs_logits0(CASCADE_N_VOCAB);
+    double split_plain = 0.0, split_spec = 0.0, split_greedy = 0.0;
+    double rsplit_plain = 0.0, rsplit_spec = 0.0, rsplit_greedy = 0.0;
+
+    auto run_greedy = [&](Cascade &m, std::vector<int32_t> &out_ids, std::vector<float> &out_l0, double &tok_s) {
+        std::vector<float> logits(size_t(m.n_vocab()));
+        m.reset();
+        m.prefill(tokens);
+        m.logits_to_host(logits.data());
+        out_l0 = logits;
+        out_ids.clear();
+        // Warm up 1 graphed decode step before timing, or measure full sequence cleanly.
+        auto t0 = Clock::now();
+        for (int i = 0; i < parity_steps; ++i) {
+            const int32_t id = int32_t(std::max_element(logits.begin(), logits.end()) - logits.begin());
+            out_ids.push_back(id);
+            m.decode(id);
+            m.logits_to_host(logits.data());
+        }
+        tok_s = double(parity_steps) / seconds(t0);
+    };
+
+    // Phase 1: Reference pipeline split (G9_SPLIT=<devs_str>).
+    printf("=== Phase 1: Reference G9_SPLIT=%s (kv=%s) ===\n", devs_str.c_str(), init_kv.c_str());
+    e_rsplit.set(nullptr);
+    e_split.set(devs_str.c_str());
+    e_graph.set("1");
+    bool ok = true;
+    {
+        Cascade ref(f, ctxSize);
+        print_vram_cards(ref);
+        run_greedy(ref, ref_ids, ref_logits0, split_greedy);
+        ok = bench_lookup_spec(ref, tx, bench_steps, max_k, &split_plain, &split_spec) && ok;
+    }
+
+    // Phase 2: Parallel tensor-split (G9_RSPLIT=<devs_str>).
+    printf("\n=== Phase 2: Parallel G9_RSPLIT=%s (kv=%s) ===\n", devs_str.c_str(), init_kv.c_str());
+    e_split.set(nullptr);
+    e_rsplit.set(devs_str.c_str());
+    e_graph.set("1");
+    {
+        Cascade rs(f, ctxSize);
+        if (!rs.is_rsplit()) {
+            printf("rsplit_check FAIL: expected is_rsplit() == true\n");
+            return false;
+        }
+        printf("Cascade mode=rsplit ranks=%d rs_lm=%d kv=%s\n", rs.n_stages(), rs.rs_lm_sharded() ? 1 : 0,
+               cascade_kv_name(rs.kv_type()));
+        print_vram_cards(rs);
+
+        run_greedy(rs, rs_ids, rs_logits0, rsplit_greedy);
+        double max_abs_diff = 0.0;
+        const double kl = compute_kl(ref_logits0, rs_logits0, max_abs_diff);
+        int top1_hits = 0;
+        for (int i = 0; i < parity_steps; ++i)
+            top1_hits += (ref_ids[size_t(i)] == rs_ids[size_t(i)]);
+        const bool parity_ok = std::isfinite(kl) && kl < 1e-4 && top1_hits == parity_steps;
+        printf("rsplit_parity: top1=%d/%d KL=%.6g max_abs_diff=%.6g greedy_split=%.2f greedy_rsplit=%.2f tok/s "
+               "(speedup=%.3fx)\n",
+               top1_hits, parity_steps, kl, max_abs_diff, split_greedy, rsplit_greedy,
+               split_greedy > 0 ? rsplit_greedy / split_greedy : 0.0);
+        ok = parity_ok && ok;
+
+        ok = compare(rs, tokens) && ok;
+        ok = test_graph_parity(rs, tokens) && ok;
+        ok = test_verify_n_bitexact(rs, tokens, max_k) && ok;
+        ok = bench_lookup_spec(rs, tx, bench_steps, max_k, &rsplit_plain, &rsplit_spec) && ok;
+
+        printf("rsplit_speedup: plain %.2f -> %.2f tok/s (%.3fx), spec %.2f -> %.2f tok/s (%.3fx)\n", split_plain,
+               rsplit_plain, split_plain > 0 ? rsplit_plain / split_plain : 0.0, split_spec, rsplit_spec,
+               split_spec > 0 ? rsplit_spec / split_spec : 0.0);
+    }
+
+    // Phase 3: G9_RSPLIT + G9_KV=rotor4 validation (unless already tested or disabled).
+    if (run_rotor4 && init_kv != "rotor4") {
+        printf("\n=== Phase 3: Parallel G9_RSPLIT=%s (kv=rotor4) ===\n", devs_str.c_str());
+        e_split.set(nullptr);
+        e_rsplit.set(devs_str.c_str());
+        e_kv.set("rotor4");
+        e_graph.set("1");
+        {
+            Cascade rs_r4(f, ctxSize);
+            printf("Cascade mode=rsplit ranks=%d rs_lm=%d kv=%s\n", rs_r4.n_stages(), rs_r4.rs_lm_sharded() ? 1 : 0,
+                   cascade_kv_name(rs_r4.kv_type()));
+            print_vram_cards(rs_r4);
+            ok = compare(rs_r4, tokens) && ok;
+            ok = test_graph_parity(rs_r4, tokens) && ok;
+            ok = test_verify_n_bitexact(rs_r4, tokens, max_k) && ok;
+            ok = bench_lookup_spec(rs_r4, tx, bench_steps, max_k) && ok;
+        }
+    }
+
+    printf("cascade3_rsplit_check=%s\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 int main(int argc, char **argv) try {
     setbuf(stdout, nullptr);
     if (argc < 2) {
@@ -510,14 +663,20 @@ int main(int argc, char **argv) try {
                 "usage:\n"
                 "  %s <model.gguf>                         (state compare + llama.cpp KLD + rewind)\n"
                 "  %s <model.gguf> <ctx_int>               (needle-in-a-haystack)\n"
-                "  %s <model.gguf> --spec|--check-n [--ctx N] [--steps N] [--max-k K]\n",
-                argv[0], argv[0], argv[0]);
+                "  %s <model.gguf> --spec|--check-n [--ctx N] [--steps N] [--max-k K]\n"
+                "  %s <model.gguf> --rsplit-check [--devs 0,1] [--ctx N] [--steps N] [--max-k K] [--no-rotor4]\n",
+                argv[0], argv[0], argv[0], argv[0]);
         return 2;
     }
 
     const char *model_path = argv[1];
     bool spec_mode = false;
+    bool rsplit_check_mode = false;
+    bool run_rotor4 = true;
     bool needle_mode = false;
+    std::string devs_str = "0,1";
+    if (const char *rs_env = getenv("G9_RSPLIT"); rs_env && *rs_env)
+        devs_str = rs_env;
     int ctxSize = 512;
     int bench_steps = 64;
     int max_k = Cascade::spec_max_cols;
@@ -531,6 +690,14 @@ int main(int argc, char **argv) try {
                 spec_mode = true;
                 if (ctxSize == 512)
                     ctxSize = 1024;
+            } else if (!strcmp(argv[i], "--rsplit-check")) {
+                rsplit_check_mode = true;
+                if (ctxSize == 512)
+                    ctxSize = 1024;
+            } else if (!strcmp(argv[i], "--devs") && i + 1 < argc) {
+                devs_str = argv[++i];
+            } else if (!strcmp(argv[i], "--no-rotor4")) {
+                run_rotor4 = false;
             } else if (!strcmp(argv[i], "--ctx") && i + 1 < argc) {
                 ctxSize = std::stoi(argv[++i]);
             } else if (!strcmp(argv[i], "--steps") && i + 1 < argc) {
@@ -548,13 +715,18 @@ int main(int argc, char **argv) try {
     f.open(model_path);
     Text tx(model_path);
     auto tokens = tx.tokenize("The capital of France is", true, true);
+
+    if (rsplit_check_mode)
+        return test_rsplit_check(f, tx, tokens, ctxSize, bench_steps, max_k, devs_str, run_rotor4) ? 0 : 1;
+
     Cascade m(f, ctxSize);
 
     if (needle_mode)
         return needle(m, tx, ctxSize);
 
     if (spec_mode) {
-        printf("Cascade stages=%d devices=", m.n_stages());
+        printf("Cascade mode=%s stages=%d rs_lm=%d kv=%s devices=", m.is_rsplit() ? "rsplit" : "split", m.n_stages(),
+               m.rs_lm_sharded() ? 1 : 0, cascade_kv_name(m.kv_type()));
         auto devs = m.devices();
         for (size_t i = 0; i < devs.size(); ++i)
             printf("%s%d", i ? "," : "", devs[i]);

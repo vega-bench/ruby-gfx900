@@ -6,14 +6,19 @@
 #include "kv_rotor.h"
 #include "model.h"
 #include "planner.h"
+#include "repack.h"
 #include "upload.h"
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <hip/hip_fp16.h>
+#include <mutex>
 #include <sstream>
+#include <thread>
 #include <type_traits>
 
 namespace g9 {
@@ -56,12 +61,109 @@ const char *cascade_split_env() {
     return (e && *e) ? e : nullptr;
 }
 
-// One 64-lane wave per reduction on gfx900/gfx906.
-__device__ float sum64(float a) {
-    for (int j = 32; j; j >>= 1)
-        a += __shfl_xor(a, j, 64);
-    return a;
+const char *cascade_rsplit_env() {
+    const char *e = getenv("G9_RSPLIT");
+    return (e && *e) ? e : nullptr;
 }
+
+bool cascade_fuse_norm_env() {
+    const char *e = getenv("G9_NO_FUSE");
+    return !(e && *e && atoi(e) != 0);
+}
+
+// Persistent worker pool for ranks 1..R-1 (rank 0 runs on the caller thread).
+// Used for non-graphed RSPLIT passes (prefill, verify_n K>=2, G9_CASCADE_GRAPH=0, host_sync) so all ranks
+// execute every layer concurrently without deadlocking at CommN allreduces or MoE group syncs.
+class RsPool {
+    std::vector<std::thread> workers_;
+    std::mutex mu_;
+    std::condition_variable cv_go_, cv_done_;
+    std::function<void(int)> fn_;
+    std::vector<std::exception_ptr> errs_;
+    int n_ranks_ = 1;
+    uint64_t gen_ = 0;
+    int pending_ = 0;
+    bool stop_ = false;
+
+  public:
+    explicit RsPool(int n_ranks) : errs_(size_t(std::max(1, n_ranks))), n_ranks_(n_ranks) {
+        for (int r = 1; r < n_ranks_; ++r) {
+            workers_.emplace_back([this, r] {
+                uint64_t seen = 0;
+                for (;;) {
+                    std::function<void(int)> task;
+                    {
+                        std::unique_lock<std::mutex> lk(mu_);
+                        cv_go_.wait(lk, [&] { return stop_ || gen_ != seen; });
+                        if (stop_)
+                            return;
+                        seen = gen_;
+                        task = fn_;
+                    }
+                    std::exception_ptr ep;
+                    try {
+                        task(r);
+                    } catch (...) {
+                        ep = std::current_exception();
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(mu_);
+                        errs_[size_t(r)] = ep;
+                        if (--pending_ == 0)
+                            cv_done_.notify_one();
+                    }
+                }
+            });
+        }
+    }
+
+    ~RsPool() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+        }
+        cv_go_.notify_all();
+        for (auto &t : workers_)
+            if (t.joinable())
+                t.join();
+    }
+
+    RsPool(const RsPool &) = delete;
+    RsPool &operator=(const RsPool &) = delete;
+
+    void run(const std::function<void(int)> &fn) {
+        if (n_ranks_ <= 1) {
+            fn(0);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            fn_ = fn;
+            std::fill(errs_.begin(), errs_.end(), nullptr);
+            pending_ = n_ranks_ - 1;
+            ++gen_;
+        }
+        cv_go_.notify_all();
+        std::exception_ptr e0;
+        try {
+            fn(0);
+        } catch (...) {
+            e0 = std::current_exception();
+        }
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            cv_done_.wait(lk, [&] { return pending_ == 0; });
+        }
+        if (e0)
+            std::rethrow_exception(e0);
+        for (int r = 1; r < n_ranks_; ++r)
+            if (errs_[size_t(r)])
+                std::rethrow_exception(errs_[size_t(r)]);
+    }
+};
+
+// One 64-lane wave per reduction on gfx900/gfx906: DPP + ds_swizzle (bit-identical to __shfl_xor 32..1).
+__device__ __forceinline__ float sum64(float a) { return g9_sum64(a); }
 // Only embeddings stay in native GGUF layout for direct graph-safe indexing.
 __device__ float half_at(const unsigned char *p) { return float(*reinterpret_cast<const __half *>(p)); }
 __device__ float readw(const float *w, int t, size_t i) {
@@ -149,6 +251,22 @@ __global__ void residual(float *x, const float *y, const float *experts, const f
         for (int e = 0; e < 6; e++)
             v += experts[(perm ? perm[row * 6 + e] : row * 6 + e) * 2688 + i] * scores[e];
     x[i] += v + y[i];
+}
+// Local MoE reduction before a single CommN::allreduce_f32 under G9_RSPLIT: folds local routed partials into shared z.
+__global__ void moe_combine(float *z, const float *experts, const float *scores, const int *perm) {
+    int i = blockIdx.x * 64 + threadIdx.x;
+    int row = blockIdx.y;
+    z += row * 2688;
+    scores += row * 6;
+    float v = 0;
+    for (int e = 0; e < 6; e++)
+        v += experts[(perm ? perm[row * 6 + e] : row * 6 + e) * 2688 + i] * scores[e];
+    z[i] += v;
+}
+__global__ void residual_add(float *x, const float *z) {
+    int i = blockIdx.x * 64 + threadIdx.x;
+    int row = blockIdx.y;
+    x[row * 2688 + i] += z[row * 2688 + i];
 }
 // F32 router weights must not be rounded to q8.
 __global__ void router(float *out, const float *x, const float *w) {
@@ -239,17 +357,43 @@ template <bool Relu, bool Even> __global__ void pack(const float *x, Activation 
         v = fmaxf(v, 0.f);
         v *= v;
     }
-    float a = fabsf(v);
-    for (int j = 16; j; j >>= 1)
-        a = fmaxf(a, __shfl_xor(a, j, 32));
+    // All Cascade dimensions are multiples of 64, so every active 64-lane wave is full -> DPP/swizzle is exact.
+    float a = g9_max32(fabsf(v));
     float d = a / 127.f;
-    int q = a ? (Even ? nearbyintf(v * (127.f / a)) : roundf(v / d)) : 0;
-    int total = q;
-    for (int j = 16; j; j >>= 1)
-        total += __shfl_xor(total, j, 32);
-    out[i / 32].q[i % 32] = q;
+    int q = a ? (Even ? int(nearbyintf(v * (127.f / a))) : int(roundf(v / d))) : 0;
+    int total = g9_sum32(q);
+    out[i / 32].q[i % 32] = int8_t(q);
     if (!(i % 32))
         out[i / 32].ds = make_half2(d, d * total);
+}
+// Fused RMSNorm + q8_1 quantization (bit-exact with norm() + pack<false, Even>() / quantize_q8_1()).
+// Eliminates 76 kernel launches & VRAM round-trips per decode token across SSM, Attention, MoE, and finalNorm.
+template <bool Even>
+__global__ void __launch_bounds__(64)
+norm_pack(float *y_opt, Activation *q8_out, const float *x, const float *w, int n, int groups = 1) {
+    const int off = blockIdx.x * n;
+    const int weightOffset = (blockIdx.x % groups) * n;
+    float a = 0;
+    for (int j = threadIdx.x; j < n; j += 64) {
+        float v = x[off + j];
+        a += v * v;
+    }
+    const float scale = rsqrtf(sum64(a) / n + 1e-5f);
+    for (int j = threadIdx.x; j < n; j += 64) {
+        const float v = x[off + j] * scale * w[weightOffset + j];
+        if (y_opt)
+            y_opt[off + j] = v;
+        if (q8_out) {
+            const float amax = g9_max32(fabsf(v));
+            const float d = amax / 127.f;
+            const int q = amax ? (Even ? int(nearbyintf(v * (127.f / amax))) : int(roundf(v / d))) : 0;
+            const int total = g9_sum32(q);
+            const int bi = (off + j) / 32;
+            q8_out[bi].q[j & 31] = int8_t(q);
+            if (!(j & 31))
+                q8_out[bi].ds = make_half2(d, d * total);
+        }
+    }
 }
 __global__ void square(float *x, int n) {
     int i = blockIdx.x * 256 + threadIdx.x;
@@ -295,9 +439,10 @@ __global__ void gather(const int *src, const int *x, int *out) {
     for (int i = threadIdx.x; i < 756; i += 256)
         out[t * 756 + i] = x[src[t] * 756 + i];
 }
-__global__ void conv(float *out, float *past, const float *in, const float *w, const float *b, int batch) {
+__global__ void conv(float *out, float *past, const float *in, const float *w, const float *b, int batch,
+                     int in_stride = 10304, int out_stride = 6144) {
     // Serialize time within each channel; the projection batch is parallel.
-    for (int row = 0; row < batch; row++, in += 10304, out += 6144) {
+    for (int row = 0; row < batch; row++, in += in_stride, out += out_stride) {
         int i = blockIdx.x * 64 + threadIdx.x;
         float v = b[i] + in[i] * w[4 * i + 3];
         for (int j = 0; j < 3; j++) {
@@ -308,18 +453,20 @@ __global__ void conv(float *out, float *past, const float *in, const float *w, c
     }
 }
 __global__ void scan(float *out, float *st, const float *z, const float *x, const float *A, const float *D,
-                     const float *bias, int batch) {
-    for (int row = 0; row < batch; row++, z += 10304, x += 6144, out += 4096) {
+                     const float *bias, int batch, int inner = 4096, int bc_dim = 1024, int x_stride = 6144,
+                     int z_stride = 10304) {
+    const int dt_off = inner + x_stride;
+    for (int row = 0; row < batch; row++, z += z_stride, x += x_stride, out += inner) {
         int i = blockIdx.x, h = i / 64, g = h / 8;
-        float dt = z[10240 + h] + bias[h];
+        float dt = z[dt_off + h] + bias[h];
         if (dt < 20)
             dt = log1pf(expf(dt));
         float decay = expf(dt * A[h]), s = 0;
         for (int j = threadIdx.x; j < 128; j += 64) {
-            int k = 128 * i + j, p = 4096 + 128 * g + j;
+            int k = 128 * i + j, p = inner + 128 * g + j;
             float v = st[k] * decay + x[i] * dt * x[p];
             st[k] = v;
-            s += v * x[p + 1024];
+            s += v * x[p + bc_dim];
         }
         s = sum64(s);
         if (!threadIdx.x)
@@ -330,21 +477,24 @@ __global__ void scan(float *out, float *st, const float *z, const float *x, cons
 // Eight independent segments per query. Each wave carries an unnormalised
 // value sum and its own softmax maximum. Merge them in a fixed order so
 // prefill and graph replay use the same key order for every absolute row.
-__global__ void attention(float *out, const float *q, const __half *cache, const int *base) {
+__global__ void attention(float *out, const float *q, const __half *cache, const int *base, int q_dim = 4096,
+                          int kv_dim = 256, int n_kvh = 2) {
     constexpr int parts = 8;
     __shared__ float partial[parts][130];
     int pos = *base + blockIdx.y;
     int wave = threadIdx.x / 64, lane = threadIdx.x % 64;
-    int i = blockIdx.y * 4096 + blockIdx.x * 128 + lane;
+    int i = blockIdx.y * q_dim + blockIdx.x * 128 + lane;
+    const int kvh = n_kvh == 1 ? 0 : int(blockIdx.x / 16);
+    const int row_elems = 2 * kv_dim;
     float qa = q[i], qb = q[i + 64], m = -INFINITY, d = 0, a = 0, b = 0;
     int n = pos + 1;
     int stride = pos < 128 ? n : (n + parts - 1) / parts;
     for (int j = wave * stride; j < min(n, (wave + 1) * stride); ++j) {
-        auto k = cache + size_t(j) * 512 + (blockIdx.x / 16) * 128 + lane;
+        auto k = cache + size_t(j) * row_elems + kvh * 128 + lane;
         float s = sum64(qa * float(k[0]) + qb * float(k[64])) * 0.08838834765f;
         float mx = fmaxf(m, s), u = expf(m - mx), v = expf(s - mx);
-        a = a * u + v * float(k[256]);
-        b = b * u + v * float(k[320]);
+        a = a * u + v * float(k[kv_dim]);
+        b = b * u + v * float(k[kv_dim + 64]);
         d = d * u + v;
         m = mx;
     }
@@ -377,10 +527,12 @@ __global__ void attention(float *out, const float *q, const __half *cache, const
     out[i] = a / d;
     out[i + 64] = b / d;
 }
-__global__ void save(__half *dst, const float *src, int batch, const int *pos) {
-    dst += size_t(512) * (*pos);
+__global__ void save(__half *dst, const float *src, int batch, const int *pos, int kv_dim = 256) {
+    const int row_elems = 2 * kv_dim;
+    dst += size_t(row_elems) * (*pos);
     int i = blockIdx.x * 64 + threadIdx.x;
-    dst[size_t(blockIdx.y) * 512 + i] = __half(src[(i / 256 * batch + blockIdx.y) * 256 + i % 256]);
+    dst[size_t(blockIdx.y) * row_elems + i] =
+        __half(src[(i / kv_dim * batch + blockIdx.y) * kv_dim + i % kv_dim]);
 }
 
 // ---- Low-bit rotated KV cache kernels (G9_KV=rotor4 / q8_0), reusing kv_rotor.h primitives (D=128, n_kvh=2, GQA=16).
@@ -494,33 +646,35 @@ __device__ __forceinline__ void c3_kvr_load_open(const uint8_t *row_ptr, int l, 
 }
 
 // Rotate, write FP16 window row (sink + recent ring), and quantize/write-through low-bit K & V rows.
-// Grid: dim3(nb), Block: 128 threads = 2 waves (4 rows of 32 tuples = K h0, K h1, V h0, V h1).
+// N_KVH=2: Grid dim3(nb), Block 128 threads = 2 waves (K h0, K h1, V h0, V h1).
+// N_KVH=1 (G9_RSPLIT): Grid dim3(nb), Block 64 threads = 1 wave (K h0, V h0); kvh_base preserves global rotor seed.
 // Caller sub-batches nb <= CASCADE_KV_SUBBATCH (32) <= CASCADE_KV_RING (96) so every ring write is race-free.
-template <KvQuantType TY>
-__global__ void __launch_bounds__(128)
+template <KvQuantType TY, int N_KVH>
+__global__ void __launch_bounds__(N_KVH * 64)
 save_kv_lowbit(uint8_t *__restrict__ kq, uint8_t *__restrict__ vq, uint16_t *__restrict__ kf,
                uint16_t *__restrict__ vf, const float *__restrict__ src, int batch, int t0,
-               const int *__restrict__ base, int seed, int n_stage) {
+               const int *__restrict__ base, int seed, int n_stage, int kvh_base = 0) {
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
     constexpr size_t RB = kv_rotor_row_bytes(TY, CASCADE_HEAD_DIM);
     const int t = t0 + int(blockIdx.x);
     const int pos = *base + t;
-    const int row_in_tok = int(threadIdx.x) >> 5; // 0..3
-    const int is_v = row_in_tok >> 1;             // 0 (K) or 1 (V)
-    const int kvh = row_in_tok & 1;               // 0 or 1
-    const int j = int(threadIdx.x) & 31;          // tuple 0..31 -> dims 4*j..4*j+3
+    const int row_in_tok = int(threadIdx.x) >> 5;
+    const int is_v = (N_KVH == 2) ? (row_in_tok >> 1) : row_in_tok; // 0 (K) or 1 (V)
+    const int kvh_loc = (N_KVH == 2) ? (row_in_tok & 1) : 0;        // 0..N_KVH-1
+    const int kvh_global = kvh_base + kvh_loc;
+    const int j = int(threadIdx.x) & 31; // tuple 0..31 -> dims 4*j..4*j+3
 
-    const float4 in =
-        ((const float4 *)(src + (size_t(is_v) * size_t(batch) + size_t(t)) * 256u + size_t(kvh) * 128u))[j];
+    const float4 in = ((const float4 *)(src + (size_t(is_v) * size_t(batch) + size_t(t)) * size_t(N_KVH * 128) +
+                                        size_t(kvh_loc) * 128u))[j];
     float x[4] = {in.x, in.y, in.z, in.w};
-    c3_kvr_rotate(x, j, kvr_rotor_of(j, kvh, seed), n_stage);
+    c3_kvr_rotate(x, j, kvr_rotor_of(j, kvh_global, seed), n_stage);
 
     const uint32_t h01 = (uint32_t)kvr_f2h(x[0]) | ((uint32_t)kvr_f2h(x[1]) << 16);
     const uint32_t h23 = (uint32_t)kvr_f2h(x[2]) | ((uint32_t)kvr_f2h(x[3]) << 16);
 
-    const size_t wrow = size_t(kvr_win_row(pos, CASCADE_KV_SINK, CASCADE_KV_RING)) * 2u + size_t(kvh);
+    const size_t wrow = size_t(kvr_win_row(pos, CASCADE_KV_SINK, CASCADE_KV_RING)) * size_t(N_KVH) + size_t(kvh_loc);
     ((uint2 *)((is_v ? vf : kf) + wrow * 128u))[j] = make_uint2(h01, h23);
 
     float lo = x[0], hi = x[0];
@@ -537,7 +691,7 @@ save_kv_lowbit(uint8_t *__restrict__ kq, uint8_t *__restrict__ vq, uint16_t *__r
         hi = h > hi ? h : hi;
     }
     const KvrQ q = kvr_fit(TY, lo, hi);
-    uint32_t *w = (uint32_t *)((is_v ? vq : kq) + (size_t(pos) * 2u + size_t(kvh)) * RB);
+    uint32_t *w = (uint32_t *)((is_v ? vq : kq) + (size_t(pos) * size_t(N_KVH) + size_t(kvh_loc)) * RB);
     if constexpr (TY == KvQuantType::ROTOR4) {
         const uint32_t c = kvr_code4(x[0], q) | (kvr_code4(x[1], q) << 4) | (kvr_code4(x[2], q) << 8) |
                            (kvr_code4(x[3], q) << 12);
@@ -554,15 +708,15 @@ save_kv_lowbit(uint8_t *__restrict__ kq, uint8_t *__restrict__ vq, uint16_t *__r
     }
 }
 
-// Low-bit rotated online-softmax attention for Cascade-3 (D=128, n_q=32, n_kvh=2, GQA=16, no RoPE).
-// Grid: dim3(32, nb), Block: 512 threads = 8 waves x 4 sub-waves of 16 lanes (32 parallel key streams/head).
+// Low-bit rotated online-softmax attention for Cascade-3 (D=128, n_q_loc=32/R, n_kvh=2 or 1, GQA=16, no RoPE).
+// Grid: dim3(n_q_loc, nb), Block: 512 threads = 8 waves x 4 sub-waves of 16 lanes (32 parallel key streams/head).
 // Key partition depends ONLY on absolute position `pos = *base + t`, guaranteeing bit-exact parity across
 // decode (batch=1, HIP-graphed), verify_n (batch=1..16), and prefill (sub-batched <= 32).
-template <KvQuantType TY>
+template <KvQuantType TY, int N_KVH>
 __global__ void __launch_bounds__(512)
 attention_lowbit(float *__restrict__ out, const float *__restrict__ q, const uint8_t *__restrict__ kq,
                  const uint8_t *__restrict__ vq, const uint16_t *__restrict__ kf, const uint16_t *__restrict__ vf,
-                 int t0, const int *__restrict__ base, int seed, int n_stage) {
+                 int t0, const int *__restrict__ base, int seed, int n_stage, int q_dim = 4096, int kvh_base = 0) {
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
@@ -579,7 +733,8 @@ attention_lowbit(float *__restrict__ out, const float *__restrict__ q, const uin
     const int pos = *base + t;
     const int n = pos + 1;
     const int h = int(blockIdx.x);
-    const int kvh = h / CASCADE_GQA;
+    const int kvh_loc = (N_KVH == 1) ? 0 : (h / CASCADE_GQA);
+    const int kvh_global = kvh_base + kvh_loc;
     const int tid = int(threadIdx.x);
     const int wave = tid >> 6;           // 0..7
     const int lane = tid & 63;           // 0..63
@@ -592,13 +747,13 @@ attention_lowbit(float *__restrict__ out, const float *__restrict__ q, const uin
         const int j = lane & 31;
         float x[4] = {0.f, 0.f, 0.f, 0.f};
         if (lane < 32) {
-            const float4 qv = ((const float4 *)(q + size_t(t) * 4096u + size_t(h) * 128u))[j];
+            const float4 qv = ((const float4 *)(q + size_t(t) * size_t(q_dim) + size_t(h) * 128u))[j];
             x[0] = qv.x;
             x[1] = qv.y;
             x[2] = qv.z;
             x[3] = qv.w;
         }
-        c3_kvr_rotate(x, j, kvr_rotor_of(j, kvh, seed), n_stage);
+        c3_kvr_rotate(x, j, kvr_rotor_of(j, kvh_global, seed), n_stage);
         if (lane < 32) {
             ((float4 *)sq)[j] = make_float4(x[0], x[1], x[2], x[3]);
         }
@@ -632,7 +787,7 @@ attention_lowbit(float *__restrict__ out, const float *__restrict__ q, const uin
     const int rec = max(sink, n - CASCADE_KV_RECENT);
 
     auto accum_lowbit = [&](int key_pos) {
-        const size_t row_off = (size_t(key_pos) * 2u + size_t(kvh)) * RB;
+        const size_t row_off = (size_t(key_pos) * size_t(N_KVH) + size_t(kvh_loc)) * RB;
         float kf8[8], ks, kz;
         c3_kvr_load_open<TY>(kq + row_off, l, kf8, ks, kz);
 
@@ -665,7 +820,8 @@ attention_lowbit(float *__restrict__ out, const float *__restrict__ q, const uin
     };
 
     auto accum_f16 = [&](int key_pos) {
-        const size_t wrow = size_t(kvr_win_row(key_pos, CASCADE_KV_SINK, CASCADE_KV_RING)) * 2u + size_t(kvh);
+        const size_t wrow =
+            size_t(kvr_win_row(key_pos, CASCADE_KV_SINK, CASCADE_KV_RING)) * size_t(N_KVH) + size_t(kvh_loc);
         float kf8[8], ks, kz;
         c3_kvr_load_open<KvQuantType::F16>((const uint8_t *)(kf + wrow * 128u), l, kf8, ks, kz);
 
@@ -768,23 +924,26 @@ attention_lowbit(float *__restrict__ out, const float *__restrict__ q, const uin
             acc[2] *= inv;
             acc[3] *= inv;
         }
-        c3_kvr_inv_rotate(acc, j, kvr_rotor_of(j, kvh, seed), n_stage);
+        c3_kvr_inv_rotate(acc, j, kvr_rotor_of(j, kvh_global, seed), n_stage);
         if (lane < 32) {
-            ((float4 *)(out + size_t(t) * 4096u + size_t(h) * 128u))[j] = make_float4(acc[0], acc[1], acc[2], acc[3]);
+            ((float4 *)(out + size_t(t) * size_t(q_dim) + size_t(h) * 128u))[j] =
+                make_float4(acc[0], acc[1], acc[2], acc[3]);
         }
     }
 }
 
-// Bit-exact argmax over each row of verify_logits [K][vocab], matching std::max_element (lowest index wins ties).
-// Writes -1 if any entry in the row is nonfinite.
-__global__ void verify_argmax_kernel(const float *logits, int32_t *out_ids, int vocab) {
+// Bit-exact argmax over each row of verify_logits [K][v_loc], matching std::max_element (lowest global index wins ties).
+// Optionally stores max logit in out_vals[row] for cross-rank reduction under sharded LM-head (G9_CASCADE_RS_LM=1).
+// Writes -1 to out_ids[row] if any entry in the slice is nonfinite.
+__global__ void verify_argmax_partial_kernel(const float *logits, float *out_vals, int32_t *out_ids, int v_loc,
+                                             int vocab_off = 0) {
     const int row = blockIdx.x;
     const int tid = threadIdx.x;
-    const float *r = logits + size_t(row) * size_t(vocab);
+    const float *r = logits + size_t(row) * size_t(v_loc);
     float best_v = -INFINITY;
     int best_i = 0;
     int bad = 0;
-    for (int i = tid; i < vocab; i += 256) {
+    for (int i = tid; i < v_loc; i += 256) {
         float v = r[i];
         if (!isfinite(v))
             bad = 1;
@@ -823,11 +982,11 @@ __global__ void verify_argmax_kernel(const float *logits, int32_t *out_ids, int 
                 fi = s_i[w];
             }
         }
-        out_ids[row] = fb ? -1 : fi;
+        if (out_vals)
+            out_vals[row] = fv;
+        out_ids[row] = fb ? -1 : (vocab_off + fi);
     }
 }
-
-constexpr size_t recurrent = CASCADE_SSM_RECURRENT_FLOATS;
 
 size_t validate_breakdown(const GGUFFile &f, const ModelConfig &mc, std::vector<const TensorInfo *> &tensors,
                           std::vector<CascadeLayerCost> &layer_costs, uint64_t &embed_bytes, uint64_t &head_bytes,
@@ -958,6 +1117,90 @@ void query_devs_mem(const std::vector<int> &devs, std::vector<uint64_t> &free_b,
     }
 }
 
+// Compute exact per-rank repacked VRAM weight bytes for G9_RSPLIT across R in {2, 4, 8} ranks.
+std::vector<uint64_t> compute_rs_exact_rank_weights(const GGUFFile &f, int R, bool host_embd, bool rs_lm) {
+    auto slot_bytes = [](size_t b) -> uint64_t { return uint64_t(cascade_align256(b) + 256u); };
+    std::vector<uint64_t> w(size_t(R), 0ull);
+    const auto &emb = f.at("token_embd.weight");
+    const auto &out_w = f.at("output.weight");
+    const CascadeSsmSlice ssm0 = cascade_ssm_slice(0, R);
+    const CascadeAttnSlice attn0 = cascade_attn_slice(0, R);
+
+    // Precompute output.weight sliced layout matching Weights::load (cut.full = true).
+    const V4Layout out_full_L = weight_layout(out_w);
+    const int64_t v_loc = CASCADE_N_VOCAB / R;
+    const V4Layout out_slice_L = out_full_L.r4    ? row4_layout(out_w.type, out_w.ne[0], v_loc, 1)
+                                 : out_full_L.row ? row_layout(out_w.type, out_w.ne[0], v_loc, 1)
+                                                  : v4_layout(out_w.type, out_w.ne[0], v_loc, 1);
+
+    for (int r = 0; r < R; ++r) {
+        uint64_t tot = 0;
+        if (!host_embd)
+            tot += uint64_t(emb.nbytes);
+        if (rs_lm) {
+            tot += slot_bytes(out_slice_L.bytes);
+            tot += slot_bytes(size_t(CASCADE_N_EMBD) * 4u); // output_norm.weight
+        } else if (r == 0) {
+            tot += slot_bytes(out_full_L.bytes);
+            tot += slot_bytes(size_t(CASCADE_N_EMBD) * 4u);
+        }
+        int moe_idx = 0;
+        for (int i = 0; i < CASCADE_N_LAYER; ++i) {
+            const char kind = CASCADE_LAYER_PATTERN[i];
+            const std::string p = "blk." + std::to_string(i) + ".";
+            tot += slot_bytes(size_t(CASCADE_N_EMBD) * 4u); // attn_norm.weight
+            if (kind == 'S') {
+                tot += 3u * slot_bytes(size_t(ssm0.v_heads) * 4u); // ssm_a, ssm_d, ssm_dt.bias
+                tot += slot_bytes(size_t(ssm0.conv_ch) * 4u);      // ssm_conv1d.bias
+                tot += slot_bytes(4u * size_t(ssm0.conv_ch) * 4u); // ssm_conv1d.weight
+                tot += slot_bytes(size_t(ssm0.inner) * 4u);        // ssm_norm.weight
+                TensorInfo sh_in = f.at(p + "ssm_in.weight");
+                sh_in.ne[1] = ssm0.in_rows;
+                tot += slot_bytes(weight_layout(sh_in).bytes);
+                TensorInfo sh_out = f.at(p + "ssm_out.weight");
+                sh_out.ne[0] = ssm0.inner;
+                tot += slot_bytes(weight_layout(sh_out).bytes);
+            } else if (kind == 'A') {
+                TensorInfo sh_q = f.at(p + "attn_q.weight");
+                sh_q.ne[1] = attn0.q_dim_loc;
+                tot += slot_bytes(weight_layout(sh_q).bytes);
+                TensorInfo sh_k = f.at(p + "attn_k.weight");
+                sh_k.ne[1] = attn0.kv_dim_loc;
+                tot += slot_bytes(weight_layout(sh_k).bytes);
+                TensorInfo sh_v = f.at(p + "attn_v.weight");
+                sh_v.ne[1] = attn0.kv_dim_loc;
+                tot += slot_bytes(weight_layout(sh_v).bytes);
+                TensorInfo sh_o = f.at(p + "attn_output.weight");
+                sh_o.ne[0] = attn0.q_dim_loc;
+                tot += slot_bytes(weight_layout(sh_o).bytes);
+            } else {
+                const auto &up_t = f.at(p + "ffn_up_exps.weight");
+                const auto &dn_t = f.at(p + "ffn_down_exps.weight");
+                const auto &su_t = f.at(p + "ffn_up_shexp.weight");
+                const auto &sd_t = f.at(p + "ffn_down_shexp.weight");
+                const CascadeMoeSlice ms =
+                    cascade_moe_slice(moe_idx++, r, R, ggml_blck_size(dn_t.type), ggml_blck_size(sd_t.type));
+                tot += slot_bytes(size_t(CASCADE_N_EXPERT) * 4u);                        // exp_probs_b.bias
+                tot += slot_bytes(size_t(CASCADE_N_EMBD) * size_t(CASCADE_N_EXPERT) * 4u); // ffn_gate_inp.weight
+                TensorInfo sh_up = up_t;
+                sh_up.ne[1] = ms.exp_rng.len;
+                tot += slot_bytes(weight_layout(sh_up).bytes);
+                TensorInfo sh_dn = dn_t;
+                sh_dn.ne[0] = ms.exp_rng.len;
+                tot += slot_bytes(weight_layout(sh_dn).bytes);
+                TensorInfo sh_su = su_t;
+                sh_su.ne[1] = ms.shexp_rng.len;
+                tot += slot_bytes(weight_layout(sh_su).bytes);
+                TensorInfo sh_sd = sd_t;
+                sh_sd.ne[0] = ms.shexp_rng.len;
+                tot += slot_bytes(weight_layout(sh_sd).bytes);
+            }
+        }
+        w[size_t(r)] = tot;
+    }
+    return w;
+}
+
 CascadeSplitPlan resolve_split_plan(const GGUFFile &f, const ModelConfig &mc, int want_ctx, bool query_gpu,
                                     bool *auto_selected = nullptr) {
     CascadePlanOpts opts =
@@ -971,6 +1214,10 @@ CascadeSplitPlan resolve_split_plan(const GGUFFile &f, const ModelConfig &mc, in
         *auto_selected = false;
 
     const char *sp = cascade_split_env();
+    const char *rs = cascade_rsplit_env();
+    if (sp && rs)
+        throw std::runtime_error("Cascade: cannot set both G9_RSPLIT and G9_SPLIT");
+
     int n_dev = 0;
     int cur_dev = 0;
     if (query_gpu) {
@@ -978,6 +1225,18 @@ CascadeSplitPlan resolve_split_plan(const GGUFFile &f, const ModelConfig &mc, in
         if (n_dev <= 0)
             throw std::runtime_error("Cascade: no HIP devices visible");
         G9_CK(hipGetDevice(&cur_dev));
+    }
+
+    if (rs) {
+        std::vector<int> devs = parse_card_list("G9_RSPLIT", rs, query_gpu ? n_dev : 0);
+        if (!cascade_rs_valid_ranks(int(devs.size())))
+            cards_fail("G9_RSPLIT", rs,
+                       "Cascade-3 tensor-split requires 2, 4, or 8 cards (got " + std::to_string(devs.size()) + ")");
+        std::vector<uint64_t> free_b, total_b;
+        if (query_gpu)
+            query_devs_mem(devs, free_b, total_b);
+        auto exact_w = compute_rs_exact_rank_weights(f, int(devs.size()), opts.host_embd, opts.rs_lm);
+        return plan_cascade_rsplit(devs, layer_costs, embed_bytes, head_bytes, free_b, total_b, opts, exact_w);
     }
 
     if (sp) {
@@ -990,14 +1249,40 @@ CascadeSplitPlan resolve_split_plan(const GGUFFile &f, const ModelConfig &mc, in
         return plan_cascade_split(spec.devs, spec.cuts, layer_costs, embed_bytes, head_bytes, free_b, total_b, opts);
     }
 
-    // No explicit G9_SPLIT: try single card first.
+    // No explicit G9_RSPLIT or G9_SPLIT: try single card first.
     std::vector<int> one_dev = {query_gpu ? cur_dev : 0};
     std::vector<uint64_t> free_one, total_one;
     if (query_gpu)
         query_devs_mem(one_dev, free_one, total_one);
     CascadeSplitPlan single =
         plan_cascade_split(one_dev, {}, layer_costs, embed_bytes, head_bytes, free_one, total_one, opts);
-    if (single.fits || !query_gpu || n_dev < 2 || !cascade_auto_split_env())
+    if (single.fits || !query_gpu || n_dev < 2)
+        return single;
+
+    // Opt-in auto-RSPLIT when G9_CASCADE_AUTO_RSPLIT=1.
+    if (cascade_auto_rsplit_env()) {
+        CascadeSplitPlan best = single;
+        for (int k : {2, 4, 8}) {
+            if (k > n_dev || k > G9_MAX_CARDS)
+                break;
+            std::vector<int> devs(static_cast<size_t>(k));
+            for (int i = 0; i < k; ++i)
+                devs[size_t(i)] = i;
+            std::vector<uint64_t> fk, tk;
+            query_devs_mem(devs, fk, tk);
+            auto exact_w = compute_rs_exact_rank_weights(f, k, opts.host_embd, opts.rs_lm);
+            CascadeSplitPlan cand =
+                plan_cascade_rsplit(devs, layer_costs, embed_bytes, head_bytes, fk, tk, opts, exact_w);
+            best = std::move(cand);
+            if (auto_selected)
+                *auto_selected = true;
+            if (best.fits)
+                break;
+        }
+        return best;
+    }
+
+    if (!cascade_auto_split_env())
         return single;
 
     // Auto-split across minimum number of visible cards (starting at 2, e.g. 2x 16 GiB MI25).
@@ -1035,6 +1320,28 @@ std::string format_plan_summary(const CascadeSplitPlan &plan, int ctx) {
           << st.scratch / 1e6 << " MB = " << tot / 1e9 << " GB";
         return o.str();
     }
+    if (plan.rsplit) {
+        o << "Cascade parallel tensor-split (" << plan.stages.size() << " ranks, kv=" << kvn
+          << (plan.rs_lm ? ", rs_lm=1" : ", rs_lm=0") << (plan.host_embd ? ", host_embd" : "")
+          << (plan.host_state_bak ? ", host_bak" : "") << ", chunk=" << plan.eff_chunk
+          << ", reserve=" << (plan.stages[0].reserve >> 20) << " MiB):\n";
+        for (const auto &st : plan.stages) {
+            const size_t kv_bytes = size_t(ctx) * st.kv_per_tok + size_t(st.kv_window_bytes);
+            const size_t tot = st.weights + st.state_bytes + st.state_bak_bytes + kv_bytes + st.scratch;
+            o << "  rank " << st.stage << " (card " << st.dev << "): all 52 layers sharded ("
+              << (CASCADE_SSM_V_HEADS / int(plan.stages.size())) << "v/"
+              << (CASCADE_SSM_K_HEADS / int(plan.stages.size())) << "k SSM, "
+              << (CASCADE_N_Q_HEAD / int(plan.stages.size())) << "Q/" << st.n_kvh_loc << "KV Attn"
+              << (st.host_embed ? "+host_embed" : "+embed")
+              << (st.has_head ? (plan.rs_lm ? "+head/" + std::to_string(plan.stages.size()) : "+head") : "") << "), "
+              << "weights " << st.weights / 1e9 << " GB, KV " << kv_bytes / 1e6 << " MB, state "
+              << st.state_bytes / 1e6 << (st.host_state_bak ? " MB (+host_bak)" : "x2 MB") << ", total "
+              << tot / 1e9 << " / " << st.free_bytes / 1e9 << " GB free";
+            if (st.stage + 1 < int(plan.stages.size()))
+                o << "\n";
+        }
+        return o.str();
+    }
     o << "Cascade pipeline split (" << plan.stages.size() << " stages, cuts";
     for (size_t i = 0; i < plan.cuts.size(); ++i)
         o << (i ? "," : " ") << plan.cuts[i];
@@ -1070,6 +1377,7 @@ struct Cascade::Engine {
         const float *norm, *conv, *bias, *dt, *a, *d, *groupNorm, *router, *correction;
         const DevMat *in, *out, *q, *k, *v, *up, *down, *sharedUp, *sharedDown;
         int upWidth, downWidth;
+        int expert_ff, shexp_ff;
         bool affine;
     };
 
@@ -1078,25 +1386,33 @@ struct Cascade::Engine {
         int dev = 0;
         int lo = 0, hi = 0;
         int n_ssm = 0, n_attn = 0, n_moe = 0;
+        int n_kvh_loc = CASCADE_N_KV_HEAD;
+        int vocab_off = 0;
+        int vocab_loc = CASCADE_N_VOCAB;
         bool has_embed = false;
         bool has_head = false;
+        CascadeSsmSlice ssm;
+        CascadeAttnSlice attn;
 
         Layer layers[CASCADE_N_LAYER]{};
         Weights weights;
+        DevBuf rs_arena;
+        std::unordered_map<std::string, const float *> rs_vecs;
         DevBuf embedding;
-        void *embedding_host = nullptr;      // pinned mapped host token_embd.weight when G9_CASCADE_HOST_EMBD=1
+        void *embedding_host = nullptr;       // per-stage pinned mapped host token_embd.weight (1-card / pipeline)
         const float *embedding_dev = nullptr; // GPU-addressable pointer (VRAM or zero-copy mapped host)
         DevBuf input;
         DevBuf work;
         DevBuf state;
         DevBuf state_bak;
-        void *state_bak_host = nullptr;      // pinned host state_bak when G9_CASCADE_HOST_BAK=1
+        void *state_bak_host = nullptr; // pinned host state_bak when G9_CASCADE_HOST_BAK=1
         DevBuf kv;
         size_t kv_layer_bytes = 0;
         size_t kv_q_half_bytes = 0;
         DevBuf d_seq;
         DevBuf verify_logits;
         DevBuf verify_argmax_buf;
+        DevBuf verify_argmax_val; // sharded LM-head local row maxes (G9_CASCADE_RS_LM=1)
 
         const float *finalNorm = nullptr;
         const DevMat *head = nullptr;
@@ -1109,14 +1425,251 @@ struct Cascade::Engine {
     CascadeSplitPlan plan;
     std::vector<std::unique_ptr<Stage>> stages;
     std::unique_ptr<CommN> comm;
+    std::unique_ptr<RsPool> rs_pool;
+    void *shared_embedding_host = nullptr; // single pinned mapped host token_embd.weight shared across all RSPLIT ranks
     uint32_t comm_seq = 0;
     int type = 0;
     CascadeKvType kv_type = CascadeKvType::F16;
+    bool rsplit = false;
+    bool rs_lm = false;
     bool host_embd = true;
     bool host_state_bak = false;
     int eff_chunk = CASCADE_CHUNK;
     size_t scratch_bytes_alloc = CASCADE_SCRATCH_BYTES;
     bool wide = false, even = false, mixed = false;
+
+    static bool is_rs_custom_tensor(const std::string &name) {
+        if (name.rfind("blk.", 0) != 0)
+            return false;
+        const size_t dot = name.find('.', 4);
+        if (dot == std::string::npos)
+            return false;
+        const std::string sub = name.substr(dot + 1);
+        return sub == "ssm_in.weight" || sub == "ssm_conv1d.weight" || sub == "ssm_conv1d.bias" ||
+               sub == "ssm_a" || sub == "ssm_d" || sub == "ssm_dt.bias" || sub == "ssm_norm.weight" ||
+               sub == "ffn_up_exps.weight" || sub == "ffn_down_exps.weight" || sub == "ffn_up_shexp.weight" ||
+               sub == "ffn_down_shexp.weight";
+    }
+
+    static TensorSlice rs_standard_slice(const TensorInfo &t, int R, bool rs_lm_on) {
+        if (t.name == "output.weight" && rs_lm_on)
+            return TensorSlice{1, CASCADE_N_VOCAB, true, true, 1};
+        if (t.name.rfind("blk.", 0) != 0)
+            return {};
+        const size_t dot = t.name.find('.', 4);
+        if (dot == std::string::npos)
+            return {};
+        const std::string sub = t.name.substr(dot + 1);
+        if (sub == "attn_q.weight")
+            return TensorSlice{1, CASCADE_N_Q_HEAD * CASCADE_HEAD_DIM, false, false, 1};
+        if (sub == "attn_k.weight" || sub == "attn_v.weight")
+            return TensorSlice{1, CASCADE_N_KV_HEAD * CASCADE_HEAD_DIM, false, false, R / CASCADE_N_KV_HEAD};
+        if (sub == "attn_output.weight" || sub == "ssm_out.weight")
+            return TensorSlice{0, CASCADE_SSM_INNER, false, false, 1};
+        return {};
+    }
+
+    // Packs and uploads custom multi-section SSM tensors and 64-aligned rotated MoE tensors for rank r of R.
+    static void load_rs_custom_tensors(const GGUFFile &f, Stage &st, int r, int R) {
+        const size_t STAGE =
+            size_t(std::max(1, getenv("G9_LOAD_STAGE_MB") ? atoi(getenv("G9_LOAD_STAGE_MB")) : 64)) << 20;
+        enum class Kind { SSM_IN, SSM_CONV_W, SSM_CONV_B, SSM_HEAD, SSM_NORM, MOE_UP, MOE_DN, SH_UP, SH_DN };
+        struct Item {
+            const TensorInfo *t;
+            Kind kind;
+            int moe_idx;
+            V4Layout L;
+            size_t off;
+            size_t bytes;
+        };
+        std::vector<Item> items;
+        size_t total = 0, stage = 0;
+        const CascadeSsmSlice &ssm = st.ssm;
+
+        int moe_idx = 0;
+        for (int i = 0; i < CASCADE_N_LAYER; ++i) {
+            const char lk = CASCADE_LAYER_PATTERN[i];
+            const std::string p = "blk." + std::to_string(i) + ".";
+            auto add_vec = [&](const std::string &name, Kind k, size_t nbytes) {
+                items.push_back(Item{&f.at(name), k, -1, {}, total, nbytes});
+                total += cascade_align256(nbytes) + 256u;
+                stage = std::max(stage, nbytes);
+            };
+            auto add_mat = [&](const std::string &name, Kind k, int midx, int64_t new_k, int64_t new_n) {
+                const TensorInfo &t = f.at(name);
+                TensorInfo sh = t;
+                if (new_k > 0)
+                    sh.ne[0] = new_k;
+                if (new_n > 0)
+                    sh.ne[1] = new_n;
+                V4Layout L = weight_layout(sh);
+                items.push_back(Item{&t, k, midx, L, total, L.bytes});
+                total += cascade_align256(L.bytes) + 256u;
+                for (const PackPiece &pc : v4_pieces(L, STAGE))
+                    stage = std::max(stage, pc.L.bytes);
+            };
+            if (lk == 'S') {
+                add_vec(p + "ssm_conv1d.weight", Kind::SSM_CONV_W, 4u * size_t(ssm.conv_ch) * 4u);
+                add_vec(p + "ssm_conv1d.bias", Kind::SSM_CONV_B, size_t(ssm.conv_ch) * 4u);
+                add_vec(p + "ssm_a", Kind::SSM_HEAD, size_t(ssm.v_heads) * 4u);
+                add_vec(p + "ssm_d", Kind::SSM_HEAD, size_t(ssm.v_heads) * 4u);
+                add_vec(p + "ssm_dt.bias", Kind::SSM_HEAD, size_t(ssm.v_heads) * 4u);
+                add_vec(p + "ssm_norm.weight", Kind::SSM_NORM, size_t(ssm.inner) * 4u);
+                add_mat(p + "ssm_in.weight", Kind::SSM_IN, -1, -1, ssm.in_rows);
+            } else if (lk == 'E') {
+                const auto &dn_t = f.at(p + "ffn_down_exps.weight");
+                const auto &sd_t = f.at(p + "ffn_down_shexp.weight");
+                const CascadeMoeSlice ms =
+                    cascade_moe_slice(moe_idx, r, R, ggml_blck_size(dn_t.type), ggml_blck_size(sd_t.type));
+                add_mat(p + "ffn_up_exps.weight", Kind::MOE_UP, moe_idx, -1, ms.exp_rng.len);
+                add_mat(p + "ffn_down_exps.weight", Kind::MOE_DN, moe_idx, ms.exp_rng.len, -1);
+                add_mat(p + "ffn_up_shexp.weight", Kind::SH_UP, moe_idx, -1, ms.shexp_rng.len);
+                add_mat(p + "ffn_down_shexp.weight", Kind::SH_DN, moe_idx, ms.shexp_rng.len, -1);
+                ++moe_idx;
+            }
+        }
+
+        st.rs_arena.alloc(total);
+        void *host = nullptr;
+        G9_CK(hipHostMalloc(&host, std::max<size_t>(stage, 4096u)));
+        uint8_t *h = static_cast<uint8_t *>(host);
+        std::vector<uint8_t> cutbuf;
+
+        try {
+            for (const auto &it : items) {
+                const TensorInfo &t = *it.t;
+                const uint8_t *src = f.data(t);
+                uint8_t *d = st.rs_arena.as<uint8_t>() + it.off;
+
+                if (it.kind == Kind::SSM_CONV_W) {
+                    uint8_t *dst = h;
+                    for (int k = 0; k < 3; ++k) {
+                        const size_t nbytes = size_t(ssm.conv_sec[k].len) * 16u; // 4 floats per channel
+                        std::memcpy(dst, src + size_t(ssm.conv_sec[k].off) * 16u, nbytes);
+                        dst += nbytes;
+                    }
+                    G9_CK(hipMemcpy(d, h, it.bytes, hipMemcpyHostToDevice));
+                    st.rs_vecs[t.name] = reinterpret_cast<const float *>(d);
+                } else if (it.kind == Kind::SSM_CONV_B) {
+                    uint8_t *dst = h;
+                    for (int k = 0; k < 3; ++k) {
+                        const size_t nbytes = size_t(ssm.conv_sec[k].len) * 4u;
+                        std::memcpy(dst, src + size_t(ssm.conv_sec[k].off) * 4u, nbytes);
+                        dst += nbytes;
+                    }
+                    G9_CK(hipMemcpy(d, h, it.bytes, hipMemcpyHostToDevice));
+                    st.rs_vecs[t.name] = reinterpret_cast<const float *>(d);
+                } else if (it.kind == Kind::SSM_HEAD) {
+                    std::memcpy(h, src + size_t(ssm.head_rng.off) * 4u, it.bytes);
+                    G9_CK(hipMemcpy(d, h, it.bytes, hipMemcpyHostToDevice));
+                    st.rs_vecs[t.name] = reinterpret_cast<const float *>(d);
+                } else if (it.kind == Kind::SSM_NORM) {
+                    std::memcpy(h, src + size_t(ssm.norm_rng.off) * 4u, it.bytes);
+                    G9_CK(hipMemcpy(d, h, it.bytes, hipMemcpyHostToDevice));
+                    st.rs_vecs[t.name] = reinterpret_cast<const float *>(d);
+                } else if (it.kind == Kind::SSM_IN) {
+                    const size_t rb = ggml_row_size(t.type, t.ne[0]);
+                    cutbuf.resize(size_t(it.L.N) * rb);
+                    uint8_t *dst = cutbuf.data();
+                    for (int k = 0; k < 5; ++k) {
+                        const size_t nbytes = size_t(ssm.in_sec[k].len) * rb;
+                        std::memcpy(dst, src + size_t(ssm.in_sec[k].off) * rb, nbytes);
+                        dst += nbytes;
+                    }
+                    for (const PackPiece &pc : v4_pieces(it.L, STAGE)) {
+                        v4_pack(pc.L, cutbuf.data() + pc.src, h);
+                        G9_CK(hipMemcpy(d + pc.dst, h, pc.L.bytes, hipMemcpyHostToDevice));
+                    }
+                    st.weights.add_mat(t.name, DevMat{it.L, d});
+                } else if (it.kind == Kind::MOE_UP) {
+                    const int blk = parse_blk_index(t.name);
+                    const auto &dn_t = f.at("blk." + std::to_string(blk) + ".ffn_down_exps.weight");
+                    const CascadeMoeSlice ms_ex =
+                        cascade_moe_slice(it.moe_idx, r, R, ggml_blck_size(dn_t.type), 32);
+                    const size_t rb = ggml_row_size(t.type, t.ne[0]);
+                    const int64_t chunk_m = std::max<int64_t>(1, int64_t(STAGE / it.L.mat_bytes));
+                    for (int64_t m0 = 0; m0 < it.L.n_mat; m0 += chunk_m) {
+                        const int64_t take = std::min(chunk_m, it.L.n_mat - m0);
+                        cutbuf.resize(size_t(take) * size_t(ms_ex.exp_rng.len) * rb);
+                        uint8_t *dst = cutbuf.data();
+                        for (int64_t m = 0; m < take; ++m) {
+                            const size_t src_off =
+                                (size_t(m0 + m) * size_t(t.ne[1]) + size_t(ms_ex.exp_rng.off)) * rb;
+                            const size_t nbytes = size_t(ms_ex.exp_rng.len) * rb;
+                            std::memcpy(dst, src + src_off, nbytes);
+                            dst += nbytes;
+                        }
+                        V4Layout subL = it.L;
+                        subL.n_mat = take;
+                        subL.bytes = size_t(take) * it.L.mat_bytes;
+                        v4_pack(subL, cutbuf.data(), h);
+                        G9_CK(hipMemcpy(d + size_t(m0) * it.L.mat_bytes, h, subL.bytes, hipMemcpyHostToDevice));
+                    }
+                    st.weights.add_mat(t.name, DevMat{it.L, d});
+                } else if (it.kind == Kind::MOE_DN) {
+                    const int64_t blck = ggml_blck_size(t.type);
+                    const size_t bs = ggml_type_size(t.type);
+                    const CascadeMoeSlice ms = cascade_moe_slice(it.moe_idx, r, R, blck, 32);
+                    const size_t full_rb = size_t(t.ne[0] / blck) * bs;
+                    const size_t slice_rb = size_t(ms.exp_rng.len / blck) * bs;
+                    const size_t col_off = size_t(ms.exp_rng.off / blck) * bs;
+                    const int64_t chunk_m = std::max<int64_t>(1, int64_t(STAGE / it.L.mat_bytes));
+                    for (int64_t m0 = 0; m0 < it.L.n_mat; m0 += chunk_m) {
+                        const int64_t take = std::min(chunk_m, it.L.n_mat - m0);
+                        cutbuf.resize(size_t(take) * size_t(t.ne[1]) * slice_rb);
+                        uint8_t *dst = cutbuf.data();
+                        for (int64_t m = 0; m < take; ++m) {
+                            const uint8_t *mp = src + size_t(m0 + m) * size_t(t.ne[1]) * full_rb;
+                            for (int64_t row = 0; row < t.ne[1]; ++row) {
+                                std::memcpy(dst, mp + size_t(row) * full_rb + col_off, slice_rb);
+                                dst += slice_rb;
+                            }
+                        }
+                        V4Layout subL = it.L;
+                        subL.n_mat = take;
+                        subL.bytes = size_t(take) * it.L.mat_bytes;
+                        v4_pack(subL, cutbuf.data(), h);
+                        G9_CK(hipMemcpy(d + size_t(m0) * it.L.mat_bytes, h, subL.bytes, hipMemcpyHostToDevice));
+                    }
+                    st.weights.add_mat(t.name, DevMat{it.L, d});
+                } else if (it.kind == Kind::SH_UP) {
+                    const int blk = parse_blk_index(t.name);
+                    const auto &sd_t = f.at("blk." + std::to_string(blk) + ".ffn_down_shexp.weight");
+                    const CascadeMoeSlice ms = cascade_moe_slice(it.moe_idx, r, R, 32, ggml_blck_size(sd_t.type));
+                    const size_t rb = ggml_row_size(t.type, t.ne[0]);
+                    cutbuf.resize(size_t(ms.shexp_rng.len) * rb);
+                    std::memcpy(cutbuf.data(), src + size_t(ms.shexp_rng.off) * rb, cutbuf.size());
+                    for (const PackPiece &pc : v4_pieces(it.L, STAGE)) {
+                        v4_pack(pc.L, cutbuf.data() + pc.src, h);
+                        G9_CK(hipMemcpy(d + pc.dst, h, pc.L.bytes, hipMemcpyHostToDevice));
+                    }
+                    st.weights.add_mat(t.name, DevMat{it.L, d});
+                } else if (it.kind == Kind::SH_DN) {
+                    const int64_t blck = ggml_blck_size(t.type);
+                    const size_t bs = ggml_type_size(t.type);
+                    const CascadeMoeSlice ms = cascade_moe_slice(it.moe_idx, r, R, 32, blck);
+                    const size_t full_rb = size_t(t.ne[0] / blck) * bs;
+                    const size_t slice_rb = size_t(ms.shexp_rng.len / blck) * bs;
+                    const size_t col_off = size_t(ms.shexp_rng.off / blck) * bs;
+                    cutbuf.resize(size_t(t.ne[1]) * slice_rb);
+                    uint8_t *dst = cutbuf.data();
+                    for (int64_t row = 0; row < t.ne[1]; ++row) {
+                        std::memcpy(dst, src + size_t(row) * full_rb + col_off, slice_rb);
+                        dst += slice_rb;
+                    }
+                    for (const PackPiece &pc : v4_pieces(it.L, STAGE)) {
+                        v4_pack(pc.L, cutbuf.data() + pc.src, h);
+                        G9_CK(hipMemcpy(d + pc.dst, h, pc.L.bytes, hipMemcpyHostToDevice));
+                    }
+                    st.weights.add_mat(t.name, DevMat{it.L, d});
+                }
+            }
+        } catch (...) {
+            (void)hipHostFree(host);
+            throw;
+        }
+        G9_CK(hipHostFree(host));
+    }
 
     Engine(const GGUFFile &f, const CascadeSplitPlan &split_plan, int ctx) : plan(split_plan) {
         DevRestore dev_guard;
@@ -1125,6 +1678,8 @@ struct Cascade::Engine {
         // Q5_1 keeps the shared packed kernels, which have lower KLD there.
         type = emb.type;
         kv_type = plan.kv_type;
+        rsplit = plan.rsplit;
+        rs_lm = plan.rsplit && plan.rs_lm;
         host_embd = plan.host_embd;
         host_state_bak = plan.host_state_bak;
         eff_chunk = std::max(CASCADE_SPEC_MAX, std::min(CASCADE_CHUNK, plan.eff_chunk));
@@ -1139,6 +1694,27 @@ struct Cascade::Engine {
         stages.reserve(S);
 
         try {
+            // In RSPLIT + host_embd, allocate ONE pinned mapped host buffer shared across all ranks (0 VRAM on all cards).
+            if (rsplit && host_embd) {
+                G9_CK(hipSetDevice(plan.stages[0].dev));
+                unsigned hflags = hipHostMallocMapped | hipHostMallocPortable;
+#ifdef hipHostMallocNonCoherent
+                hflags |= hipHostMallocNonCoherent;
+#endif
+                void *hp = nullptr;
+                hipError_t he = hipHostMalloc(&hp, emb.nbytes, hflags);
+#ifdef hipHostMallocNonCoherent
+                if (he != hipSuccess)
+                    he = hipHostMalloc(&hp, emb.nbytes, hipHostMallocMapped | hipHostMallocPortable);
+#endif
+                G9_CK(he);
+                std::memcpy(hp, f.data(emb), emb.nbytes);
+                shared_embedding_host = hp;
+                fprintf(stderr,
+                        "Cascade: token_embd.weight shared zero-copy pinned host across %d ranks (%.1f MiB VRAM saved/card)\n",
+                        S, double(emb.nbytes) / (1024.0 * 1024.0));
+            }
+
             for (int s = 0; s < S; ++s) {
                 const auto &sp = plan.stages[s];
                 auto stp = std::make_unique<Stage>();
@@ -1150,13 +1726,18 @@ struct Cascade::Engine {
                 st.n_ssm = sp.n_ssm;
                 st.n_attn = sp.n_attn;
                 st.n_moe = sp.n_moe;
+                st.n_kvh_loc = sp.n_kvh_loc;
+                st.vocab_off = sp.vocab_off;
+                st.vocab_loc = sp.vocab_loc;
                 st.has_embed = sp.has_embed;
                 st.has_head = sp.has_head;
+                st.ssm = rsplit ? cascade_ssm_slice(s, S) : cascade_ssm_slice(0, 1);
+                st.attn = rsplit ? cascade_attn_slice(s, S) : cascade_attn_slice(0, 1);
 
                 G9_CK(hipSetDevice(st.dev));
                 st.work.alloc(scratch_bytes_alloc);
                 if (st.n_ssm > 0) {
-                    const size_t sb = size_t(st.n_ssm) * CASCADE_SSM_LAYER_BYTES;
+                    const size_t sb = size_t(st.n_ssm) * st.ssm.state_bytes;
                     st.state.alloc(sb);
                     if (host_state_bak) {
                         G9_CK(hipHostMalloc(&st.state_bak_host, sb, hipHostMallocPortable));
@@ -1167,35 +1748,42 @@ struct Cascade::Engine {
                 if (st.n_attn > 0) {
                     if (kv_type == CascadeKvType::F16) {
                         st.kv_q_half_bytes = 0;
-                        st.kv_layer_bytes = size_t(ctx) * CASCADE_ATTN_KV_PER_TOK;
+                        st.kv_layer_bytes = size_t(ctx) * cascade_kv_per_tok_n(CascadeKvType::F16, st.n_kvh_loc);
                     } else {
                         st.kv_q_half_bytes =
-                            cascade_align256(size_t(ctx) * size_t(CASCADE_N_KV_HEAD) * cascade_kv_row_bytes(kv_type));
-                        st.kv_layer_bytes = 2u * st.kv_q_half_bytes + cascade_kv_window_bytes(kv_type);
+                            cascade_align256(size_t(ctx) * size_t(st.n_kvh_loc) * cascade_kv_row_bytes(kv_type));
+                        st.kv_layer_bytes =
+                            2u * st.kv_q_half_bytes + cascade_kv_window_bytes_n(kv_type, st.n_kvh_loc);
                     }
                     st.kv.alloc(size_t(st.n_attn) * st.kv_layer_bytes);
                 }
                 if (st.has_embed) {
                     if (host_embd) {
-                        unsigned hflags = hipHostMallocMapped | hipHostMallocPortable;
+                        if (shared_embedding_host) {
+                            void *dp = nullptr;
+                            G9_CK(hipHostGetDevicePointer(&dp, shared_embedding_host, 0));
+                            st.embedding_dev = static_cast<const float *>(dp);
+                        } else {
+                            unsigned hflags = hipHostMallocMapped | hipHostMallocPortable;
 #ifdef hipHostMallocNonCoherent
-                        hflags |= hipHostMallocNonCoherent;
+                            hflags |= hipHostMallocNonCoherent;
 #endif
-                        void *hp = nullptr;
-                        hipError_t he = hipHostMalloc(&hp, emb.nbytes, hflags);
+                            void *hp = nullptr;
+                            hipError_t he = hipHostMalloc(&hp, emb.nbytes, hflags);
 #ifdef hipHostMallocNonCoherent
-                        if (he != hipSuccess)
-                            he = hipHostMalloc(&hp, emb.nbytes, hipHostMallocMapped | hipHostMallocPortable);
+                            if (he != hipSuccess)
+                                he = hipHostMalloc(&hp, emb.nbytes, hipHostMallocMapped | hipHostMallocPortable);
 #endif
-                        G9_CK(he);
-                        std::memcpy(hp, f.data(emb), emb.nbytes);
-                        void *dp = nullptr;
-                        G9_CK(hipHostGetDevicePointer(&dp, hp, 0));
-                        st.embedding_host = hp;
-                        st.embedding_dev = static_cast<const float *>(dp);
-                        fprintf(stderr,
-                                "Cascade: token_embd.weight zero-copy pinned host (%.1f MiB VRAM saved on card %d)\n",
-                                double(emb.nbytes) / (1024.0 * 1024.0), st.dev);
+                            G9_CK(he);
+                            std::memcpy(hp, f.data(emb), emb.nbytes);
+                            void *dp = nullptr;
+                            G9_CK(hipHostGetDevicePointer(&dp, hp, 0));
+                            st.embedding_host = hp;
+                            st.embedding_dev = static_cast<const float *>(dp);
+                            fprintf(stderr,
+                                    "Cascade: token_embd.weight zero-copy pinned host (%.1f MiB VRAM saved on card %d)\n",
+                                    double(emb.nbytes) / (1024.0 * 1024.0), st.dev);
+                        }
                     } else {
                         st.embedding.alloc(emb.nbytes);
                         upload_pageable(st.embedding.p, f.data(emb), emb.nbytes, nullptr);
@@ -1204,27 +1792,49 @@ struct Cascade::Engine {
                     st.input.alloc(size_t(eff_chunk) * 4u);
                 }
                 if (st.has_head) {
-                    st.verify_logits.alloc(CASCADE_VERIFY_LOGITS_BYTES);
+                    st.verify_logits.alloc(size_t(CASCADE_SPEC_MAX) * size_t(st.vocab_loc) * sizeof(float));
                     st.verify_argmax_buf.alloc(size_t(CASCADE_SPEC_MAX) * sizeof(int32_t));
+                    if (rs_lm)
+                        st.verify_argmax_val.alloc(size_t(CASCADE_SPEC_MAX) * sizeof(float));
                 }
                 if (S > 1) {
                     st.d_seq.alloc(sizeof(int));
                     G9_CK(hipMemset(st.d_seq.p, 0, sizeof(int)));
                 }
 
-                // Load only the weights owned by stage s.
-                auto skip_fn = [&](const TensorInfo &t) -> bool {
-                    if (t.name == "token_embd.weight")
-                        return true;
-                    if (t.name == "output.weight" || t.name == "output_norm.weight")
-                        return !st.has_head;
-                    const int blk = parse_blk_index(t.name);
-                    if (blk < 0)
-                        return true;
-                    return blk < st.lo || blk >= st.hi;
-                };
-                st.weights.load(
-                    f, [](const TensorInfo &t) { return t.type != GGML_TYPE_F32; }, skip_fn, true);
+                if (rsplit) {
+                    // Load replicated + uniformly-sliced tensors via Weights::load, then custom multi-section / rotated tensors.
+                    auto skip_fn = [&](const TensorInfo &t) -> bool {
+                        if (t.name == "token_embd.weight")
+                            return true;
+                        if (t.name == "output.weight" || t.name == "output_norm.weight")
+                            return !st.has_head;
+                        if (is_rs_custom_tensor(t.name))
+                            return true;
+                        return parse_blk_index(t.name) < 0;
+                    };
+                    auto slice_fn = [&](const TensorInfo &t) -> TensorSlice {
+                        return rs_standard_slice(t, S, rs_lm);
+                    };
+                    st.weights.load(
+                        f, [](const TensorInfo &t) { return t.type != GGML_TYPE_F32; }, skip_fn, true, slice_fn, s, {},
+                        nullptr, S);
+                    load_rs_custom_tensors(f, st, s, S);
+                } else {
+                    // Load only the weights owned by pipeline stage s.
+                    auto skip_fn = [&](const TensorInfo &t) -> bool {
+                        if (t.name == "token_embd.weight")
+                            return true;
+                        if (t.name == "output.weight" || t.name == "output_norm.weight")
+                            return !st.has_head;
+                        const int blk = parse_blk_index(t.name);
+                        if (blk < 0)
+                            return true;
+                        return blk < st.lo || blk >= st.hi;
+                    };
+                    st.weights.load(
+                        f, [](const TensorInfo &t) { return t.type != GGML_TYPE_F32; }, skip_fn, true);
+                }
 
                 if (st.has_head) {
                     st.finalNorm = st.weights.vec("output_norm.weight");
@@ -1234,7 +1844,11 @@ struct Cascade::Engine {
                     auto &l = st.layers[i];
                     auto p = "blk." + std::to_string(i) + ".";
                     auto mat = [&](const char *name) { return &st.weights.mat(p + name + ".weight"); };
-                    auto vec = [&](const char *name) { return st.weights.vec(p + name); };
+                    auto vec = [&](const char *name) -> const float * {
+                        const std::string full = p + name;
+                        auto it = st.rs_vecs.find(full);
+                        return it != st.rs_vecs.end() ? it->second : st.weights.vec(full);
+                    };
                     l.norm = vec("attn_norm.weight");
                     const char kind = CASCADE_LAYER_PATTERN[i];
                     if (kind == 'S') {
@@ -1258,6 +1872,8 @@ struct Cascade::Engine {
                         l.sharedDown = mat("ffn_down_shexp");
                         l.router = vec("ffn_gate_inp.weight");
                         l.correction = vec("exp_probs_b.bias");
+                        l.expert_ff = int(l.up->L.N);
+                        l.shexp_ff = int(l.sharedUp->L.N);
                         l.affine = mixed && l.down->L.type == GGML_TYPE_Q5_1;
                         l.upWidth = mv_q8_items_nt(*l.up);
                         l.downWidth = mv_q8_items_nt(*l.down);
@@ -1275,11 +1891,18 @@ struct Cascade::Engine {
 
             if (S > 1) {
                 comm = std::make_unique<CommN>(plan.devs, size_t(eff_chunk) * CASCADE_N_EMBD);
-                for (int s = 0; s < S - 1; ++s)
-                    comm->open_channel(s, s + 1);
-                fprintf(stderr, "Cascade: CommN pipeline transport ready (%s, graph_safe=%d)\n",
-                        comm->host_sync() ? "host-sync" : (comm->all_p2p() ? "P2P" : "mixed/host-pinned"),
-                        comm->graph_safe() ? 1 : 0);
+                if (rsplit) {
+                    rs_pool = std::make_unique<RsPool>(S);
+                    fprintf(stderr, "Cascade: CommN tensor-split allreduce ready (%s, graph_safe=%d, rs_lm=%d)\n",
+                            comm->host_sync() ? "host-sync" : (comm->all_p2p() ? "P2P" : "mixed/host-pinned"),
+                            comm->graph_safe() ? 1 : 0, rs_lm ? 1 : 0);
+                } else {
+                    for (int s = 0; s < S - 1; ++s)
+                        comm->open_channel(s, s + 1);
+                    fprintf(stderr, "Cascade: CommN pipeline transport ready (%s, graph_safe=%d)\n",
+                            comm->host_sync() ? "host-sync" : (comm->all_p2p() ? "P2P" : "mixed/host-pinned"),
+                            comm->graph_safe() ? 1 : 0);
+                }
             }
         } catch (...) {
             cleanup();
@@ -1310,6 +1933,7 @@ struct Cascade::Engine {
             if (stp->stream)
                 (void)hipStreamSynchronize(stp->stream);
         }
+        rs_pool.reset();
         comm.reset();
         for (auto &stp : stages) {
             if (!stp)
@@ -1321,6 +1945,7 @@ struct Cascade::Engine {
                 (void)hipStreamDestroy(stp->stream);
                 stp->stream = nullptr;
             }
+            stp->verify_argmax_val.release();
             stp->verify_argmax_buf.release();
             stp->verify_logits.release();
             stp->d_seq.release();
@@ -1339,6 +1964,12 @@ struct Cascade::Engine {
             }
             stp->embedding_dev = nullptr;
             stp->embedding.release();
+            stp->rs_arena.release();
+            stp->rs_vecs.clear();
+        }
+        if (shared_embedding_host) {
+            (void)hipHostFree(shared_embedding_host);
+            shared_embedding_host = nullptr;
         }
         stages.clear();
     }
@@ -1386,7 +2017,7 @@ void Cascade::reset() {
         if (stp->state.n > 0)
             G9_CK(hipMemsetAsync(stp->state.p, 0, stp->state.n, stp->stream));
         if (engine->kv_type != CascadeKvType::F16 && stp->n_attn > 0) {
-            const size_t win_bytes = cascade_kv_window_bytes(engine->kv_type);
+            const size_t win_bytes = cascade_kv_window_bytes_n(engine->kv_type, stp->n_kvh_loc);
             for (int i = 0; i < stp->n_attn; ++i) {
                 uint8_t *win_ptr =
                     stp->kv.as<uint8_t>() + size_t(i) * stp->kv_layer_bytes + 2u * stp->kv_q_half_bytes;
@@ -1401,6 +2032,10 @@ hipStream_t Cascade::stream() const { return engine->stages[0]->stream; }
 void Cascade::sync() const { engine->sync_all(); }
 
 int Cascade::n_stages() const { return int(engine->stages.size()); }
+
+bool Cascade::is_rsplit() const { return engine->rsplit; }
+
+bool Cascade::rs_lm_sharded() const { return engine->rs_lm; }
 
 std::vector<int> Cascade::devices() const { return engine->plan.devs; }
 
@@ -1456,20 +2091,25 @@ std::vector<char> Cascade::snapshot_state() const {
     engine->sync_all();
     const size_t n_tok = spec_.history.size();
     const bool lowbit = engine->kv_type != CascadeKvType::F16;
-    const size_t q_half_live = lowbit ? n_tok * size_t(CASCADE_N_KV_HEAD) * cascade_kv_row_bytes(engine->kv_type) : 0u;
     const int sink = lowbit ? std::min<int>(CASCADE_KV_SINK, int(n_tok)) : 0;
     const int rec = lowbit ? std::max<int>(sink, int(n_tok) - CASCADE_KV_RECENT) : 0;
     const int n_live_win = lowbit ? (sink + (int(n_tok) - rec)) : 0;
-    constexpr size_t win_row_bytes = size_t(CASCADE_N_KV_HEAD) * size_t(CASCADE_HEAD_DIM) * 2u; // 512 B per half
-    const size_t per_attn_bytes =
-        lowbit ? (2u * q_half_live + 2u * size_t(n_live_win) * win_row_bytes) : (n_tok * CASCADE_ATTN_KV_PER_TOK);
+
+    auto stage_attn_bytes = [&](const Engine::Stage &st) -> size_t {
+        if (!lowbit)
+            return n_tok * cascade_kv_per_tok_n(CascadeKvType::F16, st.n_kvh_loc);
+        const size_t q_half_live = n_tok * size_t(st.n_kvh_loc) * cascade_kv_row_bytes(engine->kv_type);
+        const size_t win_row_bytes = size_t(st.n_kvh_loc) * size_t(CASCADE_HEAD_DIM) * 2u;
+        return 2u * q_half_live + 2u * size_t(n_live_win) * win_row_bytes;
+    };
+
     size_t total_state = 0;
-    size_t total_attn = 0;
+    size_t total_kv = 0;
     for (const auto &stp : engine->stages) {
         total_state += stp->state.n;
-        total_attn += size_t(stp->n_attn);
+        total_kv += size_t(stp->n_attn) * stage_attn_bytes(*stp);
     }
-    std::vector<char> bytes(total_state + total_attn * per_attn_bytes + size_t(CASCADE_N_VOCAB) * sizeof(float));
+    std::vector<char> bytes(total_state + total_kv + size_t(CASCADE_N_VOCAB) * sizeof(float));
     char *p = bytes.data();
     for (const auto &stp : engine->stages) {
         if (stp->state.n == 0)
@@ -1479,16 +2119,21 @@ std::vector<char> Cascade::snapshot_state() const {
         p += stp->state.n;
     }
     std::vector<char> win_tmp;
-    if (lowbit && n_live_win > 0)
-        win_tmp.resize(cascade_kv_window_bytes(engine->kv_type));
     for (const auto &stp : engine->stages) {
+        const size_t per_attn_bytes = stage_attn_bytes(*stp);
         if (stp->n_attn == 0 || per_attn_bytes == 0)
             continue;
         G9_CK(hipSetDevice(stp->dev));
+        const size_t f16_tok_b = cascade_kv_per_tok_n(CascadeKvType::F16, stp->n_kvh_loc);
+        const size_t q_half_live = lowbit ? n_tok * size_t(stp->n_kvh_loc) * cascade_kv_row_bytes(engine->kv_type) : 0u;
+        const size_t win_row_bytes = size_t(stp->n_kvh_loc) * size_t(CASCADE_HEAD_DIM) * 2u;
+        const size_t wh = cascade_kv_win_half_bytes_n(stp->n_kvh_loc);
+        if (lowbit && n_live_win > 0 && win_tmp.size() < 2u * wh)
+            win_tmp.resize(2u * wh);
         for (int i = 0; i < stp->n_attn; ++i) {
             if (!lowbit) {
-                G9_CK(hipMemcpy(p, stp->kv.as<char>() + size_t(i) * size_t(capacity) * CASCADE_ATTN_KV_PER_TOK,
-                                per_attn_bytes, hipMemcpyDeviceToHost));
+                G9_CK(hipMemcpy(p, stp->kv.as<char>() + size_t(i) * size_t(capacity) * f16_tok_b, per_attn_bytes,
+                                hipMemcpyDeviceToHost));
                 p += per_attn_bytes;
             } else {
                 const char *layer_base = stp->kv.as<char>() + size_t(i) * stp->kv_layer_bytes;
@@ -1499,7 +2144,6 @@ std::vector<char> Cascade::snapshot_state() const {
                     p += q_half_live;
                 }
                 if (n_live_win > 0) {
-                    const size_t wh = cascade_kv_win_half_bytes();
                     G9_CK(hipMemcpy(win_tmp.data(), layer_base + 2u * stp->kv_q_half_bytes, 2u * wh,
                                     hipMemcpyDeviceToHost));
                     // Copy only live sink [0..sink) and recent [rec..n_tok) rows so stale speculative ring slots are excluded.
@@ -1516,9 +2160,18 @@ std::vector<char> Cascade::snapshot_state() const {
             }
         }
     }
-    const auto &last = *engine->stages.back();
-    G9_CK(hipSetDevice(last.dev));
-    G9_CK(hipMemcpy(p, last.work.p, size_t(CASCADE_N_VOCAB) * sizeof(float), hipMemcpyDeviceToHost));
+    if (engine->rs_lm) {
+        for (const auto &stp : engine->stages) {
+            G9_CK(hipSetDevice(stp->dev));
+            const size_t nbytes = size_t(stp->vocab_loc) * sizeof(float);
+            G9_CK(hipMemcpy(p, stp->work.p, nbytes, hipMemcpyDeviceToHost));
+            p += nbytes;
+        }
+    } else {
+        const auto &head_st = engine->rsplit ? *engine->stages.front() : *engine->stages.back();
+        G9_CK(hipSetDevice(head_st.dev));
+        G9_CK(hipMemcpy(p, head_st.work.p, size_t(CASCADE_N_VOCAB) * sizeof(float), hipMemcpyDeviceToHost));
+    }
     return bytes;
 }
 
@@ -1526,16 +2179,16 @@ FitCards Cascade::fit_cards(const GGUFFile &f, const ModelConfig &mc, bool card)
     CascadeSplitPlan plan = resolve_split_plan(f, mc, /*want_ctx=*/0, /*query_gpu=*/card);
     FitCards fc;
     const int S = int(plan.stages.size());
-    fc.kind = S > 1 ? "layer split" : "one card";
-    fc.n_layer = CASCADE_N_LAYER;
+    fc.kind = plan.rsplit ? "row split" : (S > 1 ? "layer split" : "one card");
+    fc.n_layer = plan.rsplit ? 0 : CASCADE_N_LAYER;
     fc.devs = plan.devs;
-    if (S > 1) {
+    if (!plan.rsplit && S > 1) {
         fc.split_cuts = plan.cuts;
         fc.split_k = plan.cuts[0];
         fc.k_chosen = !plan.explicit_cuts;
     }
 
-    // Group stages by device (combining if G9_ALLOW_DUP_DEVS placed multiple stages on one card).
+    // Group stages/ranks by device (combining if G9_ALLOW_DUP_DEVS placed multiple stages/ranks on one card).
     for (int s = 0; s < S; ++s) {
         const auto &st = plan.stages[s];
         FitPlan p;
@@ -1546,9 +2199,16 @@ FitCards Cascade::fit_cards(const GGUFFile &f, const ModelConfig &mc, bool card)
         p.free = size_t(st.free_bytes);
         p.total = size_t(st.total_bytes);
 
-        std::string role = S == 1 ? "one card"
-                                  : ("stage " + std::to_string(s) +
-                                     (st.has_embed ? " (embed)" : st.has_head ? " (head)" : ""));
+        std::string role;
+        if (S == 1) {
+            role = "one card";
+        } else if (plan.rsplit) {
+            role = "rank " + std::to_string(s) +
+                   (st.has_head ? (plan.rs_lm ? " (sharded head)" : " (head)") : "");
+        } else {
+            role = "stage " + std::to_string(s) +
+                   (st.has_embed ? " (embed)" : st.has_head ? " (head)" : "");
+        }
 
         auto it = std::find_if(fc.c.begin(), fc.c.end(), [&](const FitCard &x) { return x.dev == st.dev; });
         if (it == fc.c.end()) {
@@ -1651,11 +2311,23 @@ void Cascade::logits_to_host(float *dest) {
     if (spec_.history.empty())
         throw std::logic_error("no Cascade logits");
     DevRestore dev_guard;
-    const auto &last = *engine->stages.back();
-    G9_CK(hipSetDevice(last.dev));
-    G9_CK(hipMemcpyAsync(dest, last.work.p, size_t(CASCADE_N_VOCAB) * sizeof(float), hipMemcpyDeviceToHost,
-                         last.stream));
-    G9_CK(hipStreamSynchronize(last.stream));
+    if (engine->rs_lm) {
+        for (const auto &stp : engine->stages) {
+            G9_CK(hipSetDevice(stp->dev));
+            G9_CK(hipMemcpyAsync(dest + stp->vocab_off, stp->work.p, size_t(stp->vocab_loc) * sizeof(float),
+                                 hipMemcpyDeviceToHost, stp->stream));
+        }
+        for (const auto &stp : engine->stages) {
+            G9_CK(hipSetDevice(stp->dev));
+            G9_CK(hipStreamSynchronize(stp->stream));
+        }
+    } else {
+        const auto &head_st = engine->rsplit ? *engine->stages.front() : *engine->stages.back();
+        G9_CK(hipSetDevice(head_st.dev));
+        G9_CK(hipMemcpyAsync(dest, head_st.work.p, size_t(CASCADE_N_VOCAB) * sizeof(float), hipMemcpyDeviceToHost,
+                             head_st.stream));
+        G9_CK(hipStreamSynchronize(head_st.stream));
+    }
     if (engine->comm) {
         if (const int err = engine->comm->check_err())
             throw std::runtime_error("Cascade: inter-card CommN transfer timed out (seq " + std::to_string(err) + ")");
@@ -1704,11 +2376,50 @@ void Cascade::verify_argmax(int32_t *ids) const {
         throw std::logic_error("Cascade: verify_argmax without active verify_n");
     const int K = spec_.pending_width();
     DevRestore dev_guard;
-    const auto &last = *engine->stages.back();
-    G9_CK(hipSetDevice(last.dev));
-    G9_CK(hipMemcpyAsync(ids, last.verify_argmax_buf.p, size_t(K) * sizeof(int32_t), hipMemcpyDeviceToHost,
-                         last.stream));
-    G9_CK(hipStreamSynchronize(last.stream));
+    if (engine->rs_lm) {
+        const int R = int(engine->stages.size());
+        std::vector<float> vals(size_t(R) * size_t(K));
+        std::vector<int32_t> rids(size_t(R) * size_t(K));
+        for (int r = 0; r < R; ++r) {
+            const auto &st = *engine->stages[size_t(r)];
+            G9_CK(hipSetDevice(st.dev));
+            G9_CK(hipMemcpyAsync(vals.data() + size_t(r) * size_t(K), st.verify_argmax_val.p,
+                                 size_t(K) * sizeof(float), hipMemcpyDeviceToHost, st.stream));
+            G9_CK(hipMemcpyAsync(rids.data() + size_t(r) * size_t(K), st.verify_argmax_buf.p,
+                                 size_t(K) * sizeof(int32_t), hipMemcpyDeviceToHost, st.stream));
+        }
+        for (int r = 0; r < R; ++r) {
+            const auto &st = *engine->stages[size_t(r)];
+            G9_CK(hipSetDevice(st.dev));
+            G9_CK(hipStreamSynchronize(st.stream));
+        }
+        if (engine->comm) {
+            if (const int err = engine->comm->check_err())
+                throw std::runtime_error("Cascade: inter-card CommN transfer timed out (seq " + std::to_string(err) +
+                                         ")");
+        }
+        for (int row = 0; row < K; ++row) {
+            float bv = -INFINITY;
+            int32_t bi = -1;
+            for (int r = 0; r < R; ++r) {
+                const int32_t cid = rids[size_t(r) * size_t(K) + size_t(row)];
+                const float cv = vals[size_t(r) * size_t(K) + size_t(row)];
+                if (cid < 0 || cid >= n_vocab() || !std::isfinite(cv))
+                    throw std::runtime_error("Cascade nonfinite logits in verify_argmax row " + std::to_string(row));
+                if (bi < 0 || cv > bv || (cv == bv && cid < bi)) {
+                    bv = cv;
+                    bi = cid;
+                }
+            }
+            ids[row] = bi;
+        }
+        return;
+    }
+    const auto &head_st = engine->rsplit ? *engine->stages.front() : *engine->stages.back();
+    G9_CK(hipSetDevice(head_st.dev));
+    G9_CK(hipMemcpyAsync(ids, head_st.verify_argmax_buf.p, size_t(K) * sizeof(int32_t), hipMemcpyDeviceToHost,
+                         head_st.stream));
+    G9_CK(hipStreamSynchronize(head_st.stream));
     if (engine->comm) {
         if (const int err = engine->comm->check_err())
             throw std::runtime_error("Cascade: inter-card CommN transfer timed out (seq " + std::to_string(err) + ")");
@@ -1725,11 +2436,24 @@ void Cascade::verify_logits_to_host(int row, float *out) const {
     if (row < 0 || row >= spec_.pending_width())
         throw std::out_of_range("Cascade verify_logits_to_host row out of range");
     DevRestore dev_guard;
-    const auto &last = *engine->stages.back();
-    G9_CK(hipSetDevice(last.dev));
-    const float *src = last.verify_logits.as<float>() + size_t(row) * size_t(CASCADE_N_VOCAB);
-    G9_CK(hipMemcpyAsync(out, src, size_t(CASCADE_N_VOCAB) * sizeof(float), hipMemcpyDeviceToHost, last.stream));
-    G9_CK(hipStreamSynchronize(last.stream));
+    if (engine->rs_lm) {
+        for (const auto &stp : engine->stages) {
+            G9_CK(hipSetDevice(stp->dev));
+            const float *src = stp->verify_logits.as<float>() + size_t(row) * size_t(stp->vocab_loc);
+            G9_CK(hipMemcpyAsync(out + stp->vocab_off, src, size_t(stp->vocab_loc) * sizeof(float),
+                                 hipMemcpyDeviceToHost, stp->stream));
+        }
+        for (const auto &stp : engine->stages) {
+            G9_CK(hipSetDevice(stp->dev));
+            G9_CK(hipStreamSynchronize(stp->stream));
+        }
+    } else {
+        const auto &head_st = engine->rsplit ? *engine->stages.front() : *engine->stages.back();
+        G9_CK(hipSetDevice(head_st.dev));
+        const float *src = head_st.verify_logits.as<float>() + size_t(row) * size_t(CASCADE_N_VOCAB);
+        G9_CK(hipMemcpyAsync(out, src, size_t(CASCADE_N_VOCAB) * sizeof(float), hipMemcpyDeviceToHost, head_st.stream));
+        G9_CK(hipStreamSynchronize(head_st.stream));
+    }
     if (engine->comm) {
         if (const int err = engine->comm->check_err())
             throw std::runtime_error("Cascade: inter-card CommN transfer timed out (seq " + std::to_string(err) + ")");
@@ -1784,11 +2508,20 @@ void Cascade::commit_verify(int n_accept) {
     }
 
     if (act.logits_row >= 0) {
-        const auto &last = *engine->stages.back();
-        G9_CK(hipSetDevice(last.dev));
-        const float *src = last.verify_logits.as<float>() + size_t(act.logits_row) * size_t(CASCADE_N_VOCAB);
-        G9_CK(hipMemcpyAsync(last.work.p, src, size_t(CASCADE_N_VOCAB) * sizeof(float), hipMemcpyDeviceToDevice,
-                             last.stream));
+        if (engine->rs_lm) {
+            for (const auto &stp : engine->stages) {
+                G9_CK(hipSetDevice(stp->dev));
+                const float *src = stp->verify_logits.as<float>() + size_t(act.logits_row) * size_t(stp->vocab_loc);
+                G9_CK(hipMemcpyAsync(stp->work.p, src, size_t(stp->vocab_loc) * sizeof(float), hipMemcpyDeviceToDevice,
+                                     stp->stream));
+            }
+        } else {
+            const auto &head_st = engine->rsplit ? *engine->stages.front() : *engine->stages.back();
+            G9_CK(hipSetDevice(head_st.dev));
+            const float *src = head_st.verify_logits.as<float>() + size_t(act.logits_row) * size_t(CASCADE_N_VOCAB);
+            G9_CK(hipMemcpyAsync(head_st.work.p, src, size_t(CASCADE_N_VOCAB) * sizeof(float), hipMemcpyDeviceToDevice,
+                                 head_st.stream));
+        }
     }
 }
 
@@ -1798,14 +2531,332 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output, bool all_lo
     const int S = int(e.stages.size());
     const int pos = int(spec_.history.size());
     const bool use_wide = allow_wide && e.wide;
+    const bool fuse_norm = cascade_fuse_norm_env();
     const bool use_graph = (batch == 1) && cascade_graph_env() && (!e.comm || e.comm->graph_safe());
-    const uint32_t seq = S > 1 ? ++e.comm_seq : 0;
+    // Sequence numbers: pipeline split consumes 1 per forward; RSPLIT consumes 52 (1 allreduce per layer).
+    const uint32_t base_seq = e.rsplit ? e.comm_seq : (S > 1 ? ++e.comm_seq : 0u);
+    if (e.rsplit)
+        e.comm_seq += uint32_t(CASCADE_N_LAYER);
 
     // Graph key variant: 0 = no logits, 1 = single logit row into work, 2 = verify_n(1) into verify_logits + argmax.
     const int variant = !output ? 0 : (all_logits ? 2 : 1);
 
+    auto run_body = [&](int s) {
+        auto &st = *e.stages[size_t(s)];
+        auto stream = st.stream;
+        // Each expert wastes at most seven rows when both item widths are
+        // powers of two <= 8. Only real rows appear in the inverse map.
+        const int C = e.eff_chunk;
+        const int padded = C * 6 + 128 * 7;
+        auto logits = st.work.as<float>(), x = logits + 131072, y = x + C * 2688, z = y + C * 2688,
+             a = z + C * 2688, b = a + C * 10304, c = b + padded * 1856, qbuf = c + padded * 2688,
+             tmp = qbuf + C * 4096, scores = tmp + padded * 756;
+        int *ids = (int *)(scores + 6 * C), *perm = ids + 6 * C, *src = perm + 6 * C, *used = src + padded;
+        auto iu = reinterpret_cast<int2 *>(used + 2), idn = iu + padded;
+        static_assert(cascade_scratch_min_bytes(CASCADE_CHUNK) <= scratch_bytes);
+        const int *base = st.step.pos();
+        auto quant = [&](float *in, float *out, int cols, int rows, bool relu = false) {
+            int count = cols * rows;
+            auto dst = reinterpret_cast<Activation *>(out);
+            if (relu) {
+                if (e.even)
+                    pack<true, true><<<(count + 255) / 256, 256, 0, stream>>>(in, dst, count);
+                else
+                    pack<true, false><<<(count + 255) / 256, 256, 0, stream>>>(in, dst, count);
+            } else if (e.even)
+                pack<false, true><<<(count + 255) / 256, 256, 0, stream>>>(in, dst, count);
+            else
+                quantize_q8_1(in, out, cols, rows, stream);
+        };
+        auto norm_q = [&](float *y_opt, float *q_out, const float *in_x, const float *w, int n, int groups, int rows) {
+            if (q_out && fuse_norm) {
+                if (e.even)
+                    norm_pack<true><<<groups * rows, 64, 0, stream>>>(y_opt, reinterpret_cast<Activation *>(q_out),
+                                                                      in_x, w, n, groups);
+                else
+                    norm_pack<false><<<groups * rows, 64, 0, stream>>>(y_opt, reinterpret_cast<Activation *>(q_out),
+                                                                       in_x, w, n, groups);
+            } else {
+                norm<<<groups * rows, 64, 0, stream>>>(y_opt, in_x, w, n, groups);
+                if (q_out)
+                    quant(y_opt, q_out, n * groups, rows);
+            }
+        };
+        auto dense = [&](const DevMat *m, float *dst, float *in, int nt, bool ready = false) {
+            if (nt >= 16 && use_wide) {
+                st.gemm->run(*m, in, m->L.K, dst, m->L.N, nt);
+                return;
+            }
+            if (!m->quant()) {
+                mv_f32(*m, 0, in, m->L.K, dst, m->L.N, nt, stream);
+                return;
+            }
+            if (!ready)
+                quant(in, qbuf, m->L.K, nt);
+            if (e.mixed && m->L.type == GGML_TYPE_Q5_1) {
+                affine_dot<<<dim3(m->L.N / 8, nt), 64, 0, stream>>>(m->d, (Activation *)qbuf, dst, m->L.K, m->L.N,
+                                                                    nullptr, false);
+                return;
+            }
+            mv_q8(*m, 0, qbuf, m->L.K / 32, dst, m->L.N, nt, stream);
+        };
+
+        if (batch >= 16 && use_wide)
+            st.gemm->begin();
+
+        if (st.has_embed) {
+            embed<<<dim3(42, batch), 64, 0, stream>>>(x, st.embedding_dev, e.type,
+                                                      batch == 1 ? st.step.tok() : st.input.as<int>());
+        } else {
+            e.comm->recv_f32(s - 1, s, stream, x, batch * CASCADE_N_EMBD, use_graph ? 0u : base_seq,
+                             use_graph ? st.d_seq.as<int>() : nullptr);
+        }
+
+        const int ssm_inner = st.ssm.inner;
+        const int ssm_bc = st.ssm.bc_dim;
+        const int ssm_conv_ch = st.ssm.conv_ch;
+        const int ssm_in_rows = st.ssm.in_rows;
+        const int ssm_k_heads = st.ssm.k_heads;
+        const size_t ssm_rec = st.ssm.recurrent_floats;
+
+        const int n_q_loc = st.attn.n_q_loc;
+        const int q_dim_loc = st.attn.q_dim_loc;
+        const int n_kvh_loc = st.attn.n_kvh_loc;
+        const int kv_dim_loc = st.attn.kv_dim_loc;
+        const int kvh_global = st.attn.kvh_global;
+
+        auto ssm_st = st.state.as<float>();
+        auto cache = st.kv.as<__half>();
+        int attn_idx = 0;
+        for (int li = st.lo; li < st.hi; ++li) {
+            auto &l = st.layers[li];
+            if (l.in) {
+                const bool q_in = !(batch >= 16 && use_wide) && l.in->quant();
+                if (q_in && fuse_norm) {
+                    norm_q(nullptr, qbuf, x, l.norm, 2688, 1, batch);
+                    dense(l.in, a, y, batch, /*ready=*/true);
+                } else {
+                    norm<<<batch, 64, 0, stream>>>(y, x, l.norm, 2688);
+                    dense(l.in, a, y, batch);
+                }
+                conv<<<ssm_conv_ch / 64, 64, 0, stream>>>(b, ssm_st, a + ssm_inner, l.conv, l.bias, batch, ssm_in_rows,
+                                                          ssm_conv_ch);
+                scan<<<ssm_inner, 64, 0, stream>>>(c, ssm_st + ssm_conv_ch * 3, a, b, l.a, l.d, l.dt, batch, ssm_inner,
+                                                   ssm_bc, ssm_conv_ch, ssm_in_rows);
+                const bool q_out = !(batch >= 16 && use_wide) && l.out->quant();
+                if (q_out && fuse_norm) {
+                    norm_q(nullptr, qbuf, c, l.groupNorm, 512, ssm_k_heads, batch);
+                    dense(l.out, z, b, batch, /*ready=*/true);
+                } else {
+                    norm<<<ssm_k_heads * batch, 64, 0, stream>>>(b, c, l.groupNorm, 512, ssm_k_heads);
+                    dense(l.out, z, b, batch);
+                }
+                ssm_st += ssm_rec;
+            } else if (l.q) {
+                if (batch >= 16 && use_wide) {
+                    norm<<<batch, 64, 0, stream>>>(y, x, l.norm, 2688);
+                    const DevMat *m[] = {l.q, l.k, l.v};
+                    float *o[] = {a, b, b + batch * kv_dim_loc};
+                    st.gemm->run_multi(m, 3, y, 2688, o, batch);
+                } else {
+                    const bool need_y = !l.q->quant() || !l.k->quant() || !l.v->quant();
+                    const bool want_q8 = l.q->quant() || l.k->quant() || l.v->quant();
+                    if (want_q8 && fuse_norm) {
+                        norm_q(need_y ? y : nullptr, qbuf, x, l.norm, 2688, 1, batch);
+                        dense(l.q, a, y, batch, /*ready=*/true);
+                    } else {
+                        norm<<<batch, 64, 0, stream>>>(y, x, l.norm, 2688);
+                        dense(l.q, a, y, batch);
+                        if (!l.q->quant() && (l.k->quant() || l.v->quant()))
+                            quant(y, qbuf, 2688, batch); // k and v read it
+                    }
+                    if (batch != 1 || !l.k->quant() || !l.v->quant() ||
+                        !mv_q8_pair(*l.k, qbuf, b, *l.v, qbuf, b + kv_dim_loc, stream)) {
+                        dense(l.k, b, y, batch, true);
+                        dense(l.v, b + kv_dim_loc * batch, y, batch, true);
+                    }
+                }
+                if (e.kv_type == CascadeKvType::F16) {
+                    save<<<dim3((2 * kv_dim_loc) / 64, batch), 64, 0, stream>>>(cache, b, batch, base, kv_dim_loc);
+                    attention<<<dim3(n_q_loc, batch), 512, 0, stream>>>(c, a, cache, base, q_dim_loc, kv_dim_loc,
+                                                                        n_kvh_loc);
+                    cache += size_t(capacity) * size_t(2 * kv_dim_loc);
+                } else {
+                    uint8_t *layer_base = st.kv.as<uint8_t>() + size_t(attn_idx) * st.kv_layer_bytes;
+                    uint8_t *kq = layer_base;
+                    uint8_t *vq = layer_base + st.kv_q_half_bytes;
+                    uint16_t *kf = reinterpret_cast<uint16_t *>(vq + st.kv_q_half_bytes);
+                    uint16_t *vf = reinterpret_cast<uint16_t *>(reinterpret_cast<uint8_t *>(kf) +
+                                                                cascade_kv_win_half_bytes_n(n_kvh_loc));
+                    const int seed = li;
+                    const int n_stage = CASCADE_KV_ROTOR_STAGES;
+                    for (int t0 = 0; t0 < batch; t0 += CASCADE_KV_SUBBATCH) {
+                        const int nb = std::min(CASCADE_KV_SUBBATCH, batch - t0);
+                        if (n_kvh_loc == 1) {
+                            if (e.kv_type == CascadeKvType::ROTOR4) {
+                                save_kv_lowbit<KvQuantType::ROTOR4, 1><<<dim3(nb), 64, 0, stream>>>(
+                                    kq, vq, kf, vf, b, batch, t0, base, seed, n_stage, kvh_global);
+                                attention_lowbit<KvQuantType::ROTOR4, 1><<<dim3(n_q_loc, nb), 512, 0, stream>>>(
+                                    c, a, kq, vq, kf, vf, t0, base, seed, n_stage, q_dim_loc, kvh_global);
+                            } else {
+                                save_kv_lowbit<KvQuantType::Q8_0, 1><<<dim3(nb), 64, 0, stream>>>(
+                                    kq, vq, kf, vf, b, batch, t0, base, seed, n_stage, kvh_global);
+                                attention_lowbit<KvQuantType::Q8_0, 1><<<dim3(n_q_loc, nb), 512, 0, stream>>>(
+                                    c, a, kq, vq, kf, vf, t0, base, seed, n_stage, q_dim_loc, kvh_global);
+                            }
+                        } else {
+                            if (e.kv_type == CascadeKvType::ROTOR4) {
+                                save_kv_lowbit<KvQuantType::ROTOR4, 2><<<dim3(nb), 128, 0, stream>>>(
+                                    kq, vq, kf, vf, b, batch, t0, base, seed, n_stage, 0);
+                                attention_lowbit<KvQuantType::ROTOR4, 2><<<dim3(n_q_loc, nb), 512, 0, stream>>>(
+                                    c, a, kq, vq, kf, vf, t0, base, seed, n_stage, q_dim_loc, 0);
+                            } else {
+                                save_kv_lowbit<KvQuantType::Q8_0, 2><<<dim3(nb), 128, 0, stream>>>(
+                                    kq, vq, kf, vf, b, batch, t0, base, seed, n_stage, 0);
+                                attention_lowbit<KvQuantType::Q8_0, 2><<<dim3(n_q_loc, nb), 512, 0, stream>>>(
+                                    c, a, kq, vq, kf, vf, t0, base, seed, n_stage, q_dim_loc, 0);
+                            }
+                        }
+                    }
+                    ++attn_idx;
+                }
+                dense(l.out, z, c, batch);
+            } else {
+                norm_q(y, qbuf, x, l.norm, 2688, 1, batch);
+                router<<<dim3(128, batch), 64, 0, stream>>>(a, y, l.router);
+                route<<<batch, 64, 0, stream>>>(a, l.correction, ids, scores);
+                const int eff = l.expert_ff;
+                const int sff = l.shexp_ff;
+                if (l.affine) {
+                    if (l.up->L.type == GGML_TYPE_Q5_1)
+                        affine_dot<<<dim3(eff / 8, 6 * batch), 64, 0, stream>>>(l.up->d, (Activation *)qbuf, b, 2688,
+                                                                                eff, ids, true);
+                    else {
+                        for (int j = 0; j < batch; j++)
+                            mv_q8_ids(*l.up, ids + 6 * j, 6, (Activation *)qbuf + 84 * j, 0, b + 6 * j * eff, eff,
+                                      stream);
+                    }
+                    quant(b, tmp, eff, batch * 6, true);
+                    if (l.down->L.type == GGML_TYPE_Q5_1)
+                        affine_dot<<<dim3(2688 / 8, 6 * batch), 64, 0, stream>>>(l.down->d, (Activation *)tmp, c, eff,
+                                                                                 2688, ids, false);
+                    else
+                        mv_q8_ids(*l.down, ids, batch * 6, tmp, eff / 32, c, 2688, stream);
+                } else if (batch == 1) {
+                    mv_q8_ids(*l.up, ids, 6, qbuf, 0, b, eff, stream);
+                    quant(b, tmp, eff, 6, true);
+                    mv_q8_ids(*l.down, ids, 6, tmp, eff / 32, c, 2688, stream);
+                } else {
+                    int width = std::max(l.upWidth, l.downWidth), n = 0;
+                    group<<<1, 128, 0, stream>>>(ids, 6 * batch, width, l.upWidth, l.downWidth, perm, src, iu, idn,
+                                                 used);
+                    G9_CK(hipMemcpyAsync(&n, used, 4, hipMemcpyDeviceToHost, stream));
+                    G9_CK(hipStreamSynchronize(stream));
+                    if (n < batch * 6 || n > padded || n % width)
+                        throw std::runtime_error("Cascade invalid expert group size");
+                    gather<<<n, 256, 0, stream>>>(src, (int *)qbuf, (int *)tmp);
+                    mv_q8_items(*l.up, (int *)iu, n / l.upWidth, tmp, 2688 / 32, b, eff, stream);
+                    quant(b, tmp, eff, n, true);
+                    mv_q8_items(*l.down, (int *)idn, n / l.downWidth, tmp, eff / 32, c, 2688, stream);
+                }
+                dense(l.sharedUp, a, y, batch, true);
+                if (batch >= 16 && use_wide)
+                    square<<<(batch * sff + 255) / 256, 256, 0, stream>>>(a, batch * sff);
+                else
+                    quant(a, qbuf, sff, batch, true);
+                dense(l.sharedDown, z, a, batch, true);
+            }
+
+            if (e.rsplit) {
+                if (l.up)
+                    moe_combine<<<dim3(42, batch), 64, 0, stream>>>(z, c, scores,
+                                                                    batch > 1 && !l.affine ? perm : nullptr);
+                e.comm->allreduce_f32(s, stream, z, batch * CASCADE_N_EMBD,
+                                      use_graph ? uint32_t(li + 1) : (base_seq + uint32_t(li + 1)),
+                                      use_graph ? st.d_seq.as<int>() : nullptr);
+                residual_add<<<dim3(42, batch), 64, 0, stream>>>(x, z);
+            } else {
+                residual<<<dim3(42, batch), 64, 0, stream>>>(x, z, l.up ? c : nullptr, scores,
+                                                             batch > 1 && !l.affine ? perm : nullptr);
+            }
+        }
+
+        if (!e.rsplit && s < S - 1) {
+            e.comm->send_f32(s, s + 1, stream, x, batch * CASCADE_N_EMBD, use_graph ? 0u : base_seq,
+                             use_graph ? st.d_seq.as<int>() : nullptr);
+        }
+
+        if (st.has_head && output) {
+            if (all_logits) {
+                const bool q_head = !(batch >= 16 && use_wide) && st.head->quant();
+                if (q_head && fuse_norm) {
+                    norm_q(nullptr, qbuf, x, st.finalNorm, 2688, 1, batch);
+                    dense(st.head, st.verify_logits.as<float>(), y, batch, /*ready=*/true);
+                } else {
+                    norm<<<batch, 64, 0, stream>>>(y, x, st.finalNorm, 2688);
+                    dense(st.head, st.verify_logits.as<float>(), y, batch);
+                }
+                verify_argmax_partial_kernel<<<batch, 256, 0, stream>>>(
+                    st.verify_logits.as<float>(), e.rs_lm ? st.verify_argmax_val.as<float>() : nullptr,
+                    st.verify_argmax_buf.as<int32_t>(), st.vocab_loc, st.vocab_off);
+            } else {
+                const bool q_head = st.head->quant();
+                if (q_head && fuse_norm) {
+                    norm_q(nullptr, qbuf, x + (batch - 1) * 2688, st.finalNorm, 2688, 1, 1);
+                    dense(st.head, logits, y, 1, /*ready=*/true);
+                } else {
+                    norm<<<1, 64, 0, stream>>>(y, x + (batch - 1) * 2688, st.finalNorm, 2688);
+                    dense(st.head, logits, y, 1);
+                }
+            }
+        }
+    };
+
+    if (e.rsplit) {
+        // Prepare per-rank DStepBuf / input tokens / CommN sequence base.
+        for (int r = 0; r < S; ++r) {
+            auto &st = *e.stages[size_t(r)];
+            G9_CK(hipSetDevice(st.dev));
+            st.step.set(st.stream, 0, tokens[0], pos);
+            if (batch > 1)
+                G9_CK(hipMemcpyAsync(st.input.p, tokens, size_t(batch) * sizeof(int32_t), hipMemcpyHostToDevice,
+                                     st.stream));
+            if (use_graph)
+                CommN::set_seq(st.stream, st.d_seq.as<int>(), base_seq);
+        }
+        if (use_graph) {
+            // Capture any missing graphs across all ranks first so rank 0 does not spin while rank 1 captures.
+            if (!DGraphs::checking()) {
+                for (int r = 0; r < S; ++r) {
+                    auto &st = *e.stages[size_t(r)];
+                    const uint64_t gkey = DGraphs::key(1, st.has_head ? variant : 0);
+                    if (!st.graph.has(gkey)) {
+                        G9_CK(hipSetDevice(st.dev));
+                        st.graph.capture(gkey, st.stream, [&] { run_body(r); });
+                    }
+                }
+            }
+            for (int r = 0; r < S; ++r) {
+                auto &st = *e.stages[size_t(r)];
+                const uint64_t gkey = DGraphs::key(1, st.has_head ? variant : 0);
+                G9_CK(hipSetDevice(st.dev));
+                st.graph.launch(gkey, st.stream, [&] { run_body(r); });
+                G9_CK(hipGetLastError());
+            }
+        } else {
+            // Concurrent per-rank threads prevent deadlocks at CommN allreduces, MoE group syncs, and host_sync mode.
+            e.rs_pool->run([&](int r) {
+                G9_CK(hipSetDevice(e.stages[size_t(r)]->dev));
+                run_body(r);
+                G9_CK(hipGetLastError());
+            });
+        }
+        return;
+    }
+
+    // Single-card or pipeline split (G9_SPLIT): original stage-by-stage execution.
     for (int s = 0; s < S; ++s) {
-        auto &st = *e.stages[s];
+        auto &st = *e.stages[size_t(s)];
         auto stream = st.stream;
         G9_CK(hipSetDevice(st.dev));
 
@@ -1815,192 +2866,13 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output, bool all_lo
         if (st.has_embed && batch > 1)
             G9_CK(hipMemcpyAsync(st.input.p, tokens, size_t(batch) * sizeof(int32_t), hipMemcpyHostToDevice, stream));
         if (S > 1 && use_graph)
-            CommN::set_seq(stream, st.d_seq.as<int>(), seq);
-
-        auto run = [&] {
-            // Each expert wastes at most seven rows when both item widths are
-            // powers of two <= 8. Only real rows appear in the inverse map.
-            const int C = e.eff_chunk;
-            const int padded = C * 6 + 128 * 7;
-            auto logits = st.work.as<float>(), x = logits + 131072, y = x + C * 2688, z = y + C * 2688,
-                 a = z + C * 2688, b = a + C * 10304, c = b + padded * 1856, qbuf = c + padded * 2688,
-                 tmp = qbuf + C * 4096, scores = tmp + padded * 756;
-            int *ids = (int *)(scores + 6 * C), *perm = ids + 6 * C, *src = perm + 6 * C, *used = src + padded;
-            auto iu = reinterpret_cast<int2 *>(used + 2), idn = iu + padded;
-            static_assert(cascade_scratch_min_bytes(CASCADE_CHUNK) <= scratch_bytes);
-            const int *base = st.step.pos();
-            auto quant = [&](float *in, float *out, int cols, int rows, bool relu = false) {
-                int count = cols * rows;
-                auto dst = reinterpret_cast<Activation *>(out);
-                if (relu) {
-                    if (e.even)
-                        pack<true, true><<<(count + 255) / 256, 256, 0, stream>>>(in, dst, count);
-                    else
-                        pack<true, false><<<(count + 255) / 256, 256, 0, stream>>>(in, dst, count);
-                } else if (e.even)
-                    pack<false, true><<<(count + 255) / 256, 256, 0, stream>>>(in, dst, count);
-                else
-                    quantize_q8_1(in, out, cols, rows, stream);
-            };
-            auto dense = [&](const DevMat *m, float *dst, float *in, int nt, bool ready = false) {
-                if (nt >= 16 && use_wide) {
-                    st.gemm->run(*m, in, m->L.K, dst, m->L.N, nt);
-                    return;
-                }
-                if (!m->quant()) {
-                    mv_f32(*m, 0, in, m->L.K, dst, m->L.N, nt, stream);
-                    return;
-                }
-                if (!ready)
-                    quant(in, qbuf, m->L.K, nt);
-                if (e.mixed && m->L.type == GGML_TYPE_Q5_1) {
-                    affine_dot<<<dim3(m->L.N / 8, nt), 64, 0, stream>>>(m->d, (Activation *)qbuf, dst, m->L.K, m->L.N,
-                                                                        nullptr, false);
-                    return;
-                }
-                mv_q8(*m, 0, qbuf, m->L.K / 32, dst, m->L.N, nt, stream);
-            };
-
-            if (batch >= 16 && use_wide)
-                st.gemm->begin();
-
-            if (st.has_embed) {
-                embed<<<dim3(42, batch), 64, 0, stream>>>(x, st.embedding_dev, e.type,
-                                                          batch == 1 ? st.step.tok() : st.input.as<int>());
-            } else {
-                e.comm->recv_f32(s - 1, s, stream, x, batch * CASCADE_N_EMBD, use_graph ? 0u : seq,
-                                 use_graph ? st.d_seq.as<int>() : nullptr);
-            }
-
-            auto ssm_st = st.state.as<float>();
-            auto cache = st.kv.as<__half>();
-            int attn_idx = 0;
-            for (int li = st.lo; li < st.hi; ++li) {
-                auto &l = st.layers[li];
-                norm<<<batch, 64, 0, stream>>>(y, x, l.norm, 2688);
-                if (l.in) {
-                    dense(l.in, a, y, batch);
-                    conv<<<96, 64, 0, stream>>>(b, ssm_st, a + 4096, l.conv, l.bias, batch);
-                    scan<<<4096, 64, 0, stream>>>(c, ssm_st + 6144 * 3, a, b, l.a, l.d, l.dt, batch);
-                    norm<<<8 * batch, 64, 0, stream>>>(b, c, l.groupNorm, 512, 8);
-                    dense(l.out, z, b, batch);
-                    ssm_st += recurrent;
-                } else if (l.q) {
-                    if (batch >= 16 && use_wide) {
-                        const DevMat *m[] = {l.q, l.k, l.v};
-                        float *o[] = {a, b, b + batch * 256};
-                        st.gemm->run_multi(m, 3, y, 2688, o, batch);
-                    } else {
-                        dense(l.q, a, y, batch);
-                        if (!l.q->quant())
-                            quant(y, qbuf, 2688, batch); // k and v read it
-                        if (batch != 1 || !l.k->quant() || !l.v->quant() ||
-                            !mv_q8_pair(*l.k, qbuf, b, *l.v, qbuf, b + 256, stream)) {
-                            dense(l.k, b, y, batch, true);
-                            dense(l.v, b + 256 * batch, y, batch, true);
-                        }
-                    }
-                    if (e.kv_type == CascadeKvType::F16) {
-                        save<<<dim3(8, batch), 64, 0, stream>>>(cache, b, batch, base);
-                        attention<<<dim3(32, batch), 512, 0, stream>>>(c, a, cache, base);
-                        cache += size_t(capacity) * 512;
-                    } else {
-                        uint8_t *layer_base = st.kv.as<uint8_t>() + size_t(attn_idx) * st.kv_layer_bytes;
-                        uint8_t *kq = layer_base;
-                        uint8_t *vq = layer_base + st.kv_q_half_bytes;
-                        uint16_t *kf = reinterpret_cast<uint16_t *>(vq + st.kv_q_half_bytes);
-                        uint16_t *vf =
-                            reinterpret_cast<uint16_t *>(reinterpret_cast<uint8_t *>(kf) + cascade_kv_win_half_bytes());
-                        const int seed = li;
-                        const int n_stage = CASCADE_KV_ROTOR_STAGES;
-                        for (int t0 = 0; t0 < batch; t0 += CASCADE_KV_SUBBATCH) {
-                            const int nb = std::min(CASCADE_KV_SUBBATCH, batch - t0);
-                            if (e.kv_type == CascadeKvType::ROTOR4) {
-                                save_kv_lowbit<KvQuantType::ROTOR4><<<dim3(nb), 128, 0, stream>>>(
-                                    kq, vq, kf, vf, b, batch, t0, base, seed, n_stage);
-                                attention_lowbit<KvQuantType::ROTOR4><<<dim3(32, nb), 512, 0, stream>>>(
-                                    c, a, kq, vq, kf, vf, t0, base, seed, n_stage);
-                            } else {
-                                save_kv_lowbit<KvQuantType::Q8_0><<<dim3(nb), 128, 0, stream>>>(
-                                    kq, vq, kf, vf, b, batch, t0, base, seed, n_stage);
-                                attention_lowbit<KvQuantType::Q8_0><<<dim3(32, nb), 512, 0, stream>>>(
-                                    c, a, kq, vq, kf, vf, t0, base, seed, n_stage);
-                            }
-                        }
-                        ++attn_idx;
-                    }
-                    dense(l.out, z, c, batch);
-                } else {
-                    router<<<dim3(128, batch), 64, 0, stream>>>(a, y, l.router);
-                    route<<<batch, 64, 0, stream>>>(a, l.correction, ids, scores);
-                    quant(y, qbuf, 2688, batch);
-                    if (l.affine) {
-                        if (l.up->L.type == GGML_TYPE_Q5_1)
-                            affine_dot<<<dim3(1856 / 8, 6 * batch), 64, 0, stream>>>(l.up->d, (Activation *)qbuf, b,
-                                                                                     2688, 1856, ids, true);
-                        else {
-                            for (int j = 0; j < batch; j++)
-                                mv_q8_ids(*l.up, ids + 6 * j, 6, (Activation *)qbuf + 84 * j, 0, b + 6 * j * 1856,
-                                          1856, stream);
-                        }
-                        quant(b, tmp, 1856, batch * 6, true);
-                        if (l.down->L.type == GGML_TYPE_Q5_1)
-                            affine_dot<<<dim3(2688 / 8, 6 * batch), 64, 0, stream>>>(l.down->d, (Activation *)tmp, c,
-                                                                                     1856, 2688, ids, false);
-                        else
-                            mv_q8_ids(*l.down, ids, batch * 6, tmp, 58, c, 2688, stream);
-                    } else if (batch == 1) {
-                        mv_q8_ids(*l.up, ids, 6, qbuf, 0, b, 1856, stream);
-                        quant(b, tmp, 1856, 6, true);
-                        mv_q8_ids(*l.down, ids, 6, tmp, 1856 / 32, c, 2688, stream);
-                    } else {
-                        int width = std::max(l.upWidth, l.downWidth), n = 0;
-                        group<<<1, 128, 0, stream>>>(ids, 6 * batch, width, l.upWidth, l.downWidth, perm, src, iu, idn,
-                                                     used);
-                        G9_CK(hipMemcpyAsync(&n, used, 4, hipMemcpyDeviceToHost, stream));
-                        G9_CK(hipStreamSynchronize(stream));
-                        if (n < batch * 6 || n > padded || n % width)
-                            throw std::runtime_error("Cascade invalid expert group size");
-                        gather<<<n, 256, 0, stream>>>(src, (int *)qbuf, (int *)tmp);
-                        mv_q8_items(*l.up, (int *)iu, n / l.upWidth, tmp, 2688 / 32, b, 1856, stream);
-                        quant(b, tmp, 1856, n, true);
-                        mv_q8_items(*l.down, (int *)idn, n / l.downWidth, tmp, 1856 / 32, c, 2688, stream);
-                    }
-                    dense(l.sharedUp, a, y, batch, true);
-                    if (batch >= 16 && use_wide)
-                        square<<<(batch * 3712 + 255) / 256, 256, 0, stream>>>(a, batch * 3712);
-                    else
-                        quant(a, qbuf, 3712, batch, true);
-                    dense(l.sharedDown, z, a, batch, true);
-                }
-                residual<<<dim3(42, batch), 64, 0, stream>>>(x, z, l.up ? c : nullptr, scores,
-                                                             batch > 1 && !l.affine ? perm : nullptr);
-            }
-
-            if (s < S - 1) {
-                e.comm->send_f32(s, s + 1, stream, x, batch * CASCADE_N_EMBD, use_graph ? 0u : seq,
-                                 use_graph ? st.d_seq.as<int>() : nullptr);
-            }
-
-            if (st.has_head && output) {
-                if (all_logits) {
-                    norm<<<batch, 64, 0, stream>>>(y, x, st.finalNorm, 2688);
-                    dense(st.head, st.verify_logits.as<float>(), y, batch);
-                    verify_argmax_kernel<<<batch, 256, 0, stream>>>(st.verify_logits.as<float>(),
-                                                                    st.verify_argmax_buf.as<int32_t>(),
-                                                                    CASCADE_N_VOCAB);
-                } else {
-                    norm<<<1, 64, 0, stream>>>(y, x + (batch - 1) * 2688, st.finalNorm, 2688);
-                    dense(st.head, logits, y, 1);
-                }
-            }
-        };
+            CommN::set_seq(stream, st.d_seq.as<int>(), base_seq);
 
         const int stage_variant = st.has_head ? variant : 0;
         if (use_graph)
-            st.graph.launch(DGraphs::key(1, stage_variant), stream, run);
+            st.graph.launch(DGraphs::key(1, stage_variant), stream, [&] { run_body(s); });
         else
-            run();
+            run_body(s);
         G9_CK(hipGetLastError());
     }
 }

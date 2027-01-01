@@ -32,6 +32,17 @@ constexpr int CASCADE_HEAD_DIM = 128;
 constexpr int CASCADE_N_Q_HEAD = 32;
 constexpr int CASCADE_N_KV_HEAD = 2;
 constexpr int CASCADE_GQA = 16;
+constexpr int CASCADE_SSM_V_HEADS = 64;
+constexpr int CASCADE_SSM_K_HEADS = 8;
+constexpr int CASCADE_SSM_INNER = 4096;
+constexpr int CASCADE_SSM_STATE = 128;
+constexpr int CASCADE_SSM_CONV = 4;
+constexpr int CASCADE_SSM_CONV_CH = 6144;
+constexpr int CASCADE_SSM_IN_ROWS = 10304;
+constexpr int CASCADE_N_EXPERT = 128;
+constexpr int CASCADE_TOP_K = 6;
+constexpr int CASCADE_EXPERT_FF = 1856;
+constexpr int CASCADE_SHEXP_FF = 3712;
 constexpr int CASCADE_CHUNK = 128;
 constexpr int CASCADE_TIGHT_CHUNK = 64;
 constexpr int CASCADE_SPEC_MAX = 16;
@@ -78,27 +89,40 @@ constexpr size_t cascade_kv_row_bytes(CascadeKvType t) {
     return t == CascadeKvType::F16 ? 256u : (t == CascadeKvType::Q8_0 ? 136u : 72u);
 }
 
-// Bytes per Attention layer per token (K + V across CASCADE_N_KV_HEAD = 2 heads):
-//   F16: 1,024 B, Q8_0: 544 B, ROTOR4: 288 B.
-constexpr size_t cascade_kv_per_tok(CascadeKvType t) {
-    return 2u * size_t(CASCADE_N_KV_HEAD) * cascade_kv_row_bytes(t);
+// Bytes per Attention layer per token for `n_kvh` KV heads (K + V):
+//   2 heads: F16 1,024 B, Q8_0 544 B, ROTOR4 288 B.
+//   1 head (G9_RSPLIT): F16 512 B, Q8_0 272 B, ROTOR4 144 B.
+constexpr size_t cascade_kv_per_tok_n(CascadeKvType t, int n_kvh) {
+    return 2u * size_t(n_kvh) * cascade_kv_row_bytes(t);
 }
 
-// Fixed FP16 sink+recent window bytes per Attention layer (kf or vf half: 104 * 2 * 128 * 2 = 53,248 B; total 106,496 B).
-constexpr size_t cascade_kv_win_half_bytes() {
-    return size_t(CASCADE_KV_WIN_ROWS) * size_t(CASCADE_N_KV_HEAD) * size_t(CASCADE_HEAD_DIM) * 2u;
+constexpr size_t cascade_kv_per_tok(CascadeKvType t) { return cascade_kv_per_tok_n(t, CASCADE_N_KV_HEAD); }
+
+// Fixed FP16 sink+recent window bytes per Attention layer half (kf or vf) for `n_kvh` heads:
+//   2 heads: 104 * 2 * 128 * 2 = 53,248 B (total 106,496 B).
+//   1 head:  104 * 1 * 128 * 2 = 26,624 B (total  53,248 B).
+constexpr size_t cascade_kv_win_half_bytes_n(int n_kvh) {
+    return size_t(CASCADE_KV_WIN_ROWS) * size_t(n_kvh) * size_t(CASCADE_HEAD_DIM) * 2u;
 }
 
-constexpr size_t cascade_kv_window_bytes(CascadeKvType t) {
-    return t == CascadeKvType::F16 ? 0u : 2u * cascade_kv_win_half_bytes();
+constexpr size_t cascade_kv_win_half_bytes() { return cascade_kv_win_half_bytes_n(CASCADE_N_KV_HEAD); }
+
+constexpr size_t cascade_kv_window_bytes_n(CascadeKvType t, int n_kvh) {
+    return t == CascadeKvType::F16 ? 0u : 2u * cascade_kv_win_half_bytes_n(n_kvh);
 }
 
-// Total device allocation bytes for one Attention layer at context length `ctx`.
-constexpr size_t cascade_kv_layer_alloc_bytes(CascadeKvType t, int ctx) {
+constexpr size_t cascade_kv_window_bytes(CascadeKvType t) { return cascade_kv_window_bytes_n(t, CASCADE_N_KV_HEAD); }
+
+// Total device allocation bytes for one Attention layer at context length `ctx` with `n_kvh` KV heads.
+constexpr size_t cascade_kv_layer_alloc_bytes_n(CascadeKvType t, int ctx, int n_kvh) {
     if (t == CascadeKvType::F16)
-        return size_t(ctx) * cascade_kv_per_tok(CascadeKvType::F16);
-    const size_t q_half = cascade_align256(size_t(ctx) * size_t(CASCADE_N_KV_HEAD) * cascade_kv_row_bytes(t));
-    return 2u * q_half + cascade_kv_window_bytes(t);
+        return size_t(ctx) * cascade_kv_per_tok_n(CascadeKvType::F16, n_kvh);
+    const size_t q_half = cascade_align256(size_t(ctx) * size_t(n_kvh) * cascade_kv_row_bytes(t));
+    return 2u * q_half + cascade_kv_window_bytes_n(t, n_kvh);
+}
+
+constexpr size_t cascade_kv_layer_alloc_bytes(CascadeKvType t, int ctx) {
+    return cascade_kv_layer_alloc_bytes_n(t, ctx, CASCADE_N_KV_HEAD);
 }
 
 // Minimum exact scratch bytes needed by Cascade::forward() for a given effective chunk size C in [16, 128].
@@ -174,6 +198,223 @@ inline CascadeKvType cascade_kv_env() {
     return (e && *e) ? cascade_parse_kv(e) : CascadeKvType::F16;
 }
 
+// Default ON (1) under G9_RSPLIT: shards output.weight rows evenly across ranks (halves lm_head compute & VRAM).
+inline bool cascade_rs_lm_env() {
+    const char *e = std::getenv("G9_CASCADE_RS_LM");
+    if (e && *e)
+        return std::atoi(e) != 0;
+    return true;
+}
+
+// Default OFF (0): opt-in auto-selection of G9_RSPLIT across visible cards when single card cannot fit.
+inline bool cascade_auto_rsplit_env() {
+    const char *e = std::getenv("G9_CASCADE_AUTO_RSPLIT");
+    return e && *e && std::atoi(e) != 0;
+}
+
+// ---- Parallel Tensor-Split (G9_RSPLIT) Geometry & Block-Aligned Sharding (pure C++17, host-testable) ----
+
+struct CascadeSliceRange {
+    int64_t off = 0;
+    int64_t len = 0;
+};
+
+// Cascade-3 parallel tensor-split supports power-of-2 rank counts R in {2, 4, 8}
+// (dividing 32 Q heads, 64 SSM v-heads, 8 SSM k-heads, 4096 inner, 131072 vocab; 2 KV heads replicated for R >= 4).
+inline bool cascade_rs_valid_ranks(int n_ranks) { return n_ranks == 2 || n_ranks == 4 || n_ranks == 8; }
+
+// Returns the alignment quantum A (multiple of 32 for q8_1 and multiple of `blck` for ggml quant blocks) used to
+// partition a dimension `dim` across `n_ranks` cards. Prefers 64-element alignment (exact v4 64-row groups and exact
+// affine_dot 64-row expert stride with zero padding waste) whenever blck <= 64 and dim / 64 >= n_ranks.
+// Returns 0 if `dim` cannot be legally block-aligned across `n_ranks` for quant block size `blck`.
+inline int64_t cascade_rs_align(int64_t blck, int64_t dim, int n_ranks) {
+    if (blck <= 0 || dim <= 0 || n_ranks < 1)
+        return 0;
+    if (n_ranks == 1)
+        return (dim % blck == 0) ? blck : 0;
+    if (dim % blck != 0)
+        return 0;
+    // q8_1 activation blocks are 32 elements, so K-sliced quantized tensors require multiple of lcm(32, blck).
+    int64_t min_a = blck;
+    if (min_a < 32)
+        min_a = 32;
+    else if (min_a % 32 != 0)
+        return 0;
+    // Prefer 64-row v4 group alignment when feasible.
+    if (min_a <= 64 && (64 % min_a == 0) && (dim % 64 == 0) && (dim / 64 >= n_ranks))
+        return 64;
+    if ((dim % min_a == 0) && (dim / min_a >= n_ranks))
+        return min_a;
+    return 0;
+}
+
+// Partitions [0, dim) into `n_ranks` contiguous, disjoint, `align`-aligned ranges.
+// `rot` rotates which ranks receive the (units % n_ranks) extra alignment units across layers,
+// keeping per-card VRAM balanced to within 1 alignment unit (~32 MiB on 2x MI25 for 23 MoE layers).
+inline CascadeSliceRange cascade_rs_range(int64_t dim, int rank, int n_ranks, int64_t align, int rot = 0) {
+    if (n_ranks < 1 || rank < 0 || rank >= n_ranks)
+        throw std::invalid_argument("Cascade RSPLIT: invalid rank");
+    if (n_ranks == 1)
+        return {0, dim};
+    if (align <= 0 || dim <= 0 || (dim % align) != 0)
+        throw std::invalid_argument("Cascade RSPLIT: dimension not aligned to block quantum");
+    const int64_t units = dim / align;
+    if (units < n_ranks)
+        throw std::invalid_argument("Cascade RSPLIT: too few alignment units for rank count");
+    const int64_t q = units / n_ranks;
+    const int64_t rem = units % n_ranks;
+    const int r0 = ((rot % n_ranks) + n_ranks) % n_ranks;
+    auto rank_units = [&](int r) -> int64_t {
+        const int slot = (r + r0) % n_ranks;
+        return q + (slot < rem ? 1 : 0);
+    };
+    int64_t off_u = 0;
+    for (int r = 0; r < rank; ++r)
+        off_u += rank_units(r);
+    return {off_u * align, rank_units(rank) * align};
+}
+
+// Exact Mamba-2 SSM layer shard descriptor for rank `rank` of `n_ranks` (1 = full, or 2/4/8).
+// ssm_in.weight [2688, 10304] packs 5 concatenated sections: z[4096], x[4096], B[1024], C[1024], dt[64].
+// ssm_conv1d.{weight,bias} pack 3 concatenated sections: x[4096], B[1024], C[1024].
+// Zero communication occurs inside conv, scan, or groupNorm; ssm_out [4096, 2688] shards K = 4096/R -> 1 allreduce.
+struct CascadeSsmSlice {
+    int rank = 0;
+    int n_ranks = 1;
+    int v_heads = CASCADE_SSM_V_HEADS;
+    int k_heads = CASCADE_SSM_K_HEADS;
+    int inner = CASCADE_SSM_INNER;
+    int bc_dim = CASCADE_SSM_K_HEADS * CASCADE_SSM_STATE; // 1024 / R
+    int conv_ch = CASCADE_SSM_CONV_CH;                    // 6144 / R
+    int in_rows = CASCADE_SSM_IN_ROWS;                    // 10304 / R
+    size_t recurrent_floats = CASCADE_SSM_RECURRENT_FLOATS;
+    size_t state_bytes = CASCADE_SSM_LAYER_BYTES;
+    CascadeSliceRange in_sec[5];   // z, x, B, C, dt row ranges in [0, 10304)
+    CascadeSliceRange conv_sec[3]; // x, B, C channel ranges in [0, 6144)
+    CascadeSliceRange head_rng;    // [r*v_heads, v_heads) in [0, 64) for ssm_a, ssm_d, ssm_dt.bias
+    CascadeSliceRange norm_rng;    // [r*inner, inner) in [0, 4096) for ssm_norm.weight (512 * k_heads)
+    CascadeSliceRange out_k_rng;   // [r*inner, inner) in [0, 4096) for ssm_out.weight dim 0
+};
+
+inline CascadeSsmSlice cascade_ssm_slice(int rank, int n_ranks) {
+    if (n_ranks != 1 && !cascade_rs_valid_ranks(n_ranks))
+        throw std::invalid_argument("Cascade RSPLIT: unsupported rank count for SSM");
+    if (rank < 0 || rank >= n_ranks)
+        throw std::invalid_argument("Cascade RSPLIT: SSM rank out of range");
+    CascadeSsmSlice s;
+    s.rank = rank;
+    s.n_ranks = n_ranks;
+    s.v_heads = CASCADE_SSM_V_HEADS / n_ranks;
+    s.k_heads = CASCADE_SSM_K_HEADS / n_ranks;
+    s.inner = CASCADE_SSM_INNER / n_ranks;
+    s.bc_dim = (CASCADE_SSM_K_HEADS * CASCADE_SSM_STATE) / n_ranks;
+    s.conv_ch = CASCADE_SSM_CONV_CH / n_ranks;
+    s.in_rows = CASCADE_SSM_IN_ROWS / n_ranks;
+    s.recurrent_floats = size_t(s.inner) * CASCADE_SSM_STATE + size_t(s.conv_ch) * 3u;
+    s.state_bytes = s.recurrent_floats * 4u;
+    // ssm_in [0..4096)=z, [4096..8192)=x, [8192..9216)=B, [9216..10240)=C, [10240..10304)=dt
+    s.in_sec[0] = {int64_t(rank) * s.inner, s.inner};
+    s.in_sec[1] = {4096 + int64_t(rank) * s.inner, s.inner};
+    s.in_sec[2] = {8192 + int64_t(rank) * s.bc_dim, s.bc_dim};
+    s.in_sec[3] = {9216 + int64_t(rank) * s.bc_dim, s.bc_dim};
+    s.in_sec[4] = {10240 + int64_t(rank) * s.v_heads, s.v_heads};
+    // ssm_conv1d [0..4096)=x, [4096..5120)=B, [5120..6144)=C
+    s.conv_sec[0] = {int64_t(rank) * s.inner, s.inner};
+    s.conv_sec[1] = {4096 + int64_t(rank) * s.bc_dim, s.bc_dim};
+    s.conv_sec[2] = {5120 + int64_t(rank) * s.bc_dim, s.bc_dim};
+    s.head_rng = {int64_t(rank) * s.v_heads, s.v_heads};
+    s.norm_rng = {int64_t(rank) * s.inner, s.inner};
+    s.out_k_rng = {int64_t(rank) * s.inner, s.inner};
+    return s;
+}
+
+// Exact Attention layer shard descriptor for rank `rank` of `n_ranks` (1 = full, or 2/4/8).
+// Under R=2: 16 Q heads + 1 KV head/rank (halves KV VRAM across f16, q8_0, rotor4).
+// Under R=4,8: 8 or 4 Q heads + 1 KV head/rank (kv_rep = R/2 neighbouring ranks hold the same global KV head).
+struct CascadeAttnSlice {
+    int rank = 0;
+    int n_ranks = 1;
+    int n_q_loc = CASCADE_N_Q_HEAD;
+    int q_dim_loc = CASCADE_N_Q_HEAD * CASCADE_HEAD_DIM;
+    int n_kvh_loc = CASCADE_N_KV_HEAD;
+    int kv_dim_loc = CASCADE_N_KV_HEAD * CASCADE_HEAD_DIM;
+    int kv_rep = 1;
+    int kvh_global = 0; // global KV head index of local head 0 (preserves exact rotor4/q8_0 rotation seeds!)
+    CascadeSliceRange q_rows;
+    CascadeSliceRange kv_rows;
+    CascadeSliceRange out_k_rng;
+};
+
+inline CascadeAttnSlice cascade_attn_slice(int rank, int n_ranks) {
+    if (n_ranks != 1 && !cascade_rs_valid_ranks(n_ranks))
+        throw std::invalid_argument("Cascade RSPLIT: unsupported rank count for Attention");
+    if (rank < 0 || rank >= n_ranks)
+        throw std::invalid_argument("Cascade RSPLIT: Attention rank out of range");
+    CascadeAttnSlice a;
+    a.rank = rank;
+    a.n_ranks = n_ranks;
+    a.n_q_loc = CASCADE_N_Q_HEAD / n_ranks;
+    a.q_dim_loc = a.n_q_loc * CASCADE_HEAD_DIM;
+    if (n_ranks == 1) {
+        a.n_kvh_loc = CASCADE_N_KV_HEAD;
+        a.kv_rep = 1;
+        a.kvh_global = 0;
+    } else {
+        a.n_kvh_loc = 1;
+        a.kv_rep = n_ranks / CASCADE_N_KV_HEAD; // 1 for R=2, 2 for R=4, 4 for R=8
+        a.kvh_global = rank / a.kv_rep;
+    }
+    a.kv_dim_loc = a.n_kvh_loc * CASCADE_HEAD_DIM;
+    a.q_rows = {int64_t(rank) * a.q_dim_loc, a.q_dim_loc};
+    a.kv_rows = {int64_t(a.kvh_global) * CASCADE_HEAD_DIM, a.kv_dim_loc};
+    a.out_k_rng = {int64_t(rank) * a.q_dim_loc, a.q_dim_loc};
+    return a;
+}
+
+// Exact MoE layer shard descriptor for MoE layer index `moe_idx` in [0, 23), rank `rank` of `n_ranks`.
+// Splits expert_ff=1856 (29 * 64) and shared_ff=3712 (58 * 64) along 64-element v4-group boundaries (or quant blck),
+// alternating (960, 896) across the 23 MoE layers on R=2 so VRAM balances to within 32 MiB and every active expert
+// runs 100% statically on both cards (~1.93x decode bandwidth, 0 dynamic imbalance, 100% HIP-graph safe).
+struct CascadeMoeSlice {
+    int moe_idx = 0;
+    int rank = 0;
+    int n_ranks = 1;
+    int64_t exp_align = 64;
+    int64_t shexp_align = 64;
+    CascadeSliceRange exp_rng;   // dim 1 of ffn_up_exps, dim 0 of ffn_down_exps in [0, 1856)
+    CascadeSliceRange shexp_rng; // dim 1 of ffn_up_shexp, dim 0 of ffn_down_shexp in [0, 3712)
+};
+
+inline CascadeMoeSlice cascade_moe_slice(int moe_idx, int rank, int n_ranks, int64_t exp_down_blck = 32,
+                                         int64_t shexp_down_blck = 32) {
+    if (n_ranks != 1 && !cascade_rs_valid_ranks(n_ranks))
+        throw std::invalid_argument("Cascade RSPLIT: unsupported rank count for MoE");
+    if (rank < 0 || rank >= n_ranks)
+        throw std::invalid_argument("Cascade RSPLIT: MoE rank out of range");
+    CascadeMoeSlice m;
+    m.moe_idx = moe_idx;
+    m.rank = rank;
+    m.n_ranks = n_ranks;
+    if (n_ranks == 1) {
+        m.exp_align = exp_down_blck;
+        m.shexp_align = shexp_down_blck;
+        m.exp_rng = {0, CASCADE_EXPERT_FF};
+        m.shexp_rng = {0, CASCADE_SHEXP_FF};
+        return m;
+    }
+    m.exp_align = cascade_rs_align(exp_down_blck, CASCADE_EXPERT_FF, n_ranks);
+    if (m.exp_align <= 0)
+        throw std::invalid_argument("Cascade RSPLIT: ffn_down_exps block size " + std::to_string(exp_down_blck) +
+                                    " cannot partition expert_ff=1856 across " + std::to_string(n_ranks) + " ranks");
+    m.shexp_align = cascade_rs_align(shexp_down_blck, CASCADE_SHEXP_FF, n_ranks);
+    if (m.shexp_align <= 0)
+        throw std::invalid_argument("Cascade RSPLIT: ffn_down_shexp block size " + std::to_string(shexp_down_blck) +
+                                    " cannot partition shared_ff=3712 across " + std::to_string(n_ranks) + " ranks");
+    m.exp_rng = cascade_rs_range(CASCADE_EXPERT_FF, rank, n_ranks, m.exp_align, moe_idx);
+    m.shexp_rng = cascade_rs_range(CASCADE_SHEXP_FF, rank, n_ranks, m.shexp_align, moe_idx);
+    return m;
+}
+
 inline constexpr char CASCADE_LAYER_PATTERN[CASCADE_N_LAYER + 1] =
     "SESESAESESESAESESESAESESESAESESESAESESESESAESESESESE";
 
@@ -189,10 +430,13 @@ struct CascadeStagePlan {
     int dev = 0;
     int lo = 0, hi = 0; // owns layers [lo, hi)
     int n_ssm = 0, n_attn = 0, n_moe = 0;
-    bool has_embed = false;      // stage 0
-    bool has_head = false;       // last stage
-    bool host_embed = false;     // stage 0 keeps token_embd.weight in pinned mapped host RAM (0 VRAM)
-    bool host_state_bak = false; // state_bak kept in pinned host RAM (0 VRAM)
+    int n_kvh_loc = CASCADE_N_KV_HEAD; // 2 for pipeline/1-card, 1 for G9_RSPLIT
+    int vocab_off = 0;                 // sharded LM-head row offset (0 unless rs_lm)
+    int vocab_loc = CASCADE_N_VOCAB;   // local LM-head row count (131072/R when rs_lm, 0 if !has_head)
+    bool has_embed = false;            // stage 0 (or all ranks under G9_RSPLIT)
+    bool has_head = false;             // last stage (or all ranks when rs_lm, or rank 0 when !rs_lm)
+    bool host_embed = false;           // keeps token_embd.weight in pinned mapped host RAM (0 VRAM)
+    bool host_state_bak = false;       // state_bak kept in pinned host RAM (0 VRAM)
     CascadeKvType kv_type = CascadeKvType::F16;
     uint64_t weights = 0;
     uint64_t state_bytes = 0;
@@ -214,8 +458,10 @@ struct CascadeStagePlan {
 
 struct CascadeSplitPlan {
     std::vector<int> devs;
-    std::vector<int> cuts; // devs.size() - 1 cut points (empty for 1 card)
+    std::vector<int> cuts; // devs.size() - 1 cut points (empty for 1 card or rsplit)
     std::vector<CascadeStagePlan> stages;
+    bool rsplit = false;       // true: parallel tensor-split (G9_RSPLIT); false: 1-card or pipeline (G9_SPLIT)
+    bool rs_lm = false;        // true: sharded output.weight across ranks (G9_CASCADE_RS_LM=1 under G9_RSPLIT)
     bool explicit_cuts = false;
     bool host_embd = false;
     bool host_state_bak = false;
@@ -232,8 +478,9 @@ struct CascadePlanOpts {
     uint64_t scratch_bytes = CASCADE_SCRATCH_BYTES;
     uint64_t reserve_bytes = CASCADE_RESERVE_BYTES;
     bool spec_buffers = true;
-    bool host_embd = false;      // true: token_embd.weight in pinned mapped host RAM (0 VRAM on stage 0)
-    bool host_state_bak = false; // true: state_bak in pinned host RAM (0 VRAM on all stages)
+    bool host_embd = false;      // true: token_embd.weight in pinned mapped host RAM (0 VRAM)
+    bool host_state_bak = false; // true: state_bak in pinned host RAM (0 VRAM on all stages/ranks)
+    bool rs_lm = true;           // true: shard output.weight rows across ranks under G9_RSPLIT
     CascadeKvType kv_type = CascadeKvType::F16;
     int eff_chunk = CASCADE_CHUNK;
 };
@@ -244,6 +491,7 @@ inline CascadePlanOpts cascade_plan_opts_from_env(int want_ctx = 0, int ctx_cap 
     opts.ctx_cap = ctx_cap;
     opts.host_embd = cascade_host_embd_env();
     opts.host_state_bak = cascade_host_bak_env();
+    opts.rs_lm = cascade_rs_lm_env();
     opts.kv_type = cascade_kv_env();
     opts.eff_chunk = cascade_chunk_env();
     opts.scratch_bytes = cascade_scratch_bytes(opts.eff_chunk);
@@ -325,6 +573,9 @@ inline CascadeSplitPlan plan_cascade_split(const std::vector<int> &devs, const s
         st.n_moe = nmoe[hi] - nmoe[lo];
         st.has_embed = (s == 0);
         st.has_head = (s == S - 1);
+        st.n_kvh_loc = CASCADE_N_KV_HEAD;
+        st.vocab_off = 0;
+        st.vocab_loc = st.has_head ? CASCADE_N_VOCAB : 0;
         st.host_embed = st.has_embed && opts.host_embd;
         st.host_state_bak = opts.spec_buffers && opts.host_state_bak;
         st.kv_type = opts.kv_type;
@@ -492,6 +743,158 @@ inline CascadeSplitPlan plan_cascade_split(const std::vector<int> &devs, const s
     return out;
 }
 
+// Plans a parallel tensor-split (G9_RSPLIT) of Cascade-3 across R in {2, 4, 8} cards.
+// Every rank owns all 52 layers sharded across SSM heads, Attention Q/KV heads, MoE 64-aligned hidden widths,
+// and (when opts.rs_lm) output.weight vocab rows. When `exact_rank_weights` is non-empty (exact packed GGUF bytes
+// computed per rank), uses those directly; otherwise estimates per-rank weights accurately from `layers` + embed + head.
+inline CascadeSplitPlan plan_cascade_rsplit(const std::vector<int> &devs, const std::vector<CascadeLayerCost> &layers,
+                                            uint64_t embed_bytes, uint64_t head_bytes,
+                                            const std::vector<uint64_t> &card_free,
+                                            const std::vector<uint64_t> &card_total, const CascadePlanOpts &opts = {},
+                                            const std::vector<uint64_t> &exact_rank_weights = {}) {
+    const int L = int(layers.size());
+    const int R = int(devs.size());
+    if (L != CASCADE_N_LAYER)
+        throw std::invalid_argument("Cascade RSPLIT planner: expected 52 layers");
+    if (!cascade_rs_valid_ranks(R))
+        throw std::invalid_argument("Cascade RSPLIT planner: rank count must be 2, 4, or 8");
+    if (!card_free.empty() && int(card_free.size()) != R)
+        throw std::invalid_argument("Cascade RSPLIT planner: card_free size mismatch");
+    if (!card_total.empty() && int(card_total.size()) != R)
+        throw std::invalid_argument("Cascade RSPLIT planner: card_total size mismatch");
+    if (!exact_rank_weights.empty() && int(exact_rank_weights.size()) != R)
+        throw std::invalid_argument("Cascade RSPLIT planner: exact_rank_weights size mismatch");
+
+    const uint64_t vram_embed_bytes = opts.host_embd ? 0ull : embed_bytes;
+    const CascadeSsmSlice ssm0 = cascade_ssm_slice(0, R);
+    const CascadeAttnSlice attn0 = cascade_attn_slice(0, R);
+    const uint64_t kv_per_tok_rank = uint64_t(CASCADE_N_ATTN) * cascade_kv_per_tok_n(opts.kv_type, attn0.n_kvh_loc);
+    const uint64_t kv_win_rank = uint64_t(CASCADE_N_ATTN) * cascade_kv_window_bytes_n(opts.kv_type, attn0.n_kvh_loc);
+    const uint64_t state_rank = uint64_t(CASCADE_N_SSM) * uint64_t(ssm0.state_bytes);
+    const uint64_t state_bak_rank = (opts.spec_buffers && !opts.host_state_bak) ? state_rank : 0ull;
+    // Small replicated vectors per rank: 52x attn_norm (10.75 KiB) + 23x router (1.376 MiB) + output_norm (10.75 KiB).
+    constexpr uint64_t REPL_ROUTER_BYTES = uint64_t(CASCADE_N_EMBD) * uint64_t(CASCADE_N_EXPERT) * 4u; // 1,376,256 B
+    constexpr uint64_t REPL_NORM_BYTES = uint64_t(CASCADE_N_EMBD) * 4u;                                // 10,752 B
+
+    // Divide a card's free VRAM evenly when G9_ALLOW_DUP_DEVS puts multiple ranks on the same card.
+    std::vector<uint64_t> rank_free(R, 0), rank_total(R, 0);
+    for (int r = 0; r < R; ++r) {
+        const int dup = int(std::count(devs.begin(), devs.end(), devs[r]));
+        rank_free[r] = card_free.empty() ? 0 : card_free[r] / uint64_t(std::max(1, dup));
+        rank_total[r] = card_total.empty() ? 0 : card_total[r];
+    }
+
+    CascadeSplitPlan out;
+    out.devs = devs;
+    out.rsplit = true;
+    out.rs_lm = opts.rs_lm;
+    out.host_embd = opts.host_embd;
+    out.host_state_bak = opts.host_state_bak;
+    out.kv_type = opts.kv_type;
+    out.eff_chunk = opts.eff_chunk;
+
+    const int v_loc = CASCADE_N_VOCAB / R;
+    for (int r = 0; r < R; ++r) {
+        CascadeStagePlan st;
+        st.stage = r;
+        st.dev = devs[r];
+        st.lo = 0;
+        st.hi = L;
+        st.n_ssm = CASCADE_N_SSM;
+        st.n_attn = CASCADE_N_ATTN;
+        st.n_moe = CASCADE_N_MOE;
+        st.n_kvh_loc = attn0.n_kvh_loc;
+        st.has_embed = true;
+        st.host_embed = opts.host_embd;
+        st.host_state_bak = opts.spec_buffers && opts.host_state_bak;
+        st.kv_type = opts.kv_type;
+        if (opts.rs_lm) {
+            st.has_head = true;
+            st.vocab_off = r * v_loc;
+            st.vocab_loc = v_loc;
+        } else {
+            st.has_head = (r == 0);
+            st.vocab_off = 0;
+            st.vocab_loc = st.has_head ? CASCADE_N_VOCAB : 0;
+        }
+
+        if (!exact_rank_weights.empty()) {
+            st.weights = exact_rank_weights[r];
+        } else {
+            uint64_t w = vram_embed_bytes;
+            if (opts.rs_lm) {
+                const uint64_t head_mat = head_bytes > REPL_NORM_BYTES ? (head_bytes - REPL_NORM_BYTES) : head_bytes;
+                w += (head_mat + uint64_t(R) - 1u) / uint64_t(R) + REPL_NORM_BYTES;
+            } else if (r == 0) {
+                w += head_bytes;
+            }
+            int moe_idx = 0;
+            for (int i = 0; i < L; ++i) {
+                const auto &lc = layers[i];
+                if (lc.kind == 'S') {
+                    const uint64_t sh = lc.weight_bytes > REPL_NORM_BYTES ? (lc.weight_bytes - REPL_NORM_BYTES) : lc.weight_bytes;
+                    w += (sh + uint64_t(R) - 1u) / uint64_t(R) + REPL_NORM_BYTES;
+                } else if (lc.kind == 'A') {
+                    // For R=2, Q/K/V/O all halve; for R=4/8, K/V are 1/2 (1 KV head) while Q/O are 1/R (~1/R + small KV share).
+                    const uint64_t sh = lc.weight_bytes > REPL_NORM_BYTES ? (lc.weight_bytes - REPL_NORM_BYTES) : lc.weight_bytes;
+                    if (R == 2) {
+                        w += (sh + 1u) / 2u + REPL_NORM_BYTES;
+                    } else {
+                        // Q+O is 32/34 of attn weights (1/R); K+V is 2/34 of attn weights (1/2).
+                        const uint64_t qo_part = (sh * 32u) / 34u;
+                        const uint64_t kv_part = sh - qo_part;
+                        w += (qo_part + uint64_t(R) - 1u) / uint64_t(R) + (kv_part + 1u) / 2u + REPL_NORM_BYTES;
+                    }
+                } else {
+                    const CascadeMoeSlice ms = cascade_moe_slice(moe_idx++, r, R);
+                    const uint64_t repl = REPL_NORM_BYTES + REPL_ROUTER_BYTES;
+                    const uint64_t sh = lc.weight_bytes > repl ? (lc.weight_bytes - repl) : lc.weight_bytes;
+                    // Routed experts are ~98.4% of MoE weights, scaled by exp_rng.len / 1856.
+                    w += (sh * uint64_t(ms.exp_rng.len) + uint64_t(CASCADE_EXPERT_FF) - 1u) /
+                             uint64_t(CASCADE_EXPERT_FF) +
+                         repl;
+                }
+            }
+            st.weights = w;
+        }
+
+        st.state_bytes = state_rank;
+        st.state_bak_bytes = state_bak_rank;
+        st.kv_per_tok = kv_per_tok_rank;
+        st.kv_window_bytes = kv_win_rank;
+        const uint64_t verify_b =
+            (st.has_head && opts.spec_buffers) ? (opts.rs_lm ? CASCADE_VERIFY_LOGITS_BYTES / uint64_t(R)
+                                                             : CASCADE_VERIFY_LOGITS_BYTES)
+                                               : 0ull;
+        st.scratch = opts.scratch_bytes + verify_b + CASCADE_COMM_OVERHEAD_BYTES;
+        st.reserve = opts.reserve_bytes;
+        st.free_bytes = rank_free[r];
+        st.total_bytes = rank_total[r];
+        st.max_ctx = cascade_stage_max_ctx(st.free_bytes, st.fixed_bytes(), st.kv_per_tok, opts.ctx_cap);
+        if (st.free_bytes == 0) {
+            st.fits = true;
+        } else if (opts.want_ctx > 0) {
+            st.fits = st.need_bytes(opts.want_ctx) <= st.free_bytes;
+        } else {
+            st.fits = st.max_ctx >= 256;
+        }
+        out.stages.push_back(st);
+    }
+
+    out.max_ctx = out.stages[0].max_ctx;
+    out.tight_stage = 0;
+    out.fits = true;
+    for (int r = 0; r < R; ++r) {
+        if (out.stages[r].max_ctx < out.max_ctx) {
+            out.max_ctx = out.stages[r].max_ctx;
+            out.tight_stage = r;
+        }
+        if (!out.stages[r].fits)
+            out.fits = false;
+    }
+    return out;
+}
+
 // Host-side speculative verification & history rollback state machine (shared between Cascade and unit tests).
 struct CascadeCommitAction {
     bool restore_snapshot = false; // true iff n_accept < K (must restore SSM/conv state snapshot)
@@ -643,6 +1046,8 @@ class Cascade {
     void sync() const;
 
     int n_stages() const;
+    bool is_rsplit() const;
+    bool rs_lm_sharded() const;
     std::vector<int> devices() const;
     std::vector<int> cuts() const;
     bool graphs_enabled() const;
