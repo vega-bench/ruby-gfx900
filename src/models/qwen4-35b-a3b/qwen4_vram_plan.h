@@ -137,17 +137,26 @@ inline int q4_rs_shexp_slice_dim(const char * name, int64_t ne0, int64_t ne1, in
 
 // Validate k_ffm / k_ffn high-quant (TG, TD) pair support in G9_RSPLIT=0,1.
 // fcol = true means down matrix has K = FF/2 = 256, N = E = 2048.
-inline bool q4_ffm_pair_supported(int tg, int td, bool fcol) {
+inline bool q4_ffm_pair_supported(int tg, int td, bool fcol, int tu = -1) {
     if (!fcol) return false;
+    if (tu < 0) tu = tg;
+    if (tg == Q4_GGML_Q5_K && tu == Q4_GGML_Q8_0)
+        return td == Q4_GGML_Q5_K || td == Q4_GGML_Q6_K || td == Q4_GGML_Q8_0;
+    if (tg != tu) return false;
     if (tg == Q4_GGML_Q4_K && (td == Q4_GGML_Q5_K || td == Q4_GGML_Q6_K)) return true;
-    if (tg == Q4_GGML_Q5_K && (td == Q4_GGML_Q5_K || td == Q4_GGML_Q6_K)) return true;
+    if (tg == Q4_GGML_Q5_K && (td == Q4_GGML_Q5_K || td == Q4_GGML_Q6_K || td == Q4_GGML_Q8_0)) return true;
     if (tg == Q4_GGML_Q6_K && (td == Q4_GGML_Q6_K || td == Q4_GGML_Q8_0)) return true;
     if (tg == Q4_GGML_Q8_0 && (td == Q4_GGML_Q6_K || td == Q4_GGML_Q8_0)) return true;
     return false;
 }
 
-inline bool q4_ffn_pair_supported(int tg, int td) {
+inline bool q4_ffn_pair_supported(int tg, int td, int tu = -1) {
+    if (tu < 0) tu = tg;
+    if (tg == Q4_GGML_Q5_K && tu == Q4_GGML_Q8_0)
+        return td == Q4_GGML_Q5_K || td == Q4_GGML_Q6_K || td == Q4_GGML_Q8_0;
+    if (tg != tu) return false;
     if (tg == Q4_GGML_Q8_0 && (td == Q4_GGML_Q8_0 || td == Q4_GGML_Q6_K)) return true;
+    if (tg == Q4_GGML_Q5_K && td == Q4_GGML_Q8_0) return true;
     if (tg == Q4_GGML_Q6_K && (td == Q4_GGML_Q6_K || td == Q4_GGML_Q8_0)) return true;
     if (tg == Q4_GGML_Q4_K && (td == Q4_GGML_Q5_K || td == Q4_GGML_Q6_K)) return true;
     if (tg == Q4_GGML_Q5_K && (td == Q4_GGML_Q5_K || td == Q4_GGML_Q6_K)) return true;

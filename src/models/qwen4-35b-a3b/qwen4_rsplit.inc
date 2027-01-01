@@ -34,7 +34,7 @@ constexpr int BT = 512, NE = 256, KX = 8, FF = 512, FS = TS_FS;
 enum { RS_TAG = 2 };
 struct FfnArgs {
     const float * Wr, * ws; const uint8_t * Wg, * Wu, * Wd, * Sg, * Su, * Sd;
-    size_t gm, gr, dm, dr, sgr, sdr;        // matrix and row-group bytes: gate / up, down, shared gate, shared down
+    size_t gm, gr, um, ur, dm, dr, sgr, sdr;   // matrix and row-group bytes: gate, up, down, shared gate, shared down
     const float * x; const block_q8_1 * y; float * lg; int * ids; float * wts, * sg; block_q8_1 * hq, * shq; float * out;
     unsigned * bar; int card, two;          // two: rows split over 2 cards; bit 1 (RS_TAG): xswap's data carries the exchange number
     int dcol;                               // G9_RS_FFN_COL: the routed down cut by columns (this card's 256 channels, all rows)
@@ -585,7 +585,7 @@ static __device__ __forceinline__ void ffn_route(const FfnArgs & A, int C) {
         if (t + G < C) g9_lsync();
     }
 }
-template <ggml_type TG, ggml_type TD>
+template <ggml_type TG, ggml_type TD, ggml_type TU = TG>
 __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, QInt<&Q4Step::gen> gen_, QInt<&Q4Step::seq2> seq_) {
     unsigned gen = (unsigned) gen_.get();
     int seq = seq_.get();
@@ -687,14 +687,29 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, QInt<&Q4Step::gen>
                     const int eid = __builtin_amdgcn_readfirstlane(A.ids[z]);
                     if (eid >= 0) {
                     const uint8_t * wg_b = A.Wg_p ? A.Wg_p[eid] + (size_t) (r - r0) * A.gr : A.Wg + (size_t) eid * A.gm + (size_t) r * A.gr;
-                    const uint8_t * wu_b = A.Wu_p ? A.Wu_p[eid] + (size_t) (r - r0) * A.gr : A.Wu + (size_t) eid * A.gm + (size_t) r * A.gr;
-                    for (int sb = wave; sb < Q4_E / (256 * GG); sb += 8) {
+                    const uint8_t * wu_b = A.Wu_p ? A.Wu_p[eid] + (size_t) (r - r0) * A.ur : A.Wu + (size_t) eid * A.um + (size_t) r * A.ur;
+                    if constexpr (TU == GGML_TYPE_Q8_0) {
+                        for (int sb = wave; sb < Q4_E / (256 * GG); sb += 8) {
+                            if constexpr (pk_g) kq_sb_r_pk<TG>(wg_b + (size_t) sb * W * 256, lane, yr + sb * 8 * GG * YR, ag, tl);
+                            else                kq_sb_r<TG>(wg_b + (size_t) sb * W * 256, lane, yi + sb * 8 * GG * 9, ysum + sb * 8 * GG, ag, tl);
+                        }
+#pragma unroll 1
+                        for (int q = 0; q < Q4_E / 512; ++q) {
+                            const int sb = 4 * wave + q;
+                            uint32_t wv[17];
+                            v4_words_tl<17>(wu_b + (size_t) sb * 17 * 256, lane, wv, tl);
+                            if constexpr (pk_g) q8v4_dot_pk(wv, yr + sb * 2 * YR, au);
+                            else                q8v4_dot(wv, yi + sb * 2 * 9, au);
+                        }
+                    } else {
+                        for (int sb = wave; sb < Q4_E / (256 * GG); sb += 8) {
 #pragma unroll 1   // gate then up through the same code (instruction fetch, see above); each sum as before
-                        for (int m2 = 0; m2 < 2; ++m2) {
-                            float a = m2 ? au : ag;
-                            if constexpr (pk_g) kq_sb_r_pk<TG>((m2 ? wu_b : wg_b) + (size_t) sb * W * 256, lane, yr + sb * 8 * GG * YR, a, tl);
-                            else                kq_sb_r<TG>((m2 ? wu_b : wg_b) + (size_t) sb * W * 256, lane, yi + sb * 8 * GG * 9, ysum + sb * 8 * GG, a, tl);
-                            if (m2) au = a; else ag = a;
+                            for (int m2 = 0; m2 < 2; ++m2) {
+                                float a = m2 ? au : ag;
+                                if constexpr (pk_g) kq_sb_r_pk<TG>((m2 ? wu_b : wg_b) + (size_t) sb * W * 256, lane, yr + sb * 8 * GG * YR, a, tl);
+                                else                kq_sb_r<TG>((m2 ? wu_b : wg_b) + (size_t) sb * W * 256, lane, yi + sb * 8 * GG * 9, ysum + sb * 8 * GG, a, tl);
+                                if (m2) au = a; else ag = a;
+                            }
                         }
                     }
                     }
@@ -1198,7 +1213,7 @@ static __device__ __forceinline__ void ffm_route_r5(const FfnArgs & A, int C, in
 // chunks; gate + up; hidden records | barrier | down | pair flag | sums, swap. Loads go out before the barrier or the sums in
 // front of their use: the shared expert's first words while the block waits for the router, an item's up words with its gate
 // words, the next item's words before this one's sums, the first down words before the block waits for the others' hidden.
-template <ggml_type TG, ggml_type TD, int FM>
+template <ggml_type TG, ggml_type TD, int FM, ggml_type TU = TG>
 __global__ void __launch_bounds__(BT) k_ffm(FfnArgs A, FfmBuf B, int C, QInt<&Q4Step::gen> gen_, QInt<&Q4Step::seq2> seq_) {
     unsigned gen = (unsigned) gen_.get();
     int seq = seq_.get();
@@ -1211,7 +1226,7 @@ __global__ void __launch_bounds__(BT) k_ffm(FfnArgs A, FfmBuf B, int C, QInt<&Q4
     constexpr int WD = TD == GGML_TYPE_Q6_K ? 53 : TD == GGML_TYPE_Q8_0 ? WS : Q4K<TD>::W;
     constexpr bool q8_stream = (TD == GGML_TYPE_Q8_0);
     constexpr int WM = q8_stream ? 1 : (WD > WS ? WD : WS);
-    constexpr bool tl = FM > 2, two = G9_FFM_TWO && WG <= 36;   // tl: an expert may be in several chunks (plain loads); two: gate and up words held together
+    constexpr bool tl = FM > 2, two = G9_FFM_TWO && WG <= 36 && TG == TU;   // tl: an expert may be in several chunks (plain loads); two: gate and up words held together
     const int nz = C * KX, NS_MAX = (C + FM - 1) / FM, NS = A.ovl ? 0 : NS_MAX, r0 = A.card * 4;   // NS: shared chunks before routed (0 when overlapped)
     const unsigned tok = gen;
     uint32_t bias;
@@ -1449,7 +1464,7 @@ __global__ void __launch_bounds__(BT) k_ffm(FfnArgs A, FfmBuf B, int C, QInt<&Q4
                 if constexpr (TG == GGML_TYPE_Q8_0) {
                     const int e = __builtin_amdgcn_readfirstlane(ce[ci - NS]);
                     const uint8_t * wg0 = A.Wg_p ? A.Wg_p[e] + (size_t) rq * A.gr : A.Wg + (size_t) e * A.gm + (size_t) (r0 + rq) * A.gr;
-                    const uint8_t * wu0 = A.Wu_p ? A.Wu_p[e] + (size_t) rq * A.gr : A.Wu + (size_t) e * A.gm + (size_t) (r0 + rq) * A.gr;
+                    const uint8_t * wu0 = A.Wu_p ? A.Wu_p[e] + (size_t) rq * A.ur : A.Wu + (size_t) e * A.um + (size_t) (r0 + rq) * A.ur;
 #pragma unroll 1
                     for (int st = 0; st < Q4_E / 512; ++st) {
                         const int nxt = st + 1 < Q4_E / 512 ? st + 1 : st;
@@ -1459,6 +1474,21 @@ __global__ void __launch_bounds__(BT) k_ffm(FfnArgs A, FfmBuf B, int C, QInt<&Q4
                         v4_words_tl<17>(wu0 + (size_t) (sw + 8 * nxt) * 17 * 256, lane, wb, tl);
 #pragma unroll
                         for (int q = 0; q < FM; ++q) yr[q] += 16 * YR;
+                    }
+                } else if constexpr (TU == GGML_TYPE_Q8_0) {
+                    // Mixed gate (Q5_K/Q4_K/Q6_K) + Q8_0 up (e.g. Qwen4-35B-A3B-Unbound-Q5_K_M blk.0..9):
+                    // fm_rec<TG> already writes exact int16 activation pairs & d8 needed by fm_q8.
+                    if constexpr (TG == GGML_TYPE_Q6_K) { q6k_half_shift(wa, sw); fm_q6<FM>(wa, yr, n, ag); }
+                    else fm_kq<TG, FM>(wa, yr, n, ag);
+                    const int e = __builtin_amdgcn_readfirstlane(ce[ci - NS]);
+                    const uint8_t * wu0 = A.Wu_p ? A.Wu_p[e] + (size_t) rq * A.ur : A.Wu + (size_t) e * A.um + (size_t) (r0 + rq) * A.ur;
+#pragma unroll 1
+                    for (int st = 0; st < Q4_E / 512; ++st) {
+                        uint32_t wu17[17];
+                        v4_words_tl<17>(wu0 + (size_t) (4 * sw + st) * 17 * 256, lane, wu17, tl);
+                        fm_q8<FM>(wu17, bias, yr, n, au);
+#pragma unroll
+                        for (int q = 0; q < FM; ++q) yr[q] += 2 * YR;
                     }
                 } else {
 #pragma unroll 1
@@ -2090,17 +2120,23 @@ bool Qwen35::q4_moe_rs(int il, int nt) {
         return ok(W, F / 2, E, false);
     };
     const int64_t SF = shcol ? F / 2 : F;
+    const bool gu_same = Wg.L.type == Wu.L.type && Wg.L.mat_bytes == Wu.L.mat_bytes && Wg.L.rg_bytes == Wu.L.rg_bytes;
+    const bool gu_mix  = Wg.L.type == GGML_TYPE_Q5_K && Wu.L.type == GGML_TYPE_Q8_0;
     if (!ok(Wg, E, F / 2, false) || !ok(Wu, E, F / 2, false) || !okd(Wd) || !ok(Sg, E, SF, true) || !ok(Su, E, SF, true) || !ok(Sd, SF, E, true) ||
-        Wg.L.type != Wu.L.type || Wg.L.mat_bytes != Wu.L.mat_bytes || Wg.L.rg_bytes != Wu.L.rg_bytes || Sg.L.rg_bytes != Su.L.rg_bytes) return false;
-    const ggml_type tg = Wg.L.type, td = Wd.L.type;
-    auto * kern = tg == GGML_TYPE_Q8_0 && td == GGML_TYPE_Q8_0 ? rs::k_ffn<GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>
-                : tg == GGML_TYPE_Q8_0 && td == GGML_TYPE_Q6_K ? rs::k_ffn<GGML_TYPE_Q8_0, GGML_TYPE_Q6_K>
-                : tg == GGML_TYPE_Q6_K && td == GGML_TYPE_Q8_0 ? rs::k_ffn<GGML_TYPE_Q6_K, GGML_TYPE_Q8_0>
-                : tg == GGML_TYPE_Q4_K && td == GGML_TYPE_Q5_K ? rs::k_ffn<GGML_TYPE_Q4_K, GGML_TYPE_Q5_K>
-                : tg == GGML_TYPE_Q4_K && td == GGML_TYPE_Q6_K ? rs::k_ffn<GGML_TYPE_Q4_K, GGML_TYPE_Q6_K>
-                : tg == GGML_TYPE_Q5_K && td == GGML_TYPE_Q5_K ? rs::k_ffn<GGML_TYPE_Q5_K, GGML_TYPE_Q5_K>
-                : tg == GGML_TYPE_Q5_K && td == GGML_TYPE_Q6_K ? rs::k_ffn<GGML_TYPE_Q5_K, GGML_TYPE_Q6_K>
-                : tg == GGML_TYPE_Q6_K && td == GGML_TYPE_Q6_K ? rs::k_ffn<GGML_TYPE_Q6_K, GGML_TYPE_Q6_K> : nullptr;
+        (!gu_same && !gu_mix) || Sg.L.rg_bytes != Su.L.rg_bytes) return false;
+    const ggml_type tg = Wg.L.type, tu = Wu.L.type, td = Wd.L.type;
+    auto * kern = tg == GGML_TYPE_Q8_0 && tu == GGML_TYPE_Q8_0 && td == GGML_TYPE_Q8_0 ? rs::k_ffn<GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>
+                : tg == GGML_TYPE_Q8_0 && tu == GGML_TYPE_Q8_0 && td == GGML_TYPE_Q6_K ? rs::k_ffn<GGML_TYPE_Q8_0, GGML_TYPE_Q6_K>
+                : tg == GGML_TYPE_Q6_K && tu == GGML_TYPE_Q6_K && td == GGML_TYPE_Q8_0 ? rs::k_ffn<GGML_TYPE_Q6_K, GGML_TYPE_Q8_0>
+                : tg == GGML_TYPE_Q4_K && tu == GGML_TYPE_Q4_K && td == GGML_TYPE_Q5_K ? rs::k_ffn<GGML_TYPE_Q4_K, GGML_TYPE_Q5_K>
+                : tg == GGML_TYPE_Q4_K && tu == GGML_TYPE_Q4_K && td == GGML_TYPE_Q6_K ? rs::k_ffn<GGML_TYPE_Q4_K, GGML_TYPE_Q6_K>
+                : tg == GGML_TYPE_Q5_K && tu == GGML_TYPE_Q5_K && td == GGML_TYPE_Q5_K ? rs::k_ffn<GGML_TYPE_Q5_K, GGML_TYPE_Q5_K>
+                : tg == GGML_TYPE_Q5_K && tu == GGML_TYPE_Q5_K && td == GGML_TYPE_Q6_K ? rs::k_ffn<GGML_TYPE_Q5_K, GGML_TYPE_Q6_K>
+                : tg == GGML_TYPE_Q5_K && tu == GGML_TYPE_Q5_K && td == GGML_TYPE_Q8_0 ? rs::k_ffn<GGML_TYPE_Q5_K, GGML_TYPE_Q8_0>
+                : tg == GGML_TYPE_Q5_K && tu == GGML_TYPE_Q8_0 && td == GGML_TYPE_Q5_K ? rs::k_ffn<GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, GGML_TYPE_Q8_0>
+                : tg == GGML_TYPE_Q5_K && tu == GGML_TYPE_Q8_0 && td == GGML_TYPE_Q6_K ? rs::k_ffn<GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0>
+                : tg == GGML_TYPE_Q5_K && tu == GGML_TYPE_Q8_0 && td == GGML_TYPE_Q8_0 ? rs::k_ffn<GGML_TYPE_Q5_K, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>
+                : tg == GGML_TYPE_Q6_K && tu == GGML_TYPE_Q6_K && td == GGML_TYPE_Q6_K ? rs::k_ffn<GGML_TYPE_Q6_K, GGML_TYPE_Q6_K> : nullptr;
     if (!kern) return false;
     const float * x = xn_.as<float>();
     if (q8_src_ != x) { quantize_q8_1(x, q8_.p, E, nt, st_); q8_src_ = x; }
@@ -2140,9 +2176,9 @@ bool Qwen35::q4_moe_rs(int il, int nt) {
             A.Wb = q.st == 1 ? q.d : nullptr;
         }
     }
-    A.gm = Wg.L.mat_bytes; A.gr = Wg.L.rg_bytes; A.dm = Wd.L.mat_bytes; A.dr = Wd.L.rg_bytes; A.sgr = Sg.L.rg_bytes; A.sdr = Sd.L.rg_bytes;
+    A.gm = Wg.L.mat_bytes; A.gr = Wg.L.rg_bytes; A.um = Wu.L.mat_bytes; A.ur = Wu.L.rg_bytes; A.dm = Wd.L.mat_bytes; A.dr = Wd.L.rg_bytes; A.sgr = Sg.L.rg_bytes; A.sdr = Sd.L.rg_bytes;
     // the kernel counts row groups over the whole matrix; the routed experts (and sharded shared expert under G9_RS_SHEXP=1) hold this rank's half only
-    A.Wg = Wg.d - (size_t) r * (F / 128) * A.gr; A.Wu = Wu.d - (size_t) r * (F / 128) * A.gr;
+    A.Wg = Wg.d - (size_t) r * (F / 128) * A.gr; A.Wu = Wu.d - (size_t) r * (F / 128) * A.ur;
     A.Wd = fcol ? Wd.d : Wd.d - (size_t) r * (E / 128) * A.dr; A.dcol = fcol;
     A.Wg_p = Wg.exps; A.Wu_p = Wu.exps; A.Wd_p = Wd.exps;
     A.exp_hits = exp_cache_.hits_ptr(il);
@@ -2190,6 +2226,10 @@ bool Qwen35::q4_moe_rs(int il, int nt) {
             (const void *) rs::k_ffn<GGML_TYPE_Q4_K, GGML_TYPE_Q6_K>,
             (const void *) rs::k_ffn<GGML_TYPE_Q5_K, GGML_TYPE_Q5_K>,
             (const void *) rs::k_ffn<GGML_TYPE_Q5_K, GGML_TYPE_Q6_K>,
+            (const void *) rs::k_ffn<GGML_TYPE_Q5_K, GGML_TYPE_Q8_0>,
+            (const void *) rs::k_ffn<GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, GGML_TYPE_Q8_0>,
+            (const void *) rs::k_ffn<GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0>,
+            (const void *) rs::k_ffn<GGML_TYPE_Q5_K, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>,
             (const void *) rs::k_ffn<GGML_TYPE_Q6_K, GGML_TYPE_Q6_K>,
         };
         int min_res = rs::RS_G;
@@ -2218,15 +2258,21 @@ bool Qwen35::q4_moe_rs(int il, int nt) {
     static const int ffm = getenv("G9_RS_FFM") ? atoi(getenv("G9_RS_FFM")) : 1;
     const bool use_ffm = ffm > 0 && nt >= ffm && g == rs::RS_G;
 #define G9_FFM_K(G_, D_) (nt == 1 ? rs::k_ffm<G_, D_, 1> : nt == 2 ? rs::k_ffm<G_, D_, 2> : rs::k_ffm<G_, D_, 3>)
+#define G9_FFM_K3(G_, U_, D_) (nt == 1 ? rs::k_ffm<G_, D_, 1, U_> : nt == 2 ? rs::k_ffm<G_, D_, 2, U_> : rs::k_ffm<G_, D_, 3, U_>)
     auto * kern2 = !fcol ? nullptr
-                 : tg == GGML_TYPE_Q8_0 && td == GGML_TYPE_Q8_0 ? G9_FFM_K(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0)
-                 : tg == GGML_TYPE_Q8_0 && td == GGML_TYPE_Q6_K ? G9_FFM_K(GGML_TYPE_Q8_0, GGML_TYPE_Q6_K)
-                 : tg == GGML_TYPE_Q6_K && td == GGML_TYPE_Q8_0 ? G9_FFM_K(GGML_TYPE_Q6_K, GGML_TYPE_Q8_0)
-                 : tg == GGML_TYPE_Q4_K && td == GGML_TYPE_Q5_K ? G9_FFM_K(GGML_TYPE_Q4_K, GGML_TYPE_Q5_K)
-                 : tg == GGML_TYPE_Q4_K && td == GGML_TYPE_Q6_K ? G9_FFM_K(GGML_TYPE_Q4_K, GGML_TYPE_Q6_K)
-                 : tg == GGML_TYPE_Q5_K && td == GGML_TYPE_Q5_K ? G9_FFM_K(GGML_TYPE_Q5_K, GGML_TYPE_Q5_K)
-                 : tg == GGML_TYPE_Q5_K && td == GGML_TYPE_Q6_K ? G9_FFM_K(GGML_TYPE_Q5_K, GGML_TYPE_Q6_K)
-                 : tg == GGML_TYPE_Q6_K && td == GGML_TYPE_Q6_K ? G9_FFM_K(GGML_TYPE_Q6_K, GGML_TYPE_Q6_K) : nullptr;
+                 : tg == GGML_TYPE_Q8_0 && tu == GGML_TYPE_Q8_0 && td == GGML_TYPE_Q8_0 ? G9_FFM_K(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0)
+                 : tg == GGML_TYPE_Q8_0 && tu == GGML_TYPE_Q8_0 && td == GGML_TYPE_Q6_K ? G9_FFM_K(GGML_TYPE_Q8_0, GGML_TYPE_Q6_K)
+                 : tg == GGML_TYPE_Q6_K && tu == GGML_TYPE_Q6_K && td == GGML_TYPE_Q8_0 ? G9_FFM_K(GGML_TYPE_Q6_K, GGML_TYPE_Q8_0)
+                 : tg == GGML_TYPE_Q4_K && tu == GGML_TYPE_Q4_K && td == GGML_TYPE_Q5_K ? G9_FFM_K(GGML_TYPE_Q4_K, GGML_TYPE_Q5_K)
+                 : tg == GGML_TYPE_Q4_K && tu == GGML_TYPE_Q4_K && td == GGML_TYPE_Q6_K ? G9_FFM_K(GGML_TYPE_Q4_K, GGML_TYPE_Q6_K)
+                 : tg == GGML_TYPE_Q5_K && tu == GGML_TYPE_Q5_K && td == GGML_TYPE_Q5_K ? G9_FFM_K(GGML_TYPE_Q5_K, GGML_TYPE_Q5_K)
+                 : tg == GGML_TYPE_Q5_K && tu == GGML_TYPE_Q5_K && td == GGML_TYPE_Q6_K ? G9_FFM_K(GGML_TYPE_Q5_K, GGML_TYPE_Q6_K)
+                 : tg == GGML_TYPE_Q5_K && tu == GGML_TYPE_Q5_K && td == GGML_TYPE_Q8_0 ? G9_FFM_K(GGML_TYPE_Q5_K, GGML_TYPE_Q8_0)
+                 : tg == GGML_TYPE_Q5_K && tu == GGML_TYPE_Q8_0 && td == GGML_TYPE_Q5_K ? G9_FFM_K3(GGML_TYPE_Q5_K, GGML_TYPE_Q8_0, GGML_TYPE_Q5_K)
+                 : tg == GGML_TYPE_Q5_K && tu == GGML_TYPE_Q8_0 && td == GGML_TYPE_Q6_K ? G9_FFM_K3(GGML_TYPE_Q5_K, GGML_TYPE_Q8_0, GGML_TYPE_Q6_K)
+                 : tg == GGML_TYPE_Q5_K && tu == GGML_TYPE_Q8_0 && td == GGML_TYPE_Q8_0 ? G9_FFM_K3(GGML_TYPE_Q5_K, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0)
+                 : tg == GGML_TYPE_Q6_K && tu == GGML_TYPE_Q6_K && td == GGML_TYPE_Q6_K ? G9_FFM_K(GGML_TYPE_Q6_K, GGML_TYPE_Q6_K) : nullptr;
+#undef G9_FFM_K3
 #undef G9_FFM_K
     const bool ffm_ok = kern2 && use_ffm && ts_dev_ < 16 &&
                         coop_max_resident(C.dev[0], (const void *) kern2, rs::BT) >= rs::RS_G &&

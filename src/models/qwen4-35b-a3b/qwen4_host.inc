@@ -120,6 +120,10 @@ void Qwen35::q4_coop_warmup() {
             (const void *) rs::k_ffn<GGML_TYPE_Q4_K, GGML_TYPE_Q6_K>,
             (const void *) rs::k_ffn<GGML_TYPE_Q5_K, GGML_TYPE_Q5_K>,
             (const void *) rs::k_ffn<GGML_TYPE_Q5_K, GGML_TYPE_Q6_K>,
+            (const void *) rs::k_ffn<GGML_TYPE_Q5_K, GGML_TYPE_Q8_0>,
+            (const void *) rs::k_ffn<GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, GGML_TYPE_Q8_0>,
+            (const void *) rs::k_ffn<GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0>,
+            (const void *) rs::k_ffn<GGML_TYPE_Q5_K, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>,
             (const void *) rs::k_ffn<GGML_TYPE_Q6_K, GGML_TYPE_Q6_K>,
         };
         static const void * const kffm[] = {
@@ -130,6 +134,10 @@ void Qwen35::q4_coop_warmup() {
             (const void *) rs::k_ffm<GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, 1>, (const void *) rs::k_ffm<GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, 2>, (const void *) rs::k_ffm<GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, 3>,
             (const void *) rs::k_ffm<GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, 1>, (const void *) rs::k_ffm<GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, 2>, (const void *) rs::k_ffm<GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, 3>,
             (const void *) rs::k_ffm<GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, 1>, (const void *) rs::k_ffm<GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, 2>, (const void *) rs::k_ffm<GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, 3>,
+            (const void *) rs::k_ffm<GGML_TYPE_Q5_K, GGML_TYPE_Q8_0, 1>, (const void *) rs::k_ffm<GGML_TYPE_Q5_K, GGML_TYPE_Q8_0, 2>, (const void *) rs::k_ffm<GGML_TYPE_Q5_K, GGML_TYPE_Q8_0, 3>,
+            (const void *) rs::k_ffm<GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, 1, GGML_TYPE_Q8_0>, (const void *) rs::k_ffm<GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, 2, GGML_TYPE_Q8_0>, (const void *) rs::k_ffm<GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, 3, GGML_TYPE_Q8_0>,
+            (const void *) rs::k_ffm<GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, 1, GGML_TYPE_Q8_0>, (const void *) rs::k_ffm<GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, 2, GGML_TYPE_Q8_0>, (const void *) rs::k_ffm<GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, 3, GGML_TYPE_Q8_0>,
+            (const void *) rs::k_ffm<GGML_TYPE_Q5_K, GGML_TYPE_Q8_0, 1, GGML_TYPE_Q8_0>, (const void *) rs::k_ffm<GGML_TYPE_Q5_K, GGML_TYPE_Q8_0, 2, GGML_TYPE_Q8_0>, (const void *) rs::k_ffm<GGML_TYPE_Q5_K, GGML_TYPE_Q8_0, 3, GGML_TYPE_Q8_0>,
             (const void *) rs::k_ffm<GGML_TYPE_Q6_K, GGML_TYPE_Q6_K, 1>, (const void *) rs::k_ffm<GGML_TYPE_Q6_K, GGML_TYPE_Q6_K, 2>, (const void *) rs::k_ffm<GGML_TYPE_Q6_K, GGML_TYPE_Q6_K, 3>,
         };
         static const void * const kffm1c[] = {
@@ -1223,7 +1231,7 @@ bool Qwen35::q4_moe(int il, int nt) {
             const uint4 * Wb_pre = q4_rb16(il);
             A.Wr = Wb_pre ? nullptr : Vv(L(il, "ffn_gate_inp.weight")); A.ws = ws;
             A.Wb = Wb_pre ? Wb_pre : q4_r5_bf16(rdev, il, A.Wr, ws, st_);
-            A.gm = Wg.L.mat_bytes; A.gr = Wg.L.rg_bytes; A.dm = Wd.L.mat_bytes; A.dr = Wd.L.rg_bytes; A.sgr = Sg.L.rg_bytes; A.sdr = Sd.L.rg_bytes;
+            A.gm = Wg.L.mat_bytes; A.gr = Wg.L.rg_bytes; A.um = Wu.L.mat_bytes; A.ur = Wu.L.rg_bytes; A.dm = Wd.L.mat_bytes; A.dr = Wd.L.rg_bytes; A.sgr = Sg.L.rg_bytes; A.sdr = Sd.L.rg_bytes;
             A.Wg = Wg.d; A.Wu = Wu.d; A.Wd = Wd.d;
             A.Wg_p = Wg.exps; A.Wu_p = Wu.exps; A.Wd_p = Wd.exps;
             A.Sg = Sg.mat(0); A.Su = Su.mat(0); A.Sd = Sd.mat(0);
