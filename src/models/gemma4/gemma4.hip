@@ -1103,8 +1103,8 @@ __device__ __forceinline__ void g4_pk_q5_pair(uint32_t q4, uint32_t & we, uint32
     constexpr uint32_t c54 = 0x54005400u;
     constexpr uint32_t neg64 = 0xD400D400u;
 #if G9_HAS_PERM
-    const uint32_t e = __builtin_amdgcn_perm(c54, q4, 0x04020400u);
-    const uint32_t o = __builtin_amdgcn_perm(c54, q4, 0x04030401u);
+    const uint32_t e = __builtin_amdgcn_perm(c54, q4, 0x05020500u);
+    const uint32_t o = __builtin_amdgcn_perm(c54, q4, 0x05030501u);
 #else
     const uint32_t e = (q4 & 0x00FF00FFu) | c54;
     const uint32_t o = ((q4 >> 8) & 0x00FF00FFu) | c54;
@@ -1118,8 +1118,8 @@ __device__ __forceinline__ void g4_pk_i8_pair(uint32_t x4, uint32_t & ye, uint32
     constexpr uint32_t c4c = 0x4C004C00u;
     constexpr uint32_t neg18 = 0xCC80CC80u;
 #if G9_HAS_PERM
-    const uint32_t e = __builtin_amdgcn_perm(c4c, u, 0x04020400u);
-    const uint32_t o = __builtin_amdgcn_perm(c4c, u, 0x04030401u);
+    const uint32_t e = __builtin_amdgcn_perm(c4c, u, 0x05020500u);
+    const uint32_t o = __builtin_amdgcn_perm(c4c, u, 0x05030501u);
 #else
     const uint32_t e = (u & 0x00FF00FFu) | c4c;
     const uint32_t o = ((u >> 8) & 0x00FF00FFu) | c4c;
@@ -1486,7 +1486,7 @@ bool ids_skip_dispatch(const DevMat & W, const int * local_ids, int nz, const vo
                        float * out, int64_t oz, hipStream_t st) {
     if (!gemma4_rs_skip_exp_on()) return false;
     const V4Layout & L = W.L;
-    if (L.row || L.rem) return false;
+    if (L.row || L.rem || L.r11) return false;
     const dim3 grid((unsigned) L.n_rg, (unsigned) nz);
     if (L.type == GGML_TYPE_Q5_1 && L.W == 6) {
         if (gemma4_q51_pk16_on())
@@ -2042,7 +2042,7 @@ struct Gemma4::Engine {
             w.add_mat(t.name, DevMat{it.L, d});
         }
         G9_CK(hipHostFree(host));
-        fprintf(stderr, "gemma4: rank %d: sharded experts [%d..%d)%s, %.2f GB\n",
+        fprintf(stderr, "gemma4: rank %d: sharded experts [%d..%d]%s, %.2f GB\n",
                 sh.rank, sh.exp_lo, sh.exp_hi - 1,
                 sh.ff_sharded ? (" + dense ff [" + std::to_string(sh.ff_off) + ".." + std::to_string(sh.ff_off + sh.ff_n - 1) + "]").c_str() : "",
                 total / 1e9);

@@ -431,11 +431,6 @@ int main(int argc, char ** argv) {
             }
         }
         if (fit && Cascade::matches(mc)) {
-            std::vector<const TensorInfo *> tensors;
-            const size_t bytes = Cascade::validate(f, mc, tensors);
-            const size_t free_b = fa.gpu ? device_free_bytes() : (size_t) ((fa.gb.empty() ? 15.8 : fa.gb[0]) * 1e9);
-            auto plan = plan_memory(mc, bytes, free_b, 0, 1, KvType::F16, 0);
-            printf("  %s\n", plan.summary().c_str());
             const auto fc = Cascade::fit_cards(f, mc, fa.gpu);
             if (fc.c.size() > 1) {
                 printf("  cascade3 (%s, %zu cards):\n", fc.kind ? fc.kind : "split", fc.c.size());
@@ -452,6 +447,12 @@ int main(int argc, char ** argv) {
                            card.dev, card.role.c_str(), p.weights / 1e9, p.fixed / 1e9,
                            p.per_slot / (1024.0 * 1024.0), p.per_token / 1024.0, ctx, p.free / 1e9);
                 }
+            } else {
+                std::vector<const TensorInfo *> tensors;
+                const size_t bytes = Cascade::validate(f, mc, tensors);
+                const size_t free_b = fa.gpu ? device_free_bytes() : (size_t) ((fa.gb.empty() ? 15.8 : fa.gb[0]) * 1e9);
+                auto plan = plan_memory(mc, bytes, free_b, 0, 1, KvType::F16, 0);
+                printf("  %s\n", plan.summary().c_str());
             }
         }
     } catch (std::exception & e) {

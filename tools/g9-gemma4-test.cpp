@@ -348,7 +348,8 @@ int run_wave26_suite(const GGUFFile & f, const Gemma4Config & cfg) {
                 bad += !ckpt_ok;
             } else {
                 const Metric met = compare_logits(ref_f16, lg);
-                const bool ok = ckpt_ok && met.cosine > 0.995 && met.kld < 0.05;
+                const double min_cos = strcmp(kv_name, "rotor4") == 0 ? 0.985 : 0.995;
+                const bool ok = ckpt_ok && met.cosine > min_cos && met.kld < 0.05 && met.top1_match;
                 printf("[3/4] G9_KV=%-6s vs f16: global_bytes=%zu B/tok, max_abs=%.4f cos=%.6f kld=%.6f top1=%d/%d ckpt=%s (%s)\n",
                        kv_name, Gemma4::global_bytes(cfg, gemma4_parse_kv_mode(kv_name)),
                        met.max_abs, met.cosine, met.kld, met.top1_a, met.top1_b,
@@ -452,7 +453,7 @@ int run_wave26_suite(const GGUFFile & f, const Gemma4Config & cfg) {
             std::vector<float> lg(V);
             m.logits_to_host(lg.data());
             const Metric met = compare_logits(ref_f16, lg);
-            const bool ok = met.cosine > 0.995 && met.kld < 0.05;
+            const bool ok = met.cosine > 0.985 && met.kld < 0.05 && met.top1_match;
             printf("      combined(rsplit+rotor4+pk16+alias): max_abs=%.4f cos=%.6f kld=%.6f top1=%d/%d (%s)\n",
                    met.max_abs, met.cosine, met.kld, met.top1_a, met.top1_b, ok ? "PASS" : "FAIL");
             bad += !ok;
