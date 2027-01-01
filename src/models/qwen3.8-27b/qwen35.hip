@@ -1447,6 +1447,245 @@ __global__ void __launch_bounds__(512) k_gdn_commit(const GdnCommitL * __restric
     }
 }
 
+// Qwen4 token-tree GDN recurrence (Wave 24 Track A): walks DFS-preorder tree nodes tk = 0..tr.n-1 in registers
+// without mutating permanent S or conv_state. On branch switches (reload_slot[tk] >= 0), reloads S + conv_win from
+// the transient per-layer fork stack; at fork points (fork_slot[tk] >= 0), snapshots S + conv_win after updating tk.
+// Saves per-node (ks, vs, gs) indexed by node tk for k_gdn_commit_tree. Every step's arithmetic matches k_gdn_head bit-for-bit.
+template <int SV, int BF>
+__global__ void __launch_bounds__(512) k_gdn_tree(Q4TreeDev tr, const block_q8_1 * __restrict__ xq, const float * __restrict__ xf,
+        const uint8_t * __restrict__ wa, const uint8_t * __restrict__ wb, int nbE, int64_t rowb, const float * __restrict__ dt,
+        const float * __restrict__ sa, const float * __restrict__ qkv, int conv_dim, const float * __restrict__ sin,
+        const float * __restrict__ cw, int KC, int key_dim, const float * __restrict__ S, const float * __restrict__ z,
+        const float * __restrict__ nw, float * __restrict__ y, block_q8_1 * __restrict__ yq, float * __restrict__ ks,
+        float * __restrict__ vs, float * __restrict__ gs, float * __restrict__ fork_s, float * __restrict__ fork_c,
+        int Hk, int H, float eps, float scale, int64_t qst = 0, int64_t zst = 0) {
+    __shared__ float sq[SV], sk[SV], sv[SV], so[SV], red[16], gb[2];
+    if (qst == 0) qst = conv_dim;
+    if (zst == 0) zst = (int64_t) H * SV;
+    constexpr int LPC = 16, RPL = SV / LPC, CPP = 512 / LPC, NP = SV / CPP;
+    const int t = threadIdx.x, h = blockIdx.x, hk = h % Hk, wv = t / 64, lc = t % LPC;
+    float m[NP][RPL];
+#pragma unroll
+    for (int pp = 0; pp < NP; ++pp) {
+        const float * row = S + ((int64_t) h * SV + pp * CPP + t / LPC) * SV;
+#pragma unroll
+        for (int r = 0; r < RPL; ++r) m[pp][r] = row[r * LPC + lc];
+    }
+    const int part = t / SV, j = t % SV;
+    const int ch = part == 0 ? hk * SV + j : part == 1 ? key_dim + hk * SV + j : 2 * key_dim + h * SV + j;
+    float st[8];
+    if (t < 3 * SV) for (int i = 0; i < KC - 1; ++i) st[i] = sin[ch * (KC - 1) + i];
+    const int HS = H * SV;
+    for (int tk = 0; tk < tr.n; ++tk) {
+        // Branch switch: reload parent's saved S and private conv window (block-uniform, outside hot loops)
+        const int rslot = (int) tr.reload_slot[tk];
+        if (rslot >= 0) {
+            const float * fs_base = fork_s + ((int64_t) rslot * H + h) * SV * SV;
+#pragma unroll
+            for (int pp = 0; pp < NP; ++pp) {
+                const float * row = fs_base + (int64_t) (pp * CPP + t / LPC) * SV;
+#pragma unroll
+                for (int r = 0; r < RPL; ++r) m[pp][r] = row[r * LPC + lc];
+            }
+            if (t < 3 * SV) {
+                const float * fc = fork_c + (((int64_t) rslot * H + h) * 3 * SV + t) * (KC - 1);
+                for (int i = 0; i < KC - 1; ++i) st[i] = fc[i];
+            }
+        }
+        // 1. alpha / beta
+        {
+            const int i = t & 255;
+            float p = 0.0f;
+            if constexpr (BF == 2) {
+                const float * w = (const float *) ((t < 256 ? wa : wb) + (int64_t) h * rowb);
+                const float * x = xf + (int64_t) tk * 32 * nbE;
+                for (int jj = 2 * i; jj < 32 * nbE; jj += 512) { const float2 u = *(const float2 *) (w + jj); p += u.x * x[jj] + u.y * x[jj + 1]; }
+            } else if constexpr (BF) {
+                const uint8_t * w = (t < 256 ? wa : wb) + (int64_t) h * rowb;
+                const float * x = xf + (int64_t) tk * 32 * nbE;
+                for (int jj = 2 * i; jj < 32 * nbE; jj += 512) {
+                    const uint32_t u = *(const uint32_t *) (w + 2 * jj);
+                    p += __uint_as_float(u << 16) * x[jj] + __uint_as_float(u & 0xFFFF0000u) * x[jj + 1];
+                }
+            } else if (i < nbE) {
+                const uint8_t * w = (t < 256 ? wa : wb) + (int64_t) h * rowb + (int64_t) i * 34;
+                const block_q8_1 & xb = xq[(int64_t) tk * nbE + i];
+                __half_raw hr; hr.x = *(const uint16_t *) w;
+                const float d8_0 = __half2float(__half(hr));
+                int sumi = 0;
+#pragma unroll
+                for (int k = 0; k < 8; ++k) sumi = g9_sdot4(*(const int *) (w + 2 + 4 * k), *(const int *) (xb.qs + 4 * k), sumi, false);
+                p = d8_0 * __low2float(xb.ds) * (float) sumi;
+            }
+#pragma unroll
+            for (int o = 32; o > 0; o >>= 1) p += __shfl_xor(p, o, 64);
+            if ((t & 63) == 0) red[wv] = p;
+            __syncthreads();
+            if (t == 0 || t == 256) {
+                float s = 0.0f;
+                for (int w = t / 64; w < t / 64 + 4; ++w) s += red[w];
+                if (t == 0) { const float x = s + dt[h]; const float sp = x > 20.0f ? x : log1pf(expf(x)); gb[0] = sp * sa[h]; }
+                else gb[1] = 1.0f / (1.0f + expf(-s));
+            }
+        }
+        // 2. conv + silu (window in registers)
+        if (t < 3 * SV) {
+            float win[8];
+            for (int i = 0; i < KC - 1; ++i) win[i] = st[i];
+            win[KC - 1] = qkv[(int64_t) tk * qst + ch];
+            float s = 0.0f;
+            for (int i = 0; i < KC; ++i) s += win[i] * cw[ch * KC + i];
+            const float o = s / (1.0f + expf(-s));
+            if (part == 0) sq[j] = o; else if (part == 1) sk[j] = o; else sv[j] = o;
+            for (int i = 0; i < KC - 1; ++i) st[i] = win[i + 1];
+        }
+        __syncthreads();
+        // 3. l2norm q, k
+        {
+            float v = 0.0f;
+            if (t < 2 * SV) v = t < SV ? sq[t] : sk[t - SV];
+            float s = v * v;
+#pragma unroll
+            for (int o = 32; o > 0; o >>= 1) s += __shfl_xor(s, o, 64);
+            if ((t & 63) == 0) red[wv] = s;
+            __syncthreads();
+            float r = 0.0f;
+            if (t < 2 * SV) {
+                const int b0 = t < SV ? 0 : SV / 64;
+                float ss = 0.0f;
+                for (int i = 0; i < SV / 64; ++i) ss += red[b0 + i];
+                const float sc = rsqrtf(ss / SV + eps / SV);
+                r = (v * sc) * (1.0f / sqrtf((float) SV));
+            }
+            __syncthreads();
+            if (t < SV) sq[t] = r; else if (t < 2 * SV) sk[t - SV] = r;
+        }
+        __syncthreads();
+        if (t < SV) {
+            if (h < Hk) ks[((int64_t) tk * Hk + hk) * SV + t] = sk[t];
+            vs[(int64_t) tk * HS + h * SV + t] = sv[t];
+        }
+        if (t == 0) { gs[((int64_t) tk * H + h) * 2] = gb[0]; gs[((int64_t) tk * H + h) * 2 + 1] = gb[1]; }
+        // 4. the step on the registers
+        {
+            const float eg = expf(gb[0]), be = gb[1];
+#pragma unroll
+            for (int pp = 0; pp < NP; ++pp) {
+                const int col = pp * CPP + t / LPC;
+                float kv = 0.0f;
+#pragma unroll
+                for (int r = 0; r < RPL; ++r) kv += m[pp][r] * sk[r * LPC + lc];
+#pragma unroll
+                for (int o = LPC / 2; o > 0; o >>= 1) kv += __shfl_xor(kv, o, 64);
+                const float delta = (sv[col] - eg * kv) * be;
+                float at = 0.0f;
+#pragma unroll
+                for (int r = 0; r < RPL; ++r) { m[pp][r] = eg * m[pp][r] + sk[r * LPC + lc] * delta; at += m[pp][r] * sq[r * LPC + lc]; }
+#pragma unroll
+                for (int o = LPC / 2; o > 0; o >>= 1) at += __shfl_xor(at, o, 64);
+                if (lc == 0) so[col] = at * scale;
+            }
+        }
+        __syncthreads();
+        // 5. gated rms norm + q8_1
+        {
+            const float v = t < SV ? so[t] : 0.0f;
+            float s = v * v;
+#pragma unroll
+            for (int o = 32; o > 0; o >>= 1) s += __shfl_xor(s, o, 64);
+            if ((t & 63) == 0) red[wv] = s;
+            __syncthreads();
+            if (t < SV) {
+                float ss = 0.0f;
+                for (int i = 0; i < SV / 64; ++i) ss += red[i];
+                const float sc = rsqrtf(ss / SV + eps);
+                const int i = tk * HS + h * SV + t;
+                const float zz = z[(int64_t) tk * zst + h * SV + t];
+                const float yi = (sc * v * nw[t]) * gdn_gate(zz);
+                y[i] = yi;
+                float amax = fabsf(yi);
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o, 32));
+                const float d = amax / 127.0f;
+                const int8_t q = amax == 0.0f ? 0 : roundf(yi / d);
+                int sum = q;
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor(sum, o, 32);
+                block_q8_1 * bq = yq + i / 32;
+                bq->qs[i % 32] = q;
+                if (i % 32 == 0) bq->ds = make_half2(d, d * sum);
+            }
+        }
+        __syncthreads();
+        // Fork point: snapshot post-tk S and private conv window (block-uniform, outside hot loops)
+        const int fslot = (int) tr.fork_slot[tk];
+        if (fslot >= 0) {
+            float * fs_base = fork_s + ((int64_t) fslot * H + h) * SV * SV;
+#pragma unroll
+            for (int pp = 0; pp < NP; ++pp) {
+                float * row = fs_base + (int64_t) (pp * CPP + t / LPC) * SV;
+#pragma unroll
+                for (int r = 0; r < RPL; ++r) row[r * LPC + lc] = m[pp][r];
+            }
+            if (t < 3 * SV) {
+                float * fc = fork_c + (((int64_t) fslot * H + h) * 3 * SV + t) * (KC - 1);
+                for (int i = 0; i < KC - 1; ++i) fc[i] = st[i];
+            }
+        }
+    }
+}
+
+// Qwen4 token-tree GDN commit: replays saved (qkv, ks, vs, gs) along winning root-to-leaf path path.idx[0..path.n-1]
+// to advance permanent S and conv_state bit-identically to sequential decode().
+template <int SV>
+__global__ void __launch_bounds__(512) k_gdn_commit_tree(const GdnCommitL * __restrict__ Ls, Q4PathDev path, int conv_dim, int KC,
+                                                         int key_dim, int64_t half, int pin, int pout, int Hk, int H, int64_t qst) {
+    (void) conv_dim;
+    constexpr int LPC = 16, RPL = SV / LPC, CPP = 512 / LPC, NP = SV / CPP;
+    const GdnCommitL Lr = Ls[blockIdx.y];
+    const int t = threadIdx.x, h = blockIdx.x, hk = h % Hk, lc = t % LPC;
+#pragma unroll
+    for (int pp = 0; pp < NP; ++pp) {
+        const int col = pp * CPP + t / LPC;
+        float * row = Lr.S + ((int64_t) h * SV + col) * SV;
+        float m[RPL];
+#pragma unroll
+        for (int r = 0; r < RPL; ++r) m[r] = row[r * LPC + lc];
+        for (int step = 0; step < path.n; ++step) {
+            const int tk = (int) path.idx[step];
+            const float * k = Lr.ks + ((int64_t) tk * Hk + hk) * SV;
+            const float eg = expf(Lr.gs[((int64_t) tk * H + h) * 2]), be = Lr.gs[((int64_t) tk * H + h) * 2 + 1];
+            float kr[RPL];
+#pragma unroll
+            for (int r = 0; r < RPL; ++r) kr[r] = k[r * LPC + lc];
+            float kv = 0.0f;
+#pragma unroll
+            for (int r = 0; r < RPL; ++r) kv += m[r] * kr[r];
+#pragma unroll
+            for (int o = LPC / 2; o > 0; o >>= 1) kv += __shfl_xor(kv, o, 64);
+            const float delta = (Lr.vs[(int64_t) tk * H * SV + h * SV + col] - eg * kv) * be;
+#pragma unroll
+            for (int r = 0; r < RPL; ++r) m[r] = eg * m[r] + kr[r] * delta;
+        }
+#pragma unroll
+        for (int r = 0; r < RPL; ++r) row[r * LPC + lc] = m[r];
+    }
+    if (t < 3 * SV) {
+        const int part = t / SV, j = t % SV;
+        if (part == 2 || h < Hk) {
+            const int ch = part == 0 ? hk * SV + j : part == 1 ? key_dim + hk * SV + j : 2 * key_dim + h * SV + j;
+            float st[8];
+            for (int i = 0; i < KC - 1; ++i) st[i] = Lr.conv[pin * half + ch * (KC - 1) + i];
+            for (int step = 0; step < path.n; ++step) {
+                const int tk = (int) path.idx[step];
+                for (int i = 0; i + 1 < KC - 1; ++i) st[i] = st[i + 1];
+                st[KC - 2] = Lr.qkv[(int64_t) tk * qst + ch];
+            }
+            for (int i = 0; i < KC - 1; ++i) Lr.conv[pout * half + ch * (KC - 1) + i] = st[i];
+        }
+    }
+}
+
 struct RopeP { float theta_scale; int n_dims; int sec[4]; };
 
 // q: per-head rms norm, imrope; k: per-head rms norm, imrope, -> f16 cache; v -> f16 cache. One block (head_dim) per head.
@@ -2549,6 +2788,460 @@ __global__ void __launch_bounds__(256) k_attn_split_rotor4(const float * __restr
     if (t < G) { pm[(kvh * G + t) * 2] = ml[t][0]; pm[(kvh * G + t) * 2 + 1] = ml[t][1]; }
 }
 
+// Token-tree attention prep: applies RoPE at pos0 + tr.depth[tk] while storing K/V at ring slot (pbase + tk) % R
+// (or linear fp32 kk_ when q8 == 2 for ROTOR4). Exact same RMS norm, M-RoPE, and q8_0/f16 store math as attn_prep_body.
+__global__ void k_attn_prep_tree(const float * __restrict__ qg, const float * __restrict__ kin, const float * __restrict__ vin,
+                                 const float * __restrict__ qn, const float * __restrict__ kn, float * __restrict__ qout,
+                                 float * __restrict__ gate, uint8_t * __restrict__ kc, uint8_t * __restrict__ vc,
+                                 int n_head, int n_head_kv, int hd, float eps, RopeP rp, int pos0, int q8,
+                                 Q4TreeDev tr, int pbase, int R) {
+    const int64_t rb = q8 == 2 ? 4 * hd : q8 ? 16 + hd : 2 * hd;
+    extern __shared__ float sh[];   // hd + 8
+    const int b = blockIdx.x, tk = blockIdx.y, t = threadIdx.x;
+    const int p = pos0 + (int) tr.depth[tk];
+    const int64_t kv_slot = q8 == 2 ? (int64_t) tk : (int64_t) ((pbase + tk) % R);
+    qg += (int64_t) tk * 2 * n_head * hd;
+    kin += (int64_t) tk * n_head_kv * hd;
+    vin += (int64_t) tk * n_head_kv * hd;
+    qout += (int64_t) tk * n_head * hd;
+    gate += (int64_t) tk * n_head * hd;
+    kc += kv_slot * n_head_kv * rb;
+    if (vc) vc += kv_slot * n_head_kv * rb;
+    const bool isq = b < n_head;
+    const int h = isq ? b : b - n_head;
+    const float x = isq ? qg[(int64_t) h * 2 * hd + t] : kin[h * hd + t];
+    float s = x * x;
+#pragma unroll
+    for (int o = 32; o > 0; o >>= 1) s += __shfl_xor(s, o, 64);
+    if (t % 64 == 0) sh[hd + t / 64] = s;
+    __syncthreads();
+    s = 0.0f;
+    for (int i = 0; i < hd / 64; ++i) s += sh[hd + i];
+    const float xn = rsqrtf(s / hd + eps) * x * (isq ? qn[t] : kn[t]);
+    sh[t] = xn;
+    __syncthreads();
+    float r = xn;
+    const int half = rp.n_dims / 2;
+    if (t < rp.n_dims) {
+        const int i = t < half ? t : t - half;
+        const float theta = p * powf(rp.theta_scale, (float) i);
+        const float cs = cosf(theta), sn = sinf(theta);
+        const float x0 = sh[i], x1 = sh[i + half];
+        r = t < half ? x0 * cs - x1 * sn : x0 * sn + x1 * cs;
+    }
+    if (isq) {
+        qout[h * hd + t] = r;
+        gate[h * hd + t] = qg[(int64_t) h * 2 * hd + hd + t];
+    } else if (q8 == 2) {
+        ((float *) (kc + h * rb))[t] = r;
+    } else if (!q8) {
+        ((__half *) (kc + h * rb))[t] = __float2half(r);
+        ((__half *) (vc + h * rb))[t] = __float2half(vin[h * hd + t]);
+    } else {
+#pragma unroll
+        for (int w = 0; w < 2; ++w) {
+            const float xv = w ? vin[h * hd + t] : r;
+            uint8_t * row = (w ? vc : kc) + h * rb;
+            float amax = fabsf(xv);
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o, 32));
+            const float d = amax / 127.0f;
+            row[16 + t] = (uint8_t) (int8_t) (amax == 0.0f ? 0 : roundf(xv / d));
+            if ((t & 31) == 0) ((__half *) row)[t >> 5] = __float2half(d);
+        }
+    }
+}
+
+// Token-tree dense split-K attention (f16 KV): visits exact logical keys 0 .. pbase + depth[q_col] where
+// prefix keys < pbase map to j % R and tree keys >= pbase map to (pbase + spath[j - pbase]) % R via anc_mask.
+// Matches sequential decode() k_attn_split bit-for-bit across all tile/chunk boundaries.
+template <int G>
+__global__ void __launch_bounds__(256) k_attn_split_tree(const float * __restrict__ q, const __half * __restrict__ K,
+        const __half * __restrict__ V, float * __restrict__ part, int n_kv, int pbase, uint16_t anc_mask, int R,
+        int n_head_kv, int CH, float scale, int n_head) {
+    constexpr int HD = 256;
+    __shared__ float qs[G][HD], sc[G][32], cr[G], ml[G][2];
+    __shared__ int8_t spath[16];
+    const int kvh = blockIdx.x, ch = blockIdx.y, nch = gridDim.y, t = threadIdx.x, key = t >> 3, part8 = t & 7;
+    for (int i = t; i < G * HD; i += 256) qs[i / HD][i % HD] = q[kvh * G * HD + i];
+    if (t < G) { ml[t][0] = -INFINITY; ml[t][1] = 0.0f; }
+    if (t == 0) {
+        int k = 0;
+        for (int c = 0; c < 16; ++c) if ((anc_mask >> c) & 1u) spath[k++] = (int8_t) c;
+    }
+    float acc[G];
+#pragma unroll
+    for (int h = 0; h < G; ++h) acc[h] = 0.0f;
+    const int p0 = ch * CH, p1 = min(n_kv, p0 + CH);
+    const int64_t rs = (int64_t) n_head_kv * HD;
+    __syncthreads();
+    for (int pb = p0; pb < p1; pb += 32) {
+        const int p = pb + key;
+        const int lp = min(p, p1 - 1);
+        const int pk = (lp < pbase ? lp : (pbase + (int) spath[lp - pbase])) % R;
+        float s[G];
+#pragma unroll
+        for (int h = 0; h < G; ++h) s[h] = 0.0f;
+        const uint4 * kr = (const uint4 *) (K + (int64_t) pk * rs + kvh * HD);
+        uint4 kw[4];
+#pragma unroll
+        for (int u = 0; u < 4; ++u) kw[u] = kr[part8 + 8 * u];
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const __half2 * h2 = (const __half2 *) &kw[u];
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const float2 f = __half22float2(h2[e]);
+                const int i = 8 * (part8 + 8 * u) + 2 * e;
+#pragma unroll
+                for (int h = 0; h < G; ++h) s[h] += qs[h][i] * f.x + qs[h][i + 1] * f.y;
+            }
+        }
+#pragma unroll
+        for (int h = 0; h < G; ++h) {
+            s[h] += __shfl_xor(s[h], 1, 64); s[h] += __shfl_xor(s[h], 2, 64); s[h] += __shfl_xor(s[h], 4, 64);
+        }
+        if (part8 == 0)
+#pragma unroll
+            for (int h = 0; h < G; ++h) sc[h][key] = p < p1 ? s[h] * scale : -INFINITY;
+        __syncthreads();
+        if (t < 32 * G) {
+            const int h = t >> 5, k = t & 31;
+            const float x = sc[h][k];
+            float mx = x;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor(mx, o, 64));
+            const float mo = ml[h][0], mn = fmaxf(mo, mx);
+            const float e = x == -INFINITY ? 0.0f : expf(x - mn);
+            float sum = e;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor(sum, o, 64);
+            sc[h][k] = e;
+            if (k == 0) { const float c = mo == -INFINITY ? 0.0f : expf(mo - mn); cr[h] = c; ml[h][0] = mn; ml[h][1] = ml[h][1] * c + sum; }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int h = 0; h < G; ++h) acc[h] *= cr[h];
+        __half vh[32];
+#pragma unroll
+        for (int k = 0; k < 32; ++k) {
+            const int lv = min(pb + k, p1 - 1);
+            const int pv = (lv < pbase ? lv : (pbase + (int) spath[lv - pbase])) % R;
+            vh[k] = V[(int64_t) pv * rs + kvh * HD + t];
+        }
+#pragma unroll
+        for (int k = 0; k < 32; ++k) {
+            const float v = __half2float(vh[k]);
+#pragma unroll
+            for (int h = 0; h < G; ++h) acc[h] += sc[h][k] * v;
+        }
+        __syncthreads();
+    }
+    float * pa = part + (int64_t) ch * n_head * HD;
+    float * pm = part + (int64_t) nch * n_head * HD + (int64_t) ch * n_head * 2;
+#pragma unroll
+    for (int h = 0; h < G; ++h) pa[(kvh * G + h) * HD + t] = acc[h];
+    if (t < G) { pm[(kvh * G + t) * 2] = ml[t][0]; pm[(kvh * G + t) * 2 + 1] = ml[t][1]; }
+}
+
+// Token-tree dense split-K attention (q8_0 KV).
+template <int G>
+__global__ void __launch_bounds__(256) k_attn_split_q8_tree(const float * __restrict__ q, const uint8_t * __restrict__ K,
+        const uint8_t * __restrict__ V, float * __restrict__ part, int n_kv, int pbase, uint16_t anc_mask, int R,
+        int n_head_kv, int CH, float scale, int n_head) {
+    constexpr int HD = 256, RB = 16 + HD;
+    __shared__ float qs[G][HD], sc[G][32], cr[G], ml[G][2];
+    __shared__ int8_t spath[16];
+    const int kvh = blockIdx.x, ch = blockIdx.y, t = threadIdx.x, key = t >> 3, part8 = t & 7;
+    for (int i = t; i < G * HD; i += 256) qs[i / HD][i % HD] = q[kvh * G * HD + i];
+    if (t < G) { ml[t][0] = -INFINITY; ml[t][1] = 0.0f; }
+    if (t == 0) {
+        int k = 0;
+        for (int c = 0; c < 16; ++c) if ((anc_mask >> c) & 1u) spath[k++] = (int8_t) c;
+    }
+    float acc[G];
+#pragma unroll
+    for (int h = 0; h < G; ++h) acc[h] = 0.0f;
+    const int p0 = ch * CH, p1 = min(n_kv, p0 + CH);
+    const int64_t rs = (int64_t) n_head_kv * RB;
+    __syncthreads();
+    for (int pb = p0; pb < p1; pb += 32) {
+        const int p = pb + key;
+        const int lp = min(p, p1 - 1);
+        const int pk = (lp < pbase ? lp : (pbase + (int) spath[lp - pbase])) % R;
+        float s[G];
+#pragma unroll
+        for (int h = 0; h < G; ++h) s[h] = 0.0f;
+        const uint8_t * kr = K + (int64_t) pk * rs + kvh * RB;
+        const uint4 * kq = (const uint4 *) (kr + 16);
+        uint4 kw[2];
+        kw[0] = kq[part8]; kw[1] = kq[part8 + 8];
+        const __half * ks = (const __half *) kr;
+        const float dd[2] = {__half2float(ks[part8 >> 1]), __half2float(ks[(part8 + 8) >> 1])};
+#pragma unroll
+        for (int u = 0; u < 2; ++u) {
+            const int8_t * qv = (const int8_t *) &kw[u];
+            float ps[G];
+#pragma unroll
+            for (int h = 0; h < G; ++h) ps[h] = 0.0f;
+#pragma unroll
+            for (int e = 0; e < 16; ++e) {
+                const float f = (float) qv[e];
+                const int i = 16 * (part8 + 8 * u) + e;
+#pragma unroll
+                for (int h = 0; h < G; ++h) ps[h] += qs[h][i] * f;
+            }
+#pragma unroll
+            for (int h = 0; h < G; ++h) s[h] += ps[h] * dd[u];
+        }
+#pragma unroll
+        for (int h = 0; h < G; ++h) {
+            s[h] += __shfl_xor(s[h], 1, 64); s[h] += __shfl_xor(s[h], 2, 64); s[h] += __shfl_xor(s[h], 4, 64);
+        }
+        if (part8 == 0)
+#pragma unroll
+            for (int h = 0; h < G; ++h) sc[h][key] = p < p1 ? s[h] * scale : -INFINITY;
+        __syncthreads();
+        if (t < 32 * G) {
+            const int h = t >> 5, k = t & 31;
+            const float x = sc[h][k];
+            float mx = x;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor(mx, o, 64));
+            const float mo = ml[h][0], mn = fmaxf(mo, mx);
+            const float e = x == -INFINITY ? 0.0f : expf(x - mn);
+            float sum = e;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor(sum, o, 64);
+            sc[h][k] = e;
+            if (k == 0) { const float c = mo == -INFINITY ? 0.0f : expf(mo - mn); cr[h] = c; ml[h][0] = mn; ml[h][1] = ml[h][1] * c + sum; }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int h = 0; h < G; ++h) acc[h] *= cr[h];
+        int8_t vq[32]; __half vs[32];
+#pragma unroll
+        for (int k = 0; k < 32; ++k) {
+            const int lv = min(pb + k, p1 - 1);
+            const int pv = (lv < pbase ? lv : (pbase + (int) spath[lv - pbase])) % R;
+            const uint8_t * vr = V + (int64_t) pv * rs + kvh * RB;
+            vq[k] = (int8_t) vr[16 + t]; vs[k] = ((const __half *) vr)[t >> 5];
+        }
+#pragma unroll
+        for (int k = 0; k < 32; ++k) {
+            const float v = __half2float(vs[k]) * (float) vq[k];
+#pragma unroll
+            for (int h = 0; h < G; ++h) acc[h] += sc[h][k] * v;
+        }
+        __syncthreads();
+    }
+    const int nch = gridDim.y;
+    float * pa = part + (int64_t) ch * n_head * HD;
+    float * pm = part + (int64_t) nch * n_head * HD + (int64_t) ch * n_head * 2;
+#pragma unroll
+    for (int h = 0; h < G; ++h) pa[(kvh * G + h) * HD + t] = acc[h];
+    if (t < G) { pm[(kvh * G + t) * 2] = ml[t][0]; pm[(kvh * G + t) * 2 + 1] = ml[t][1]; }
+}
+
+// Token-tree dense split-K attention (ROTOR4 KV + fp16 sink/recent ring).
+template <int G>
+__global__ void __launch_bounds__(256) k_attn_split_rotor4_tree(const float * __restrict__ q, const uint8_t * __restrict__ K,
+        const uint8_t * __restrict__ V, const uint16_t * __restrict__ kf_sink, const uint16_t * __restrict__ vf_sink,
+        int n_sink, int n_recent, int n_ring, float * __restrict__ part, int n_kv, int pbase, uint16_t anc_mask, int R,
+        int n_head_kv, int CH, float scale, int n_head) {
+    constexpr int HD = 256, RB = 144;
+    __shared__ float qs[G][HD], sc[G][32], cr[G], ml[G][2];
+    __shared__ int8_t spath[16];
+    const int kvh = blockIdx.x, ch = blockIdx.y, t = threadIdx.x, key = t >> 3, part8 = t & 7;
+    for (int i = t; i < G * HD; i += 256) qs[i / HD][i % HD] = q[kvh * G * HD + i];
+    if (t < G) { ml[t][0] = -INFINITY; ml[t][1] = 0.0f; }
+    if (t == 0) {
+        int k = 0;
+        for (int c = 0; c < 16; ++c) if ((anc_mask >> c) & 1u) spath[k++] = (int8_t) c;
+    }
+    float acc[G];
+#pragma unroll
+    for (int h = 0; h < G; ++h) acc[h] = 0.0f;
+    const int p0 = ch * CH, p1 = min(n_kv, p0 + CH);
+    const int64_t rs = (int64_t) n_head_kv * RB;
+    const int vbyte = t >> 1, vsh = 4 * (t & 1), vgrp = t >> 6;
+    const int rcut = (n_ring > 0 && n_recent > 0) ? (n_kv - n_recent) : n_kv;
+    __syncthreads();
+    for (int pb = p0; pb < p1; pb += 32) {
+        const int p = pb + key;
+        const int lp = min(p, p1 - 1);
+        const int phys_k = lp < pbase ? lp : (pbase + (int) spath[lp - pbase]);
+        float s[G];
+#pragma unroll
+        for (int h = 0; h < G; ++h) s[h] = 0.0f;
+        int kwrow = -1;
+        if (kf_sink) {
+            if (lp < pbase) kwrow = lp < n_sink ? lp : (lp >= rcut ? n_sink + (lp % n_ring) : -1);
+            else if (lp < n_sink || lp >= rcut) kwrow = n_ring > 0 ? n_sink + (phys_k % n_ring) : (phys_k < n_sink ? phys_k : -1);
+        }
+        if (kwrow >= 0) {
+            const uint4 * k4 = (const uint4 *) (kf_sink + ((int64_t) kwrow * n_head_kv + kvh) * HD);
+            uint4 kw[4];
+#pragma unroll
+            for (int u = 0; u < 4; ++u) kw[u] = k4[part8 + 8 * u];
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const __half2 * h2 = (const __half2 *) &kw[u];
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const float2 f = __half22float2(h2[e]);
+                    const int i = 8 * (part8 + 8 * u) + 2 * e;
+#pragma unroll
+                    for (int h = 0; h < G; ++h) s[h] += qs[h][i] * f.x + qs[h][i + 1] * f.y;
+                }
+            }
+        } else {
+            const uint8_t * kr = K + (int64_t) (phys_k % R) * rs + kvh * RB;
+            const uint4 kw = ((const uint4 *) kr)[part8];
+            const uint32_t khdr = ((const uint32_t *) (kr + 128))[part8 >> 1];
+            const float ks = kvr_h2f((uint16_t) khdr), kz = kvr_h2f((uint16_t) (khdr >> 16));
+            const uint32_t words[4] = {kw.x, kw.y, kw.z, kw.w};
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const uint32_t w = words[u];
+                const int d0 = 32 * part8 + 8 * u;
+                float kf[8];
+#pragma unroll
+                for (int e = 0; e < 8; ++e) kf[e] = fmaf(ks, (float) ((w >> (4 * e)) & 15u), kz);
+#pragma unroll
+                for (int h = 0; h < G; ++h) {
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) s[h] += qs[h][d0 + e] * kf[e];
+                }
+            }
+        }
+#pragma unroll
+        for (int h = 0; h < G; ++h) {
+            s[h] += __shfl_xor(s[h], 1, 64); s[h] += __shfl_xor(s[h], 2, 64); s[h] += __shfl_xor(s[h], 4, 64);
+        }
+        if (part8 == 0)
+#pragma unroll
+            for (int h = 0; h < G; ++h) sc[h][key] = p < p1 ? s[h] * scale : -INFINITY;
+        __syncthreads();
+        if (t < 32 * G) {
+            const int h = t >> 5, k = t & 31;
+            const float x = sc[h][k];
+            float mx = x;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor(mx, o, 64));
+            const float mo = ml[h][0], mn = fmaxf(mo, mx);
+            const float e = x == -INFINITY ? 0.0f : expf(x - mn);
+            float sum = e;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor(sum, o, 64);
+            sc[h][k] = e;
+            if (k == 0) { const float c = mo == -INFINITY ? 0.0f : expf(mo - mn); cr[h] = c; ml[h][0] = mn; ml[h][1] = ml[h][1] * c + sum; }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int h = 0; h < G; ++h) acc[h] *= cr[h];
+        if (vf_sink && (pb < n_sink || (n_ring > 0 && n_recent > 0 && pb + 31 >= rcut))) {
+            for (int k = 0; k < 32; ++k) {
+                const int lv = min(pb + k, p1 - 1);
+                const int phys_v = lv < pbase ? lv : (pbase + (int) spath[lv - pbase]);
+                int vwrow = -1;
+                if (lv < pbase) vwrow = lv < n_sink ? lv : (lv >= rcut ? n_sink + (lv % n_ring) : -1);
+                else if (lv < n_sink || lv >= rcut) vwrow = n_ring > 0 ? n_sink + (phys_v % n_ring) : (phys_v < n_sink ? phys_v : -1);
+                float v;
+                if (vwrow >= 0) {
+                    v = kvr_h2f(vf_sink[((int64_t) vwrow * n_head_kv + kvh) * HD + t]);
+                } else {
+                    const uint8_t * vr = V + (int64_t) (phys_v % R) * rs + kvh * RB;
+                    const uint32_t vh = ((const uint32_t *) (vr + 128))[vgrp];
+                    v = fmaf(kvr_h2f((uint16_t) vh), (float) ((vr[vbyte] >> vsh) & 15u), kvr_h2f((uint16_t) (vh >> 16)));
+                }
+#pragma unroll
+                for (int h = 0; h < G; ++h) acc[h] += sc[h][k] * v;
+            }
+        } else {
+            for (int k0 = 0; k0 < 32; k0 += 8) {
+                uint8_t vc[8]; uint32_t vhdr[8];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const int lv = min(pb + k0 + j, p1 - 1);
+                    const int phys_v = lv < pbase ? lv : (pbase + (int) spath[lv - pbase]);
+                    const uint8_t * vr = V + (int64_t) (phys_v % R) * rs + kvh * RB;
+                    vc[j] = vr[vbyte];
+                    vhdr[j] = ((const uint32_t *) (vr + 128))[vgrp];
+                }
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const float v = fmaf(kvr_h2f((uint16_t) vhdr[j]), (float) ((vc[j] >> vsh) & 15u), kvr_h2f((uint16_t) (vhdr[j] >> 16)));
+#pragma unroll
+                    for (int h = 0; h < G; ++h) acc[h] += sc[h][k0 + j] * v;
+                }
+            }
+        }
+        __syncthreads();
+    }
+    const int nch = gridDim.y;
+    float * pa = part + (int64_t) ch * n_head * HD;
+    float * pm = part + (int64_t) nch * n_head * HD + (int64_t) ch * n_head * 2;
+#pragma unroll
+    for (int h = 0; h < G; ++h) pa[(kvh * G + h) * HD + t] = acc[h];
+    if (t < G) { pm[(kvh * G + t) * 2] = ml[t][0]; pm[(kvh * G + t) * 2 + 1] = ml[t][1]; }
+}
+
+// Compact KV rows (f16/q8_0/rotor4, in-VRAM or host-KV ring), indexer raw keys ik, and rotor4 fp16 sink/recent ring
+// from pos0 + path.idx[k] -> pos0 + k in ascending order k = 0..path.n-1 (safe: path.idx[k] >= k always).
+// Launch: 1 block of 256 threads per attention layer.
+__global__ void __launch_bounds__(256) k_q4_kv_compact(
+        uint8_t * __restrict__ K, uint8_t * __restrict__ V, __half * __restrict__ ik,
+        uint16_t * __restrict__ kf, uint16_t * __restrict__ vf,
+        Q4PathDev path, int pos0, int R, int64_t rowb, int DI, int n_head_kv, int n_sink, int n_ring) {
+    const int t = threadIdx.x;
+    const int64_t n16 = rowb >> 4;
+    const int frow = n_head_kv * 256;
+    for (int k = 0; k < path.n; ++k) {
+        const int src_node = (int) path.idx[k];
+        if (src_node != k) {
+            const int src_l = pos0 + src_node, dst_l = pos0 + k;
+            const int src_r = src_l % R, dst_r = dst_l % R;
+            if ((rowb & 15) == 0) {
+                uint4 * kd = (uint4 *) (K + (int64_t) dst_r * rowb);
+                const uint4 * ks = (const uint4 *) (K + (int64_t) src_r * rowb);
+                uint4 * vd = (uint4 *) (V + (int64_t) dst_r * rowb);
+                const uint4 * vs = (const uint4 *) (V + (int64_t) src_r * rowb);
+                for (int64_t i = t; i < n16; i += 256) { kd[i] = ks[i]; vd[i] = vs[i]; }
+            } else {
+                uint8_t * kd = K + (int64_t) dst_r * rowb;
+                const uint8_t * ks = K + (int64_t) src_r * rowb;
+                uint8_t * vd = V + (int64_t) dst_r * rowb;
+                const uint8_t * vs = V + (int64_t) src_r * rowb;
+                for (int64_t i = t; i < rowb; i += 256) { kd[i] = ks[i]; vd[i] = vs[i]; }
+            }
+            if (ik) {
+                const int64_t ik_s = (int64_t) src_r * DI, ik_d = (int64_t) dst_r * DI;
+                for (int i = t; i < DI; i += 256) ik[ik_d + i] = ik[ik_s + i];
+            }
+            if (kf && vf) {
+                const int src_f = n_ring > 0 ? (n_sink + (src_l % n_ring)) : (src_l < n_sink ? src_l : -1);
+                if (src_f >= 0) {
+                    if (dst_l < n_sink) {
+                        for (int i = t; i < frow; i += 256) {
+                            kf[(int64_t) dst_l * frow + i] = kf[(int64_t) src_f * frow + i];
+                            vf[(int64_t) dst_l * frow + i] = vf[(int64_t) src_f * frow + i];
+                        }
+                    }
+                    if (n_ring > 0) {
+                        const int dst_f = n_sink + (dst_l % n_ring);
+                        for (int i = t; i < frow; i += 256) {
+                            kf[(int64_t) dst_f * frow + i] = kf[(int64_t) src_f * frow + i];
+                            vf[(int64_t) dst_f * frow + i] = vf[(int64_t) src_f * frow + i];
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
 static void q4_rotor4_store(hipStream_t st, const float * k, const float * v, uint8_t * kc, uint8_t * vc,
                             uint16_t * kf, uint16_t * vf, int n_sink, int n_ring,
                             int nt, int n_kvh, int seed, int n_stage, QInt<&Q4Step::past> past_base, int R) {
@@ -3127,6 +3820,8 @@ bool Qwen35::ts_fan() const { return ts_ && !ts_->inside; }
 
 void Qwen35::drop_n() {   // no launch: ts_run has waited for the peer threads before an error comes out of it
     last_n_ = 0;
+    last_tree_valid_ = false;
+    tree_active_ = nullptr;
     if (ts_fan()) for (auto & r : ts_->ranks) if (r) r->drop_n();
 }
 
@@ -3661,7 +4356,8 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
         reg_ = {&xres_[0], &xres_[1], &xn_, &q8_, &t_, &qkv_, &z_, &beta_, &alpha_, &co_, &g_, &b_, &go_, &gn_, &qg_, &kk_, &vv_, &q_,
                 &gate_, &ao_, &rsj_, &fg_, &fu_, &fh_, &scores_, &q8b_, &attn_part_, &gpf_, &gsv_, &qkvs_, &posb_,
                 &mlog_, &msel_, &myq_, &mg_, &mu_, &mhq_, &mdn_, &msh_, &mrow_,
-                &hres_, &hxn_, &hli_, &hlo2_, &hgate_, &hinj_, &kidx_, &qir_, &qiq_, &qsc_, &qsel_, &qpart_, &kneed_, &kst_, &kmiss_};
+                &hres_, &hxn_, &hli_, &hlo2_, &hgate_, &hinj_, &kidx_, &qir_, &qiq_, &qsc_, &qsel_, &qpart_, &kneed_, &kst_, &kmiss_,
+                &gdn_tree_fork_s_, &gdn_tree_fork_c_};
         for (int s = 0; s <= home_; ++s) {
             Stage & T = *stages_[s];
             DevScope ds(T.dev);
@@ -4057,9 +4753,10 @@ void Qwen35::attn_mv9(int il, int nt, int pbase) {
     const float * x = xn_.as<float>();
     if (q8_src_ != x) { quantize_q8_1(x, q8_.p, c.n_embd, nt, st_); q8_src_ = x; }
     const int lim = c.idx_topk + c.idx_pool - 1;
-    const bool sel = qsa_on_ && pbase + nt > lim;   // q4_attn's condition and its s0
+    const bool sel = qsa_on_ && (tree_active_ ? (pbase + tree_active_->max_depth() >= lim) : (pbase + nt > lim));   // q4_attn's condition and its s0
+    const int qir_c0 = tree_active_ ? 0 : std::max(0, lim - pbase);
     const Mv9Job q[3] = {{&Q, qg_.as<float>(), Q.L.N, 0}, {&K, kk_.as<float>(), K.L.N, 0}, {&V, vv_.as<float>(), V.L.N, 0}},
-                 f[2] = {{&A, kidx_.as<float>(), A.L.N, 0}, {&B, qir_.as<float>(), B.L.N, std::max(0, lim - pbase)}};
+                 f[2] = {{&A, kidx_.as<float>(), A.L.N, 0}, {&B, qir_.as<float>(), B.L.N, qir_c0}};
     mv9(m9_, q, 3, q8_.p, c.n_embd / QK8, f, sel ? 2 : 1, x, c.n_embd, nt, st_);
     m9_att_ = sel ? 3 : 1;
 }
@@ -4342,6 +5039,7 @@ static bool attn2_on() {
 }
 
 void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
+    if (tree_active_) { layer_attn_tree(il, pos4, pbase, *tree_active_); return; }
     const QwenConfig & c = c_;
     const int E = c.n_embd, hd = c.head_dim;
     const bool dg = q4g_on();   // a decode graph's pass: rows and positions from the device
@@ -4980,6 +5678,128 @@ void Qwen35::layer_gdn_n(int il, int nt, const int * seg_slots, const int * seg_
     }
     }
     out_gdn(il, nt);
+}
+
+void Qwen35::layer_gdn_tree(int il, const Q4TreeSpec & tree) {
+    const QwenConfig & c = c_;
+    const int nt = tree.n;
+    const int E = c.n_embd, H = c.ssm_v_heads, Hk = c.ssm_k_heads, SV = c.ssm_state;
+    int r = 0;
+    for (int i = 0; i < il; ++i) r += c.is_recr[i] ? 1 : 0;
+    float * qkvs = qkvs_.as<float>() + qkvs_per_ * r, * g = gsv_.as<float>() + gsv_per_ * r;
+    static const bool qzn = !getenv("G9_QKVZ_N") || atoi(getenv("G9_QKVZ_N")) != 0;
+    const DevMat * Wm = c.qwen4 && qzn ? q4_qkvz_mat(il) : nullptr;
+    if (Wm && qkvs_per_ < (size_t) std::max((int) NMAX, (int) VMAX) * Wm->L.N) Wm = nullptr;
+    int64_t qst = c.conv_dim(), zst = (int64_t) H * SV;
+    float * zp = z_.as<float>();
+    if (Wm) {
+        const float * x = xn_.as<float>();
+        if (q8_src_ != x) { quantize_q8_1(x, q8_.p, E, nt, st_); q8_src_ = x; }
+        mvq8n(*Wm, q8_.p, E / QK8, qkvs, Wm->L.N, nt);
+        qst = zst = Wm->L.N; zp = qkvs + c.conv_dim();
+    } else {
+        mvm({{L(il, "attn_qkv.weight"), qkvs}, {L(il, "attn_gate.weight"), z_.as<float>()}}, xn_.as<float>(), E, nt);
+        if (q8_src_ != xn_.as<float>()) { quantize_q8_1(xn_.as<float>(), q8_.p, E, nt, st_); q8_src_ = xn_.as<float>(); }
+    }
+    if (r > 0 && qst != qst_) throw std::runtime_error("qwen35: verify_tree qkv row stride differs between GDN layers (G9_QKVZ_N=0)");
+    qst_ = qst;
+    const DevMat & Wa = M(L(il, "ssm_alpha.weight")), & Wb = M(L(il, "ssm_beta.weight"));
+    const bool fq8 = Wa.L.type == GGML_TYPE_Q8_0 && Wb.L.type == GGML_TYPE_Q8_0, fbf = Wa.L.type == GGML_TYPE_BF16 && Wb.L.type == GGML_TYPE_BF16,
+               ff32 = Wa.L.type == GGML_TYPE_F32 && Wb.L.type == GGML_TYPE_F32;
+    if (!(fuse_ && Wa.L.row && Wb.L.row && (fq8 || fbf || ff32) && SV == 128 && c.ssm_conv <= 8))
+        throw std::runtime_error("qwen35: verify_tree needs the fused GDN head (ROW alpha, beta)");
+    if (tree.n_forks > 0) {
+        const size_t need_s = (size_t) tree.n_forks * H * SV * SV * sizeof(float);
+        const size_t need_c = (size_t) tree.n_forks * H * 3 * SV * (c.ssm_conv - 1) * sizeof(float);
+        if (gdn_tree_fork_s_.n < need_s) gdn_tree_fork_s_.alloc(need_s);
+        if (gdn_tree_fork_c_.n < need_c) gdn_tree_fork_c_.alloc(need_c);
+    }
+    const size_t half = (size_t) c.conv_dim() * (c.ssm_conv - 1);
+    const int NM = std::max((int) NMAX, (int) VMAX);
+    const Q4TreeDev tr = tree.to_dev();
+    auto * kern = (ff32 ? k_gdn_tree<128, 2> : fbf ? k_gdn_tree<128, 1> : k_gdn_tree<128, 0>);
+    kern<<<H, 512, 0, st_>>>(tr, (const block_q8_1 *) q8_.p, xn_.as<float>(), Wa.mat(0), Wb.mat(0), E / 32, (int64_t) Wa.L.row_bytes,
+        Vv(L(il, "ssm_dt.bias")), Vv(L(il, "ssm_a")), qkvs, c.conv_dim(), conv_[il].as<float>() + (n_past_ & 1) * half,
+        Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, c.key_dim(), ssm_[il].as<float>(), zp,
+        Vv(L(il, "ssm_norm.weight")), gn_.as<float>(), (block_q8_1 *) q8b_.p,
+        g, g + NM * Hk * SV, g + NM * (Hk * SV + H * SV),
+        tree.n_forks > 0 ? gdn_tree_fork_s_.as<float>() : nullptr,
+        tree.n_forks > 0 ? gdn_tree_fork_c_.as<float>() : nullptr,
+        Hk, H, c.eps, 1.0f / sqrtf((float) SV), qst, zst);
+    out_gdn(il, nt);
+}
+
+void Qwen35::layer_attn_tree(int il, const int pos4[4], int pbase, const Q4TreeSpec & tree) {
+    const QwenConfig & c = c_;
+    const int nt = tree.n, E = c.n_embd, hd = c.head_dim, nh = c.n_head, nkv = c.n_head_kv;
+    if (c.qwen4 && idx_on_) {
+        const int DI = c.idx_dim;
+        if (!(m9_att_ & 1)) mv(L(il, "indexer.k_proj.weight"), xn_.as<float>(), E, kidx_.as<float>(), nt);
+        k_idx_raw<<<nt, DI, 0, st_>>>(kidx_.as<float>(), ik_[il].as<__half>(), QInt<&Q4Step::past>(pbase), DI, qsa_W_);
+    }
+    if (!(m9_att_ & 1)) {
+        mvm({{L(il, "attn_q.weight"), qg_.as<float>()}, {L(il, "attn_k.weight"), kk_.as<float>()}, {L(il, "attn_v.weight"), vv_.as<float>()}},
+            xn_.as<float>(), E, nt);
+    }
+    if (pbase + nt > o_.n_ctx) throw std::runtime_error("qwen35: context full");
+    if (c.qwen4 && q4_attn_tree_qsa(il, pos4, pbase, tree)) return;
+    const bool can_q8 = [&]() -> bool {
+        if (!q4_fuse_q8_on() || nt > mv_cols_) return false;
+        const DevMat & Wo = M(L(il, "attn_output.weight"));
+        if (!Wo.quant() || pk16_use(c_, o_, rs_, Wo)) return false;
+        const int64_t K = (int64_t) nh * hd;
+        if (rs_ && !rs_kcut(Wo, K)) return false;
+#ifdef G9_GFX900
+        if (rs_ && out_yf_on() && mv9_q8_on(Wo, nt)) return false;
+#endif
+        return true;
+    }();
+    RopeP rp{powf(c.rope_base, -2.0f / c.rope_dims), c.rope_dims, {c.rope_sections[0], c.rope_sections[1], c.rope_sections[2], c.rope_sections[3]}};
+    const int R = qsa_W_ > 0 ? qsa_W_ : o_.n_ctx;
+    const Q4TreeDev tr = tree.to_dev();
+    if (kv_rotor_) {
+        const int G = nh / nkv;
+        k_attn_prep_tree<<<dim3(nh + nkv, nt), hd, (hd + 8) * 4, st_>>>(qg_.as<float>(), kk_.as<float>(), vv_.as<float>(),
+            Vv(L(il, "attn_q_norm.weight")), Vv(L(il, "attn_k_norm.weight")), q_.as<float>(), gate_.as<float>(),
+            (uint8_t *) kk_.as<float>(), nullptr, nh, nkv, hd, c.eps, rp, pos4[0], 2, tr, pbase, R);
+        uint16_t * kf = kv_kf_[il].as<uint16_t>(), * vf = kv_vf_[il].as<uint16_t>();
+        q4_rotor4_rot_q(st_, q_.as<float>(), nt * nh, G, nkv, kvr_seed(il), kvr_p_.n_stage);
+        q4_rotor4_store(st_, kk_.as<float>(), vv_.as<float>(), (uint8_t *) kv_k_[il].p, (uint8_t *) kv_v_[il].p,
+                        kf, vf, kvr_p_.n_sink, kvr_p_.n_ring, nt, nkv, kvr_seed(il), kvr_p_.n_stage, QInt<&Q4Step::past>(pbase), R);
+        for (int tk = 0; tk < nt; ++tk) {
+            const size_t qo = (size_t) tk * nh * hd;
+            const int n_kv = pbase + tree.depth[tk] + 1;
+            const int CH = 32 * (((n_kv + 31) / 32 + attn_nch() - 1) / attn_nch()), nch = (n_kv + CH - 1) / CH;
+            k_attn_split_rotor4_tree<8><<<dim3(nkv, nch), 256, 0, st_>>>(q_.as<float>() + qo, (const uint8_t *) kv_k_[il].p,
+                (const uint8_t *) kv_v_[il].p, kf, vf, kvr_p_.n_sink, kvr_p_.n_recent, kvr_p_.n_ring,
+                attn_part_.as<float>(), n_kv, pbase, tree.anc_mask[tk], R, nkv, CH, c.attn_scale, nh);
+            attn_combine_nogate(st_, attn_part_.as<float>(), ao_.as<float>() + qo, nch, nh);
+        }
+        q4_rotor4_unrot_gate(st_, ao_.as<float>(), gate_.as<float>(), can_q8 ? (block_q8_1 *) q8_.p : nullptr,
+                             nt * nh, G, nkv, kvr_seed(il), kvr_p_.n_stage);
+        if (can_q8) q8_src_ = ao_.as<float>();
+        out_attn(il, nt);
+        return;
+    }
+    k_attn_prep_tree<<<dim3(nh + nkv, nt), hd, (hd + 8) * 4, st_>>>(qg_.as<float>(), kk_.as<float>(), vv_.as<float>(),
+        Vv(L(il, "attn_q_norm.weight")), Vv(L(il, "attn_k_norm.weight")), q_.as<float>(), gate_.as<float>(),
+        (uint8_t *) kv_k_[il].p, (uint8_t *) kv_v_[il].p, nh, nkv, hd, c.eps, rp, pos4[0], kvq8_ ? 1 : 0, tr, pbase, R);
+    for (int tk = 0; tk < nt; ++tk) {
+        const size_t qo = (size_t) tk * nh * hd;
+        const int n_kv = pbase + tree.depth[tk] + 1;
+        const int CH = 32 * (((n_kv + 31) / 32 + attn_nch() - 1) / attn_nch()), nch = (n_kv + CH - 1) / CH;
+        const dim3 gr(nkv, nch);
+#define G9_AST(G) if (kvq8_) k_attn_split_q8_tree<G><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, (const uint8_t *) kv_k_[il].p,                       (const uint8_t *) kv_v_[il].p, attn_part_.as<float>(), n_kv, pbase, tree.anc_mask[tk], R, nkv, CH, c.attn_scale, nh);                   else k_attn_split_tree<G><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, kv_k_[il].as<__half>(), kv_v_[il].as<__half>(),                       attn_part_.as<float>(), n_kv, pbase, tree.anc_mask[tk], R, nkv, CH, c.attn_scale, nh)
+        switch (nh / nkv) {
+            case 1: G9_AST(1); break; case 2: G9_AST(2); break; case 3: G9_AST(3); break; case 4: G9_AST(4); break;
+            case 5: G9_AST(5); break; case 6: G9_AST(6); break; case 7: G9_AST(7); break; default: G9_AST(8); break;
+        }
+#undef G9_AST
+        attn_combine(st_, attn_part_.as<float>(), gate_.as<float>() + qo, ao_.as<float>() + qo, nch, nh,
+                     can_q8 ? (block_q8_1 *) q8_.p + qo / 32 : nullptr);
+    }
+    if (can_q8) q8_src_ = ao_.as<float>();
+    out_attn(il, nt);
 }
 
 void Qwen35::layer_gdn_pf(int il, int nt) {
@@ -5821,6 +6641,79 @@ void Qwen35::commit(int a) {
     last_n_ = 0;
     kvh_flush();
     if (!comm_) exp_cache_step(a);
+}
+
+void Qwen35::verify_tree(const Q4TreeSpec & tree) {
+    if (ts_fan()) { ts_run([=](Qwen35 & r) { r.verify_tree(tree); }); return; }
+    if (!c_.qwen4) throw std::runtime_error("qwen35: verify_tree is supported for Qwen4-35B-A3B only");
+    q4_verify_tree(tree);
+}
+
+void Qwen35::q4_compact_kv_tree(int pos0, const int * accepted_nodes, int n_acc) {
+    const QwenConfig & c = c_;
+    const int R = qsa_W_ > 0 ? qsa_W_ : o_.n_ctx;
+    const int64_t rowb = (int64_t) c.n_head_kv * kv_rb_;
+    const int DI = c.idx_dim, P = c.idx_pool;
+    bool need_compact = false;
+    for (int k = 0; k < n_acc; ++k) if (accepted_nodes[k] != k) { need_compact = true; break; }
+    const Q4PathDev path = Q4TreeSpec::path_to_dev(accepted_nodes, n_acc);
+    const int j0 = P > 0 ? pos0 / P : 0, j1 = P > 0 ? (pos0 + n_acc) / P : 0;
+    const bool rebuild_pool = idx_on_ && j1 > j0;
+    if (rebuild_pool) q4_record_pool_positions(pos0, n_acc);
+    RopeP rp{powf(c.rope_base, -2.0f / c.rope_dims), c.rope_dims, {c.rope_sections[0], c.rope_sections[1], c.rope_sections[2], c.rope_sections[3]}};
+    const int at_stage = stage_;
+    for (int il = 0; il < c.n_layer; ++il) {
+        if (!kv_k_[il].p) continue;
+        if (split_) go_to(stage_of(il));
+        hipStream_t s = st_;
+        if (need_compact) {
+            k_q4_kv_compact<<<1, 256, 0, s>>>((uint8_t *) kv_k_[il].p, (uint8_t *) kv_v_[il].p,
+                idx_on_ && ik_[il].p ? ik_[il].as<__half>() : nullptr,
+                kv_rotor_ && kv_kf_[il].p ? kv_kf_[il].as<uint16_t>() : nullptr,
+                kv_rotor_ && kv_vf_[il].p ? kv_vf_[il].as<uint16_t>() : nullptr,
+                path, pos0, R, rowb, DI, c.n_head_kv, kvr_p_.n_sink, kvr_p_.n_ring);
+        }
+        if (rebuild_pool && ik_[il].p && ip_[il].p) {
+            if (qsa_ip_q8_) {
+                k_qsa_pool_ip_q8<<<j1 - j0, 128, 0, s>>>(ik_[il].as<__half>(), Vv(L(il, "indexer.k_norm.weight")),
+                    (uint8_t *) ip_[il].p, j0, P, DI, c.eps, rp, pos_off_, qsa_W_, q4_pool_pos_.as<int>());
+            } else {
+                k_idx_pool<<<j1 - j0, 128, 0, s>>>(ik_[il].as<__half>(), Vv(L(il, "indexer.k_norm.weight")),
+                    ip_[il].as<__half>(), j0, P, DI, c.eps, rp, pos_off_, qsa_W_, q4_pool_pos_.as<int>());
+            }
+        }
+    }
+    if (split_) go_to(at_stage);
+}
+
+void Qwen35::commit_tree(const Q4TreeSpec & tree, const int * accepted_nodes, int n_acc) {
+    if (ts_fan()) {
+        ts_run([=](Qwen35 & r) { r.commit_tree(tree, accepted_nodes, n_acc); });
+        exp_cache_step(n_acc);
+        return;
+    }
+    const QwenConfig & c = c_;
+    if (!c.qwen4) throw std::runtime_error("qwen35: commit_tree is supported for Qwen4-35B-A3B only");
+    if (!last_tree_valid_ || tree.n != last_tree_.n || !tree.valid_path(accepted_nodes, n_acc))
+        throw std::runtime_error("qwen35: commit_tree invalid tree or accepted path");
+    const Q4PathDev path = Q4TreeSpec::path_to_dev(accepted_nodes, n_acc);
+    q4_compact_kv_tree(n_past_, accepted_nodes, n_acc);
+    const int64_t half = (int64_t) c.conv_dim() * (c.ssm_conv - 1);
+    auto run_gdn = [&](const DevBuf & cl, int nr) {
+        if (nr > 0)
+            k_gdn_commit_tree<128><<<dim3(c.ssm_v_heads, nr), 512, 0, st_>>>((const GdnCommitL *) cl.p, path, c.conv_dim(), c.ssm_conv, c.key_dim(),
+                half, n_past_ & 1, (n_past_ + n_acc) & 1, c.ssm_k_heads, c.ssm_v_heads, qst_ > 0 ? qst_ : (int64_t) c.conv_dim());
+    };
+    for (int s = 0; s < home_; ++s) { go_to(s); run_gdn(stage_cl_[s], stages_[s]->nr); }
+    go_home();
+    run_gdn(cl_, nr_home_);
+    if (c.ple_layer >= 0) ple_commit_tree(tree, accepted_nodes, n_acc);
+    dfl_feed_tree(accepted_nodes, n_acc, n_past_);
+    n_past_ += n_acc;
+    last_n_ = 0;
+    last_tree_valid_ = false;
+    kvh_flush();
+    if (!comm_) exp_cache_step(n_acc);
 }
 
 const float * Qwen35::mtp(const float * h, const int32_t * toks, int n, int pos0, bool want_logits, const float * embd) {

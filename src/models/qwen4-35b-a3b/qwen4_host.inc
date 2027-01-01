@@ -629,6 +629,37 @@ __global__ void k_ple_conv_b(PleBTab tab, const float * __restrict__ pn, const f
     R[o + c] += pg[o + c] + y / (1.0f + expf(-y));
 }
 
+// PLE depthwise causal conv over a DFS-preorder token tree: walks parent[] back (KC - 1 - k) * D steps from each node.
+__global__ void k_ple_conv_tree(const float * __restrict__ pn, const float * __restrict__ pg, const float * __restrict__ hist,
+                                const float * __restrict__ w, float * __restrict__ R, Q4TreeDev tr, int C, int KC, int D) {
+    const int c = blockIdx.x * 256 + threadIdx.x;
+    if (c >= C) return;
+    const int HN = (KC - 1) * D;
+    for (int t = 0; t < tr.n; ++t) {
+        int8_t anc[16];
+        int cur = t, d = 0;
+        while (cur >= 0 && d < 16) { anc[d++] = (int8_t) cur; cur = (int) tr.parent[cur]; }
+        float y = 0.0f;
+        for (int k = 0; k < KC; ++k) {
+            const int back = (KC - 1 - k) * D;
+            const float x = back < d ? pn[(int64_t) anc[back] * C + c] : hist[(int64_t) (HN - (back - d + 1)) * C + c];
+            y += w[(int64_t) c * KC + k] * x;
+        }
+        R[(int64_t) t * C + c] += pg[(int64_t) t * C + c] + y / (1.0f + expf(-y));
+    }
+}
+
+// PLE conv history commit along winning tree path path.idx[0..path.n-1].
+__global__ void k_ple_hist_tree(const float * __restrict__ hist, const float * __restrict__ pn, Q4PathDev path, int C, int HN, float * __restrict__ ho) {
+    const int c = blockIdx.x * 256 + threadIdx.x;
+    if (c >= C) return;
+    const int a = path.n;
+    for (int j = 0; j < HN; ++j) {
+        const int src = a + j;
+        ho[(int64_t) j * C + c] = src < HN ? hist[(int64_t) src * C + c] : pn[(int64_t) path.idx[src - HN] * C + c];
+    }
+}
+
 void Qwen35::ple_apply(int nt, const int * slots) {
     const QwenConfig & c = c_;
     const int E = c.n_embd, HW = c.hcw(), HN = (c.ple_conv - 1) * c.ple_ngram;
@@ -669,8 +700,69 @@ void Qwen35::ple_apply(int nt, const int * slots) {
         use_slot(keep);
         return;
     }
+    if (tree_active_) {
+        k_ple_conv_tree<<<(HW + 255) / 256, 256, 0, st_>>>(pn_.as<float>(), pg_.as<float>(), pconv_.as<float>() + (size_t) pcp_ * HN * HW,
+            Vv(p + "conv1d.weight"), hres_.as<float>(), tree_active_->to_dev(), HW, c.ple_conv, c.ple_ngram);
+        return;
+    }
     k_ple_conv<<<(HW + 255) / 256, 256, 0, st_>>>(pn_.as<float>(), pg_.as<float>(), pconv_.as<float>() + (q4g_on() ? 0 : (size_t) pcp_ * HN * HW),
         Vv(p + "conv1d.weight"), hres_.as<float>(), nt, HW, c.ple_conv, c.ple_ngram, q4g_v<&Q4Step::pcp>());
+}
+
+void Qwen35::ple_prep_tree(const Q4TreeSpec & tree) {
+    const QwenConfig & c = c_;
+    const int NP = c.ple_ngram - 1, nt = tree.n;
+    ple_bat_.resize((size_t) nt * (NP + 1));
+    int anc[Q4TreeSpec::MAX_NODES];
+    for (int b = 0; b < nt; ++b) {
+        int64_t * w = ple_bat_.data() + (size_t) b * (NP + 1);
+        const int d = tree.depth[b];
+        int cur = b;
+        for (int s = 0; s <= d; ++s) { anc[s] = cur; cur = tree.parent[cur]; }
+        for (int s = 1; s <= NP; ++s) {
+            if (s <= d) {
+                const int32_t tk = tree.tokens[anc[s]];
+                w[NP - s] = tk >= 0 ? tk : c.ple_img;
+            } else {
+                w[NP - s] = ptok_[NP - (s - d)];
+            }
+        }
+        w[NP] = tree.tokens[b] >= 0 ? tree.tokens[b] : c.ple_img;
+    }
+    ple_B_ = nt;
+    ple_n_ = nt;
+    g_q4_ple_due = 0;
+    if (q4_ple_pf() && pemb_t_) {
+        const GGUFFile & pf = pf_ ? *pf_ : f_;
+        const uint8_t * base = pf.data(*pemb_t_);
+        const size_t rb = ggml_row_size(pemb_t_->type, c.ple_dim), pg = 4096;
+        const int nh = NP * c.ple_heads_per;
+        int64_t rows[64];
+        for (int b = 0; b < nt; ++b) {
+            q4_ple_rows(c, ple_bat_.data() + (size_t) b * (NP + 1), 0, rows);
+            for (int h = 0; h < nh; ++h) {
+                const uintptr_t a = (uintptr_t) (base + (size_t) rows[h] * rb), a0 = a & ~(uintptr_t) (pg - 1);
+                madvise((void *) a0, (a + rb - a0 + pg - 1) & ~(uintptr_t) (pg - 1), MADV_WILLNEED);
+            }
+        }
+    }
+}
+
+void Qwen35::ple_commit_tree(const Q4TreeSpec & tree, const int * accepted_nodes, int n_acc) {
+    const QwenConfig & c = c_;
+    const int HW = c.hcw(), HN = (c.ple_conv - 1) * c.ple_ngram;
+    float * h = pconv_.as<float>();
+    const bool home = split_ && !far_;
+    go_far();
+    k_ple_hist_tree<<<(HW + 255) / 256, 256, 0, st_>>>(h + (size_t) pcp_ * HN * HW, pn_.as<float>(),
+        Q4TreeSpec::path_to_dev(accepted_nodes, n_acc), HW, HN, h + (size_t) (pcp_ ^ 1) * HN * HW);
+    if (home) go_home();
+    pcp_ ^= 1;
+    for (int i = 0; i < n_acc; ++i) {
+        const int32_t tk = tree.tokens[accepted_nodes[i]];
+        ptok_.erase(ptok_.begin());
+        ptok_.push_back(tk >= 0 ? tk : c.ple_img);
+    }
 }
 
 // after a committed tokens (decode 1, a prefill chunk, commit(a) of a forward_n): the conv history takes the last rows of
@@ -766,7 +858,7 @@ void Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode, bool lm) {
         dfl_tap(il, nt);
         part(PMIX);
         if (c.is_recr[il]) {
-            if (mode == 0) layer_gdn(il); else if (mode == 1) layer_gdn_n(il, nt); else layer_gdn_pf(il, nt);
+            if (mode == 0) layer_gdn(il); else if (mode == 1) { if (tree_active_) layer_gdn_tree(il, *tree_active_); else layer_gdn_n(il, nt); } else layer_gdn_pf(il, nt);
         } else {
             attn_mv9(il, nt, pbase);
             layer_attn(il, pos4, nt, pbase);
@@ -893,6 +985,31 @@ void Qwen35::q4_forward_n(const int32_t * toks, int n) {
     }
     if (clef_dst_) clef_append(n);
     last_n_ = n;
+    last_tree_valid_ = false;
+}
+
+void Qwen35::q4_verify_tree(const Q4TreeSpec & tree) {
+    const QwenConfig & c = c_;
+    const int E = c.n_embd;
+    if (!tree.valid()) throw std::runtime_error("qwen4: verify_tree invalid Q4TreeSpec");
+    const int nt = tree.n;
+    if (n_past_ + nt > o_.n_ctx) throw std::runtime_error("qwen4: context full");
+    for (int i = 0; i < nt; ++i) embed_row(f_, *emb_, tree.tokens[i], hrow_.data() + (size_t) i * E);
+    go_far();
+    q4_embed(hrow_.data(), nt);
+    if (c.ple_layer >= 0) ple_prep_tree(tree);
+    const int pp0 = n_past_ + pos_off_;
+    int pos4[4] = {pp0, pp0, pp0, pp0};
+    struct TreeGuard { const Q4TreeSpec *& p; ~TreeGuard() { p = nullptr; } } tg{tree_active_};
+    tree_active_ = &tree;
+    {
+        HcCols hc(hcc_, q4_hc_cv());
+        q4_body(nt, pos4, n_past_, 1, !clef_dst_);
+    }
+    if (clef_dst_) clef_append(nt);
+    last_tree_ = tree;
+    last_tree_valid_ = true;
+    last_n_ = nt;
 }
 
 const float * Qwen35::q4_prefill(const int32_t * toks, int n, bool mtp_pairs, float * all_logits) {

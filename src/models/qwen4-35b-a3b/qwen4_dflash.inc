@@ -28,6 +28,19 @@ void Qwen35::dfl_feed(int row, int n, int pos) {
     if (dfl_ && dst_) dfl_->feed(*dst_, dtap_.as<float>() + (size_t) row * DFlash2::TW, n, pos);
 }
 
+void Qwen35::dfl_feed_tree(const int * accepted_nodes, int n_acc, int pos) {
+    if (!dfl_ || !dst_ || !accepted_nodes || n_acc < 1) return;
+    float * base = dtap_.as<float>();
+    for (int k = 0; k < n_acc; ++k) {
+        const int src = accepted_nodes[k];
+        if (src != k) {
+            G9_CK(hipMemcpyAsync(base + (size_t) k * DFlash2::TW, base + (size_t) src * DFlash2::TW,
+                                 (size_t) DFlash2::TW * sizeof(float), hipMemcpyDeviceToDevice, st_));
+        }
+    }
+    dfl_->feed(*dst_, base, n_acc, pos);
+}
+
 bool Qwen35::dfl_ready(int s) {
     if (!dfl_) return false;
     const DflState * d = (s == slot_ ? dst_ : park_[s].dst).get();
@@ -48,6 +61,22 @@ void Qwen35::dfl_draft(const int * slots, const int32_t * last, int Z, int32_t *
     } else dfl_top(slots, last, Z, nv);
     for (int z = 0; z < Z; ++z)
         dfl_->walk(z, last[z], (const int32_t *) (dtk_ + (size_t) z * 1024 + 512), dtk_ + (size_t) z * 1024, out + z * P, conf + z * P);
+}
+
+void Qwen35::dfl_draft_tree(int slot, int32_t last, int K, int32_t * out_ids, float * out_probs, int nv) {
+    constexpr int P = DFlash2::P, TOP = DFlash2::TOP;
+    if (!dfl_ || K < 1 || K > TOP || !out_ids || !out_probs)
+        throw std::runtime_error("dflash2: dfl_draft_tree invalid arguments");
+    if (ts_fan()) {
+        ts_run([=](Qwen35 & r) { r.dfl_top(&slot, &last, 1, nv); });
+        float v[512]; int32_t id[512];
+        rs_merge(dtk_, ts_->peer->dtk_, P, TOP, id, v);
+        memcpy(dtk_, v, (size_t) P * TOP * 4);
+        memcpy(dtk_ + 512, id, (size_t) P * TOP * 4);
+    } else {
+        dfl_top(&slot, &last, 1, nv);
+    }
+    q4_dfl_topk_probs((const int32_t *) (dtk_ + 512), dtk_, P, TOP, K, out_ids, out_probs);
 }
 
 void Qwen35::dfl_top(const int * slots, const int32_t * last, int Z, int nv) {

@@ -2,8 +2,388 @@
 // (QwenConfig::moe): the same blocks with layer_moe as the FFN.
 // Blocks (attention, gated delta net, MLP, MTP) are separate functions so a new release can reuse what matches.
 #pragma once
-#include <atomic>
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <functional>
+#include <vector>
+#include "../../core/tree_spec.h"
+
+namespace g9 {
+
+// ---- Qwen4-35B-A3B Hybrid-SSM (GDN) + QSA Token-Tree Speculative Verification (Wave 24 Track A) ----
+// Pure C++17 host structs & helpers (zero HIP dependency; define G9_Q4_TREE_HEADER_ONLY for host unit tests).
+
+struct Q4TreeEnv {
+    bool enabled = false;   // G9_Q4_TREE=0|1 (default 0)
+    int width = 0;          // G9_Q4_TREE_W (default 0 = adaptive; otherwise clamped to [2, 16])
+    int branch_k = 3;       // G9_Q4_TREE_K (default 3, clamped to [1, 4])
+
+    static Q4TreeEnv parse(const char * e_tree, const char * e_w, const char * e_k) {
+        Q4TreeEnv env;
+        if (e_tree && *e_tree) env.enabled = std::atoi(e_tree) != 0;
+        if (e_w && *e_w) {
+            const int w = std::atoi(e_w);
+            env.width = w <= 0 ? 0 : std::max(2, std::min(16, w));
+        }
+        if (e_k && *e_k) {
+            env.branch_k = std::max(1, std::min(4, std::atoi(e_k)));
+        }
+        return env;
+    }
+
+    static Q4TreeEnv from_env() {
+        return parse(std::getenv("G9_Q4_TREE"), std::getenv("G9_Q4_TREE_W"), std::getenv("G9_Q4_TREE_K"));
+    }
+};
+
+// Compact POD tree descriptor passed by value to HIP kernels (no extra device allocation).
+struct Q4TreeDev {
+    int n;
+    int8_t parent[16];
+    int8_t depth[16];
+    int8_t fork_slot[16];
+    int8_t reload_slot[16];
+    uint16_t anc_mask[16];
+};
+
+// Compact POD accepted root-to-node path passed by value to commit/compaction kernels.
+struct Q4PathDev {
+    int n;
+    int8_t idx[16];
+};
+
+// DFS-preorder sparse token tree for Qwen4-35B-A3B (N <= 16 nodes, depth <= 15, <= MAX_FORKS live GDN fork states).
+// Invariants (enforced by finalize() / valid()):
+//   - 1 <= n <= MAX_NODES (16)
+//   - parent[0] == -1, 0 <= parent[i] < i for i > 0, no duplicate sibling tokens under same parent
+//   - depth[0] == 0, depth[i] == depth[parent[i]] + 1
+//   - anc_mask[i] has bit u set iff u is on the path root..i (including self)
+//   - DFS preorder: for every t >= 1, ((anc_mask[t - 1] >> parent[t]) & 1u) != 0
+//   - LIFO fork-stack plan:
+//       * reload_slot[t] >= 0 iff parent[t] != t - 1 (branch switch: reload GDN S + conv_win before step t)
+//       * fork_slot[t] >= 0 iff node t has > 1 children (fork point: save GDN S + conv_win after step t)
+//       * peak live fork stack depth n_forks <= MAX_FORKS (4); with smallest-subtree-first DFS, every N <= 16 tree has n_forks <= 3.
+struct Q4TreeSpec {
+    static constexpr int MAX_NODES = 16;
+    static constexpr int MAX_FORKS = 4;
+
+    int n = 0;
+    int32_t  tokens[MAX_NODES]      = {};
+    int32_t  parent[MAX_NODES]      = {};
+    int32_t  depth[MAX_NODES]       = {};
+    uint16_t anc_mask[MAX_NODES]    = {};
+    int8_t   fork_slot[MAX_NODES]   = {};
+    int8_t   reload_slot[MAX_NODES] = {};
+    int      n_forks = 0;
+
+    void clear() {
+        n = 0;
+        n_forks = 0;
+        std::memset(tokens, 0, sizeof(tokens));
+        std::memset(parent, 0, sizeof(parent));
+        std::memset(depth, 0, sizeof(depth));
+        std::memset(anc_mask, 0, sizeof(anc_mask));
+        std::memset(fork_slot, -1, sizeof(fork_slot));
+        std::memset(reload_slot, -1, sizeof(reload_slot));
+    }
+
+    int init_root(int32_t root_tok) {
+        clear();
+        tokens[0] = root_tok;
+        parent[0] = -1;
+        depth[0] = 0;
+        anc_mask[0] = 1u;
+        fork_slot[0] = -1;
+        reload_slot[0] = -1;
+        n = 1;
+        return 0;
+    }
+
+    int find_child(int parent_idx, int32_t tok) const {
+        if (parent_idx < 0 || parent_idx >= n) return -1;
+        for (int i = parent_idx + 1; i < n; ++i) {
+            if (parent[i] == parent_idx && tokens[i] == tok) return i;
+        }
+        return -1;
+    }
+
+    int add_node(int32_t tok, int parent_idx) {
+        if (n <= 0 || n >= MAX_NODES) return -1;
+        if (parent_idx < 0 || parent_idx >= n) return -1;
+        if (tok < 0) return -1;
+        if (find_child(parent_idx, tok) >= 0) return -1;
+        const int id = n++;
+        tokens[id] = tok;
+        parent[id] = parent_idx;
+        depth[id] = depth[parent_idx] + 1;
+        anc_mask[id] = (uint16_t) (anc_mask[parent_idx] | (1u << id));
+        fork_slot[id] = -1;
+        reload_slot[id] = -1;
+        return id;
+    }
+
+    // Recompute depth[], anc_mask[], fork_slot[], reload_slot[], n_forks from tokens[]/parent[]/n and validate DFS preorder.
+    bool finalize() {
+        if (n < 1 || n > MAX_NODES) return false;
+        if (parent[0] != -1 || tokens[0] < 0) return false;
+        depth[0] = 0;
+        anc_mask[0] = 1u;
+        int child_count[MAX_NODES] = {};
+        for (int i = 1; i < n; ++i) {
+            const int p = parent[i];
+            if (p < 0 || p >= i || tokens[i] < 0) return false;
+            for (int j = p + 1; j < i; ++j) {
+                if (parent[j] == p && tokens[j] == tokens[i]) return false;
+            }
+            depth[i] = depth[p] + 1;
+            anc_mask[i] = (uint16_t) (anc_mask[p] | (1u << i));
+            // DFS preorder iff parent[i] is an ancestor of i - 1.
+            if (((anc_mask[i - 1] >> p) & 1u) == 0u) return false;
+            ++child_count[p];
+        }
+        int rem[MAX_NODES] = {};
+        for (int i = 0; i < n; ++i) {
+            rem[i] = child_count[i];
+            fork_slot[i] = -1;
+            reload_slot[i] = -1;
+        }
+        int stack_node[MAX_FORKS] = {};
+        int stack_top = 0;
+        int peak = 0;
+        for (int t = 0; t < n; ++t) {
+            if (t > 0) {
+                const int p = parent[t];
+                if (p != t - 1) {
+                    if (stack_top <= 0 || stack_node[stack_top - 1] != p) return false;
+                    reload_slot[t] = (int8_t) (stack_top - 1);
+                }
+                if (--rem[p] == 0 && child_count[p] > 1) {
+                    if (stack_top <= 0 || stack_node[stack_top - 1] != p) return false;
+                    --stack_top;
+                }
+            }
+            if (child_count[t] > 1) {
+                if (stack_top >= MAX_FORKS) return false;
+                fork_slot[t] = (int8_t) stack_top;
+                stack_node[stack_top++] = t;
+                if (stack_top > peak) peak = stack_top;
+            }
+        }
+        if (stack_top != 0) return false;
+        n_forks = peak;
+        return true;
+    }
+
+    bool valid() const {
+        if (n < 1 || n > MAX_NODES || n_forks < 0 || n_forks > MAX_FORKS) return false;
+        Q4TreeSpec chk = *this;
+        if (!chk.finalize()) return false;
+        if (chk.n_forks != n_forks) return false;
+        for (int i = 0; i < n; ++i) {
+            if (depth[i] != chk.depth[i] || anc_mask[i] != chk.anc_mask[i] ||
+                fork_slot[i] != chk.fork_slot[i] || reload_slot[i] != chk.reload_slot[i]) return false;
+        }
+        return true;
+    }
+
+    bool is_linear() const {
+        if (!valid() || n_forks != 0) return false;
+        for (int i = 1; i < n; ++i) if (parent[i] != i - 1) return false;
+        return true;
+    }
+
+    int max_depth() const {
+        int d = 0;
+        for (int i = 0; i < n; ++i) if (depth[i] > d) d = depth[i];
+        return d;
+    }
+
+    bool attends(int q_node, int kv_node) const {
+        if (q_node < 0 || q_node >= n || kv_node < 0 || kv_node >= n) return false;
+        return ((anc_mask[q_node] >> kv_node) & 1u) != 0u;
+    }
+
+    int ancestor_path(int node, int * out_path) const {
+        if (node < 0 || node >= n || !out_path) return 0;
+        const int len = depth[node] + 1;
+        int cur = node;
+        for (int k = len - 1; k >= 0; --k) {
+            out_path[k] = cur;
+            cur = parent[cur];
+        }
+        return len;
+    }
+
+    bool valid_path(const int * accepted_nodes, int n_acc) const {
+        if (!valid() || !accepted_nodes || n_acc < 1 || n_acc > n) return false;
+        if (accepted_nodes[0] != 0) return false;
+        for (int k = 1; k < n_acc; ++k) {
+            const int u = accepted_nodes[k];
+            if (u <= accepted_nodes[k - 1] || u >= n) return false;
+            if (parent[u] != accepted_nodes[k - 1]) return false;
+        }
+        return true;
+    }
+
+    Q4TreeDev to_dev() const {
+        Q4TreeDev d{};
+        d.n = n;
+        for (int i = 0; i < MAX_NODES; ++i) {
+            d.parent[i]      = i < n ? (int8_t) parent[i] : (int8_t) -1;
+            d.depth[i]       = i < n ? (int8_t) depth[i] : (int8_t) 0;
+            d.fork_slot[i]   = i < n ? fork_slot[i] : (int8_t) -1;
+            d.reload_slot[i] = i < n ? reload_slot[i] : (int8_t) -1;
+            d.anc_mask[i]    = i < n ? anc_mask[i] : (uint16_t) 0;
+        }
+        return d;
+    }
+
+    static Q4PathDev path_to_dev(const int * accepted_nodes, int n_acc) {
+        Q4PathDev p{};
+        p.n = n_acc;
+        for (int i = 0; i < MAX_NODES; ++i) p.idx[i] = i < n_acc ? (int8_t) accepted_nodes[i] : (int8_t) 0;
+        return p;
+    }
+
+    static Q4TreeSpec linear(const int32_t * toks, int count) {
+        Q4TreeSpec t;
+        t.clear();
+        if (!toks || count < 1 || count > MAX_NODES) return t;
+        t.init_root(toks[0]);
+        for (int i = 1; i < count; ++i) t.add_node(toks[i], i - 1);
+        t.finalize();
+        return t;
+    }
+
+    // Convert any valid g9::TokenTree (n <= 16) into a smallest-subtree-first DFS-preorder Q4TreeSpec.
+    // Visiting smaller subtrees before the largest child guarantees peak fork stack depth <= 3 (<= MAX_FORKS) for all N <= 16.
+    static bool from_token_tree(const TokenTree & src, Q4TreeSpec & out, int * out_to_src = nullptr, int * src_to_out = nullptr) {
+        out.clear();
+        if (!src.valid() || src.n < 1 || src.n > MAX_NODES) return false;
+        const int M = src.n;
+        std::vector<int> ch[MAX_NODES];
+        int sub_sz[MAX_NODES] = {};
+        for (int i = 0; i < M; ++i) sub_sz[i] = 1;
+        for (int i = 1; i < M; ++i) ch[src.parent[i]].push_back(i);
+        for (int i = M - 1; i >= 1; --i) sub_sz[src.parent[i]] += sub_sz[i];
+        for (int i = 0; i < M; ++i) {
+            std::sort(ch[i].begin(), ch[i].end(), [&](int a, int b) {
+                if (sub_sz[a] != sub_sz[b]) return sub_sz[a] < sub_sz[b];
+                if (src.prob[a] != src.prob[b]) return src.prob[a] > src.prob[b];
+                return a < b;
+            });
+        }
+        int map_s2o[MAX_NODES];
+        std::fill(map_s2o, map_s2o + MAX_NODES, -1);
+        std::function<void(int, int)> dfs = [&](int u, int p_out) {
+            const int id = out.n++;
+            map_s2o[u] = id;
+            if (out_to_src) out_to_src[id] = u;
+            out.tokens[id] = src.tok[u];
+            out.parent[id] = p_out;
+            for (int v : ch[u]) dfs(v, id);
+        };
+        dfs(0, -1);
+        if (src_to_out) {
+            for (int i = 0; i < M; ++i) src_to_out[i] = map_s2o[i];
+        }
+        return out.finalize();
+    }
+
+    static Q4TreeSpec from_token_tree_clamped(const TokenTree & src, int max_nodes = MAX_NODES) {
+        Q4TreeSpec out;
+        if (!src.valid()) return out;
+        const int lim = std::max(1, std::min(max_nodes, MAX_NODES));
+        TokenTree trimmed = src.n > lim ? select_optimal_subtree(src, lim) : src;
+        (void) from_token_tree(trimmed, out);
+        return out;
+    }
+
+    TokenTree to_token_tree() const {
+        TokenTree t;
+        t.clear();
+        if (!valid()) return t;
+        t.add_root(tokens[0]);
+        for (int i = 1; i < n; ++i) t.add_child(parent[i], tokens[i], 0.5f, TokenTree::SRC_NEURAL);
+        return t;
+    }
+
+    // Build a 2-branch hybrid tree: Branch A (e.g. MTP) + Branch B (e.g. Lookup / RepoIndex), sharing any matching prefix.
+    static Q4TreeSpec build_hybrid(int32_t root_tok,
+                                   const int32_t * branch_a, int len_a,
+                                   const int32_t * branch_b, int len_b,
+                                   int max_nodes = MAX_NODES) {
+        const int lim = std::max(1, std::min(max_nodes, MAX_NODES));
+        TokenTree tt;
+        tt.add_root(root_tok);
+        int cur = 0;
+        if (branch_a && len_a > 0) {
+            for (int i = 0; i < len_a && tt.n < lim; ++i) {
+                if (branch_a[i] < 0) break;
+                const int nid = tt.add_child(cur, branch_a[i], 0.85f, TokenTree::SRC_NEURAL);
+                if (nid < 0) break;
+                cur = nid;
+            }
+        }
+        if (branch_b && len_b > 0) {
+            (void) merge_hybrid_branch(tt, branch_b, len_b, lim, 0.85f);
+        }
+        return from_token_tree_clamped(tt, lim);
+    }
+
+    // Build an optimal DFS-preorder tree from DFlash-2 top-K [P][K] ids & probabilities.
+    static Q4TreeSpec from_dflash_topk(int32_t root_tok,
+                                       const int32_t * ids, const float * probs,
+                                       int P, int K,
+                                       int max_nodes = MAX_NODES,
+                                       float min_prob = 0.0f) {
+        const int lim = std::max(1, std::min(max_nodes, MAX_NODES));
+        std::vector<std::vector<TreeCand>> pos_cands;
+        if (ids && probs && P > 0 && K > 0) {
+            pos_cands.resize((size_t) P);
+            for (int r = 0; r < P; ++r) {
+                pos_cands[r].reserve((size_t) K);
+                for (int k = 0; k < K; ++k) {
+                    pos_cands[r].push_back({ids[(size_t) r * K + k], probs[(size_t) r * K + k]});
+                }
+            }
+        }
+        TokenTree tt = build_optimal_tree(root_tok, pos_cands, lim, min_prob);
+        return from_token_tree_clamped(tt, lim);
+    }
+};
+
+// Softmax over per-position DFlash-2 top-TOP logits and extract top-K [P][K] candidate ids & probabilities.
+inline void q4_dfl_topk_probs(const int32_t * top_ids, const float * top_vals, int P, int TOP, int K,
+                              int32_t * out_ids, float * out_probs) {
+    if (!top_ids || !top_vals || !out_ids || !out_probs || P <= 0 || TOP <= 0 || K <= 0) return;
+    const int k_use = std::min(K, TOP);
+    for (int r = 0; r < P; ++r) {
+        const int32_t * rid = top_ids + (size_t) r * TOP;
+        const float * rval = top_vals + (size_t) r * TOP;
+        float mx = rval[0];
+        for (int c = 1; c < TOP; ++c) if (rval[c] > mx) mx = rval[c];
+        double tot = 0.0;
+        for (int c = 0; c < TOP; ++c) tot += std::exp((double) rval[c] - (double) mx);
+        const double inv = tot > 0.0 ? 1.0 / tot : 0.0;
+        for (int k = 0; k < k_use; ++k) {
+            out_ids[(size_t) r * K + k] = rid[k];
+            out_probs[(size_t) r * K + k] = (float) (std::exp((double) rval[k] - (double) mx) * inv);
+        }
+        for (int k = k_use; k < K; ++k) {
+            out_ids[(size_t) r * K + k] = -1;
+            out_probs[(size_t) r * K + k] = 0.0f;
+        }
+    }
+}
+
+} // namespace g9
+
+#ifndef G9_Q4_TREE_HEADER_ONLY
+#include <atomic>
 #include <thread>
 #include <memory>
 #include <initializer_list>
@@ -11,7 +391,6 @@
 #include <utility>
 #include <set>
 #include <map>
-#include <vector>
 #include "config.h"
 #include "gguf_file.h"
 #include "model.h"
@@ -132,6 +511,16 @@ public:
     // written for all n. Per token the arithmetic is decode()'s, so the logits match decode() bit for bit.
     void forward_n(const int32_t * toks, int n);
     void commit(int a);                             // keep the first a tokens of the last forward_n (GDN / conv, n_past)
+    // ---- Qwen4-35B-A3B Hybrid-SSM (GDN) + QSA sparse Token-Tree Speculative Verification (Wave 24 Track A)
+    // Verify a DFS-preorder sparse token tree (N <= 16, <= 4 live forks) WITHOUT committing recurrent state.
+    // Outputs logits_n(i) and h_n(i) for every node i = 0..tree.n-1, bit-identical to sequential decode() along every path.
+    // Supports both 1-card and G9_RSPLIT=0,1. Default (G9_Q4_TREE=0) allocates zero extra VRAM.
+    void verify_tree(const Q4TreeSpec & tree);
+    // Commit accepted root-to-node path accepted_nodes[0..n_acc-1] (accepted_nodes[0] == 0): compacts KV (VRAM/host-KV,
+    // f16/q8_0/rotor4) + indexer raw keys, rebuilds closed QSA pools, commits PLE/GDN/DFlash along path, advances n_past_.
+    void commit_tree(const Q4TreeSpec & tree, const int * accepted_nodes, int n_acc);
+    static Q4TreeEnv tree_env() { return Q4TreeEnv::from_env(); }
+    bool tree_enabled() const { return c_.qwen4 && Q4TreeEnv::from_env().enabled; }
     const float * logits_n(int i) const { return logits_.as<float>() + (size_t) i * c_.n_vocab; }
     const float * h_n(int i) const { return hbuf_.as<float>() + (size_t) i * h_width(); }
     int h_width() const { return c_.qwen4 ? c_.hcw() : c_.n_embd; }   // floats an MTP h row (qwen4exp: the hc-wide residual)
@@ -160,6 +549,9 @@ public:
     // 7 drafts and the drafter's confidence in each ([Z][7]) after the last token of each of Z (1..4) slots (not yet fed to
     // the model); nv > 0: only ids below nv. Synchronous. Like mtp(): not between a forward_n and its commit
     void dfl_draft(const int * slots, const int32_t * last, int Z, int32_t * out, float * conf, int nv);
+    // Multi-branch DFlash-2 tree extraction (zero extra draft passes): runs dfl_top() once for `slot` after `last`,
+    // softmaxes each of the P=7 positions' TOP=16 logits, and writes top-K [P][K] token ids & probabilities.
+    void dfl_draft_tree(int slot, int32_t last, int K, int32_t * out_ids, float * out_probs, int nv = 0);
     hipEvent_t prof_lm = nullptr;                   // G9_MTP_PROF (g9-gen): recorded before the lm_head of forward_n / mtp
     int mtp_vocab = 0;                              // > 0: the draft lm_head scores only ids 0 .. mtp_vocab - 1 (BPE merge order)
     int mtp_nlog() const { return mtp_nlog_; }      // logits the last mtp() call wrote (n_vocab, or the reduced count)
@@ -307,6 +699,7 @@ private:
     void dfl_init(const DFlash2 * share);
     void dfl_tap(int il, int nt);
     void dfl_feed(int row, int n, int pos);   // tap rows row .. of the last pass: the current slot's tokens at pos ..
+    void dfl_feed_tree(const int * accepted_nodes, int n_acc, int pos);   // compact dtap_ along winning path and feed drafter
 
     void pf_yield(bool in_chunk);          // prefill(): yield_fn, with the chunk's live rows set aside
     void pf_split_edge();                  // pf_yield(false) on a split: G9_SPLIT_CANCEL's chunk-start handshake
@@ -517,6 +910,17 @@ private:
     std::vector<int64_t> ple_bat_;                               // decode_batch: per column its n-gram window (ngram - 1 history + the token)
     int ple_B_ = 0;                                              // > 0: ple_gather reads ple_bat_ (B columns), else ple_all_
     void q4_forward_n(const int32_t * toks, int n);
+    void q4_verify_tree(const Q4TreeSpec & tree);
+    void layer_gdn_tree(int il, const Q4TreeSpec & tree);
+    void layer_attn_tree(int il, const int pos4[4], int pbase, const Q4TreeSpec & tree);
+    bool q4_attn_tree_qsa(int il, const int pos4[4], int pbase, const Q4TreeSpec & tree);
+    void ple_prep_tree(const Q4TreeSpec & tree);
+    void ple_commit_tree(const Q4TreeSpec & tree, const int * accepted_nodes, int n_acc);
+    void q4_compact_kv_tree(int pos0, const int * accepted_nodes, int n_acc);
+    const Q4TreeSpec * tree_active_ = nullptr;   // non-null only while q4_verify_tree runs q4_body
+    Q4TreeSpec last_tree_{};
+    bool last_tree_valid_ = false;
+    DevBuf gdn_tree_fork_s_, gdn_tree_fork_c_;   // lazy transient per-layer GDN fork stack (~2-8 MiB total, 0 when unused)
     const float * q4_prefill(const int32_t * toks, int n, bool mtp_pairs, float * all_logits);
     const float * q4_mtp(const float * h, const int32_t * toks, int n, int pos0, bool want_logits, const float * embd);
     void q4_embed(const float * rows, int nt);                   // host embedding rows -> hres_ (hc copies)
@@ -622,3 +1026,4 @@ private:
 };
 
 } // namespace g9
+#endif // G9_Q4_TREE_HEADER_ONLY
