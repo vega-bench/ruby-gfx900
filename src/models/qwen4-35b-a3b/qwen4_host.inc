@@ -114,6 +114,8 @@ void Qwen35::q4_coop_warmup() {
     auto warm_dev = [](int dev) {
         static const void * const kffn[] = {
             (const void *) rs::k_ffn<GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>,
+            (const void *) rs::k_ffn<GGML_TYPE_Q8_0, GGML_TYPE_Q6_K>,
+            (const void *) rs::k_ffn<GGML_TYPE_Q6_K, GGML_TYPE_Q8_0>,
             (const void *) rs::k_ffn<GGML_TYPE_Q4_K, GGML_TYPE_Q5_K>,
             (const void *) rs::k_ffn<GGML_TYPE_Q4_K, GGML_TYPE_Q6_K>,
             (const void *) rs::k_ffn<GGML_TYPE_Q5_K, GGML_TYPE_Q5_K>,
@@ -121,6 +123,9 @@ void Qwen35::q4_coop_warmup() {
             (const void *) rs::k_ffn<GGML_TYPE_Q6_K, GGML_TYPE_Q6_K>,
         };
         static const void * const kffm[] = {
+            (const void *) rs::k_ffm<GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 1>, (const void *) rs::k_ffm<GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 2>, (const void *) rs::k_ffm<GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 3>,
+            (const void *) rs::k_ffm<GGML_TYPE_Q8_0, GGML_TYPE_Q6_K, 1>, (const void *) rs::k_ffm<GGML_TYPE_Q8_0, GGML_TYPE_Q6_K, 2>, (const void *) rs::k_ffm<GGML_TYPE_Q8_0, GGML_TYPE_Q6_K, 3>,
+            (const void *) rs::k_ffm<GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, 1>, (const void *) rs::k_ffm<GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, 2>, (const void *) rs::k_ffm<GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, 3>,
             (const void *) rs::k_ffm<GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, 1>, (const void *) rs::k_ffm<GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, 2>, (const void *) rs::k_ffm<GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, 3>,
             (const void *) rs::k_ffm<GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, 1>, (const void *) rs::k_ffm<GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, 2>, (const void *) rs::k_ffm<GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, 3>,
             (const void *) rs::k_ffm<GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, 1>, (const void *) rs::k_ffm<GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, 2>, (const void *) rs::k_ffm<GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, 3>,
@@ -427,10 +432,10 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
     if (pn && nt <= mv_cols_ && Wd.quant() && Wu.quant() && RK % 64 == 0 && RK <= 1024 && Wd.L.K == HW && Wu.L.K == RK) {
         // decode / forward_n: q8_ is the norm's q8_1; down split-K; partial sum + silu -> q8b_; up
         const int ks = mv_splits(Wd);
-        mv_q8(Wd, 0, q8_.p, HW / QK8, hli_.as<float>(), NL, nt, st_, ks, (int64_t) nt * NL);
+        mvq8n(Wd, q8_.p, HW / QK8, hli_.as<float>(), NL, nt, ks, (int64_t) nt * NL);
         k_hc_lo2<<<nt, RK, 0, st_>>>(hli_.as<float>(), ks, (int64_t) nt * NL, NL, RK, c.hc, (block_q8_1 *) q8b_.p,
                                     inject ? q4_inj() : nullptr);
-        mv_q8(Wu, 0, q8b_.p, RK / QK8, hgate_.as<float>(), Wu.L.N, nt, st_);
+        mvq8n(Wu, q8b_.p, RK / QK8, hgate_.as<float>(), Wu.L.N, nt);
     } else {
         mv(dn, hxn_.as<float>(), HW, hli_.as<float>(), nt);
         k_hc_lo<<<nt, 256, 0, st_>>>(hli_.as<float>(), NL, RK, c.hc, hlo2_.as<float>(), inject ? q4_inj() : nullptr);
@@ -828,7 +833,7 @@ void Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode, bool lm) {
     const CoopHcPlan hp_body = nt > 1 ? q4_hc_plan(nt, rs_, comm_, cdev_body) : CoopHcPlan{};
     const bool own = own_on && mode == 1 && rs_ && comm_ && comm_->lbuf[0] && !dfl_ && !split_ && !card_shared && q4_hc_cs() >= 4 && nt >= q4_hc_cs() &&
                      nt <= std::min(q4_hc_fn(), hp_body.use_x ? (int) NMAX : 16) && hp_body.ok && q4_cols() && q4_hc_b() && q4_hc_fuse() && q4_hc_dm() == 3 && !getenv("G9_HC_SLOW") &&
-                     rs_ko(c) && c.ple_layer >= 0;
+                     !M(L(0, "hc_attn_down_inject.weight")).L.row && rs_ko(c) && c.ple_layer >= 0;
     struct Own { bool & f; ~Own() { f = false; } } own_end{hc_own_};
     part(-nt);
     auto want = [&] {
@@ -1085,23 +1090,28 @@ const float * Qwen35::q4_prefill(const int32_t * toks, int n, bool mtp_pairs, fl
 // mixer on the last pair, then the trunk lm head.
 const float * Qwen35::q4_mtp(const float * h, const int32_t * toks, int n, int pos0, bool want_logits, const float * embd) {
     const QwenConfig & c = c_;
-    const int E = c.n_embd, HW = c.hcw(), il = c.n_layer, NC = n * c.hc;
+    const int E = c.n_embd, HW = c.hcw(), il = c.n_layer;
     if (!mtp_on_) throw std::runtime_error("qwen4: no MTP head loaded");
     if (n < 1 || n > std::max(NMAX, pm_)) throw std::runtime_error("qwen4: mtp 1..NMAX (prefill: chunk) pairs");
     const int lim = c.idx_pool > 0 ? c.idx_topk + c.idx_pool - 1 : o_.n_ctx;
     if (pos0 + n > lim && !qsa_dense_ && !qsa_on_) throw std::runtime_error("qwen4: MTP past the dense-exact range (QSA phase 2)");
     if (!embd) { for (int i = 0; i < n; ++i) embed_row(f_, *emb_, toks[i], hrow_.data() + (size_t) i * E); embd = hrow_.data(); }
-    mtp_upload(embd, n);
     const std::string nx = "blk." + std::to_string(il) + ".nextn.";
     h = rs_mtp_hin(h, (size_t) n * HW);   // qwen4_rsmtph.inc: ts_h, or this rank's own copy (G9_RS_MTP_H)
-    k_mtp_cat<256><<<dim3(c.hc, n), 256, 0, st_>>>(mtpe_.as<float>(), Vv(nx + "enorm.weight"), h, Vv(nx + "hnorm.weight"), cat_.as<float>(), E, c.eps);
-    // the output rows (t, s) are the residual's layout. A decode's pairs (n <= NMAX: up to 4 NMAX columns) go through matvecs
-    // of mv_cols_ columns: past mv_cols_ a call, mv() takes the prefill's path (the whole matrix to fp16, then a rocBLAS GEMM),
-    // about 0.75 ms more on gfx900 for each head call with 3 or more pairs (rocprof, MTP code: a draft step 1.18 -> 0.98 ms
-    // on average, 151.9 -> 154.3 tok/s). A prefill chunk's pairs keep the GEMM.
+    // mtpe_ and cat_ are sized for max(NMAX, BMAX) = 24 tokens (-70.3 MiB/card at NB=1024); chunk prefill MTP pairs.
+    // Decode pairs (n <= NMAX) run in a single iteration using matvecs of mv_cols_ columns; prefill chunks use GEMM.
+    const int mtp_cap = std::max<int>(NMAX, BMAX);
     const int ehc = n <= NMAX ? mv_cols_ : mnb_;
-    for (int r = 0; r < NC; r += ehc)
-        mv(nx + "eh_proj.weight", cat_.as<float>() + (size_t) r * 2 * E, 2 * E, hres_.as<float>() + (size_t) r * E, std::min(ehc, NC - r));
+    for (int t0 = 0; t0 < n; t0 += mtp_cap) {
+        const int m = std::min(mtp_cap, n - t0);
+        mtp_upload(embd + (size_t) t0 * E, m);
+        k_mtp_cat<256><<<dim3(c.hc, m), 256, 0, st_>>>(mtpe_.as<float>(), Vv(nx + "enorm.weight"),
+            h + (size_t) t0 * HW, Vv(nx + "hnorm.weight"), cat_.as<float>(), E, c.eps);
+        const int mc = m * c.hc;
+        for (int r = 0; r < mc; r += ehc)
+            mv(nx + "eh_proj.weight", cat_.as<float>() + (size_t) r * 2 * E, 2 * E,
+               hres_.as<float>() + (size_t) (t0 * c.hc + r) * E, std::min(ehc, mc - r));
+    }
     int pos4[4] = {pos0 + pos_off_, pos0 + pos_off_, pos0 + pos_off_, pos0 + pos_off_};
     HcCols hcv(hcc_, q4_hc_cv());
     hc_pre(L(il, "hc_attn_"), hres_.as<float>(), n, true);
@@ -1210,8 +1220,9 @@ bool Qwen35::q4_moe(int il, int nt) {
             rs::FfmBuf B;
             B.yp = (uint32_t *) fmb1c[rdev]; B.hp = B.yp + ny; B.sp = B.hp + nh; B.dn = (float *) (B.sp + ns); B.sd = B.dn + nd;
             rs::FfnArgs A{};
-            A.Wr = Vv(L(il, "ffn_gate_inp.weight")); A.ws = ws;
-            A.Wb = q4_r5_bf16(rdev, il, A.Wr, ws, st_);
+            const uint4 * Wb_pre = q4_rb16(il);
+            A.Wr = Wb_pre ? nullptr : Vv(L(il, "ffn_gate_inp.weight")); A.ws = ws;
+            A.Wb = Wb_pre ? Wb_pre : q4_r5_bf16(rdev, il, A.Wr, ws, st_);
             A.gm = Wg.L.mat_bytes; A.gr = Wg.L.rg_bytes; A.dm = Wd.L.mat_bytes; A.dr = Wd.L.rg_bytes; A.sgr = Sg.L.rg_bytes; A.sdr = Sd.L.rg_bytes;
             A.Wg = Wg.d; A.Wu = Wu.d; A.Wd = Wd.d;
             A.Wg_p = Wg.exps; A.Wu_p = Wu.exps; A.Wd_p = Wd.exps;
@@ -1241,10 +1252,11 @@ bool Qwen35::q4_moe(int il, int nt) {
             int d = 0; hipDeviceProp_t pr; G9_CK(hipGetDevice(&d)); G9_CK(hipGetDeviceProperties(&pr, d));
             return strncmp(pr.gcnArchName, "gfx900", 6) == 0;
         }();
+        const uint4 * Wb_pre = q4_rb16(il);
         if (r5 && NE == 256 && ws && !o_.reader && !split_ && !comm_ && !card_shared &&
                 (nt == 1 || (nt > 1 && nt <= 8 && rb && q4_cols()))) {
-            const float * W = Vv(L(il, "ffn_gate_inp.weight"));
-            const uint4 * Wb = q4_r5_bf16(rdev, il, W, ws, st_);
+            const float * W = Wb_pre ? nullptr : Vv(L(il, "ffn_gate_inp.weight"));
+            const uint4 * Wb = Wb_pre ? Wb_pre : q4_r5_bf16(rdev, il, W, ws, st_);
             const void * k_r5 = Wb ? (const void *) k_q4_router_r5<true> : (const void *) k_q4_router_r5<false>;
             if (coop_max_resident(rdev, k_r5, 256) >= nt + 1) {
                 static const bool check = getenv("G9_R5_CHECK") && atoi(getenv("G9_R5_CHECK")) == 1;
@@ -1253,11 +1265,14 @@ bool Qwen35::q4_moe(int il, int nt) {
                 (void) logged;
                 if (Wb) k_q4_router_r5<true><<<64 + nt, 256, 0, st_>>>(W, Wb, x, mlog_.as<float>(), c.expert_weights_scale, ws, ids, wts, sg, nt, prune);
                 else k_q4_router_r5<false><<<64 + nt, 256, 0, st_>>>(W, nullptr, x, mlog_.as<float>(), c.expert_weights_scale, ws, ids, wts, sg, nt, prune);
-                if (check) q4_r5_check(W, x, mlog_.as<float>(), c.expert_weights_scale, ws, ids, wts, sg, msh_.as<int>(), il, nt, st_);
+                if (check && W) q4_r5_check(W, x, mlog_.as<float>(), c.expert_weights_scale, ws, ids, wts, sg, msh_.as<int>(), il, nt, st_);
                 goto router_done;
             }
         }
-        if (rb && !o_.reader && q4_cols() && nt > 1 && nt <= 8 &&
+        if (Wb_pre) {
+            k_router_bf16<<<dim3((NE + 3) / 4, nt), 256, 0, st_>>>(Wb_pre, x, E, NE, mlog_.as<float>());
+            k_moe_route2<<<nt, 256, 0, st_>>>(mlog_.as<float>(), NE, K, c.expert_weights_scale, ws, x, E, ids, wts, sg);
+        } else if (rb && !o_.reader && q4_cols() && nt > 1 && nt <= 8 &&
                  coop_max_resident(rdev, (const void *) k_q4_router_b, 256) >= nt + 1)
             k_q4_router_b<<<nrb + nt, 256, 0, st_>>>(Vv(L(il, "ffn_gate_inp.weight")), x, NE, mlog_.as<float>(), K, c.expert_weights_scale, ws,
                                                      ids, wts, sg, nrb, nt);
@@ -1267,7 +1282,10 @@ bool Qwen35::q4_moe(int il, int nt) {
         router_done:;
     }
     else {
-        k_router_f32<<<dim3((NE + 3) / 4, nt), 256, 0, st_>>>(Vv(L(il, "ffn_gate_inp.weight")), x, E, NE, mlog_.as<float>());
+        if (const uint4 * Wb_pre = q4_rb16(il))
+            k_router_bf16<<<dim3((NE + 3) / 4, nt), 256, 0, st_>>>(Wb_pre, x, E, NE, mlog_.as<float>());
+        else
+            k_router_f32<<<dim3((NE + 3) / 4, nt), 256, 0, st_>>>(Vv(L(il, "ffn_gate_inp.weight")), x, E, NE, mlog_.as<float>());
         k_moe_route2<<<nt, 256, 0, st_>>>(mlog_.as<float>(), NE, K, c.expert_weights_scale, Vv(L(il, "ffn_gate_inp_shexp.weight")), x, E, ids, wts, sg);
     }
     {   // G9_MOE_STAT=1 (measurement only, syncs): distinct routed experts a layer step for nt columns, printed at exit

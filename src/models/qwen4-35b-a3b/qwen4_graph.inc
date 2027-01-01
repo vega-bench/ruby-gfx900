@@ -147,8 +147,10 @@ bool Qwen35::q4g_begin(int mode, int n, int row) {
     for (const DevBuf * b : {&xn_, &q8_, &t_, &qkv_, &z_, &gn_, &qg_, &kk_, &vv_, &q_, &gate_, &ao_, &rsj_, &q8b_, &attn_part_, &gpf_, &gsv_, &qkvs_, &mlog_, &msel_, &mhq_,
                              &hres_, &hxn_, &hli_, &hgate_, &hinj_, &kidx_, &qir_, &qiq_, &qsc_, &qsel_, &qpart_, &kneed_, &kst_, &kmiss_, &logits_, &hbuf_,
                              &pemb_, &pkey_, &pval_, &pg_, &pn_, &pconv_, &rs_bar_}) mix((uintptr_t) b->p);
-    for (const std::vector<DevBuf> * b : {&kv_k_, &kv_v_, &ssm_, &conv_, &ik_, &ip_, &kmap_, &krev_, &kstamp_})
+    for (const std::vector<DevBuf> * b : {&kv_k_, &kv_v_, &ssm_, &conv_, &ik_, &kmap_, &krev_, &kstamp_})
         for (const DevBuf & x : *b) if (x.p) { mix((uintptr_t) x.p); break; }
+    for (const Q4Buf & x : ip_) if (x.p) { mix((uintptr_t) x.p); break; }
+    for (const uint4 * p : q4_rb16_) if (p) { mix((uintptr_t) p); break; }
     G.key = h;
     if (G.segs.size() > 512) { G9_CK(hipStreamSynchronize(st_)); G.dg.invalidate(); G.segs.clear(); }
     const int r = ts_rank_;
@@ -241,9 +243,11 @@ bool Qwen35::q4g_begin_batch(const int * slots, int B) {
         const int s = slots[b];
         mix((uint64_t) s);
         mix((uintptr_t) st_pconv(s).p);
-        for (const std::vector<DevBuf> * v : {&st_kv(s, false), &st_kv(s, true), &st_ssm(s), &st_conv(s), &st_ik(s), &st_ip(s), &st_kmap(s)})
+        for (const std::vector<DevBuf> * v : {&st_kv(s, false), &st_kv(s, true), &st_ssm(s), &st_conv(s), &st_ik(s), &st_kmap(s)})
             for (const DevBuf & x : *v) if (x.p) { mix((uintptr_t) x.p); break; }
+        for (const Q4Buf & x : st_ip(s)) if (x.p) { mix((uintptr_t) x.p); break; }
     }
+    for (const uint4 * p : q4_rb16_) if (p) { mix((uintptr_t) p); break; }
     G.key = h;
     if (G.segs.size() > 512) { G9_CK(hipStreamSynchronize(st_)); G.dg.invalidate(); G.segs.clear(); }
     const int r = ts_rank_;

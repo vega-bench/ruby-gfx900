@@ -1206,7 +1206,10 @@ __global__ void __launch_bounds__(BT) k_ffm(FfnArgs A, FfmBuf B, int C, QInt<&Q4
     const uint32_t cpf = g9_code_pf<FM == 1 ? 20 : FM == 2 ? 23 : 27>(b * 64 + tid);
     RS_TS0
     const int sw = __builtin_amdgcn_readfirstlane(wave), gw = b * 8 + sw;   // this wave's numbers in scalar registers
-    constexpr int WG = TG == GGML_TYPE_Q6_K ? 53 : Q4K<TG>::W, WD = TD == GGML_TYPE_Q6_K ? 53 : Q4K<TD>::W, WS = FF / 128 * 17, WM = WD > WS ? WD : WS;
+    constexpr int WS = FF / 128 * 17;
+    constexpr int WG = TG == GGML_TYPE_Q6_K ? 53 : TG == GGML_TYPE_Q8_0 ? 17 : Q4K<TG>::W;
+    constexpr int WD = TD == GGML_TYPE_Q6_K ? 53 : TD == GGML_TYPE_Q8_0 ? WS : Q4K<TD>::W;
+    constexpr int WM = WD > WS ? WD : WS;
     constexpr bool tl = FM > 2, two = G9_FFM_TWO && WG <= 36;   // tl: an expert may be in several chunks (plain loads); two: gate and up words held together
     const int nz = C * KX, NS_MAX = (C + FM - 1) / FM, NS = A.ovl ? 0 : NS_MAX, r0 = A.card * 4;   // NS: shared chunks before routed (0 when overlapped)
     const unsigned tok = gen;
@@ -1391,6 +1394,14 @@ __global__ void __launch_bounds__(BT) k_ffm(FfnArgs A, FfmBuf B, int C, QInt<&Q4
                 const Q4G uint32_t * p = (const Q4G uint32_t *) (base + q * 256) + lane;
                 wd[q] = tl ? *p : g9_nt_load(p);
             }
+        } else if constexpr (TD == GGML_TYPE_Q8_0) {   // fcol: 4 Q8_0 superblocks of 17 words (68 == WS == WM, 0 extra VGPRs)
+#pragma unroll
+            for (int sb = 0; sb < FF / 128; ++sb) {
+                uint32_t w[17];
+                v4_words_tl<17>(base + (size_t) sb * 17 * 256, lane, w, tl);
+#pragma unroll
+                for (int k = 0; k < 17; ++k) wd[sb * 17 + k] = w[k];
+            }
         } else {
             uint32_t w[WD];
             v4_words_tl<WD>(base, lane, w, tl);
@@ -1433,13 +1444,28 @@ __global__ void __launch_bounds__(BT) k_ffm(FfnArgs A, FfmBuf B, int C, QInt<&Q4
             FM_CHUNK(ci)
             const uint32_t * yr[FM];
 #pragma unroll
-            for (int q = 0; q < FM; ++q) yr[q] = B.yp + (size_t) ((z[q] / KX * 64 + sw * 8) * YR);
+            for (int q = 0; q < FM; ++q) yr[q] = B.yp + (size_t) ((z[q] / KX * 64 + sw * (TG == GGML_TYPE_Q8_0 ? 2 : 8)) * YR);
             if (i != b) {
 #pragma unroll
                 for (int q = 0; q < FM; ++q) ag[q] = au[q] = 0.0f;
             }
             if (i != b || !sh0) {
-                static_assert((Q4K<TG>::G == 1 || TG == GGML_TYPE_Q6_K) && Q4_E / 256 == 8, "k_ffm: one gate / up superblock (Q6_K: one block) a wave");
+                static_assert((Q4K<TG>::G == 1 || TG == GGML_TYPE_Q6_K) && Q4_E / 256 == 8, "k_ffm: one gate / up superblock (Q6_K: one block, Q8_0: four) a wave");
+                if constexpr (TG == GGML_TYPE_Q8_0) {
+                    const int e = __builtin_amdgcn_readfirstlane(ce[ci - NS]);
+                    const uint8_t * wg0 = A.Wg_p ? A.Wg_p[e] + (size_t) rq * A.gr : A.Wg + (size_t) e * A.gm + (size_t) (r0 + rq) * A.gr;
+                    const uint8_t * wu0 = A.Wu_p ? A.Wu_p[e] + (size_t) rq * A.gr : A.Wu + (size_t) e * A.gm + (size_t) (r0 + rq) * A.gr;
+#pragma unroll 1
+                    for (int st = 0; st < Q4_E / 512; ++st) {
+                        const int nxt = st + 1 < Q4_E / 512 ? st + 1 : st;
+                        fm_q8<FM>(wa, bias, yr, n, ag);
+                        v4_words_tl<17>(wg0 + (size_t) (sw + 8 * nxt) * 17 * 256, lane, wa, tl);
+                        fm_q8<FM>(wb, bias, yr, n, au);
+                        v4_words_tl<17>(wu0 + (size_t) (sw + 8 * nxt) * 17 * 256, lane, wb, tl);
+#pragma unroll
+                        for (int q = 0; q < FM; ++q) yr[q] += 16 * YR;
+                    }
+                } else {
 #pragma unroll 1
                 for (int m2 = 0; m2 < 2; ++m2) {
                     if constexpr (TG == GGML_TYPE_Q6_K) { q6k_half_shift(wa, sw); fm_q6<FM>(wa, yr, n, ag); }
@@ -1457,6 +1483,7 @@ __global__ void __launch_bounds__(BT) k_ffm(FfnArgs A, FfmBuf B, int C, QInt<&Q4
                             else v4_words_tl<WG>(wu_b + (size_t) sw * WG * 256, lane, wa, tl);
                         }
                     }
+                }
                 }
             }
             if (i + G < N) ldg(i + G);
@@ -1511,7 +1538,17 @@ __global__ void __launch_bounds__(BT) k_ffm(FfnArgs A, FfmBuf B, int C, QInt<&Q4
                 for (int q = 0; q < FM; ++q) { a[q] = sb ? a[q] + p[q] : p[q]; yr[q] += 2 * YR; }
             }
         } else {
-            if constexpr (TD == GGML_TYPE_Q6_K) fm_q6<FM>((uint32_t (&)[53]) wd, yr, n, a); else fm_kq<TD, FM>((uint32_t (&)[WD]) wd, yr, n, a);
+            if constexpr (TD == GGML_TYPE_Q6_K) fm_q6<FM>((uint32_t (&)[53]) wd, yr, n, a);
+            else if constexpr (TD == GGML_TYPE_Q8_0) {
+#pragma unroll 1
+                for (int sb = 0; sb < FF / 128; ++sb) {
+                    fm_q8<FM>((const uint32_t (&)[17]) wd, bias, yr, n, a);
+#pragma unroll
+                    for (int k = 0; k + 17 < WS; ++k) wd[k] = wd[k + 17];
+#pragma unroll
+                    for (int q = 0; q < FM; ++q) yr[q] += 2 * YR;
+                }
+            } else fm_kq<TD, FM>((uint32_t (&)[WD]) wd, yr, n, a);
         }
         if (ci + 16 < NC) ldr(ci + 16); else dead(0);
 #pragma unroll
@@ -2033,16 +2070,20 @@ bool Qwen35::q4_moe_rs(int il, int nt) {
                W.L.N == N_ && W.L.rem == 0 && W.L.nsb_full == K_ / sb && W.L.n_rg == N_ / 64 && (!shared || W.L.n_mat == 1);
     };
     const bool fcol = Wd.L.K == F / 2;   // G9_RS_FFN_COL (tsplit.inc rs_fcol): half the columns, every row
+    const bool shcol = fcol && Sg.L.N == F / 2 && Su.L.N == F / 2 && Sd.L.K == F / 2;   // G9_RS_SHEXP: 50/50 sharded shared expert
     auto okd = [&](const DevMat & W) {
         if (!fcol) return ok(W, F, E / 2, false);
         if (W.L.type == GGML_TYPE_Q6_K)   // one 210-byte block a row: v4's tail layout only (53 words)
             return !W.L.row && W.L.K == F / 2 && W.L.N == E && W.L.nsb_full == 0 && W.L.rem == 1 && W.L.W_tail == 53 && W.L.n_rg == E / 64;
         return ok(W, F / 2, E, false);
     };
-    if (!ok(Wg, E, F / 2, false) || !ok(Wu, E, F / 2, false) || !okd(Wd) || !ok(Sg, E, F, true) || !ok(Su, E, F, true) || !ok(Sd, F, E, true) ||
+    const int64_t SF = shcol ? F / 2 : F;
+    if (!ok(Wg, E, F / 2, false) || !ok(Wu, E, F / 2, false) || !okd(Wd) || !ok(Sg, E, SF, true) || !ok(Su, E, SF, true) || !ok(Sd, SF, E, true) ||
         Wg.L.type != Wu.L.type || Wg.L.mat_bytes != Wu.L.mat_bytes || Wg.L.rg_bytes != Wu.L.rg_bytes || Sg.L.rg_bytes != Su.L.rg_bytes) return false;
     const ggml_type tg = Wg.L.type, td = Wd.L.type;
     auto * kern = tg == GGML_TYPE_Q8_0 && td == GGML_TYPE_Q8_0 ? rs::k_ffn<GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>
+                : tg == GGML_TYPE_Q8_0 && td == GGML_TYPE_Q6_K ? rs::k_ffn<GGML_TYPE_Q8_0, GGML_TYPE_Q6_K>
+                : tg == GGML_TYPE_Q6_K && td == GGML_TYPE_Q8_0 ? rs::k_ffn<GGML_TYPE_Q6_K, GGML_TYPE_Q8_0>
                 : tg == GGML_TYPE_Q4_K && td == GGML_TYPE_Q5_K ? rs::k_ffn<GGML_TYPE_Q4_K, GGML_TYPE_Q5_K>
                 : tg == GGML_TYPE_Q4_K && td == GGML_TYPE_Q6_K ? rs::k_ffn<GGML_TYPE_Q4_K, GGML_TYPE_Q6_K>
                 : tg == GGML_TYPE_Q5_K && td == GGML_TYPE_Q5_K ? rs::k_ffn<GGML_TYPE_Q5_K, GGML_TYPE_Q5_K>
@@ -2060,34 +2101,44 @@ bool Qwen35::q4_moe_rs(int il, int nt) {
         if (ts_dev_ < 16) for (RouterB16 & q : rb[ts_dev_]) q.st = 0;   // another model's copies: its weights may have had the same addresses
     }
     rs::FfnArgs A{};
-    A.Wr = Vv(L(il, "ffn_gate_inp.weight")); A.ws = ws;
-    // G9_RS_BF16=0: the router's FP32 rows. Else a BF16 copy of them (1 MB a layer and card, made at the layer's first call) if
-    // every value is one; the router reads half as much
-    static const bool rb16 = !getenv("G9_RS_BF16") || atoi(getenv("G9_RS_BF16")) != 0;
-    if (rb16 && ts_dev_ < 16 && il < 64) {
-        RouterB16 & q = rb[ts_dev_][il];
-        if (!q.st || q.src != A.Wr) {
-            q.src = A.Wr; q.st = -1; ++q4_rb_gen[ts_dev_];
-            if (q.d || hipMalloc((void **) &q.d, (size_t) (rs::NE + 1) * Q4_E * 2 + 256) == hipSuccess) {
-                int * bad = (int *) (q.d + (size_t) (rs::NE + 1) * (Q4_E / 8)), hb = 1;
-                G9_CK(hipMemsetAsync(bad, 0, 4, st_));
-                rs::k_bf16_pack<<<rs::NE + 1, 64, 0, st_>>>(A.Wr, ws, rs::NE, q.d, bad);
-                G9_CK(hipStreamSynchronize(st_)); G9_CK(hipMemcpy(&hb, bad, 4, hipMemcpyDeviceToHost));
-                q.st = hb ? -1 : 1;
-                if (hb) { G9_CK(hipFree(q.d)); q.d = nullptr; }
-            } else q.d = nullptr;
+    const uint4 * pre_rb16 = q4_rb16(il);
+    A.ws = ws;
+    if (pre_rb16) {
+        // Direct BF16 router loaded at startup (G9_Q4_ROUTER_BF16=1): zero lazy hipMalloc, zero FP32 duplicate.
+        A.Wr = nullptr;
+        A.Wb = pre_rb16;
+    } else {
+        A.Wr = Vv(L(il, "ffn_gate_inp.weight"));
+        // G9_RS_BF16=0: the router's FP32 rows. Else a BF16 copy of them (1 MB a layer and card, made at the layer's first call) if
+        // every value is one; the router reads half as much
+        static const bool rb16 = !getenv("G9_RS_BF16") || atoi(getenv("G9_RS_BF16")) != 0;
+        if (rb16 && ts_dev_ < 16 && il < 64) {
+            RouterB16 & q = rb[ts_dev_][il];
+            if (!q.st || q.src != A.Wr) {
+                q.src = A.Wr; q.st = -1; ++q4_rb_gen[ts_dev_];
+                if (q.d || hipMalloc((void **) &q.d, (size_t) (rs::NE + 1) * Q4_E * 2 + 256) == hipSuccess) {
+                    int * bad = (int *) (q.d + (size_t) (rs::NE + 1) * (Q4_E / 8)), hb = 1;
+                    G9_CK(hipMemsetAsync(bad, 0, 4, st_));
+                    rs::k_bf16_pack<<<rs::NE + 1, 64, 0, st_>>>(A.Wr, ws, rs::NE, q.d, bad);
+                    G9_CK(hipStreamSynchronize(st_)); G9_CK(hipMemcpy(&hb, bad, 4, hipMemcpyDeviceToHost));
+                    q.st = hb ? -1 : 1;
+                    if (hb) { G9_CK(hipFree(q.d)); q.d = nullptr; }
+                } else q.d = nullptr;
+            }
+            A.Wb = q.st == 1 ? q.d : nullptr;
         }
-        A.Wb = q.st == 1 ? q.d : nullptr;
     }
     A.gm = Wg.L.mat_bytes; A.gr = Wg.L.rg_bytes; A.dm = Wd.L.mat_bytes; A.dr = Wd.L.rg_bytes; A.sgr = Sg.L.rg_bytes; A.sdr = Sd.L.rg_bytes;
-    // the kernel counts row groups over the whole matrix; the routed experts hold this rank's half only
+    // the kernel counts row groups over the whole matrix; the routed experts (and sharded shared expert under G9_RS_SHEXP=1) hold this rank's half only
     A.Wg = Wg.d - (size_t) r * (F / 128) * A.gr; A.Wu = Wu.d - (size_t) r * (F / 128) * A.gr;
     A.Wd = fcol ? Wd.d : Wd.d - (size_t) r * (E / 128) * A.dr; A.dcol = fcol;
     A.Wg_p = Wg.exps; A.Wu_p = Wu.exps; A.Wd_p = Wd.exps;
     A.exp_hits = exp_cache_.hits_ptr(il);
     static const int ord = getenv("G9_RS_ORD") ? atoi(getenv("G9_RS_ORD")) : 1;
     A.ord = ord;
-    A.Sg = Sg.mat(0); A.Su = Su.mat(0); A.Sd = Sd.mat(0);
+    A.Sg = shcol ? Sg.mat(0) - (size_t) r * (F / 128) * A.sgr : Sg.mat(0);
+    A.Su = shcol ? Su.mat(0) - (size_t) r * (F / 128) * A.sgr : Su.mat(0);
+    A.Sd = shcol ? Sd.mat(0) - (size_t) r * (F / 128) * 17 * 256 : Sd.mat(0);
     A.x = x; A.y = (const block_q8_1 *) q8_.p; A.lg = mlog_.as<float>();
     A.ids = msel_.as<int>(); A.wts = (float *) (A.ids + (size_t) mnb_ * K); A.sg = A.wts + (size_t) mnb_ * K;
     A.hq = (block_q8_1 *) mhq_.p; A.shq = (block_q8_1 *) q8b_.p; A.out = t_.as<float>();
@@ -2121,6 +2172,8 @@ bool Qwen35::q4_moe_rs(int il, int nt) {
     static const auto rs_grid = [](const TsComm & CM) -> int {
         static const void * const kffn_all[] = {
             (const void *) rs::k_ffn<GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>,
+            (const void *) rs::k_ffn<GGML_TYPE_Q8_0, GGML_TYPE_Q6_K>,
+            (const void *) rs::k_ffn<GGML_TYPE_Q6_K, GGML_TYPE_Q8_0>,
             (const void *) rs::k_ffn<GGML_TYPE_Q4_K, GGML_TYPE_Q5_K>,
             (const void *) rs::k_ffn<GGML_TYPE_Q4_K, GGML_TYPE_Q6_K>,
             (const void *) rs::k_ffn<GGML_TYPE_Q5_K, GGML_TYPE_Q5_K>,
@@ -2154,6 +2207,9 @@ bool Qwen35::q4_moe_rs(int il, int nt) {
     const bool use_ffm = ffm > 0 && nt >= ffm && g == rs::RS_G;
 #define G9_FFM_K(G_, D_) (nt == 1 ? rs::k_ffm<G_, D_, 1> : nt == 2 ? rs::k_ffm<G_, D_, 2> : rs::k_ffm<G_, D_, 3>)
     auto * kern2 = !fcol ? nullptr
+                 : tg == GGML_TYPE_Q8_0 && td == GGML_TYPE_Q8_0 ? G9_FFM_K(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0)
+                 : tg == GGML_TYPE_Q8_0 && td == GGML_TYPE_Q6_K ? G9_FFM_K(GGML_TYPE_Q8_0, GGML_TYPE_Q6_K)
+                 : tg == GGML_TYPE_Q6_K && td == GGML_TYPE_Q8_0 ? G9_FFM_K(GGML_TYPE_Q6_K, GGML_TYPE_Q8_0)
                  : tg == GGML_TYPE_Q4_K && td == GGML_TYPE_Q5_K ? G9_FFM_K(GGML_TYPE_Q4_K, GGML_TYPE_Q5_K)
                  : tg == GGML_TYPE_Q4_K && td == GGML_TYPE_Q6_K ? G9_FFM_K(GGML_TYPE_Q4_K, GGML_TYPE_Q6_K)
                  : tg == GGML_TYPE_Q5_K && td == GGML_TYPE_Q5_K ? G9_FFM_K(GGML_TYPE_Q5_K, GGML_TYPE_Q5_K)
@@ -2169,7 +2225,7 @@ bool Qwen35::q4_moe_rs(int il, int nt) {
         if (!fmb[ts_dev_]) G9_CK(hipMalloc((void **) &fmb[ts_dev_], (ny + nh + ns + nd + nsd) * 4));   // 2.1 MB
         rs::FfmBuf B;
         B.yp = (uint32_t *) fmb[ts_dev_]; B.hp = B.yp + ny; B.sp = B.hp + nh; B.dn = (float *) (B.sp + ns); B.sd = B.dn + nd;
-        RsP2pOvl * const ovl = (!A.ts && rs_p2p_overlap_on()) ? rs_p2p_ovl(&C) : nullptr;
+        RsP2pOvl * const ovl = (!A.ts && !shcol && rs_p2p_overlap_on()) ? rs_p2p_ovl(&C) : nullptr;
         if (ovl) {
             // G9_RS_P2P_OVERLAP=1: routed-only k_ffm -> fork P2P all-reduce on ovl->st[r] overlapped with
             // independent shared expert (k_sh_gu + k_sh_dn) on st_ -> join -> k_sh_add.
