@@ -44,6 +44,7 @@ Off, or without effect, until you use them.
 | Page | What's in it |
 |---|---|
 | [Several tool calls](tool-batches.md) · [Strict arguments](strict-tools.md) | Safer tool calls for agents |
+| [Base prompts](base-prompts.md) | For agents that open many chats: the long system prompt is read once |
 | [Prompt cache by session](prompt-cache.md) | For a server that several people share |
 | [Responses history](responses-state.md) · [WebSocket](responses-websocket.md) · [Compaction](responses-compaction.md) | Extras for the Responses API |
 | [Runtime snapshots](native-runtime.md) · [Model management](model-management-api.md) | JSON for dashboards and tools |

@@ -23,6 +23,7 @@
 // No GPU needed (but for --fit gpu).
 #include "gguf_file.h"
 #include "config.h"
+#include "gemma4.h"
 #include "repack.h"
 #include "model.h"
 #include "mv.h"
@@ -59,6 +60,7 @@ static bool engine_mat(const ModelConfig & mc, const TensorInfo & t) {
     if (mc.arch == Arch::GLIMMER) return glimmer_is_mat(t);
     if (mc.arch == Arch::NEMOCHONK) return nemochonk_is_mat(t);
     if (mc.arch == Arch::INKLING) return inkling_is_mat(t);
+    if (mc.arch == Arch::GEMMA4) return t.n_dims >= 2 && t.name.find(".ffn_gate_inp.") == std::string::npos;
     return false;
 }
 
@@ -351,7 +353,12 @@ int main(int argc, char ** argv) {
     try {
         GGUFFile f;
         f.open(argv[1]);
-        if (lays) { layouts(f, load_config(f)); return 0; }
+        if (lays) {
+            ModelConfig lm = load_config(f);
+            if (lm.arch == Arch::GEMMA4) { printf("gemma4: tensor layouts are not classified\n"); return 0; }
+            layouts(f, lm);
+            return 0;
+        }
         printf("%s\n  arch %s, %zu tensors, %.2f GB\n", f.path().c_str(), f.arch().c_str(), f.tensors().size(), f.file_size() / 1e9);
         for (auto & m : f.missing_files()) printf("  not found: %s (the Qwen4 n-gram table is looked for at load: G9_PLE)\n", m.c_str());
         if (keys) for (auto & k : f.keys()) if (k.rfind("tokenizer.", 0) != 0) printf("  %s = %s\n", k.c_str(), f.describe(k).c_str());
@@ -389,6 +396,22 @@ int main(int argc, char ** argv) {
         if (fit && qwen) fit_report(argv[1], f, mc.qwen, fa);
         if (fit && mc.arch == Arch::GLIMMER) fit_report_glimmer(f, mc.glim, fa);
         if (fit && mc.arch == Arch::NEMOCHONK) fit_report_nemo(argv[1], f, mc.nemo, fa);
+        if (fit && mc.arch == Arch::GEMMA4) {
+            const auto show = [&](FitPlan p, const char * tag) {
+                const double gb = fa.gb.empty() ? (fa.gpu ? device_free_bytes() / 1e9 : 15.8) : fa.gb[0];
+                const size_t free_b = fa.gpu ? device_free_bytes() : (size_t) (gb * 1e9);
+                p.free = free_b; p.total = free_b;
+                const int ctx = std::min(mc.gemma.n_ctx_train, p.max_ctx(1));
+                printf("  gemma4 (mtp %s): weights %.2f GB, fixed %.2f GB, kv %.1f KiB/tok, max ctx %d on %.1f GB\n",
+                       tag, p.weights / 1e9, p.fixed / 1e9, p.per_token / 1024.0, ctx, gb);
+            };
+            show(Gemma4::fit(f, mc.gemma, false), "off");
+            if (const std::string path = Gemma4::find_draft(argv[1], mc.gemma, ""); !path.empty()) {
+                GGUFFile head;
+                head.open(path);
+                show(Gemma4::fit(f, mc.gemma, false, &head), "on ");
+            }
+        }
         if (fit && Cascade::matches(mc)) {
             std::vector<const TensorInfo *> tensors;
             const size_t bytes = Cascade::validate(f, mc, tensors);

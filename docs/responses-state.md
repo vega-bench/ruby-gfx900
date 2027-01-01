@@ -2,7 +2,7 @@
 
 Ruby defaults to stateless requests. With storage off, `store` remains accepted and the response reports `store: false`. Send the whole conversation in `input`. There is no disk database.
 
-This is a Ruby extension, not OpenAI's storage: `store` must be `true` in the request (OpenAI stores by default), a session header is needed, and nothing survives a restart. An unchanged OpenAI client that relies on `previous_response_id` will not work. Codex sends its whole history each time and gains nothing from it. It does not work through `ruby serve`, whose model servers have no key: run `g9-server` directly.
+This is a Ruby extension, not OpenAI's storage: `store` must be `true` in the request (OpenAI stores by default), a session header is needed, and nothing survives a restart. An unchanged OpenAI client that relies on `previous_response_id` will not work. Codex sends its whole history each time and gains nothing from it. Behind `ruby serve`, start the router with `RUBY_BACKEND_KEY=1` (see [router.md](router.md)).
 
 To enable temporary server memory set `G9_RESPONSES_STATE=1` and configure the usual server API key, preferably with `--api-key-file`. Startup fails if the key is absent. Use a trusted, encrypted transport beyond loopback. Give each client session its own secret generated from 32 random bytes, encoded as 64 lowercase hexadecimal characters. Send it once per request in `X-Ruby-Session` alongside the normal API credentials. Never put it in the URL, model input, metadata, logs or shared cache keys. Redact both headers at proxies. Anyone with both credentials can act as that session.
 

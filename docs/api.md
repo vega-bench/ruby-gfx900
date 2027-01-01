@@ -16,7 +16,29 @@ Base URLs (default port 8080):
 With `--api-key KEY`, every route except `/health` needs `Authorization: Bearer KEY` or `x-api-key: KEY`. A missing
 or wrong key gets 401 in the API's own error format.
 
-The server runs one model. The `model` field of a request is not checked: any name reaches the loaded model.
+The server runs one model. The `model` field of a request is not checked: any name reaches the loaded model (Gemini puts the
+name in the path, where it must be the server's alias).
+
+## Optional features
+
+Off, or without effect, until you use them. Each page has an example.
+
+| Page | What it gives you | Turn it on | Through `ruby serve` |
+|---|---|---|---|
+| [Autocomplete in an editor](fim.md) | `/v1/completions` and Ollama `suffix`: code between two pieces of code | always there | yes |
+| [Gemini API](gemini.md) | Google's SDKs and clients | always there | yes |
+| [Several tool calls](tool-batches.md) | a reply's calls sent all together or not at all | `G9_TOOL_BATCH=1` | yes |
+| [Strict tool arguments](strict-tools.md) | calls that match their schema or are not sent | `G9_STRICT_TOOLS=1` | yes |
+| [Prompt cache by session](prompt-cache.md) | people who share a server never share a prompt cache | the `X-Ruby-Session` header | with `RUBY_BACKEND_KEY=1` |
+| [Responses history](responses-state.md) | `previous_response_id`: the server remembers the chat for 15 minutes | `G9_RESPONSES_STATE=1` | with `RUBY_BACKEND_KEY=1` |
+| [Responses over WebSocket](responses-websocket.md) | one open socket in place of many requests | `G9_RESPONSES_WS=1` | no |
+| [Responses compaction](responses-compaction.md) | old tool output cut down to excerpts | `G9_RESPONSES_COMPACT=1` | with `RUBY_BACKEND_KEY=1` |
+| [Runtime snapshots](native-runtime.md) | slots, cache and counters as JSON | an API key | with `RUBY_BACKEND_KEY=1` |
+| [Model list and loading](model-management-api.md) | which models there are and which are loaded | an API key; loading: `RUBY_MODEL_ADMIN=1` | yes |
+
+`ruby serve` starts its model servers without a key by default, so it drops the keyed options (`G9_RESPONSES_STATE`, `G9_RESPONSES_COMPACT`)
+and says so in its log; `RUBY_BACKEND_KEY=1` gives each model server a private key and forwards it on every backend request (see
+[router.md](router.md)). WebSocket is still not available through the router.
 
 ## Endpoints
 
@@ -61,14 +83,16 @@ With `G9_CTX_ROOM=N` the same 400 comes as soon as the prompt leaves fewer than 
 
 ### Structured output
 
-With `response_format` `{"type": "json_schema", "json_schema": {"schema": {...}}}`, the answer is sampled under a
+On Qwen, Inkling, Muse Glimmer, NemoChonk, Nemotron Cascade-3 and Gemma 4, with `response_format` `{"type": "json_schema", "json_schema": {"schema": {...}}}`, the answer is sampled under a
 grammar made from the schema by llama.cpp's `json_schema_to_grammar`. This is the same grammar engine the tool calls
 use. `json_object` allows any JSON object. Ollama's `format` (`"json"` or a schema) maps to the same thing.
 
 - The JSON grammar starts after `</think>`. On Qwen3.5 4B, Ruby automatically reserves room for the JSON answer when thinking is on. Set `G9_THINK_ROOM=0` to disable the reserve.
 - The schema features are llama.cpp's: types, `properties`, `required`, `additionalProperties`, `enum`, `const`,
   `items`, `minItems` / `maxItems`, string `pattern` and `format` (subset), `anyOf` / `oneOf`, `$ref` within the schema.
-  A schema it cannot turn into a grammar gets 400.
+  A schema that cannot be converted gets 400. A minimum above 2000 (`minLength`, `minItems`) is enforced; a maximum above
+  2000 isn't, if the minimum is 2000 or less. If a grammar still does not load, the reply is not constrained. The reply says so in the
+  `X-Ruby-Warning` header, and in `warnings` on `/v1/chat/completions` (with `stream`, in the last chunk). With `strict: true` the request gets 400 instead.
 - A reply cut off by `max_tokens` is incomplete JSON (`finish_reason: "length"`).
 - Not with `tools` in the same request (400).
 - Inkling: its answer is a `<|content_text|>` block after its thinking blocks, so the grammar starts at that block

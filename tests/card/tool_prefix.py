@@ -7,10 +7,15 @@ places of a chunk, a tool call, its result and a question. Wanted:
   second turn   off reads it all again; on reuses at least 95 % of the first prompt; the same first token, and a mean KLD of at most
                 1e-4 between the two replies
 --chat: the same without tools: an answer in plain text and a follow-up question.
+--grid: the default (G9_TOOL_CHECKPOINT=2), with the setting left out. One server: a chat, its next turn (resumed), another chat, the same next turn read from the start. The two
+replies must be the same bits, and the resumed one reads fewer than 1,024 old tokens again. Then a server with the switch off reads the
+same prompts and the distance is printed. It judges nothing: the cuts moved, so the last bits do (28 Dec: up to 4.4e-4 on the 9B's and 1.5e-3
+on the 4B's replies, above the usual 1e-4 for a default; the owner allowed it for these two models that day).
+--busy: --grid with a second slot that writes all the while.
 --control: how far 2.2.2's own cached tool step (no new question, so the prompt is reused with the switch off) is from the same
 prompt read cold. It judges nothing: a yardstick for the KLD above.
 One card, through gpuq. Exit 0 PASS, 1 FAIL, 3 INCOMPLETE."""
-import argparse, json, math, sys
+import argparse, json, math, sys, threading
 from pathlib import Path
 import card
 
@@ -56,12 +61,80 @@ def kld(a, b):
     return sum(ks) / len(ks), len(ks)
 
 
+def grid(a, build, model, out):
+    bad, notes, rows = [], [], []
+    turn = follow if a.chat else after
+    more = dict(logprobs=True, top_logprobs=20, **({} if a.chat else dict(tools=TOOLS)))
+    size = lambda r: r["timings"]["cache_n"] + r["timings"]["prompt_n"]
+    args = ["--ctx", 24576, "--slots", "2" if a.busy else "1", "--mtp", "auto", "--alias", "card"]
+    limit = {"G9_VRAM_LIMIT_GB": 16}
+    stop = threading.Event(); wrote = []
+    try:
+        with card.Server(build, out, "grid", model, args, limit, observe=False) as s:
+            def writer():
+                while not stop.is_set():
+                    wrote.append(s.chat([{"role": "user", "content": "Write a long story about a lighthouse keeper. Part %d." % len(wrote)}], 256))
+            w = threading.Thread(target=writer, daemon=True)
+            if a.busy:
+                w.start()
+            def one(first, second, label):
+                s.chat([{"role": "user", "content": "Say hello."}], 4)   # nothing shared with what comes next
+                f = s.chat(first, 48, **more); g = s.chat(second, 96, **more)
+                s.chat([{"role": "user", "content": "Say hello."}], 4)
+                c = s.chat(second, 96, **more)
+                total, kept = size(f), g["timings"]["cache_n"]
+                if c["timings"]["cache_n"] > 16:
+                    bad.append("%s: the second read was not a full one (%d reused)" % (label, c["timings"]["cache_n"]))
+                if total > 1100 and kept < total - 1024 - 32:
+                    bad.append("%s: %d tokens, only %d reused" % (label, total, kept))
+                if card.said(g) != card.said(c) or probs(g) != probs(c):
+                    bad.append("%s: resumed and full read differ (KLD %.2e)" % (label, kld(probs(g), probs(c))[0]))
+                notes.append("%s: %d tokens, next turn %d: reused %d, read in %.0f ms (full: %.0f ms), %s" % (
+                    label, total, size(g), kept, g["timings"]["prompt_ms"], c["timings"]["prompt_ms"], "same bits" if probs(g) == probs(c) else "DIFFERENT"))
+                rows.append([f, g, c])
+                return size(g)
+            for n in LINES:
+                one(chat(n), turn(chat(n), n), "%d lines" % n)
+            # the last piece of the resumed read 1 to 9 tokens long (the prompt's last token is always read alone)
+            def padded(k):
+                m = turn(chat(220), 220); m[-1] = dict(m[-1], content=m[-1]["content"] + " a" * k); return m
+            base = size(s.chat(padded(1), 1, **more))
+            for tail in (1, 2, 5, 9):
+                k = 1 + (tail + 1 - base) % 1024
+                got = one(chat(220), padded(k), "tail %d" % tail)
+                if (got - 1) % 1024 != tail:
+                    bad.append("tail %d: the prompt has %d tokens" % (tail, got))
+            stop.set()
+            if a.busy:
+                w.join()
+                notes.append("the other slot wrote %d replies meanwhile" % len(wrote))
+                if len(wrote) < 3:
+                    bad.append("the other slot hardly wrote")
+            if x := card.BAD_LOG.search(s.text()):
+                bad.append("the server log says %r" % x[0])
+        if not a.busy:
+            with card.Server(build, out, "off", model, args, {**limit, "G9_TOOL_CHECKPOINT": 0}, observe=False) as s:
+                for n, (f, g, c) in zip(LINES, rows):
+                    for what, m, had, k in (("first", chat(n), f, 48), ("next", turn(chat(n), n), c, 96)):
+                        o = s.chat(m, k, **more)
+                        d, over = kld(probs(o), probs(had))
+                        notes.append("%d lines, %s turn against the switch off: %s, KLD %.2e over %d tokens" % (
+                            n, what, "the same reply" if card.said(o) == card.said(had) else "another wording", d, over))
+    except (card.Stall, RuntimeError) as e:
+        bad.append(str(e))
+    finally:
+        stop.set()
+    return card.finish(out, bad, [], notes, {"build": build.identity(), "model": str(model), "runs": rows})
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", choices=sorted(DIR), required=True)
     ap.add_argument("--file", type=Path)
     ap.add_argument("--control", action="store_true")
     ap.add_argument("--chat", action="store_true")
+    ap.add_argument("--grid", action="store_true")
+    ap.add_argument("--busy", action="store_true")
     card.add_args(ap)
     a = ap.parse_args()
     build = card.Build(a, ["g9-server"])
@@ -76,6 +149,8 @@ def main():
     card.one_card(a)
     out = card.new_out("tool-%s-%s" % ("control" if a.control else "chat" if a.chat else "prefix", a.model))
     bad, notes, runs = [], [], {}
+    if a.grid or a.busy:
+        return grid(a, build, model, out)
     try:
         for name, on in (("cold", 0), ("cached", 0)) if a.control else (("off", 0), ("on", 1)):
             with card.Server(build, out, name, model, ["--ctx", 32768, "--slots", "1", "--mtp", "auto", "--alias", "card"],

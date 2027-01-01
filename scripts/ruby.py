@@ -152,13 +152,24 @@ def rocm_smi_cards():
     return out
 
 
+def env_pairs(items):
+    """['K=V', ...] of --env -> {K: V}."""
+    for x in items:
+        if "=" not in x or x.startswith("="):
+            die("--env wants NAME=VALUE; got %r" % x)
+    return dict(x.split("=", 1) for x in items)
+
+
 def parse_vram(spec):
     """'32' / '16,16' / '2x16' / '32,16' -> list of GB per card."""
     spec = spec.strip().lower()
-    if "x" in spec:
-        n, g = spec.split("x", 1)
-        return [float(g)] * int(n)
-    return [float(x) for x in spec.split(",") if x.strip()]
+    try:
+        if "x" in spec:
+            n, g = spec.split("x", 1)
+            return [float(g)] * int(n)
+        return [float(x) for x in spec.split(",") if x.strip()]
+    except ValueError:
+        die("--vram wants gigabytes a card, such as 32, 16,16 or 2x16; got %r" % spec)
 
 
 def detect_cards(vram_override=None):
@@ -754,6 +765,8 @@ def download(f, dest, quiet=False):
                 if have + got < size:
                     print("  %s: connection dropped at %s, resuming in %d s" % (f["name"], human(have + got), delay),
                           file=sys.stderr, flush=True)
+                else:
+                    break                         # complete: no pause before the checksum
         except urllib.error.HTTPError as e:
             if e.code == 416 and have:            # range past the end: the part is complete (or wrong; sha256 says)
                 break
@@ -1070,7 +1083,7 @@ def cmd_add(args):
         e = {"title": title, "type": typ, "quant": quant, "arch": arch or "qwen3", "file": args.file, "ctx": None,
              "embed_ctx": args.embed_ctx or args.ctx, "vram": vram, "files": [args.file], "source": "added"}
         if args.env:
-            e["env"] = dict(x.split("=", 1) for x in args.env)
+            e["env"] = env_pairs(args.env)
         update_registry(rpath, lambda r: r["models"].update({args.name: e}))
         print("Recorded %r (%s model %s) in %s" % (args.name, KIND[typ], args.file, rpath))
         print_command(e, args.name, mdir)
@@ -1083,7 +1096,9 @@ def cmd_add(args):
          "mtp": args.mtp if args.mtp is not None else (0 if arch == "inkling" else "auto" if switch("RUBY_MTP_AUTO") else 1),
          "split": args.split, "vram": vram, "files": [args.file] + ([args.mmproj] if args.mmproj else []), "source": "added"}
     if args.env:
-        e["env"] = dict(x.split("=", 1) for x in args.env)
+        e["env"] = env_pairs(args.env)
+    if getattr(args, "args", None):
+        e["args"] = shlex.split(args.args)
     update_registry(rpath, lambda r: r["models"].update({args.name: e}))
     print("Recorded %r (%s) in %s%s" % (args.name, args.file, rpath, " (VRAM need estimated from the file size)" if vram.get("estimate") else ""))
     print_command(e, args.name, mdir)
@@ -1110,7 +1125,7 @@ def main(argv=None):
     except (AttributeError, ValueError):
         pass
     ap = argparse.ArgumentParser(prog="ruby", description="Ruby: models (pull, list, add, remove, serve) and tools")
-    ap.add_argument("--version", action="version", version="Ruby " + os.environ.get("RUBY_VERSION", "2.2.4"))
+    ap.add_argument("--version", action="version", version="Ruby " + os.environ.get("RUBY_VERSION", "2.2.5"))
     sub = ap.add_subparsers(dest="cmd", metavar="COMMAND")
 
     def common(p):
@@ -1146,6 +1161,7 @@ def main(argv=None):
     p.add_argument("--type", choices=["chat", "embed", "rerank"], help="embed / rerank: an embedding or reranker model (Qwen3-Embedding, Qwen3-Reranker)")
     p.add_argument("--embed-ctx", type=int, help="embed / rerank: most tokens a text (g9-server --embed-ctx; default 8192)")
     p.add_argument("--env", action="append", help="K=V for this model's g9-server (repeatable)")
+    p.add_argument("--args", help="extra g9-server arguments for this model (one shell-quoted string, e.g. \"--batch-max 4 --mtp-gap 2\")")
     common(p)
     p = sub.add_parser("remove", help="forget a recorded model (files are kept)")
     p.add_argument("name")

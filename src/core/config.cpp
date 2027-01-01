@@ -540,6 +540,9 @@ ModelConfig load_config(const GGUFFile & f) {
     } else if (f.arch() == "nemotron_h_moe") {
         m.arch = Arch::NEMOTRON;
         m.qwen = load_nemotron_h_moe(f);
+    } else if (f.arch() == "gemma4") {
+        m.arch = Arch::GEMMA4;
+        m.gemma = load_gemma4_config(f);
     } else {
         throw std::runtime_error("config: unsupported architecture " + f.arch() +
                                  (f.arch() == "qwen3" ? " for chat (an embedding or reranker model? give it to --embed / --rerank)" : ""));
@@ -549,6 +552,7 @@ ModelConfig load_config(const GGUFFile & f) {
 
 std::string ModelConfig::summary() const {
     std::ostringstream o;
+    if (arch == Arch::GEMMA4) return gemma.summary();
     if (arch == Arch::QWEN35) {
         const auto & c = qwen;
         o << (c.qwen4 ? "qwen4exp: " : c.moe ? "qwen35moe: " : "qwen35: ") << c.n_layer << " layers (+" << c.n_nextn << " nextn, mtp " << (c.has_mtp ? "present" : "absent") << ")"

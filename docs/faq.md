@@ -65,11 +65,9 @@ Any GGUF of a Qwen3.8-27B or Inkling 2 Mini fine-tune should work, as long as it
 quant types Ruby supports. `g9-info MODEL.gguf` checks both. Fine-tunes measured so far are in
 [bench/README.md](../bench/README.md), for example Caveling 2 Mini and a Huihui Qwen3.8-27B Q4_K_M.
 
-Qwen4-35B-A3B needs a 32 GB card; 7 of its UD quants are tested (see its page). Other architectures, including other Qwen
-sizes, are not supported in v1.1.
-
-A compatibility checker that tells you whether a file works, and how its output compares with llama.cpp, is coming
-soon.
+Qwen4-35B-A3B needs two 16 GB cards (`G9_RSPLIT=0,1`) or a 32 GB card; 7 of its UD quants are tested (see its page). [Qwen3.5 9B and
+4B](../models/qwen3.5/README.md) work too. [Muse Glimmer 1.5 30B](muse-glimmer.md) supports text and still images on one or two cards. [NemoChonk](../models/nemochonk/README.md), [Nemotron Cascade-3](../models/nemotron-cascade3/README.md), and [Gemma 4 26B-A4B](../models/gemma4/README.md) are also supported. [Flint 40B](../models/flint/README.md) and
+[Clef-2](../models/clef-2/README.md) are experimental. Other architectures are not supported.
 
 ## Docker or native?
 
@@ -88,7 +86,9 @@ another conversation, the one it leaves is kept in up to MB of host RAM, and goi
 reading it again (a 12K-token Qwen4 chat: 13.4 s -> 0.9 s to the first word). Each kept chat costs host RAM (the
 server logs how much, e.g. about 1.4 GB for a 16K-token Qwen3.8-27B chat); the oldest goes first when the budget is
 full. `--sys-checkpoint` (`G9_SYS_CHECKPOINT=1`) helps new chats that share a long system prompt and tools.
-Chat resume is off with `--kv-host`, a two-card split, and image prompts.
+`--base-cache MB` keeps those apart from the chats, on the disk too ([Base prompts](base-prompts.md)).
+Chat resume is off with `G9_KV_HOST=1`, a two-card split and image prompts. On a layer split `G9_SPLIT_RESUME=1` turns it
+on ([env.md](env.md)).
 
 More slots also keep chats warm: `-e SLOTS=4` (or `--slots 4`), and a request goes to the slot whose conversation
 matches it the longest. Each slot needs its own KV cache, so less context fits. A reply goes on while another slot
@@ -97,9 +97,10 @@ one reply is being written; several at once use it or batched steps, whichever i
 
 ## How were the numbers measured?
 
-Every result is a row in [bench/results.csv](../bench/results.csv): the date, the commit, the file, the power cap,
-the KLD against llama.cpp, and a llama.cpp baseline measured the same day on the same file.
-[bench/README.md](../bench/README.md) has the tables and the method: an idle GPU, a cool-down, one warm-up run,
+The headline results are rows in [bench/results.csv](../bench/results.csv): the date, the commit, the file, the power cap,
+the KLD against llama.cpp, and a llama.cpp baseline on the same file. The 2.2.0 release checks are in [bench/2.2.0.md](../bench/2.2.0.md).
+The README's tables are measured on the same cards and files.
+[bench/README.md](../bench/README.md) lists the results and the method: an idle GPU, a cool-down, one warm-up run,
 then two measured runs. [CONTRIBUTING.md](../CONTRIBUTING.md) has the full protocol.
 
 The published speeds come from a cool card. A card that runs hot for a long time clocks down; see
@@ -107,9 +108,9 @@ The published speeds come from a cool card. A card that runs hot for a long time
 
 ## How does it compare with llama.cpp?
 
-On Qwen4-35B-A3B (UD-Q4_K_XL, one MI50 32 GB, same session as llama.cpp) Ruby decodes at 161 tok/s with MTP, 2.7x
-llama.cpp, and 127 tok/s without, 2.1x; prefill is 1807 tok/s, 1.6x. Ruby loads the same GGUF files. Every kernel has to pass a KLD check against a llama.cpp reference on the same file
+On Qwen4-35B-A3B (UD-Q4_K_XL, one MI50 32 GB) upstream Ruby 2.2.2 writes at 257 tok/s with MTP, 3.7×
+llama.cpp, and 139 tok/s without, 2.0× (see [README.md](../README.md) for MI25 `gfx900` measurements). Ruby loads the same GGUF files. Every kernel has to pass a KLD check against a llama.cpp reference on the same file
 before it ships, so the output should match llama.cpp's closely. The speed-ups are in
 [bench/README.md](../bench/README.md).
 
-Use llama.cpp for other models, other GPUs or CPU offload. Use `ruby-gfx900` for Qwen4-35B-A3B, Muse Glimmer 1.5 30B, Qwen3.8-27B, or Inkling 2 Mini on single or dual AMD Vega 10 (`gfx900`) cards.
+Use llama.cpp for other models, other GPUs or CPU offload. Use `ruby-gfx900` for Qwen4-35B-A3B, Muse Glimmer 1.5 30B, NemoChonk, Nemotron Cascade-3, Gemma 4 26B-A4B, Qwen3.8-27B, Qwen3.5, or Inkling 2 Mini on single or dual AMD Vega 10 (`gfx900`) cards.

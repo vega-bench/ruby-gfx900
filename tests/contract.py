@@ -178,7 +178,24 @@ try:
 except Exception as e:
     say(False, "disconnect", f"failed: {e}")
 
-# A later user turn removes the empty thinking block from the previous tool turn.
+# A drafted reply says how it was drafted (timings.draft, docs/clients.md), and the parts add up to the older figure.
+try:
+    st, h, d = req("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "Count from 1 to 30, separated by commas."}],
+                                                    "max_tokens": 96, "temperature": 0, "stream": False})
+    t = json.loads(d)["timings"]
+    if "draft_accepted_per_cycle" in t:
+        w = t["draft"]
+        by = [w[k] for k in ("mtp", "lookup", "dflash") if k in w]
+        cyc, kept = sum(x["cycles"] for x in by), sum(x["accepted"] for x in by)
+        ok = w["max_depth"] > 0 and w["gap"] >= 0 and w["vocab"] >= 0 and cyc > 0 and abs(kept / cyc - t["draft_accepted_per_cycle"]) < 1e-9
+        say(ok and all(0 <= x["accepted"] <= x["drafted"] >= x["cycles"] for x in by), "timings-draft", json.dumps(w))
+    else:
+        say("draft" not in t, "timings-draft", "not drafted")
+except Exception as e:
+    say(False, "timings-draft", str(e))
+
+# A later user turn removes the empty thinking block from the previous tool turn. The chat is kept up to the last cut of the
+# prompt (every 1,024 tokens, G9_TOOL_CHECKPOINT=2); up to 2.2.4 nothing of it was.
 if name in ("qwen35-4b", "qwen35-9b"):
     try:
         history = [{"role": "system", "content": "tool replay\n" + "Keep answers short.\n" * 220},
@@ -201,6 +218,6 @@ if name in ("qwen35-4b", "qwen35-9b"):
             {"role": "user", "content": "What did the command print?"}])
         total = first["prompt_n"] + first["cache_n"]
         reused = prefix_timings()["cache_n"]
-        say(total >= 256 and .95 * total <= reused <= total, "tool-prefix", f"{reused}/{total} tokens reused")
+        say(1024 <= total // 1024 * 1024 <= reused <= total, "tool-prefix", f"{reused}/{total} tokens reused")
     except Exception as e:
         say(False, "tool-prefix", str(e))

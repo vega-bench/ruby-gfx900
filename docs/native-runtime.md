@@ -11,7 +11,10 @@ so grant it only to clients that may see process-wide runtime data.
        http://127.0.0.1:8080/ruby/v1/scheduler
 
 All five GET endpoints return `Cache-Control: no-store`. Query parameters
-return `400`. Each object includes `schema_version: 1`.
+return `400`. Each object includes `schema_version: 1`. Behind `ruby serve`,
+start the router with `RUBY_BACKEND_KEY=1`; a `?model=NAME` query selects the
+backend there and is not forwarded, since these endpoints reject query
+parameters.
 
 | Path | Data |
 | --- | --- |

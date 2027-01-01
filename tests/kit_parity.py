@@ -33,11 +33,22 @@ def one(info, path):
         return [("SKIP", name, "this g9-info is older than %s" % m.arch)]
     rows = re.findall(r"^    (f16 |q8_0) KV, MTP (on |off): weights ([\d.]+) GB \+ buffers ([\d.]+) GB \+ KV ([\d.]+) KiB a token: most that fits --ctx (\d+)", r.stdout, re.M)
     rows += [("f16", "off", *x) for x in re.findall(r"one card,\s+0 taps: weights ([\d.]+) GB \+ buffers ([\d.]+) GB \+ KV ([\d.]+) KiB a token: most that fits --ctx (\d+)", r.stdout)]
+    for lm in ("0", "1") if c.family == "glimmer" else ():    # both cards of the tensor split, the head whole or cut
+        env = dict(os.environ, G9_GL_TS_LM=lm)
+        cmd = [x for i in info for x in ([i, "-e", "G9_GL_TS_LM=" + lm] if i == "run" else [i])]
+        said2 = subprocess.run(cmd + [path, "--fit", str(FREE)], capture_output=True, text=True, timeout=300, env=env).stdout
+        lines = re.findall(r"G9_TSPLIT rank (\d)[^:]*?\s0 taps: weights ([\d.]+) GB \+ buffers ([\d.]+) GB \+ KV ([\d.]+) KiB a token: most that fits --ctx (\d+)", said2)
+        for rank, *want in lines:
+            p = fit._glimmer_plan(m, c, False, 1, int(rank), lm == "1" and "output.weight" in m.by_name)
+            got = ["%.2f" % (p.weights / 1e9), "%.2f" % (p.buffers() / 1e9), "%.1f" % p.kib(), str(min(p.max_ctx(int(FREE * 1e9)), c.n_ctx_train))]
+            out.append(("PASS" if got == want else "FAIL", "%s tensor split rank %s lm %s" % (name, rank, lm), "ours %s, engine %s" % (got, want)))
+        if not lines:
+            out.append(("FAIL", name, "g9-info printed no tensor split figures"))
     if not rows:
         return [("SKIP" if r.returncode == 0 else "FAIL", name, "g9-info has no fit figures for %s: %s" % (m.arch, said))]
     for kv, mtp, *want in rows:
         p = fit.plan(m, c, kv.strip(), 1, mtp.strip() == "on", head)
-        got = ["%.2f" % (p.weights / 1e9), "%.2f" % (p.buffers() / 1e9), "%.1f" % p.kib(), str(min(p.max_ctx(int(FREE * 1e9)), c.n_ctx_train if c.family in ("glimmer", "cascade", "chonk") else 1 << 30))]
+        got = ["%.2f" % (p.weights / 1e9), "%.2f" % (p.buffers() / 1e9), "%.1f" % p.kib(), str(min(p.max_ctx(int(FREE * 1e9)), c.n_ctx_train if c.family in ("glimmer", "cascade", "chonk", "gemma4") else 1 << 30))]
         out.append(("PASS" if got == want else "FAIL", "%s %s mtp %s" % (name, kv.strip(), mtp.strip()), "ours %s, engine %s" % (got, want)))
     return out
 

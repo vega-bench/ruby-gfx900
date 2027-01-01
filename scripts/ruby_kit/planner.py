@@ -11,7 +11,8 @@ TARGET = 131072            # the context asked for when none is given
 class Loaded:
     """a chat model's file(s): m (gguf.Model), c (fit.Config), head (gguf.Model or None), notes, problems."""
 
-    def __init__(self, path, head=True):
+    def __init__(self, path, head=True, lookup=None):
+        """lookup: the Qwen4 n-gram table's own file, when it is kept away from the model (G9_PLE)."""
         self.path = path
         try:
             self.m = gguf.Model(path)
@@ -21,8 +22,9 @@ class Loaded:
             raise KitError("%s: %s" % (path, clean(e)))
         self.kind, self.what = fit.kind(self.m)
         self.c, self.head, self.head_note, self.problems = None, None, "", []
-        for p in self.m.missing:
-            self.problems.append("%s is missing: this model needs all its parts in one folder" % os.path.basename(p))
+        for p in self.m.missing if not (lookup and self.table_elsewhere()) else []:
+            self.problems.append("%s is missing: this model needs all its parts in one folder" % os.path.basename(p) +
+                                 (" (its one tensor is the lookup table: G9_PLE or ruby library --lookup may name another copy)" if self.table_elsewhere() else ""))
         total = self.m.meta.get("split.count", 1)
         for f in self.m.files:
             filename = os.path.basename(f.path)
@@ -49,6 +51,12 @@ class Loaded:
                 len(gaps), clean(gaps[0][0], 60), gaps[0][1], gaps[0][2]))
         if head:
             self.head, self.head_note = fit.find_head(self.m, self.c)
+
+    def table_elsewhere(self):
+        """the engine's rule (GGUFFile::open): a Qwen4 split model may lack a part when its one tensor is the n-gram table."""
+        want = self.m.meta.get("split.tensors.count")
+        return (self.m.arch == "qwen4exp" and bool(self.m.missing) and type(want) is int
+                and want - len(self.m.tensors) == 1 and fit.PLE not in self.m.by_name)
 
     @property
     def mtp(self):

@@ -152,7 +152,7 @@ class Console(http.server.BaseHTTPRequestHandler):
         if self.path == "/ruby/v1/plan":
             from .plan224 import plan
             try:
-                if (not isinstance(body.get("cards"), list) or not 1 <= len(body["cards"]) <= 2 or
+                if (not isinstance(body.get("cards"), list) or not 1 <= len(body["cards"]) <= 8 or
                         any(type(x) not in (int, float) or not 0 < x <= 512 for x in body["cards"])):
                     raise ValueError
                 if "registered" in body:
@@ -233,6 +233,6 @@ def start(router, inference, handler, port, *, read=None, simulated=False):
     srv.admin = handler.models_admin_key if handler.models_admin_enabled else None
     srv.monitor = Monitor(router, **({"read": read} if read else {}))
     srv.source = "simulation" if simulated else "router"
-    srv.version = os.getenv("RUBY_VERSION", "2.2.4")
+    srv.version = os.getenv("RUBY_VERSION", "2.2.5")
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv

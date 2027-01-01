@@ -1,6 +1,6 @@
 # Session-scoped prompt reuse
 
-Ruby reuses the longest matching prompt on its own, for every client; you need nothing on this page for that. This is for a server that several people share: requests with a session header never reuse, or reveal by their timing, another session's prompt. It costs reuse between sessions, so leave it off for a single user. No switch: it applies to requests that send the header. It does not work through `ruby serve`, whose model servers have no key.
+Ruby reuses the longest matching prompt on its own, for every client; you need nothing on this page for that. This is for a server that several people share: requests with a session header never reuse, or reveal by their timing, another session's prompt. It costs reuse between sessions, so leave it off for a single user. No switch: it applies to requests that send the header. Behind `ruby serve`, start the router with `RUBY_BACKEND_KEY=1` so the model servers get a key and the router forwards it.
 
 On a server with API authentication, send the same secret session header and public routing key on each Chat Completions or Responses request. Generate a fresh random 32-byte secret per tenant/session, protect it like a bearer credential, and use TLS or a trusted local transport. A gateway must strip untrusted session headers before supplying its own. Sharing both credentials grants the same scope. A session is a capability, not a verified account id.
 

@@ -119,13 +119,15 @@ def entry(R, rb, mdir, cards, name, e):
                 e[key] = None
                 if key == "mtp_head":
                     del e[key]
+                    if e.get("mtp_file") == f:   # `library register --mtp-head` writes both; the launch reads this one
+                        del e["mtp_file"]
                 e["files"] = [x for x in e.get("files", []) if x != f]
             R.fix("%s: serve it without %s" % (name, f), drop)
     if e.get("type", "chat") != "chat":
         R.add(who, "ok", "%s model %s" % (e["type"], e["file"]))
         return
     try:
-        L = planner.Loaded(p)
+        L = planner.Loaded(p, lookup=(e.get("env") or {}).get("G9_PLE"))
         L.need_chat()
     except KitError as x:
         R.add(who, "FAIL", str(x))

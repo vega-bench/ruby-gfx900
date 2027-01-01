@@ -45,7 +45,7 @@ struct FlintSpec {
         }
         if (best < mn) return 0;
         int c = 0;
-        while (c < dmax && at + 1 + c < n) { out[c] = h[at + 1 + c]; ++c; }
+        while (c < dmax && at + 1 + c < n && h[at + 1 + c] >= 0) { out[c] = h[at + 1 + c]; ++c; }   // < 0: a picture's row, not a token
         return c;
     }
     double rate() const { return (ok + 1.4) / (tri + 2.0); }   // the chance a copied token comes true (prior 0.7)

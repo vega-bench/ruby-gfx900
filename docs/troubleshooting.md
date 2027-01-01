@@ -122,8 +122,9 @@ Ruby has no CPU or system RAM offload: the weights, the KV cache and the work bu
 
 **`config: unsupported architecture X`** or **`g9-server: unsupported architecture`**
 
-- Cause: the file is not Qwen3.8-27B (`qwen35`) or Inkling 2 Mini (`inkling2`). Ruby v1.0 runs only these two
-  architectures and their fine-tunes.
+- Cause: the file is not one of the architectures Ruby runs: Qwen3.8-27B and Qwen3.5 (`qwen35`), Qwen4-35B-A3B, Inkling 2
+  Mini (`inkling2`), [Muse Glimmer](muse-glimmer.md), [NemoChonk](../models/nemochonk/README.md), [Nemotron Cascade-3](../models/nemotron-cascade3/README.md), [Gemma 4 26B-A4B](../models/gemma4/README.md) (`gemma4`) and Flint, with their fine-tunes. Clef-2 starts with `--clef`, and embedding or reranker models with
+  `--embed` / `--rerank`.
 - Fix: check with `g9-info MODEL.gguf`; its second line names the architecture. For other models, use llama.cpp.
   You can ask for a model with a model request issue.
 

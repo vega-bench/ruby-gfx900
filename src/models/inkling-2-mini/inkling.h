@@ -28,6 +28,7 @@ struct InkOptions {
     // independent sequences (1 .. 8), each with its own conv states and KV cache of n_ctx rows (use_slot); decode_batch
     // decodes up to 8 of them in one step
     int n_slots = 1;
+    int n_verify = 0;     // most tokens of one verify_seq (0: off, at most 8)
 };
 
 // G9_INK_KV=q8_0: the q8_0 KV cache without --kv (g9-kld, scripts); read by the constructor and fit_ink
@@ -60,6 +61,12 @@ public:
     // the step struct; the MoE runs the decode kernels a column (per-column arithmetic of decode), the dense matvecs and
     // norms their multi-token kernels (sums in another order: G9 KL check, g9-inkbatch-test).
     const float * decode_batch(const int * slots, const int * toks, int B);
+    // T (2 .. n_verify) tokens of the current sequence in one step, through decode_batch's kernels: a logits row a token
+    // (topk_rows / logits_to_host(out, t) read them). verify_keep(n): the sequence keeps the first n (1 .. T) of them; the
+    // conv states go back to those n inputs (kept before the step, with each conv's rows), the cache rows past them are
+    // written again by the next tokens.
+    const float * verify_seq(const int * toks, int T);
+    void verify_keep(int n);
     // the K (1 .. 64) largest logits of each row 0 .. B - 1 of the last decode_batch, one sync: ids / vals [B][K]
     void topk_rows(int B, int K, int32_t * ids, float * vals);
     // nt <= n_ubatch tokens at n_past ..: device logits, softcapped, of the last token, or (all) of each token
@@ -98,6 +105,14 @@ private:
     int S_ = 1, slot_ = 0;     // slots, the current one
     std::vector<int> npast_;  // each slot's n_past (npast_[slot_] stale while slot_ is current: n_past_)
     size_t convn_ = 0;        // floats of one slot's conv state (every visit the same)
+    bool seq_ = false;        // verify_seq running: bat_ with the columns one sequence (convs in order, one slot)
+    int C_ = 1, vt_ = 0;      // columns a step can have (max(n_slots, n_verify)); tokens of the last verify_seq
+    DevBuf cbak_;             // verify_seq: every visit's conv state before the step
+    DevBuf chist_;            // verify_seq: each conv's input rows of the step
+    struct SeqConv { size_t off; float * st; int C; };
+    std::vector<SeqConv> sconv_;
+    size_t chist_n_ = 0;
+    void seq_note(const float * x, float * st, int C);   // keeps x ([T][C]) for verify_keep
     bool bat_ = false;        // decode_batch running: kernels take their slot and position from step_ (column t)
     void layer(int vi, const float * const * msgs);
     const float * const * img_rows_ = nullptr;   // forward_rows: this chunk's image rows (null: text only)

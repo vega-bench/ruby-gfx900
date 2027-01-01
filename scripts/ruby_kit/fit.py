@@ -1,7 +1,7 @@
 """The engine's VRAM fit check in Python, from a GGUF's header alone: no GPU, no engine binary, no estimate from file size.
 
 A line-by-line port of src/core/fit.cpp (fit_qwen_est, fit_ink, fit_flint, fit_glimmer_est, the layer split of fit_qwen_ctx),
-Cascade::fit and NemoChonk::fit (src/models),
+Cascade::fit, NemoChonk::fit and Gemma4::fit (src/models),
 with the layouts of src/core/repack.cpp and pick_layout (src/kernels/mv.hip), at the engine's default settings. When one of
 those changes, this must change with it: tests/kit_parity.py compares the two on real files.
 """
@@ -21,7 +21,7 @@ ROW = {"Q4_K", "Q5_K", "IQ4_XS", "Q6_K", "IQ4_NL", "Q3_K", "IQ3_S", "Q1_0", "Q2_
 PREFILL = {"F32", "F16", "BF16", "Q8_0", "Q4_0", "Q4_1", "Q5_0", "Q5_1", "IQ4_NL", "IQ4_XS", "Q2_K", "Q3_K", "Q4_K", "Q5_K",
            "Q6_K", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ1_S", "IQ1_M"}
 FAMILY = {"qwen35": "qwen", "qwen35moe": "qwen", "qwen4exp": "qwen", "inkling2": "inkling", "inkling2_loop": "inkling",
-          "flint": "flint", "muse-glimmer": "glimmer", "nemotron_h_moe": "cascade", "nemochonk": "chonk"}
+          "flint": "flint", "muse-glimmer": "glimmer", "nemotron_h_moe": "cascade", "nemochonk": "chonk", "gemma4": "gemma4"}
 PLE = "per_layer_token_embd.weight"
 
 
@@ -123,7 +123,7 @@ def config(m):
     c.family, c.n_ctx_train = fam, m.dim(".context_length")
     c.E = m.dim(".embedding_length")
     m.tensor("token_embd.weight")
-    {"qwen": _qwen, "inkling": _inkling, "flint": _flint, "glimmer": _glimmer, "cascade": _cascade, "chonk": _chonk}[fam](m, c)
+    {"qwen": _qwen, "inkling": _inkling, "flint": _flint, "glimmer": _glimmer, "cascade": _cascade, "chonk": _chonk, "gemma4": _gemma4}[fam](m, c)
     return c
 
 
@@ -219,7 +219,7 @@ def _glimmer(m, c):
     else:
         c.swa = [i % 4 < 3 for i in range(c.n_layer)]
     c.n_vocab = m.tensor("token_embd.weight").ne[1]
-    c.has_mtp, c.slots_max, c.kv_q8, c.can_split = False, 1, False, False
+    c.has_mtp, c.slots_max, c.kv_q8, c.can_split = False, 8, True, False
 
 
 def _cascade(m, c):
@@ -249,6 +249,19 @@ def _chonk(m, c):
     c.has_mtp, c.slots_max, c.kv_q8, c.can_split = bool(c.nextn) and not c.draft_only, 1, False, False
 
 
+def _gemma4(m, c):
+    """load_gemma4_config: the model with experts only."""
+    if m.get(".embedding_length_per_layer_input", 0) or m.get(".attention.shared_kv_layers", 0) or not m.get(".expert_count", 0):
+        raise Unsupported("a Gemma 4 model other than 26B-A4B")
+    c.n_layer, c.n_vocab = m.dim(".block_count", most=256), m.tensor("token_embd.weight").ne[1]
+    c.H, c.D, c.DS = m.dim(".attention.head_count", most=64), m.dim(".attention.key_length", most=512), m.dim(".attention.key_length_swa", most=512)
+    c.n_swa, c.n_expert, c.n_expert_used = m.dim(".attention.sliding_window"), m.dim(".expert_count", most=1024), m.dim(".expert_used_count", most=32)
+    c.X, c.F = m.dim(".expert_feed_forward_length"), max(m.array(".feed_forward_length", c.n_layer))
+    c.swa = [bool(x) for x in m.array(".attention.sliding_window_pattern", c.n_layer)]
+    c.kv_heads = m.array(".attention.head_count_kv", c.n_layer)
+    c.has_mtp, c.slots_max, c.kv_q8, c.can_split = False, 1, False, False
+
+
 # -------------------------------------------------------------------------------------------------------------------- plans
 
 class Plan:
@@ -274,16 +287,21 @@ class Plan:
         return (self.per_token_all + slots * self.per_token) / 1024
 
 
-def plan(m, c, kv="f16", slots=1, mtp=True, head=None, kv_host=False):
-    """one card's plan, as g9-server makes it. mtp: the head is loaded (built in, or head: a separate MTP GGUF's Model)."""
+def plan(m, c, kv="f16", slots=1, mtp=True, head=None, kv_host=False, ckpt=None):
+    """one card's plan, as g9-server makes it. mtp: the head is loaded (built in, or head: a separate MTP GGUF's Model).
+    ckpt: checkpoints a slot on the card (None: the server's number for one card; a split keeps them in system memory, 0)."""
     q8 = kv == "q8_0" and c.kv_q8
     if c.family == "qwen":
-        return qwen_part(m, c, kv, max(1, 4 // slots), mtp and (c.has_mtp or head is not None), head, 0, c.n_layer, True, slots, kv_host)
+        return qwen_part(m, c, kv, max(1, 4 // slots) if ckpt is None else ckpt, mtp and (c.has_mtp or head is not None), head, 0, c.n_layer, True, slots, kv_host)
     if c.family == "inkling":
         return _ink_plan(m, c, q8, max(1, 4 // slots) if slots > 1 else 4)
     if c.family == "chonk":
         return _chonk_plan(m, c, head if mtp else None)
-    return {"flint": _flint_plan, "glimmer": _glimmer_plan, "cascade": _cascade_plan}[c.family](m, c)
+    if c.family == "glimmer":
+        return _glimmer_plan(m, c, q8, slots)
+    if c.family == "gemma4":
+        return _gemma4_plan(m, c, head if mtp else None)
+    return {"flint": _flint_plan, "cascade": _cascade_plan}[c.family](m, c)
 
 
 def qwen_part(m, c, q8, ckpt, mtp, head, lo, hi, home, slots=1, kv_host=False):
@@ -393,7 +411,7 @@ def _cascade_plan(m, c):
     p = Plan()
     p.weights = sum(_pad(t.nbytes) if gguf.TYPES[t.type][0] == "F32" or t.name == "token_embd.weight" else mat_bytes(t) for t in m.tensors)
     p.per_token, p.per_slot = 6 * 512 * 2, 23 * (4096 * 128 + 6144 * 3) * 4
-    p.fixed = 56 * MB + SPARE
+    p.fixed = (212 + 42) * MB + SPARE
     return p
 
 
@@ -424,13 +442,17 @@ def _chonk_width(c):
 
 def _chonk_plan(m, c, head):
     """NemoChonk::fit: the trunk, the batched prompt pass (Impl::batch_bytes) and, with a head, its buffers and the pair pass."""
-    p, B, n, top = Plan(), 64, _chonk_width(c), c.n_expert_used
+    p, B, S, n, top = Plan(), 64, 64, _chonk_width(c), c.n_expert_used   # Impl::small_chunk, Impl::sparse_rows
     q8 = lambda v: (v + 31) // 32 * 36
     p.weights, p.per_slot, scratch, cache = _chonk_part(m, c)
-    p.per_token = cache + B * 4
-    rows, d = B * top, head is not None
-    floats = ((B + 1) * c.E if d else 0) + B * (10 * n + 3 * c.E + top + c.H * ((c.IT + 31) // 32) * (c.D + 2)) + rows * (2 * c.latent + c.ff)
-    ints = 3 * rows + 3 * c.n_expert + 1 + 4 * rows + B * c.IT
+    p.per_token = cache + S * 4
+    rows, d = B * top + (7 * c.n_expert if B > S else 0), head is not None
+    q = c.H * c.D   # Impl::batch_widths
+    work = sum((w + 63) // 64 * 64 for w in (
+        c.E, c.E, max(c.E, c.G * 128, q, c.ff), max(c.E, 3 * c.G * 128, c.D, c.n_expert), max(2 * c.E, 3 * c.G * 64, c.D, c.latent),
+        max(c.E, c.G, c.ID), max(3 * c.G, q, c.D), max(c.G * 64, c.IH, c.D), max(c.G * (4 * 128 + 3 * 64), c.IH * c.ID, c.ID), c.G * 64))
+    floats = ((B + 1) * c.E if d else 0) + B * (work + 3 * c.E + top) + S * c.H * ((c.IT + 31) // 32) * (c.D + 2) + S * top * c.latent + rows * (c.latent + c.ff)
+    ints = 3 * B * top + 3 * c.n_expert + 1 + 5 * rows + S * c.IT
     p.fixed = scratch + (floats + ints) * 4 + rows * q8((max(c.latent, c.ff) + 31) // 32 * 32) + 2 * SPARE
     if d:
         hw, hs, hx, hc = _chonk_part(head, config(head))
@@ -440,17 +462,69 @@ def _chonk_plan(m, c, head):
     return p
 
 
-def _glimmer_plan(m, c):
+def _gemma4_plan(m, c, head):
+    """Gemma4::fit: Scratch's and, with a drafter, Drafter::scratch's pieces, each rounded up to 256 bytes."""
+    C, FEW, NARROW, PAD, TOP, EXP = 1024, 8, 16, 8, c.n_expert_used, c.n_expert
+    q8 = lambda n: n // 32 * 36
+    size = lambda parts: sum((int(b) + 255) // 256 * 256 for b in parts)
+    router = lambda n: ".ffn_gate_inp." in n
+    weigh = lambda ts, skip: sum(mat_bytes(t) if t.n_dims >= 2 and not router(t.name) else _f32(t) for t in ts if t.name not in skip)
+    p, E, V, X, F = Plan(), c.E, c.n_vocab, c.X, c.F
+    kw = [h * (c.DS if s else c.D) for h, s in zip(c.kv_heads, c.swa)]
+    Q, K, P = c.H * max(c.D, c.DS), max(kw), C * TOP + EXP * (PAD - 1)
+    p.weights = weigh(m.tensors, ("rope_freqs.weight",) + (("token_embd.weight",) if "output.weight" in m.by_name else ()))
+    p.per_token = sum((w + 64) * 4 for w, s in zip(kw, c.swa) if not s)
+    p.per_slot = sum(w * 4 for w, s in zip(kw, c.swa) if s) * (c.n_swa + 64)
+    top = FEW * ((V + 4095) // 4096 + 2) * 64 * 4
+    p.fixed = size([FEW * V * 4, NARROW * E * 4, top, top] + [C * E * 4] * 5 + [C * q8(E)] * 2 + [C * Q * 4] * 3 + [C * K * 4] * 2 +
+                   [NARROW * c.H * max(16 * (256 + 64), 256 * (512 + 64)) * 4] + [C * F * 4] * 3 +
+                   [C * q8(max(E, Q, F)), P * 2 * X * 4, P * q8(X), P * E * 4, P * q8(E), C * EXP * 4] + [C * TOP * 4] * 3 + [P * 4, P * 8, P * 8, 12]) + 2 * SPARE
+    if head is not None:
+        e, ff = head.dim(".embedding_length"), head.dim(".feed_forward_length")
+        p.weights += weigh(head.tensors, ("rope_freqs.weight",))
+        p.fixed += size([2 * E * 4] + [e * 4] * 3 + [Q * 4] * 2 + [ff * 4] * 2 + [e * 4, V * 4, q8(2 * E), q8(e), q8(max(Q, ff))])
+    return p
+
+
+def glimmer_lm_split(m, c):
+    """glimmer_ts_lm_on: G9_GL_TS_LM=1 cuts output.weight over both cards of the tensor split."""
+    return os.environ.get("G9_GL_TS_LM", "0") not in ("", "0") and "output.weight" in m.by_name and c.n_vocab % 2 == 0
+
+
+GLIMMER_CUT = {"attn_q.weight": 1, "attn_gate.weight": 1, "attn_k.weight": 1, "attn_v.weight": 1, "attn_output.weight": 0,
+               "ffn_gate.weight": 1, "ffn_up.weight": 1, "ffn_down.weight": 0}    # glimmer_ts_slice: the dimension halved
+
+
+def _glimmer_plan(m, c, q8=False, slots=1, rank=-1, lm_split=False):
+    """fit_glimmer_est, and fit_glimmer_ctx's wide pass for several slots. rank: a card of the tensor split, -1 one card."""
     p = Plan()
-    tied = "output.weight" not in m.by_name
-    p.weights = sum(mat_bytes(t) for t in m.tensors if t.name != "token_embd.weight" or tied)
-    E, F, HQ, HK, T, row = c.E, c.F, c.H * c.D, c.HK * c.D, 512, c.HK * c.D * 4
+    tied, two = "output.weight" not in m.by_name, rank >= 0
+    for t in m.tensors:
+        if t.name == "token_embd.weight" and (not tied or rank == 1) or t.name == "output.weight" and rank == 1 and not lm_split:
+            continue
+        side = None
+        if two:
+            side = GLIMMER_CUT.get(t.name.split(".", 2)[2]) if block(t.name) >= 0 else 1 if t.name == "output.weight" and lm_split else None
+        if side is not None:
+            t = copy(t)
+            t.ne = [n // 2 if i == side else n for i, n in enumerate(t.ne)]
+        p.weights += mat_bytes(t)
+    H, HKN, F = (x // 2 if two else x for x in (c.H, c.HK, c.F))
+    E, HQ, HK, T = c.E, H * c.D, HKN * c.D, 512
+    row = 2 * HKN * 136 if q8 else HK * 4
+    vocab = c.n_vocab // 2 if lm_split and two else 0 if rank == 1 else c.n_vocab
     ns = sum(c.swa)
     p.per_token = (c.n_layer - ns) * row
     p.per_slot = ns * (c.n_swa + T) * row + c.n_swa * row
     big = max(2 * F * E, (2 * HQ + 2 * HK) * E)
-    p.fixed = (T * (4 * E * 4 + max(E, F) // 32 * 36 + 3 * HQ * 4 + 2 * HK * 4 + 2 * F * 4) + 24 * c.n_vocab * 4 +
+    p.fixed = (T * (4 * E * 4 + max(E, F) // 32 * 36 + 3 * HQ * 4 + 2 * HK * 4 + 2 * F * 4) + 24 * vocab * 4 +
                1024 * 16 * 130 * 4 + 256 * MB + 2 * (big * 3 // 2) + SPARE + MISC)
+    if any(block(t.name) >= 0 and gguf.TYPES[t.type][0] in ("Q4_K", "Q5_K") for t in m.tensors):    # G9_MMQ_Q4V
+        p.fixed += big * 3 // 4
+        if not two:    # G9_MMQ_Q4S: 16 fp32 columns a row, a layer and in the two slots
+            p.fixed += (c.n_layer + 2) * (2 * F + 2 * HQ + 2 * HK + E) * 64
+    if slots > 1:    # up to 64 columns a pass: 40 more rows of logits and attention partials
+        p.fixed += 40 * (vocab * 4 + H * (256 if two else 128) * (c.D + 2) * 4)
     return p
 
 
@@ -472,7 +546,9 @@ def _ts_cut(c, t):
 
 
 def tensor_plans(m, c, kv="f16", slots=1, mtp=True, head=None):
-    """both cards of G9_TSPLIT on the dense Qwen model (fit_qwen_est's ts_rank): half of what is cut, the head on the first."""
+    """both cards of G9_TSPLIT, the dense Qwen model (fit_qwen_est's ts_rank) or Glimmer: half of what is cut, the head on the first."""
+    if c.family == "glimmer":
+        return [_glimmer_plan(m, c, kv == "q8_0", slots, r, glimmer_lm_split(m, c)) for r in (0, 1)]
     if c.family != "qwen" or c.moe:
         raise Unsupported("the tensor split plan covers the dense Qwen model")
     rank = copy(c)
@@ -492,7 +568,7 @@ def tensor_plans(m, c, kv="f16", slots=1, mtp=True, head=None):
                 t = copy(t)
                 t.ne = [n // 2 if i == side else n for i, n in enumerate(t.ne)]
             half._mat.append((t.name, block(t.name), mat_bytes(t)))
-        out.append(plan(half, rank, kv, slots, mtp, head))
+        out.append(plan(half, rank, kv, slots, mtp, head, ckpt=0))
     return out
 
 
@@ -521,19 +597,38 @@ def row_plan(m, c, kv, slots, mtp, head):
         if count % 2:
             raise Unsupported("row split needs even attention and recurrent head counts")
         setattr(rank, key, count // 2)
-    p = plan(m, rank, kv, slots, mtp, head)
+    p = plan(m, rank, kv, slots, mtp, head, ckpt=0)
     for t in m.tensors:
-        il = block(t.name)
-        if t.name == "output.weight" or 0 <= il < c.n_layer and "_exps.weight" in t.name:
-            p.weights -= mat_bytes(t) // 2
+        if block(t.name) >= c.n_layer and (not mtp or head is not None):
+            continue
+        side = _rs_cut(c, t)
+        if side is not None:
+            half = copy(t)
+            half.ne = [n // 2 if i == side else n for i, n in enumerate(t.ne)]
+            p.weights -= mat_bytes(t) - mat_bytes(half)
     return p
+
+
+def _rs_cut(c, t):
+    """tsplit_cut.h's rs_cut: which side of a Qwen4 tensor the row split halves, as _ts_cut. The MTP block keeps whole experts."""
+    if t.name == "output.weight":
+        return 1
+    il = block(t.name)
+    if il < 0:
+        return None
+    n = t.name.split(".", 2)[2]
+    if n in ("attn_q.weight", "attn_k.weight", "attn_v.weight"):
+        return 1
+    if il >= c.n_layer or n in ("attn_output.weight", "ssm_out.weight"):
+        return None
+    return 1 if n in ("ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight") else _ts_cut(c, t) if n.startswith(("attn_", "ssm_")) else None
 
 
 # ----------------------------------------------------------------------------------------- heads, kernels, what a file is
 
 def find_head(m, c):
     """the separate MTP head g9-server would load from the model's folder: (Model or None, note)."""
-    if c.family not in ("qwen", "chonk"):
+    if c.family not in ("qwen", "chonk", "gemma4"):
         return None, ""
     d, ok, notes = os.path.dirname(os.path.abspath(m.path)), [], []
     try:
@@ -563,6 +658,9 @@ def find_head(m, c):
 def head_mismatch(h, m, c):
     if h.missing or h.short:
         return "its GGUF is incomplete"
+    if c.family == "gemma4":   # a model of its own (arch gemma4-assistant), not a block of the trunk
+        same = h.arch == "gemma4-assistant" and h.get(".embedding_length_out", -1) == c.E and h.tensor("token_embd.weight").ne[1] == c.n_vocab
+        return "" if same else "it is not a drafter for this model's shape"
     if h.arch != m.arch:
         return "it is for %s, the model is %s" % (h.arch or "?", m.arch)
     if h.get(".embedding_length", -1) != c.E:
@@ -641,6 +739,8 @@ def kind(m):
     if m.arch in ("qwen35", "qwen35moe", "qwen4exp", "nemochonk") and "blk.0.attn_norm.weight" not in m.by_name and \
             not any(t.name.startswith("blk.0.") for t in m.tensors) and any(".nextn." in t.name for t in m.tensors):
         return "mtp-head", "a separate MTP head: put it next to its model (g9-server loads mtp-*.gguf from there)"
+    if m.arch == "gemma4-assistant":
+        return "mtp-head", "a Gemma 4 drafter: put it next to its model (g9-server loads mtp-*.gguf from there)"
     if m.arch in FAMILY:
         return "chat", "a chat model of a kind Ruby runs"
     if m.arch == "clef2":

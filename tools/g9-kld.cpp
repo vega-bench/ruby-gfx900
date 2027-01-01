@@ -13,6 +13,7 @@
 #include "glimmer.h"
 #include "nemochonk.h"
 #include "cascade.h"
+#include "gemma4.h"
 #include "fit.h"
 #include <memory>
 #include "device.h"
@@ -62,6 +63,8 @@ static int run(int argc, char ** argv) {
     std::unique_ptr<Glimmer> gm;
     std::unique_ptr<NemoChonk> nm;
     std::unique_ptr<Cascade> cm;
+    std::unique_ptr<Gemma4> g4;
+    bool lead = false;
     if (mc.arch == Arch::FLINT) {
         FlintOptions o; o.n_ctx = (int) n_ctx; o.all_logits = true;   // --prefill: chunks of G9_FLINT_UB (1024) tokens through Flint::forward
         if (getenv("G9_FLINT_UB")) o.n_ubatch = atoi(getenv("G9_FLINT_UB"));
@@ -82,6 +85,10 @@ static int run(int argc, char ** argv) {
         if (o.n_ctx < (int) n_ctx) throw std::runtime_error("the base's chunks of " + std::to_string(n_ctx) + " tokens exceed the model's context " + std::to_string(o.n_ctx));
         nm.reset(new NemoChonk(f, mc.nemo, o));
         printf("nemochonk: %d card%s, %s KV cache, prefill chunk %d\n", nm->n_cards(), nm->n_cards() > 1 ? "s" : "", fit_nemo_kv_name(o.kv_type), o.n_ubatch);
+    } else if (mc.arch == Arch::GEMMA4) {
+        if (pf) { lead = true; pf = false; }
+        try { g4 = std::make_unique<Gemma4>(f, mc.gemma, (int) n_ctx); }
+        catch (const std::exception & e) { fprintf(stderr, "g9-kld: %s\n", e.what()); return 1; }
     } else if (Cascade::matches(mc)) {
         if (pf) { fprintf(stderr, "g9-kld: Cascade-3 only supports sequential scoring\n"); return 2; }
         cm = std::make_unique<Cascade>(f, (int) n_ctx);
@@ -92,7 +99,7 @@ static int run(int argc, char ** argv) {
         if (getenv("G9_INK_UB")) o.n_ubatch = atoi(getenv("G9_INK_UB"));
         im.reset(new Inkling(f, mc.ink, o));
     }
-    const int m_vocab = nm ? nm->n_vocab() : cm ? cm->n_vocab() : fm ? fm->n_vocab() : gm ? gm->n_vocab() : qm ? qm->n_vocab() : im->n_vocab();
+    const int m_vocab = nm ? nm->n_vocab() : cm ? cm->n_vocab() : g4 ? g4->n_vocab() : fm ? fm->n_vocab() : gm ? gm->n_vocab() : qm ? qm->n_vocab() : im->n_vocab();
     if (m_vocab != n_vocab) { fprintf(stderr, "vocab %d vs base %d\n", m_vocab, n_vocab); return 1; }
     printf("kld: %s vs %s\n  n_ctx %u, %d chunks (running %d), vocab %d, add_bos %d, scored %d per chunk (from position %d)\n", argv[1], argv[2],
            n_ctx, n_chunk, std::min(n_chunk, max_chunks), n_vocab, add_bos, nscore, first);
@@ -106,7 +113,7 @@ static int run(int argc, char ** argv) {
     for (int ch = 0; ch < std::min(n_chunk, max_chunks); ++ch) {
         in.read((char *) base.data(), base.size() * 2);
         if (!in) { fprintf(stderr, "short read at chunk %d\n", ch); return 1; }
-        if (nm) nm->reset(); else if (cm) cm->reset(); else if (fm) fm->reset(); else if (gm) gm->reset(); else if (qm) qm->reset(); else im->reset();
+        if (nm) nm->reset(); else if (cm) cm->reset(); else if (g4) g4->reset(); else if (fm) fm->reset(); else if (gm) gm->reset(); else if (qm) qm->reset(); else im->reset();
         const int32_t * tk = tokens.data() + (size_t) ch * n_ctx;
         double c_kld = 0; long c_same = 0;
         if (pf) {
@@ -136,12 +143,19 @@ static int run(int argc, char ** argv) {
                         if (j0 + t >= off) im->logits_to_host(all.data() + (size_t) (j0 + t - off) * n_vocab, t);
                 }
         }
-        for (int j = 0; j < (int) n_ctx - 1; ++j) {
+        int j0 = 0;
+        if (lead && g4) {
+            std::vector<int32_t> pin(tk, tk + first);
+            if (add_bos) pin[0] = bos;
+            for (; j0 < first; j0 += std::min(Gemma4::chunk, first - j0))
+                g4->read(&pin[j0], std::min(Gemma4::chunk, first - j0), false);
+        }
+        for (int j = j0; j < (int) n_ctx - 1; ++j) {
             const int tok = (j == 0 && add_bos) ? bos : tk[j];
-            if (!pf) { if (nm) nm->decode(tok); else if (cm) cm->decode(tok); else if (fm) fm->decode(tok); else if (gm) gm->decode(tok); else if (qm) qm->decode(tok); else im->decode(tok); }
+            if (!pf) { if (nm) nm->decode(tok); else if (cm) cm->decode(tok); else if (g4) g4->decode(tok); else if (fm) fm->decode(tok); else if (gm) gm->decode(tok); else if (qm) qm->decode(tok); else im->decode(tok); }
             if (j < first) continue;
             if (pf) memcpy(lg.data(), all.data() + (size_t) (j - off) * n_vocab, (size_t) n_vocab * 4);
-            else if (nm) nm->logits_to_host(lg.data()); else if (cm) cm->logits_to_host(lg.data()); else if (fm) fm->logits_to_host(lg.data()); else if (gm) gm->logits_to_host(lg.data()); else if (qm) qm->logits_to_host(lg.data()); else im->logits_to_host(lg.data());
+            else if (nm) nm->logits_to_host(lg.data()); else if (cm) cm->logits_to_host(lg.data()); else if (g4) g4->logits_to_host(lg.data()); else if (fm) fm->logits_to_host(lg.data()); else if (gm) gm->logits_to_host(lg.data()); else if (qm) qm->logits_to_host(lg.data()); else im->logits_to_host(lg.data());
             const uint16_t * bp = base.data() + (size_t) (j - first) * nv;
             float scale, minlp;
             memcpy(&scale, bp, 4); memcpy(&minlp, bp + 2, 4);

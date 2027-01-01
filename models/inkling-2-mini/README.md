@@ -2,7 +2,7 @@
 
 [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF), file `Inkling-2-Mini-UD-Q4_K_XL.gguf`.
 Text and still images, up to 8 requests at once (`SLOTS=8`). For images, download `mmproj-BF16.gguf` from the same page
-and set `MMPROJ` (`--mmproj`). There is no MTP for this model.
+and set `MMPROJ` (`--mmproj`). There is no MTP for this model. With one chat, g9-server copies draft tokens from the context when the reply repeats it (rewrites, proofreading, code edits); `G9_INK_SPEC=0` turns that off.
 
 The code is in [src/models/inkling-2-mini](../../src/models/inkling-2-mini): `inkling.hip` holds the depth attention
 residuals, the short convs with state, the relative-bias attention with a sink logit, the sigmoid-routed MoE and

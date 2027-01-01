@@ -103,6 +103,21 @@ struct KeepAlive {
     ~KeepAlive() { stop(); }
 };
 
+// A template without a parser: all of the text is the content. Text that is not whole, valid UTF-8 still goes through the parser,
+// which leaves out a cut character and puts U+FFFD for a broken one (a raw one would end the stream's JSON).
+inline common_chat_msg content_only_parse(const std::string & text, bool partial, const common_chat_parser_params & pp) {
+    for (size_t i = 0; i < text.size();) {
+        if ((unsigned char) text[i] < 0x80) { ++i; continue; }
+        const auto r = common_parse_utf8_codepoint(text, i);
+        if (r.status != utf8_parse_result::SUCCESS) return common_chat_parse(common_chat_input(text), partial, pp);
+        i += r.bytes_consumed;
+    }
+    common_chat_msg m;
+    m.role = "assistant";
+    m.content = pp.generation_prompt.text + text;
+    return m;
+}
+
 struct StreamGuard {
     common_chat_msg prev;       // what the client has
     bool warned = false;

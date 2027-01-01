@@ -4,10 +4,11 @@
 #include <vector>
 #include <cstdint>
 #include "gguf_file.h"
+#include "gemma4_config.h"
 
 namespace g9 {
 
-enum class Arch { QWEN35, INKLING, GLIMMER, FLINT, NEMOCHONK, NEMOTRON };   // NEMOTRON: Nemotron-Labs-Cascade-3-30B-A3B
+enum class Arch { QWEN35, INKLING, GLIMMER, FLINT, NEMOCHONK, NEMOTRON, GEMMA4 };   // NEMOTRON: Nemotron-Labs-Cascade-3-30B-A3B
 
 // Qwen3.8 dense hybrid (arch "qwen35"): gated-delta-net layers + full attention every N, optional MTP (nextn) blocks.
 // Its MoE variant (arch "qwen35moe", Qwen3.6-35B-A3B): the same blocks, every FFN a routed MoE plus a shared expert.
@@ -162,6 +163,7 @@ struct ModelConfig {
     GlimmerConfig glim;
     FlintConfig flint;
     NemoChonkConfig nemo;
+    Gemma4Config gemma;
     std::string summary() const;
 };
 

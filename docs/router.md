@@ -9,12 +9,21 @@ model's server crashes. All of them are environment variables, and you can use e
 | `RUBY_ADMISSION_QUEUE_LIMIT` | 64 | Waiting requests for each model. More get HTTP 429 |
 | `RUBY_SWITCH_DRAIN_TIMEOUT` | 60 | Seconds a switch waits for running requests before it gives up and stays on the old model |
 | `RUBY_AUTO_RESTART` | see below | `1`: the next request starts a crashed model again, with a growing pause. After three failures in a row it stops trying |
+| `RUBY_BACKEND_KEY` | off | `1`: give each model server a private API key (written to `<RUBY_LOG_DIR>/.backend-key`, mode 0600; never in argv or logs) and send it on every backend request. Clients still authenticate to the router with its key. Enables keyed backends behind `ruby serve`: `X-Ruby-Session` prompt cache, Responses history/compaction, and the model list/snapshots endpoints. |
+| `RUBY_BACKEND_API_KEY` | random | With `RUBY_BACKEND_KEY=1`, the private key to use instead of a random 32-byte hex key generated at router start. |
 
 - **Waiting requests** move up one step every five seconds, so an old request is never passed over for good.
 - **Switching** keeps both models loaded if they fit. If they don't, the old one finishes its requests first. If the new one fails to load, the
   old one comes back.
 - **After a crash** Ruby never sends a request a second time, so a tool call can't run twice. Without the console, the next new request loads
   the model again, as in 2.2.3. With the console it waits for you, unless `RUBY_AUTO_RESTART=1`.
+
+- **Backend key** (`RUBY_BACKEND_KEY=1`): the router writes a private key to `<RUBY_LOG_DIR>/.backend-key` and starts the model
+  servers with `--api-key-file`; every proxied request carries `Authorization: Bearer <backend key>`. A model entry's own
+  `--api-key`/`--api-key-file` wins. `G9_RESPONSES_STATE` and `G9_RESPONSES_COMPACT` stay in the model server's environment;
+  `G9_RESPONSES_WS` is still dropped because the router has no WebSocket tunnel. Native snapshot requests
+  (`/ruby/v1/capabilities`, `/slots`, `/cache`, `/telemetry`, `/scheduler`) accept a `?model=` query at the router to pick the
+  backend; the query is not forwarded because the native handlers reject query parameters.
 
 The rest of this page is for people who build on the router.
 

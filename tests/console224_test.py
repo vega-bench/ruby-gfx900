@@ -218,6 +218,8 @@ class TestConsole(unittest.TestCase):
         self.assertEqual(self.request("plan", body=payload)[0], 403)
         bad = dict(payload, file=str(filename))
         self.assertEqual(self.request("plan", body=bad, admin=True)[0], 400)
+        for cards, status in (([16] * 3, 200), ([16] * 8, 200), ([16] * 9, 400)):   # as many as the plan takes
+            self.assertEqual(self.request("plan", body=dict(payload, cards=cards), admin=True)[0], status, cards)
         status, body = self.request("plan", body=payload, admin=True)
         self.assertEqual(status, 200, body)
         web = json.loads(body)

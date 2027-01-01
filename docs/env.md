@@ -495,6 +495,14 @@ Two and more: every split takes 2 to 8 cards. See [multi-gpu.md](multi-gpu.md). 
 | `G9_NEMO_EXP_MARGIN_MB` | `640` / `384` (`PF_SLIM=1`) / `256` (`PF_SLIM=2`) | NemoChonk-95B: overrides HBM2 margin reserved above expert pool (minimum floor `96 MiB`; `256 MiB` verified OOM-free on MI25). | Tuning HBM2 expert headroom. | tuning |
 | `G9_NEMO_HQ_HBM` | unset (off) | NemoChonk-95B: path to a higher-quant (`Q5_K`/`Q6_K`/`Q8_0`) overlay GGUF for Two-Zone Mixed-Quant HBM2 hot experts (pinned HQ Zone 0 + dynamic MXFP4 Zone 1 + cold MXFP4 GTT). Tunables: `G9_NEMO_HQ_PCT`, `G9_NEMO_HQ_EXPS`. | Mixed-quant quality boost on 95B. | experimental |
 
+## Upstream `v2.2.5` Controls (`--base-cache`, Inkling Speculation, Router)
+
+| Variable | Default | What it does | When to change | Status |
+|---|---|---|---|---|
+| `G9_BASE_CACHE_MB` | `0` (off) | Same as `--base-cache MB`: host RAM budget for keeping system prompts and tools separate from chat slots (`docs/base-prompts.md`). Companion settings: `G9_BASE_DIR` (`--base-dir`), `G9_BASE_DISK_MB` (`8192`, `--base-disk`), `G9_BASE_CARD_MB` (`0`, `--base-card`), `G9_BASE_CARD_IDLE` (`600`), `G9_BASE_RAM_IDLE` (`0`), `G9_BASE_MIN` (`1024`). | Agents with large shared system prompts/tools. | opt-in |
+| `G9_INK_SPEC` | `7` | Inkling 2 Mini (`g9-server`): max context-copied drafts checked per `verify_seq` step (`0`: off; `G9_INK_SPEC_MIN=4`, `G9_INK_SPEC_FIXED=0`). Same text bit-for-bit as single-token decode. | `0` to disable Inkling copied drafts. | default |
+| `RUBY_BACKEND_KEY` | `0` (off) | `ruby serve`: gives each backend model server a private API key and forwards it on backend requests, enabling keyed prompt cache (`X-Ruby-Session`), `G9_RESPONSES_STATE`, and `G9_RESPONSES_COMPACT` behind the router (`docs/router.md`). | `1` when using keyed features behind `ruby serve`. | opt-in |
+
 ## Kept only for A/B tests
 
 These select an older or alternative path that measured slower or equal. They stay so a regression can be bisected without a rebuild:

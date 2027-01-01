@@ -31,6 +31,7 @@ class Request:
     upstream: object = field(default=None, repr=False)
     downstream: object = field(default=None, repr=False)
     cancelled: bool = False
+    reading: bool = False   # a GET or HEAD: it reads a ready model and never waits for a slot
     queue_ms: float = None
     first_byte_ms: float = None
     first_token_ms: float = None
@@ -60,12 +61,12 @@ class Operations:
     def blocked(self, name):
         return self.transition is not None and name in self.transition
 
-    def begin(self, router, name):
+    def begin(self, router, name, reading=False):
         with router.cond:
-            req = Request(secrets.token_hex(16), name, self.generations[name], time.monotonic())
-            if self.queue_enabled:
+            req = Request(secrets.token_hex(16), name, self.generations[name], time.monotonic(), reading=reading)
+            if self.queue_enabled and not reading:
                 cap = max(1, int(router.backends[name].entry.get("slots") or 1))
-                waiting = sum(r.state == "queued" and r.model == name and not r.cancelled
+                waiting = sum(r.state == "queued" and r.model == name and not r.cancelled and not r.reading
                               for r in self.requests.values())
                 free = max(0, cap - router.backends[name].inflight)
                 if waiting >= self.queue_limit + free:
@@ -75,7 +76,7 @@ class Operations:
             return req
 
     def eligible(self, req, backend):
-        if not self.queue_enabled or req is None:
+        if not self.queue_enabled or req is None or req.reading:
             return True
         if backend.inflight >= max(1, int(backend.entry.get("slots") or 1)):
             return False
@@ -85,7 +86,7 @@ class Operations:
             return (r.priority + int((now - r.created) / AGE_STEP_S), -r.created)
 
         waiting = (r for r in self.requests.values()
-                   if r.model == req.model and r.state == "queued" and not r.cancelled)
+                   if r.model == req.model and r.state == "queued" and not r.cancelled and not r.reading)
         return max(waiting, key=rank, default=None) is req
 
     def finish(self, router, req, backend):

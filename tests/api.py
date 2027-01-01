@@ -35,6 +35,7 @@ def req(method, path, body=None, headers=None, timeout=600):
     r = c.getresponse()
     data = r.read()
     ctype = r.getheader("Content-Type", "")
+    req.headers = {k.lower(): v for k, v in r.getheaders()}   # of the last answer
     c.close()
     return r.status, ctype, data
 
@@ -370,6 +371,17 @@ def oa_schema():
     streamed, end = oai([{"role": "user", "content": SCHEMA_Q}], True, max_tokens=2048, think=True, response_format=rf)
     say(end=="stop" and valid(jload(streamed["content"]),SCHEMA) and streamed["content"]==c["content"],
         "openai.json-schema-thinking-stream", f"finish={end} bytes={len(streamed['content'])}")
+    # no grammar can be made for this one: the reply is free and must say so (2.2.4 said it in the server log only)
+    loose = {"type": "json_schema", "json_schema": {"name": "p", "schema": {"type": "object", "properties": {"a": {"type": "string", "minLength": 200000}}, "required": ["a"]}}}
+    ask = {"messages": [{"role": "user", "content": "Give me a JSON object."}], "max_tokens": 16, "temperature": 0}
+    st, _, body = req("POST", "/v1/chat/completions", dict(ask, response_format=loose))
+    named = req.headers
+    say(st == 200 and named.get("x-ruby-warning") and json.loads(body).get("warnings") == [named["x-ruby-warning"]], "openai.schema-not-enforced", f"HTTP {st} {named.get('x-ruby-warning')!r}")
+    st, _, body = req("POST", "/v1/chat/completions", dict(ask, response_format=loose, stream=True))
+    text = body.decode() if isinstance(body, bytes) else str(body)
+    say(st == 200 and '"warnings"' in text, "openai.schema-not-enforced-stream", f"HTTP {st} {text[-200:]!r}")
+    st, _, body = req("POST", "/v1/chat/completions", dict(ask, response_format=rf))
+    say(st == 200 and "warnings" not in json.loads(body) and "x-ruby-warning" not in req.headers, "openai.schema-enforced-no-warning", f"HTTP {st}")
     d, fd = oai([{"role": "user", "content": "Describe Paris in a small JSON object: three short fields."}], max_tokens=2048,
                 response_format={"type": "json_object"})
     say(fd == "stop" and isinstance(jload(d["content"]), dict), "openai.json-object", f"{fd} {d['content'][:120]!r}")

@@ -25,36 +25,42 @@ public:
     CheckpointStore(std::vector<StateRegion> regions, int n_vram, size_t host_budget);
     ~CheckpointStore();
     size_t bytes_per_checkpoint() const { return per_; }
+    // Copies to host RAM in the background from here on: a save sets the state aside on the card (one checkpoint's bytes of VRAM,
+    // under 1 ms) and a stream of its own brings it to the host while the caller goes on. False: no room, or regions on two
+    // cards; saves wait for the copy as before. Everything that touches the host bytes waits for it first.
+    bool background(size_t keep_free);
 
     // snapshot the regions as the state after `prefix` (all tokens fed so far). `ident`: what else the state depends
     // on beyond the tokens (Inkling: the image spans below the prefix, by full identity); it stays with the bytes
     // through refresh, host spill and eviction. A checkpoint is the same one only if prefix and ident both match.
-    void save(const std::vector<int32_t> & prefix, hipStream_t s, const std::string & ident = {}, bool before_tail = false);
+    // keep: a place other conversations start from; the newest KEEP of these give way last.
+    static constexpr int KEEP = 2;
+    void save(const std::vector<int32_t> & prefix, hipStream_t s, const std::string & ident = {}, bool before_tail = false, bool keep = false);
 
     // --edit-checkpoint: feed tokens [from, size - 1) with a second checkpoint before the prompt's editable end, for clients
     // that edit the last message. The caller feeds the last token separately for the next logits. Checkpoints past `from`
     // are dropped first: the KV rows from there on are rewritten, and a snapshot taken over rows fed in other chunks would no
     // longer match them even for the same token ids. Off (the release path), the server feeds [from, size - 1) in one range.
     // sys_cut (--sys-checkpoint, > 0): also a checkpoint at that length, the end of the system prompt and tools, so a new
-    // conversation that shares them restores there. tail_cut false: no before-tail checkpoint (--edit-checkpoint off).
+    // conversation that shares them restores there; keep_cut: as one to keep (save). tail_cut false: no before-tail checkpoint (--edit-checkpoint off).
     // fork_cut (G9_GL_CKPT_FORK, > 0): also a 512-aligned checkpoint at a detected prefix divergence boundary.
     template<class Feed, class Prepare>
     void prefill(const std::vector<int32_t> & tokens, int from, hipStream_t s, Feed feed, Prepare prepare,
                  const std::function<std::string(size_t)> & identity = {}, int sys_cut = 0, bool tail_cut = true,
-                 int fork_cut = 0) {
+                 int fork_cut = 0, bool keep_cut = false) {
         discard_from((size_t) from + 1);
         const int end = (int) tokens.size() - 1;
         if (from >= end) return;
-        auto snapshot = [&](int n, bool before_tail) {
+        auto snapshot = [&](int n, bool before_tail, bool keep = false) {
             prepare();
-            save({tokens.begin(), tokens.begin() + n}, s, identity ? identity(n) : std::string{}, before_tail);
+            save({tokens.begin(), tokens.begin() + n}, s, identity ? identity(n) : std::string{}, before_tail, keep);
         };
         int cuts[2] = {sys_cut, fork_cut};
         if (cuts[0] > cuts[1]) std::swap(cuts[0], cuts[1]);
         for (int c : cuts) {
             if (c > from && c < end && !(tokens[c - 1] < 0 && tokens[c] < 0)) {
                 feed(from, c);
-                snapshot(c, false);
+                snapshot(c, false, keep_cut && c == sys_cut);
                 from = c;
             }
         }
@@ -95,15 +101,21 @@ public:
     void load_bytes(const void * src, bool host, hipStream_t s) { copy_in(src, host ? hipMemcpyHostToDevice : hipMemcpyDeviceToDevice, s); if (host) sync_all(s); }
 
 private:
-    struct Item { std::vector<int32_t> prefix; std::string ident; void * vram = nullptr; void * host = nullptr; bool before_tail = false; };
+    struct Item { std::vector<int32_t> prefix; std::string ident; void * vram = nullptr; void * host = nullptr; bool before_tail = false; bool keep = false; };
     void discard_from(size_t first_length);
     void * alloc_host();
+    void * take_host(const Item * older_than = nullptr);
+    void mark_kept();   // the newest item is one to keep: at most KEEP are
     void say(int what, const char * text);   // a log line, once a store and reason (audit 12-16: these were silent)
     std::vector<void *> free_host_;          // G9_CKPT_KEEP_PINNED: pinned buffers of dropped checkpoints, kept for reuse
     unsigned said_ = 0;
     void copy_out(void * dst, hipMemcpyKind k, hipStream_t s);
     void copy_in(const void * src, hipMemcpyKind k, hipStream_t s);
     void sync_all(hipStream_t s);
+    void settle() const;                     // the background copy is done
+    void * aside_ = nullptr;                 // background(): the state on its way to the host
+    hipStream_t bg_ = nullptr;
+    mutable bool moving_ = false;
     std::vector<StateRegion> regions_;
     size_t per_ = 0;
     int n_vram_;

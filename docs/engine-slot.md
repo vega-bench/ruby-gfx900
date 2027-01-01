@@ -3,8 +3,8 @@
 An engine written for one model file on one kind of card can run behind Ruby's server. Ruby keeps the APIs, chat templates, tool
 calls, stop strings, slots, queue and streaming. Ruby picks each token, or the engine keeps [its own generation loop](#an-engine-with-its-own-generation-loop).
 
-Ruby comes with no such engine. The plug-in point itself has been tested on a card with a private one; an engine's own loop only on the
-CPU, with a made-up one.
+Ruby comes with no such engine. The plug-in point has been tested on a card with a private one for Qwen4. The other models, and an engine's
+own loop, have only been tested on the CPU with a made-up engine that writes each model's real format.
 
 ## What the server does
 
@@ -21,7 +21,11 @@ runs. If none does, or loading fails, Ruby's own engine runs as always, and the 
 `G9_ENGINE` sets the same as `--engine`.
 
 A plugged-in engine is not used with `--mmproj`, `--adapter`, `--lora`, `--kv tq4`, `--dflash`, `--chat-resume`, `--sys-checkpoint`, `--edit-checkpoint`, two
-or more cards, or `G9_KV_HOST`. It is for Qwen and Flint files so far: a model Ruby cannot read at all needs its configuration added first.
+or more cards, or `G9_KV_HOST`. Text only, so no images either.
+
+It works for every chat model Ruby runs: Qwen4, Qwen3.8, Qwen3.5, Muse Glimmer, NemoChonk, Nemotron Cascade-3, Inkling, Gemma 4 and Flint. Each of
+them writes its thinking, tool calls and message ends in its own way. Ruby handles that, so an engine only returns the model's tokens. A model
+Ruby cannot read at all needs its configuration added first. Clef and the embedding models don't write replies, so they have no slot.
 
 ## What an engine writes
 
@@ -157,7 +161,7 @@ G9_ENGINE_LOOP=1 g9-server MODEL.gguf --engine NAME --slots 1 --engine-check
 
 # Ruby's side, without a card: needs CMake, Ninja, a C++ compiler and Python 3
 bash tests/testbed/build.sh
-python3 tests/testbed/plug.py --model QWEN4.gguf
+python3 tests/testbed/plug.py --model MODEL.gguf   # the file your engine is for
 ```
 
 `--engine-check` compares the loop with plain greedy steps, without drafts and with as many as `--mtp` allows. It ends replies at several

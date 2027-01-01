@@ -1,0 +1,55 @@
+# two MI50 32 GB, ROCm 7.11, 2026-12-29, Ruby 2.2.4 (26383db) stock vs this branch
+# files:
+#   Q8_0:   Huihui-Qwen3.8-27B-abliterated-Q8_0.gguf
+#   Q4_K_M: Huihui-Qwen3.8-27B-abliterated-UD-DW-Q4_K_M.gguf
+#   Q4_K_XL: Qwen3.8-27B-UD-Q4_K_XL.gguf
+# bench: fixed 4007-token prompt (4033 tokens on the run), temperature 1.0, max_tokens 128, 1 warm-up + 3 runs
+
+== settings
+SC  G9_ATTN_PF_Q8=1  --ctx 16384  --kv q8_0 --mtp 4 --mtp-gap 2 --mtp-file none --slots 2 --batch-max 4  (HIP_VISIBLE_DEVICES=0)
+    this branch adds G9_ATTN_PF_MAX=0 (no effect at 4033 tokens)
+LS  G9_SPLIT=0,1:32 G9_PCHUNK=192 G9_ATTN_PF_Q8=1  --ctx 65536  --kv q8_0 --mtp 3 --mtp-gap 2 --mtp-file none --slots 2 --batch-max 4
+    this branch adds G9_ATTN_PF_MAX=0 (no effect at 4033 tokens; cap is 4096)
+TS stock  G9_TSPLIT=0,1 G9_ATTN_PF_Q8=1 G9_ATTNQ_Q8=1 --ctx 262144 --kv q8_0 --mtp 4 --mtp-gap 2 --mtp-file none --slots 2 --batch-max 4
+TS branch fp32 adds G9_TS_KB=4096 G9_DRAFT_SHORTLIST=1 G9_ATTN_PF_MAX=0
+TS branch bf16 adds G9_TS_EXCH=bf16 too
+
+== results (prefill / decode, tok/s, mean of 3; prefill sd <= 0.7 except Q4_K_XL stock TS 6.2)
+Q8_0    stock 2.2.4  SC 486.3 / 49.37   LS 862.7 / 51.37   TS fp32 553.0 / 82.94
+Q8_0    branch       SC 481.0 / 56.23   LS 859.3 / 51.03   TS fp32 556.2 / 87.57   TS bf16 619.9 / 90.15
+Q4_K_M  stock 2.2.4  SC 333.3 / 54.23   LS 474.5 / 55.67   TS fp32 433.9 / 68.77
+Q4_K_M  branch       SC 333.8 / 50.06   LS 474.8 / 55.42   TS fp32 437.1 / 76.82   TS bf16 477.5 / 81.26
+Q4_K_XL stock 2.2.4  SC 328.2 / 50.22   LS 471.6 / 51.25   TS fp32 427.5 / 65.33
+Q4_K_XL branch       SC 329.6 / 47.86   LS 471.8 / 52.42   TS fp32 433.7 / 74.98   TS bf16 474.5 / 77.80
+# single-card prefill identical within 1 %; decode varies ~+-10 % with MTP draft acceptance (1.6-2.0 drafts/cycle
+# at temperature 1.0): runs are 3 samples each, stock/branch decode difference is run noise (branch has no
+# single-card change below 4096 tokens).
+# tensor split branch decode gains vs stock: Q8_0 +8.7 %, Q4_K_M +18.2 %, Q4_K_XL +19.1 % (bf16 column);
+# branch prefill vs stock: Q8_0 +12.1 %, Q4_K_M +10.1 %, Q4_K_XL +11.0 %.
+# layer split is unchanged between the two builds at this prompt length (the gain over default is the config:
+# K=32, PCHUNK=192, G9_ATTN_PF_Q8=1; stock 2.2.4 with automatic K=35 gave 618.0 prefill on Q8_0; 2.2.3 gave 768.4/53.3).
+
+== Q8_0 tensor-split long prompt
+8.2K-token prompt, TS bf16: prefill 603.2 +- 0.1 tok/s, decode 82.04 tok/s
+
+== Q8_0 exchange option comparison (tensor split, 4007-token prompt)
+f16:  prefill 574.2 +- 0.8,  decode in noise band        KLD 0.000503 (98.824 %) PASS
+bf16: prefill 575.7 +- 2.7,  decode 87.73 +- 5.06 (10)   KLD 0.000415 (99.118 %) PASS
+i8:   prefill 541.4 +- 1.9 (538.4 8.2K), decode in band   KLD 0.000957 (98.529 %) PASS (per-32 group scale)
+fp32: prefill 517.6 +- 1.4                               KLD 0.000456 (99.314 %) PASS
+# G9_TS_EXCH=i8: 2.1 bytes an element, per-32 group scale; compute-bound on gfx906 (64 MB pieces did not move it)
+
+== g9-vbench --check (G9_TSPLIT=0,1, G9_ATTN_PF_Q8=1)
+Q8_0: fp32 / f16 / bf16 / i8 all widths 1..8 bit-identical to decode(), 0 columns differ
+Q4_K_XL: tests/tsum_check.sh --widths 1,2,4: TS-EXCH CHECK: PASS (fp32, f16, bf16, i8 all bit-identical)
+Q8_0: tests/qwen38_ts_opts.sh: greedy text with G9_ATTN_PF_MAX=0 / G9_DRAFT_SHORTLIST=1 / G9_ATTNQ_Q8=1 == baseline
+      md5 (251 bytes); KLD f16 0.000503 (98.824 %), bf16 0.000415 (99.118 %), i8 0.000957 (98.529 %) PASS
+Q4_K_M: one-card g9-gen sanity (no MTP): decode 128 tokens 3.25 s (39.4 tok/s); MTP 1: 71 cycles, 80.3 % drafts kept
+
+== two concurrent chats on the tensor split (Q8_0, G9_TSPLIT=0,1, --slots 2 --mtp 4 --mtp-gap 2 --mtp-file none)
+2 chats, 331-token prompt, max_tokens 60:
+  before scheduler fix: chat 1 total 0.85 s, chat 2 ttft 1.27 s (after chat 1 finished), finish 1.69 s: serial
+  after scheduler fix:  chat 1 and chat 2 finish together at 2.07 s, both ttft before either finishes: overlap
+3 chats, max_tokens 40: finish at 2.13 / 1.42 / 1.42 s, all overlap
+greedy text: solo and two identical concurrent chats (max_tokens 48) identical
+streaming chat beside a 1732-token prompt read (3.84 s): 36 chunks during the read, max gap 1.24 s (before: frozen)

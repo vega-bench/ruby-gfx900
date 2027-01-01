@@ -271,6 +271,26 @@ class RouterOps(unittest.TestCase):
                 response.read()
         self.assertEqual([j["prompt"] for _, j, _ in self.incoming], ["hold", "second", "first"])
 
+    def test_reads_do_not_wait_for_a_slot_or_fill_the_queue(self):
+        # ruby top, bench and doctor poll /metrics, /slots and /v1/diag while a reply is being written.
+        pending = self.connection("/v1/chat/completions", {"model": "old", "prompt": "hold"})
+        self.assertTrue(self.entered.wait(3))
+        for _ in range(3):
+            conn = http.client.HTTPConnection("127.0.0.1", self.front.server_port, timeout=2)
+            self.addCleanup(conn.close)
+            conn.request("GET", "/metrics?model=old", headers={"Authorization": "Bearer fixture-key"})
+            with conn.getresponse() as response:
+                self.assertEqual(response.status, 200)
+                response.read()
+        self.assertFalse([r for r in self.snapshot()["requests"] if r["state"] == "queued"])
+        waiting = self.connection("/v1/chat/completions", {"model": "old", "prompt": "next"})
+        self.row("old", "queued")
+        self.resume.set()
+        for conn in (pending, waiting):
+            with conn.getresponse() as response:
+                self.assertEqual(response.status, 200)
+                response.read()
+
     def test_switch_drain_timeout_then_failed_load_restores_saved_launch(self):
         generation = self.snapshot()["generations"]["old"]
         pending = self.connection("/v1/chat/completions", {"model": "old", "prompt": "hold"})
@@ -578,6 +598,33 @@ class RouterOps(unittest.TestCase):
         self.assertEqual(status, 501)
         self.assertEqual(json.loads(data)["error"]["ruby_code"], "strict_unavailable")
         self.assertEqual(len(self.incoming), count)
+
+
+class BackendKey(unittest.TestCase):
+    def test_key_file_is_private_and_reaches_only_the_key_file(self):
+        """An old key file others may read is replaced, and the key is in no argument or variable of the model server."""
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, ".backend-key")
+            Path(path).write_text("old")
+            os.chmod(path, 0o644)
+            before = os.stat(path).st_ino
+            keep = open(path)                        # holds the old inode, so the new file cannot reuse its number
+            self.addCleanup(keep.close)
+            entry = {"file": "m.gguf", "ctx": 1024, "vram": {"weights_gb": 1, "buffers_gb": 0, "kv_kib": 0}}
+            cards = [{"index": 0, "label": "fixture", "vram": 16 * ruby.GB}]
+            with patch.dict(os.environ, {"RUBY_BACKEND_KEY": "1", "RUBY_BACKEND_API_KEY": "planted-key"}):
+                router = Router({"models": {"m": entry}}, directory, cards, "fixture", directory)
+                self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+                self.assertNotEqual(os.stat(path).st_ino, before)
+                self.assertEqual(Path(path).read_text(), "planted-key")
+                b = router.backends["m"]
+                b.cards = [0]
+                with patch("ruby_router.subprocess.Popen") as popen:
+                    router._spawn(b)
+            argv, env = popen.call_args.args[0], popen.call_args.kwargs["env"]
+            self.assertIn(path, argv)
+            self.assertNotIn("planted-key", " ".join(argv))
+            self.assertNotIn("planted-key", env.values())
 
 
 if __name__ == "__main__":

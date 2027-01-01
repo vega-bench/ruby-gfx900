@@ -52,8 +52,10 @@
 #include "flint.h"
 #include "flint_spec.h"
 #include "nemochonk.h"
+#include "gemma4.h"
 #include "text.h"
 #include "ckpt.h"
+#include "base_cache.h"
 #include "img_ident.h"
 #include "vision.h"
 #include "g9-stream.h"
@@ -468,6 +470,46 @@ struct ReadGone : std::runtime_error { ReadGone() : std::runtime_error("client g
 static bool pen_mtp() { static const bool on = !getenv("G9_PEN_MTP") || atoi(getenv("G9_PEN_MTP")) != 0; return on; }
 static size_t vision_vram = 0;   // --mmproj: what the vision model will take of the card, loaded after the engine
 static int chat_resume_min = 512;
+// --base-cache MB (or G9_BASE_CACHE_MB): keeps system prompts and tools apart from the chats, in host RAM and on the disk
+// (BaseCache). Turns --sys-checkpoint on.
+static size_t base_mb = 0, base_card_mb = 0, base_disk_mb = 8192;
+static int base_card_idle = 600, base_ram_idle = 0, base_min = 1024;
+static std::string base_dir, base_key;
+static bool base_per_card = false;
+static std::unique_ptr<BaseCache> make_base_cache(const char * who, size_t state, int dev, bool several) {
+    BaseCache::Options o;
+    o.ram = base_mb << 20; o.card = several ? 0 : base_card_mb << 20; o.disk = base_disk_mb << 20;
+    if (several && base_card_mb > 0) fprintf(stderr, "g9-server: %s: --base-card: one card only, not used\n", who);
+    o.card_idle = base_card_idle; o.ram_idle = base_ram_idle;
+    o.device = dev; o.dir = base_dir; o.key = base_key;
+    if (!o.dir.empty() && base_per_card) { (void) ::mkdir(o.dir.c_str(), 0700); o.dir += "/card" + std::to_string(dev); }
+    std::unique_ptr<BaseCache> b;
+    try { b = std::make_unique<BaseCache>(o, state); }
+    catch (const std::runtime_error & e) {
+        fprintf(stderr, "g9-server: %s: %s: kept in RAM only\n", who, e.what());
+        o.dir.clear();
+        b = std::make_unique<BaseCache>(o, state);
+    }
+    fprintf(stderr, "g9-server: %s: base prompts: up to %zu MB of host RAM, %zu MB of the card%s; %zu found on the disk\n", who, base_mb, o.card >> 20,
+            o.dir.empty() ? "" : ", and the disk", b->stats().on_disk);
+    return b;
+}
+template <class Rows> static void keep_base_prompt(BaseCache & base, const char * who, const CheckpointStore & ck, const std::vector<int32_t> & T, int n, Rows && rows, hipStream_t st) {
+    if (n < std::max(1, base_min) || n >= (int) T.size() || std::any_of(T.begin(), T.begin() + n, [](int32_t t) { return t < 0; })) return;
+    if (base.touch(T, (size_t) n)) return;
+    const void * state = nullptr;
+    bool host = false;
+    ck.each_prefix_of(T, (size_t) n - 1, (size_t) n, [&](size_t, const void * p, bool h) { state = p; host = h; });
+    if (!state) return;
+    const auto ta = clk::now();
+    const bool ok = base.put(T, (size_t) n, rows(n), state, host, st);
+    const auto t = base.stats();
+    fprintf(stderr, "g9-server: %s: base prompt: %s %d tokens in %.1f ms; %zu kept, %.0f MB in RAM, %.0f MB on the card\n", who, ok ? "kept" : "no room for", n,
+            std::chrono::duration<double, std::milli>(clk::now() - ta).count(), t.entries, t.ram / 1048576.0, t.card / 1048576.0);
+}
+static const char * base_from(BaseCache::From f) {
+    return f == BaseCache::From::card ? "the card, a base prompt" : f == BaseCache::From::ram ? "host RAM, a base prompt" : "the disk, a base prompt";
+}
 
 // Live per-slot telemetry for GET /slots (llama-server compatible, lock-free and per-Engine so --cards does not collide).
 struct LiveSlot {
@@ -559,10 +601,13 @@ public:
             S_[s].ck = std::make_unique<CheckpointStore>(m_->state_regions(), nv, ckpt_host_bytes() / n_slots);
         }
         m_->use_slot(0);
-        if (chat_resume_mb > 0) {   // the KV rows must be plain prefixes on one card, the state copied on the model's stream
+        if (chat_resume_mb > 0 || base_mb > 0) {   // the KV rows must be plain prefixes on one card, the state copied on the model's stream
             bool one_card = !m_->seq_regions(1).empty();
             for (auto & r : m_->state_regions()) one_card = one_card && !r.s;
-            if (one_card) {
+            if (one_card && base_mb > 0 && !m_->split()) base_ = make_base_cache("base cache", S_[0].ck->bytes_per_checkpoint(), dev, false);
+            else if (base_mb > 0) fprintf(stderr, "g9-server: --base-cache off: Qwen with host KV or on two cards\n");
+            if (chat_resume_mb == 0) {}
+            else if (one_card) {
                 arch_ = std::make_unique<ConvArchive>(chat_resume_mb << 20, S_[0].ck->bytes_per_checkpoint());
                 fprintf(stderr, "g9-server: chat resume: up to %zu MB of host RAM for conversations slots let go (%.0f MB state a checkpoint)\n",
                         chat_resume_mb, S_[0].ck->bytes_per_checkpoint() / 1048576.0);
@@ -942,15 +987,19 @@ private:
         const bool rewind = S.dirty || L == 0 || L < S.cur.size() || L >= (size_t) N || m.n_past() != (int) S.cur.size() || mtp_stale;
         std::vector<int32_t> pre;
         if (rewind) pre.assign(T.begin(), T.begin() + std::min<size_t>(mtp_stale ? std::min(L, S.mtp_n) : L, N - 1));
-        // chat resume: a kept conversation that covers more of T than this slot can give
+        // chat resume / base prompts: a kept conversation or base prompt that covers more of T than this slot can give
         bool resumed = false;
-        if (arch_ && j.r.imgs.empty()) {
+        if ((arch_ || base_) && j.r.imgs.empty()) {
             ConvArchive::Ref ref;
-            const size_t ak = arch_->find(T, (size_t) N - 1, ref);
+            size_t ak = arch_ ? arch_->find(T, (size_t) N - 1, ref) : 0;
+            const size_t have = rewind ? S.ck->longest(pre) : L, nb = base_ ? base_->find(T, (size_t) N - 1) : 0;
             std::vector<StateRegion> rows;
-            if (ak > (rewind ? S.ck->longest(pre) : L) && !(rows = m.seq_regions((int) ak)).empty()) {
-                const auto ta = clk::now();
-                arch_->load(ref, rows, m.state_regions(), st);
+            const auto ta = clk::now();
+            BaseCache::From bf = BaseCache::From::none;
+            if (nb > have && nb > ak && !(rows = m.seq_regions((int) nb)).empty()) bf = base_->load(T, nb, rows, m.state_regions(), st);
+            if (bf != BaseCache::From::none) ak = nb;
+            if (bf != BaseCache::From::none || (ak > have && !(rows = m.seq_regions((int) ak)).empty())) {
+                if (bf == BaseCache::From::none) arch_->load(ref, rows, m.state_regions(), st);
                 m.set_n_past((int) ak);
                 m.restore_checkpoint_prefix(T.data(), (int) ak);
                 m.seq_restored((int) ak);   // text rows: position offset 0, also in the pool positions of a slot that read an image
@@ -961,8 +1010,8 @@ private:
                 S.mtp_n = mtp_d_ > 0 ? ak : 0;
                 L = ak;
                 resumed = true;
-                fprintf(stderr, "g9-server: slot %d: chat resume: %zu tokens restored from host RAM in %.1f ms\n",
-                        s, ak, std::chrono::duration<double, std::milli>(clk::now() - ta).count());
+                fprintf(stderr, "g9-server: slot %d: chat resume: %zu tokens restored from %s in %.1f ms\n",
+                        s, ak, bf == BaseCache::From::none ? "host RAM" : base_from(bf), std::chrono::duration<double, std::milli>(clk::now() - ta).count());
             }
         }
         if (al.owns_lock()) al.unlock();
@@ -1041,6 +1090,10 @@ private:
             S.ck->save(std::vector<int32_t>(T.begin(), T.end() - 1), st);
         }
         feed(N - 1, N);
+        if (base_ && j.r.imgs.empty() && j.r.sys_end > 0) {
+            try { keep_base_prompt(*base_, "base cache", *S.ck, T, j.r.sys_end, [&](int n) { return m.seq_regions(n); }, m.stream()); }
+            catch (const std::exception & e) { fprintf(stderr, "g9-server: base prompt not kept: %s\n", e.what()); }
+        }
         S.cur = T;
         S.prompt_n = T.size();
         S.mtp_n = mtp_d_ > 0 ? T.size() : 0;
@@ -2024,6 +2077,7 @@ private:
     std::shared_ptr<RepoNgramIndex> repo_idx_;
     std::vector<Slot> S_;
     std::unique_ptr<ConvArchive> arch_;   // chat resume (G9_CHAT_RESUME_MB), else none
+    std::unique_ptr<BaseCache> base_;     // --base-cache, else none
     int mtp_d_, n_ctx_, bmax_;
     uint64_t tick_ = 0;
     // ---- scheduler
@@ -2233,6 +2287,7 @@ public:
         tx = std::make_unique<Text>(path);
         const int n = (int) rep.groups.size();
         chat_resume_mb /= n;
+        base_mb /= n; base_disk_mb /= n; base_per_card = n > 1;
         for (int i = 0; i < n; ++i) {
             const std::vector<int> & g = rep.groups[i];
             if (rep.multi()) {
@@ -2333,7 +2388,16 @@ public:
         mc_ = load_config(f_);
         InkOptions o; o.n_ctx = n_ctx; o.kv_q8 = kv_q8;
         if (getenv("G9_INK_UB")) o.n_ubatch = atoi(getenv("G9_INK_UB"));
+        // G9_INK_SPEC: drafts copied from the context, a step at most (0: off); FlintSpec picks how many a step
+        is_.dmax = std::max(0, std::min({7, FlintSpec::envi("G9_INK_SPEC", INK_SPEC_DEFAULT), o.n_ubatch - 1}));
+        is_.mn = std::max(2, FlintSpec::envi("G9_INK_SPEC_MIN", 4));
+        is_.fixed = FlintSpec::envi("G9_INK_SPEC_FIXED", 0) != 0;
+        static const double ms0[8] = {10.6, 15.0, 17.5, 20.0, 22.5, 25.0, 27.5, 30.0};
+        std::copy(ms0, ms0 + 8, is_.ms);
+        if (is_.dmax > 0) o.n_verify = is_.dmax + 1;
         m_ = std::make_unique<Inkling>(f_, mc_.ink, o);
+        if (is_.dmax > 0 && !m_->chain_ok()) is_.dmax = 0;   // verify_seq needs the device embedding
+        if (is_.dmax > 0) fprintf(stderr, "g9-server: Inkling: drafts copied from the context, up to %d a step (G9_INK_SPEC=0: off)\n", is_.dmax);
         // VRAM checkpoints: ckpt_vram_per_slot(1), 4 unless G9_CKPT_VRAM, the count the fit check reserved (2.1.2 and PR #5
         // kept 4 here whatever G9_CKPT_VRAM said, so G9_CKPT_VRAM=0 fitted a context that the 4 then did not leave room for)
         ck_ = std::make_unique<CheckpointStore>(m_->state_regions(), ckpt_vram_per_slot(1), ckpt_host_bytes());
@@ -2357,6 +2421,7 @@ public:
         m.logits_to_host(lg.data());
         m.decode(w[0]);
         m.logits_to_host(lg.data());
+        if (is_.dmax > 0) { m.verify_seq(&w[1], is_.dmax + 1); m.verify_keep(1); }   // a verify's kernels
         G9_CK(hipStreamSynchronize(m.stream()));
         m.reset();
         fprintf(stderr, "g9-server: warm-up %.2f s (--no-warmup skips)\n", std::chrono::duration<double>(clk::now() - t0).count());
@@ -2476,11 +2541,75 @@ public:
             // argmax, and decode i + 2 is queued before the host reads token i (its text, stops and streaming overlap
             // the GPU). A decode can run one token past the end: the state then holds that token too (cur_ says so).
             static const bool chain_env = !getenv("G9_INK_CHAIN") || atoi(getenv("G9_INK_CHAIN")) != 0;
-            const bool chain = chain_env && m.chain_ok() && smp.topk_needed() == 1 && !r.grammar && r.logprobs < 0 && r.ink_call < 0;
+            // drafts copied from the context (is_.dmax > 0, the device top-K is enough): the pending token and the drafts
+            // in one verify_seq; each row's pick is taken as one token a step would, while it is the next draft.
+            const bool spec = is_.dmax > 0 && tkK > 0;
+            if (spec) {
+                auto emit = [&](int32_t y) {   // false: the reply ends
+                    smp.accept(y);
+                    is_.tok(y);
+                    if (tx->is_eog(y)) { out.finish = "stop"; return false; }
+                    const size_t before_piece = out.text.size();
+                    out.text += tx->piece(y, true);
+                    ++out.n_gen;
+                    static const std::string TXB = "<|content_text|>";
+                    const size_t tb = out.text.rfind("<|content_");
+                    const bool in_text = tb != std::string::npos && out.text.compare(tb, TXB.size(), TXB) == 0;
+                    if (trim_new_stop(out.text, before_piece, r.stop, out.stop_word, in_text ? tb + TXB.size() : std::string::npos)) {
+                        out.finish = "stop"; return false;
+                    }
+                    if (out.n_gen >= max_new) return false;
+                    const size_t safe = utf8_ok(out.text.substr(0, out.text.size() - std::min(out.text.size(), maxstop ? maxstop - 1 : 0)));
+                    if (!on_text(out.text.substr(0, safe), false)) { out.finish = "cancelled"; return false; }
+                    return true;
+                };
+                std::vector<int32_t> ri(8 * 64); std::vector<float> rv(8 * 64);
+                long drafts = 0, kept = 0;
+                int32_t y = max_new > 0 ? smp.sample_topk(tki, tkv, tkK) : 0;
+                is_.begin();
+                for (bool more = max_new > 0; more;) {
+                    if (!emit(y)) break;
+                    int32_t dr[8], rows[8];
+                    cur_.push_back(y);
+                    const int nd = is_.choose(dr, std::min({is_.find(cur_.data(), (int) cur_.size(), dr), max_new - out.n_gen, is_.dmax}));
+                    cur_.pop_back();
+                    const auto ta = clk::now();
+                    if (nd <= 0) {
+                        m.decode(y);
+                        cur_.push_back(y);
+                        fetch();
+                        y = smp.sample_topk(tki, tkv, tkK);
+                        is_.time(0, std::chrono::duration<double, std::milli>(clk::now() - ta).count());
+                        continue;
+                    }
+                    rows[0] = y;
+                    std::copy(dr, dr + nd, rows + 1);
+                    m.verify_seq(rows, nd + 1);
+                    m.topk_rows(nd + 1, tkK, ri.data(), rv.data());
+                    int j = 0;
+                    for (;;) {
+                        const int32_t u = smp.sample_topk(&ri[(size_t) j * tkK], &rv[(size_t) j * tkK], tkK);
+                        if (j < nd && u == dr[j]) {
+                            ++j;
+                            if (!emit(u)) { more = false; break; }
+                            continue;
+                        }
+                        y = u;
+                        break;
+                    }
+                    m.verify_keep(j + 1);
+                    cur_.insert(cur_.end(), rows, rows + j + 1);
+                    drafts += nd; kept += j;
+                    is_.seen(nd, j);
+                    if (more) is_.time(nd, std::chrono::duration<double, std::milli>(clk::now() - ta).count());
+                }
+                if (drafts > 0) fprintf(stderr, "g9-server: Inkling drafts %ld, kept %ld (%.0f %%)\n", drafts, kept, 100.0 * kept / drafts);
+            }
+            const bool chain = !spec && chain_env && m.chain_ok() && smp.topk_needed() == 1 && !r.grammar && r.logprobs < 0 && r.ink_call < 0;
             int read = 0, launched = 0;
             std::vector<int32_t> got;   // the tokens read so far (chain)
             if (chain) { m.argmax_async(0); if (launched < max_new) { m.decode_next(); m.argmax_async(1); ++launched; } }
-            while (out.n_gen < max_new) {
+            while (!spec && out.n_gen < max_new) {
                 int32_t y;
                 if (chain) {
                     y = m.argmax_wait(read & 1);
@@ -2544,6 +2673,8 @@ private:
     GGUFFile f_;
     ModelConfig mc_;
     std::unique_ptr<Inkling> m_;
+    FlintSpec is_;
+    static constexpr int INK_SPEC_DEFAULT = 7;
     std::unique_ptr<CheckpointStore> ck_;
     std::vector<int32_t> cur_;   // the tokens the state holds
     // the image spans the state holds, by full identity (src/core/img_ident.h)
@@ -2551,6 +2682,218 @@ private:
     void ck_save(const std::vector<int32_t> & p, const std::vector<ImgKey> & req) { ck_->save(p, m_->stream(), img_ident(req, p.size())); }
     int n_ctx_;
     int dev_ = 0;   // the card (G9_INK_CARDS, ink_card)
+    std::mutex mu_;
+};
+
+// Gemma 4 26B-A4B (arch "gemma4"): one sequence, text and still images (--mmproj sequential rows), optional MTP head + adaptive
+// Gemma4Drafts + turn-start checkpoints.
+class Gemma4Engine : public GenEngine {
+public:
+    Gemma4Engine(const std::string & path, int n_ctx, int dev, const std::string & draft, int depth, float gap)
+        : n_ctx_(n_ctx), dev_(dev), depth_(draft.empty() ? 0 : depth), gap_(gap) {
+        tx = std::make_unique<Text>(path);
+        G9_CK(hipSetDevice(dev));
+        f_.open(path);
+        mc_ = load_config(f_);
+        if (!draft.empty()) head_.open(draft);
+        m_ = std::make_unique<Gemma4>(f_, mc_.gemma, n_ctx, draft.empty() ? nullptr : &head_);
+        ck_ = std::make_unique<CheckpointStore>(m_->state_regions(), 0, ckpt_host_bytes());
+        if (const auto id = tx->tokenize("<|turn>", false, true); id.size() == 1) turn_ = id[0];
+        warmup();
+    }
+    void warmup() {
+        if (getenv("G9_WARMUP") && atoi(getenv("G9_WARMUP")) == 0) return;
+        const auto t0 = clk::now();
+        Gemma4 & m = *m_;
+        const int n = std::min(Gemma4::chunk + 16, n_ctx_ - 32);
+        if (n < 4) return;
+        std::vector<int32_t> w(n);
+        for (int i = 0; i < n; ++i) w[i] = 1000 + (int32_t) ((int64_t) i * 7 % 997);
+        m.reset();
+        for (int a = 0; a < n;) { const int k = std::min(Gemma4::chunk, n - a); m.read(&w[a], k, a + k == n); a += k; }
+        std::vector<float> lg(m.n_vocab());
+        m.logits_to_host(lg.data());
+        int32_t col[Gemma4::few];
+        for (int i = 0; i < Gemma4::few; ++i) col[i] = w[i];
+        m.check(col, std::min(Gemma4::few, 4));
+        m.keep(1);
+        G9_CK(hipStreamSynchronize(m.stream()));
+        m.reset();
+        fprintf(stderr, "g9-server: warm-up %.2f s (--no-warmup skips)\n", std::chrono::duration<double>(clk::now() - t0).count());
+    }
+    int n_slots() const override { return 1; }
+    int n_embd() const override { return m_->n_embd(); }
+    GenOut generate(const std::vector<int32_t> & T, const GenReq & r, const std::function<bool(const std::string &, bool)> & on_text) override {
+        Gemma4 & m = *m_;
+        if (T.empty()) throw std::runtime_error("empty prompt");
+        if ((int) T.size() + 8 > n_ctx_) throw std::runtime_error("prompt longer than the context (" + std::to_string(n_ctx_) + ")");
+        for (auto & im : r.imgs) {
+            if (!im.seq || im.ny != 1 || !im.embd) throw std::runtime_error("internal: Gemma 4 takes sequential image rows only");
+            if (im.at < 0 || im.at + im.nx >= (int) T.size()) throw std::runtime_error("internal: an image span outside the prompt");
+            if ((int) im.embd->size() != im.nx * m.n_embd()) throw std::runtime_error("internal: image rows are not the decoder width");
+            if (im.nx > Gemma4::chunk) throw std::runtime_error("an image of more than " + std::to_string(Gemma4::chunk) + " rows");
+            if (im.id.empty()) throw std::runtime_error("internal: an image span without its identity");
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        G9_CK(hipSetDevice(dev_));
+        GenOut out;
+        const int N = (int) T.size();
+        out.n_prompt = N;
+        const auto t0 = clk::now();
+        auto uncut = [&](size_t n) {
+            for (auto & im : r.imgs) if ((size_t) im.at < n && n < (size_t) (im.at + im.nx)) return (size_t) im.at;
+            return n;
+        };
+        std::vector<ImgKey> req;
+        for (auto & im : r.imgs) req.push_back({im.at, im.nx, im.id});
+        size_t L = 0;
+        while (L < cur_.size() && L < T.size() && cur_[L] == T[L]) ++L;
+        L = std::min(L, img_agree(cur_imgs_, req, L));
+        L = std::min<size_t>(L, N - 1);
+        L = uncut(L);
+        if (L < cur_.size() || m.n_past() != (int) cur_.size()) {
+            const std::vector<int32_t> pre(T.begin(), T.begin() + L);
+            size_t rr = ck_->restore_longest(pre, m.stream(), [&](const std::vector<int32_t> & p, const std::string & id) { return id == img_ident(req, p.size()); });
+            if (rr > 0 && uncut(rr) != rr) rr = 0;
+            if (rr == 0) m.reset();
+            else m.resume((int) rr);
+            cur_.assign(T.begin(), T.begin() + rr);
+            L = rr;
+        }
+        if (ckpt_drop_past()) ck_->drop_after(L);
+        cur_imgs_.clear();
+        for (auto & k : req) if ((size_t) k.at < L) cur_imgs_.push_back(k);
+        out.n_reused = (int) L;
+        out.enc_hits = r.enc_hits;
+        for (auto & im : r.imgs) {
+            out.img_rows += im.nx;
+            out.img_rows_reused += std::max(0, std::min((int) L, im.at + im.nx) - im.at);
+        }
+        std::vector<float> lg(m.n_vocab());
+        try {
+            auto feed = [&](int a, int e) {
+                while (a < e) {
+                    const ImgSpan * im = nullptr;
+                    int n = std::min(Gemma4::chunk, e - a);
+                    for (auto & s : r.imgs) {
+                        if (s.at == a) im = &s;
+                        else if (s.at > a && s.at < a + n) n = s.at - a;
+                    }
+                    if (im) {
+                        n = im->nx;
+                        if (a + n > e) throw std::runtime_error("internal: a pass cut inside an image");
+                        m.read_rows(im->embd->data(), n, false);
+                    } else {
+                        m.read(&T[a], n, a + n == N);
+                        if (a + n == N) m.logits_to_host(lg.data());
+                    }
+                    cur_.insert(cur_.end(), T.begin() + a, T.begin() + a + n);
+                    a += n;
+                    if (a < N && r.gone && r.gone->load(std::memory_order_relaxed)) throw ReadGone();
+                }
+            };
+            // Save a checkpoint at the start of the last turn (if present) or via CheckpointStore::prefill
+            int cut = 0;
+            if (turn_ >= 0) {
+                for (int i = N - 2; i > (int) L; --i) if (T[i] == turn_) { cut = i; break; }
+                if (cut > 0 && (int) uncut((size_t) cut) != cut) cut = 0;
+            }
+            if (cut > (int) L) {
+                if (r.sys_end > (int) L && r.sys_end < cut && (int) uncut((size_t) r.sys_end) == r.sys_end) {
+                    feed((int) L, r.sys_end);
+                    ck_->save(std::vector<int32_t>(T.begin(), T.begin() + r.sys_end), m.stream(), img_ident(req, r.sys_end));
+                    L = (size_t) r.sys_end;
+                }
+                feed((int) L, cut);
+                ck_->save(std::vector<int32_t>(T.begin(), T.begin() + cut), m.stream(), img_ident(req, cut));
+                feed(cut, N - 1);
+            } else {
+                ck_->prefill(T, (int) L, m.stream(), feed, [] {}, [&](size_t n) { return img_ident(req, n); }, r.sys_end, true);
+            }
+            cur_imgs_ = req;
+            feed(std::max((int) cur_.size(), N - 1), N);
+            Sampler smp(r.sp, m.n_vocab());
+            if (r.grammar) smp.set_tool_grammar(*tx, *r.grammar);
+            const auto t1 = clk::now();
+            out.t_prompt = std::chrono::duration<double>(t1 - t0).count();
+            const int max_new = std::min(r.max_tokens, n_ctx_ - N - 8);
+            size_t maxstop = 0;
+            for (auto & x : r.stop) maxstop = std::max(maxstop, x.size());
+            out.finish = "length";
+            auto pick = [&]() {
+                int32_t y = smp.sample(lg.data());
+                if (!smp.allowed(y)) y = smp.sample_allowed(lg.data(), y);
+                return y;
+            };
+            auto emit = [&](int32_t y) {
+                smp.accept(y);
+                if (tx->is_eog(y)) { out.finish = "stop"; return false; }
+                if (r.logprobs >= 0) out.lps.push_back(token_logprob(lg.data(), (int) lg.size(), y, r.logprobs));
+                const size_t before_piece = out.text.size();
+                out.text += tx->piece(y, std::binary_search(r.keep.begin(), r.keep.end(), y));
+                ++out.n_gen;
+                if (trim_new_stop(out.text, before_piece, r.stop, out.stop_word)) { out.finish = "stop"; return false; }
+                if (out.n_gen >= max_new) return false;
+                const size_t safe = utf8_ok(out.text.substr(0, out.text.size() - std::min(out.text.size(), maxstop ? maxstop - 1 : 0)));
+                if (!on_text(out.text.substr(0, safe), false)) { out.finish = "cancelled"; return false; }
+                return true;
+            };
+            int32_t y = max_new > 0 ? pick() : 0;
+            for (bool more = max_new > 0; more;) {
+                if (!emit(y)) break;
+                const int room = std::min(max_new - out.n_gen, n_ctx_ - (int) cur_.size() - 8);
+                int32_t col[Gemma4::few];
+                col[0] = y;
+                const int nd = room > 1 ? drafts_.propose(m, cur_, y, room - 1, depth_, gap_, col + 1) : 0;
+                const int n = 1 + nd;
+                m.check(col, n);
+                const int K = r.grammar || r.logprobs >= 0 ? 0 : smp.topk_needed();
+                int32_t ids[Gemma4::few * 64];
+                float vals[Gemma4::few * 64];
+                if (K) m.topk(n, K, ids, vals);
+                auto pick_at = [&](int row) {
+                    if (K) return smp.sample_topk(ids + row * K, vals + row * K, K);
+                    m.logits_to_host(lg.data(), row);
+                    return pick();
+                };
+                int i = 0;
+                for (y = pick_at(0); i + 1 < n && y == col[i + 1]; y = pick_at(i)) {
+                    ++i;
+                    if (!(more = emit(y))) break;
+                }
+                m.keep(i + 1);
+                drafts_.result(nd, i);
+                cur_.insert(cur_.end(), col, col + i + 1);
+                ++out.cycles;
+                out.accepted += i;
+                auto & by = out.by[drafts_.from_text ? 1 : 0];
+                ++by.cycles; by.tokens += nd; by.kept += i;
+            }
+            out.t_gen = std::chrono::duration<double>(clk::now() - t1).count();
+        } catch (const ReadGone &) {
+            m.reset(); cur_.clear(); cur_imgs_.clear();
+            out.finish = "cancelled";
+            out.t_prompt = std::chrono::duration<double>(clk::now() - t0).count();
+        } catch (...) {
+            m.reset(); cur_.clear(); cur_imgs_.clear();
+            throw;
+        }
+        fprintf(stderr, "g9-server: Gemma 4 prompt %d (%d reused) %.2f s, %d generated (%s), %.1f tok/s\n", out.n_prompt, out.n_reused,
+                out.t_prompt, out.n_gen, out.finish.c_str(), out.t_gen > 0 ? out.n_gen / out.t_gen : 0.0);
+        on_text(out.text, true);
+        return out;
+    }
+private:
+    GGUFFile f_, head_;
+    ModelConfig mc_;
+    std::unique_ptr<Gemma4> m_;
+    std::unique_ptr<CheckpointStore> ck_;
+    std::vector<int32_t> cur_;
+    std::vector<ImgKey> cur_imgs_;
+    Gemma4Drafts drafts_;
+    int n_ctx_, dev_ = 0, depth_ = 0;
+    float gap_ = 0;
+    int32_t turn_ = -1;
     std::mutex mu_;
 };
 
@@ -3763,6 +4106,23 @@ struct TemplateFlags {
 };
 
 int clef_main(int argc, char ** argv);
+extern char ** environ;
+static std::string base_prompt_key(const std::string & model, const std::string & drafter, const std::string & mtp, bool kv_q8) {
+    std::string k = std::string("kv ") + (kv_q8 ? "q8_0" : "f16");
+    std::vector<std::string> files{model, drafter, mtp, "/proc/self/exe"};
+    if (const size_t at = model.rfind("-00001-of-"); at != std::string::npos)   // a model in several files: the others too
+        for (int i = 2, n = std::min(999, atoi(model.c_str() + at + 10)); i <= n; ++i) files.push_back(std::string(model).replace(at + 1, 5, std::to_string(100000 + i).substr(1)));
+    for (const std::string & f : files) {
+        struct stat st{};
+        if (f.empty() || ::stat(f.c_str(), &st) != 0) continue;
+        k += "\n" + std::to_string((long long) st.st_size) + " " + std::to_string((long long) st.st_mtim.tv_sec) + "." + std::to_string((long) st.st_mtim.tv_nsec) + " " + std::to_string((unsigned long long) st.st_ino);
+    }
+    std::vector<std::string> env;
+    for (char ** e = environ; *e; ++e) if (!strncmp(*e, "G9_", 3) && strncmp(*e, "G9_BASE_", 8)) env.push_back(*e);
+    std::sort(env.begin(), env.end());
+    for (auto & e : env) k += "\n" + e;
+    return k;
+}
 int main(int argc, char ** argv) {
     if (argc>1 && std::string(argv[1])=="--clef") return clef_main(argc,argv);
     std::string cards_arg = getenv("G9_CARDS") ? getenv("G9_CARDS") : "";   // --cards A,B
@@ -3771,6 +4131,10 @@ int main(int argc, char ** argv) {
     if (const char * e = getenv("G9_SYS_CHECKPOINT")) sys_checkpoint = atoi(e) != 0;     // --sys-checkpoint also turns it on
     if (const char * e = getenv("G9_CHAT_RESUME_MB")) chat_resume_mb = (size_t) std::max(0, atoi(e));   // --chat-resume MB
     if (const char * e = getenv("G9_CHAT_RESUME_MIN")) chat_resume_min = std::max(1, atoi(e));
+    auto env_n = [](const char * k, auto & v) { if (const char * e = getenv(k)) v = std::max(0, atoi(e)); };
+    env_n("G9_BASE_CACHE_MB", base_mb); env_n("G9_BASE_CARD_MB", base_card_mb); env_n("G9_BASE_DISK_MB", base_disk_mb);
+    env_n("G9_BASE_CARD_IDLE", base_card_idle); env_n("G9_BASE_RAM_IDLE", base_ram_idle); env_n("G9_BASE_MIN", base_min);
+    if (const char * e = getenv("G9_BASE_DIR")) base_dir = e;
     if (argc >= 2 && argv[1][0] == '-' && argv[1][1] == '-') return g9rag::rag_main(argc, argv);   // no chat model: --embed / --rerank only
     if (argc < 2) {
         fprintf(stderr, "usage: g9-server MODEL.gguf [--host H] [--port P] [--ctx N] [--mtp D|auto] [--mtp-file F|none] [--alias NAME] [--no-think]\n"
@@ -3826,6 +4190,12 @@ int main(int argc, char ** argv) {
         else if (a == "--edit-checkpoint") edit_checkpoint = true;
         else if (a == "--sys-checkpoint") sys_checkpoint = true;
         else if (a == "--chat-resume") chat_resume_mb = (size_t) std::max(0, std::stoi(next()));
+        else if (a == "--base-cache") base_mb = (size_t) std::max(0, std::stoi(next()));
+        else if (a == "--base-card") base_card_mb = (size_t) std::max(0, std::stoi(next()));
+        else if (a == "--base-disk") base_disk_mb = (size_t) std::max(0, std::stoi(next()));
+        else if (a == "--base-dir") base_dir = next();
+        else if (a == "--base-card-idle") base_card_idle = std::max(0, std::stoi(next()));
+        else if (a == "--base-ram-idle") base_ram_idle = std::max(0, std::stoi(next()));
         else if (a == "--no-warmup") setenv("G9_WARMUP", "0", 1);   // no load-time warm-up (Engine / InkEngine warmup)
         else if (a == "--chat-template") tmpl.text = next();
         else if (a == "--chat-template-file") tmpl.file = next();
@@ -3883,7 +4253,9 @@ int main(int argc, char ** argv) {
         vision_prefix = !mmproj.empty() && !sys_checkpoint && !getenv("G9_SYS_CHECKPOINT") && !edit_checkpoint &&
                         n_slots == 1 && dflash_path.empty() && arch == Arch::QWEN35 && !mc.qwen.moe && !mc.qwen.qwen4 &&
                         mc.qwen.n_layer == 32 && (mc.qwen.n_embd == 2560 || mc.qwen.n_embd == 4096);
-        if (arch != Arch::QWEN35 && arch != Arch::INKLING && arch != Arch::GLIMMER && arch != Arch::FLINT && arch != Arch::NEMOCHONK) throw std::runtime_error("unsupported architecture");
+        if (arch != Arch::QWEN35 && arch != Arch::INKLING && arch != Arch::GLIMMER && arch != Arch::FLINT && arch != Arch::NEMOCHONK && arch != Arch::GEMMA4) throw std::runtime_error("unsupported architecture");
+        if (base_mb > 0 && arch != Arch::QWEN35) { fprintf(stderr, "g9-server: --base-cache: Qwen single-card models only, not used\n"); base_mb = 0; }
+        if (base_mb > 0) { sys_checkpoint = true; base_key = base_prompt_key(argv[1], dflash_path, mtp_file, kv_q8); }
         if (kv_arg == "rotor4" && arch != Arch::NEMOCHONK && arch != Arch::GLIMMER) fprintf(stderr, "g9-server: --kv rotor4 is NemoChonk / Muse Glimmer only: ignored\n");
         if (kv_arg == "f16-q8_0" && arch != Arch::GLIMMER) fprintf(stderr, "g9-server: --kv f16-q8_0 is Muse Glimmer only: ignored\n");
         // --cards: Qwen takes a list of single cards; every model that can be split takes groups of several ('0,1;2,3')
@@ -3966,6 +4338,21 @@ int main(int argc, char ** argv) {
                 }
             });
             mtp_d = dflash_path.empty() ? 0 : dfl_n_max;   // the log line's "mtp": DFlash-2 drafts a cycle
+        }
+        if (arch == Arch::GEMMA4) {
+            ink_dev = ink_card(cards_arg);
+            if (ink_dev) G9_CK(hipSetDevice(ink_dev));
+            if (n_slots > 1) fprintf(stderr, "g9-server: Gemma 4: one slot\n");
+            n_slots = 1;
+            if (kv_q8) fprintf(stderr, "g9-server: Gemma 4: f16 KV cache only (--kv q8_0 ignored)\n");
+            kv_q8 = false;
+            mtp_file = mtp_d == 0 ? "" : Gemma4::find_draft(argv[1], mc.gemma, mtp_file);
+            if (mtp_d > 0 && mtp_file.empty()) fprintf(stderr, "g9-server: Gemma 4: no MTP head beside the model (--mtp-file PATH): --mtp off\n");
+            mtp_d = mtp_file.empty() ? 0 : std::min(mtp_d > 0 ? mtp_d : Gemma4::draft_depth, Gemma4::few - 1);
+            mtp_gap = gap_arg >= 0 ? gap_arg : Gemma4::draft_gap;
+            GGUFFile head;
+            if (mtp_d) { head.open(mtp_file); fprintf(stderr, "g9-server: MTP head %s, up to %d drafts a cycle\n", mtp_file.c_str(), mtp_d); }
+            n_ctx = fit_ctx(Gemma4::fit(ff, mc.gemma, true, mtp_d ? &head : nullptr), std::min(n_ctx, mc.gemma.n_ctx_train), ctx_given, 1, argv[1]);
         }
         if (arch == Arch::FLINT) {
             ink_dev = ink_card(cards_arg);
@@ -4071,6 +4458,7 @@ int main(int argc, char ** argv) {
         else if (arch == Arch::INKLING && n_slots > 1) engp = std::make_unique<InkSlots>(argv[1], n_ctx, kv_q8, n_slots, ink_dev);
         else if (arch == Arch::INKLING) engp = std::make_unique<InkEngine>(argv[1], n_ctx, kv_q8, ink_dev);
         else if (arch == Arch::FLINT) engp = std::make_unique<FlintEngine>(argv[1], n_ctx, ink_dev);
+        else if (arch == Arch::GEMMA4) engp = std::make_unique<Gemma4Engine>(argv[1], n_ctx, ink_dev, mtp_file, mtp_d, mtp_gap);
         else if (arch == Arch::NEMOCHONK) engp = std::make_unique<NemoEngine>(argv[1], n_ctx, nemo, mtp_d);
         else engp = std::make_unique<Engine>(argv[1], n_ctx, mtp_d, mtp_file, kv_q8, n_slots, bmax, rep.groups.empty() ? 0 : rep.groups[0][0]);
         // every card in use, a line each; one card: the current one
@@ -4106,7 +4494,7 @@ int main(int argc, char ** argv) {
         strftime(b, sizeof b, "%Y-%m-%d", &lt);
         glim_date = getenv("G9_GL_DATE") ? getenv("G9_GL_DATE") : b;
     }
-    const std::string arch_name = arch == Arch::INKLING ? "inkling" : glim ? "muse-glimmer" : arch == Arch::FLINT ? "flint" : arch == Arch::NEMOCHONK ? "nemochonk" : "qwen35";
+    const std::string arch_name = arch == Arch::INKLING ? "inkling" : glim ? "muse-glimmer" : arch == Arch::FLINT ? "flint" : arch == Arch::NEMOCHONK ? "nemochonk" : arch == Arch::GEMMA4 ? "gemma4" : "qwen35";
     g9diag::Diag diag({argv[1], alias, arch_name, glim ? fit_glimmer_kv_name(gl_kv) : arch == Arch::NEMOCHONK ? fit_nemo_kv_name(nemo.kv) : kv_q8 ? "q8_0" : "f16", mmproj, n_ctx, eng.n_slots(), mtp_d,
                        eng.kv_host(), think_default});
     diag.start([] { return g_met.inflight.load() > 0; });
@@ -4774,11 +5162,12 @@ int main(int argc, char ** argv) {
         if ((think_room || reserve_json) && !ink_chat) {
             auto one = [&](const std::string & t) { const auto v = tx.tokenize(t, false, true); return v.size() == 1 ? v[0] : -1; };
             budget_from(body, g);
-            const std::string ts = cp.thinking_start_tag.empty() ? "<think>" : cp.thinking_start_tag;
+            std::string ts = cp.thinking_start_tag.empty() ? "<think>" : cp.thinking_start_tag;
             std::string te = "</think>";
             for (const auto & tag : cp.thinking_end_tags) {
                 if (tag != "[TOOL_CALLS]" && tag != "<tool_call>") { te = tag; break; }
             }
+            if (one(te) < 0 && one("<channel|>") >= 0) { ts = "<|channel>"; te = "<channel|>"; }   // Gemma 4's
             g.think_start = one(ts); g.think_end = one(te);
             const size_t a = cp.generation_prompt.rfind(ts), b = cp.generation_prompt.rfind(te);
             g.think_open = a != std::string::npos && (b == std::string::npos || b < a);

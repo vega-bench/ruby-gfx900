@@ -267,8 +267,6 @@ def selected(a, loaded, cards, mm):
         from .library import companion
 
         projector_size = companion(mm, "projector", loaded).size
-        if c.family == "glimmer":
-            raise KitError("Glimmer defaults to GPU vision. Preview the text-only fit with --no-vision.")
     adapter_bytes = 0
     if a.adapter:
         from . import gguf
@@ -291,8 +289,8 @@ def selected(a, loaded, cards, mm):
     by_index = {card["index"]: n for n, card in enumerate(cards)}
     order = sorted(cards, key=lambda card: -planner.free(card))
     if layout in ("row", "tensor"):
-        if layout == "tensor" and (model.arch != "qwen35" or c.n_layer != 64):
-            raise KitError("Tensor fit planning is available for Qwen3.8-27B. Choose single or use the backend fit check.")
+        if layout == "tensor" and c.family != "glimmer" and (model.arch != "qwen35" or c.n_layer != 64):
+            raise KitError("Tensor fit planning is available for Qwen3.8-27B and Muse Glimmer. Choose single or use the backend fit check.")
         f = planner.one_card(loaded, order[0], kv, bool(mtp), slots)
         f.cards = sorted(card["index"] for card in order[:2])
         f.free = {card["index"]: planner.free(card) for card in order[:2]}
@@ -330,7 +328,11 @@ def selected(a, loaded, cards, mm):
     if f.split:
         settings["first_home_layer"] = f.K
     notes = ["GGUF header estimate. Confirm peak memory and selected paths at backend startup."]
-    if layout == "tensor":
+    if c.family == "glimmer":
+        notes.append("A DFlash-2 drafter is not counted: leave about 2 GiB free on the first card for it.")
+    if layout == "tensor" and c.family == "glimmer" and fit.glimmer_lm_split(model, c):
+        notes.append("Each card holds half of every split matrix, of the output matrix (G9_GL_TS_LM) and of the KV cache.")
+    elif layout == "tensor":
         notes.append("Each card holds half of every split matrix and the whole KV cache of its half of the heads. The first card also holds the output matrix.")
     if dense:
         notes.append("Host KV has no effect below %d tokens. The cache stays on the card." % c.qsa_from)
@@ -365,6 +367,9 @@ def selected(a, loaded, cards, mm):
                           lo, hi, is_home, slots).per_slot
             - fit.qwen_part(model, c, kv, 0, False, None, lo, hi, is_home, slots).per_slot
             for lo, hi, is_home in ((0, f.K, False), (f.K, c.n_layer, True))) * slots / plan224.GIB
+    elif layout in ("row", "tensor") and c.family == "qwen":
+        whole = lambda n: fit.qwen_part(model, c, kv, n, False, None, 0, c.n_layer, True, slots).per_slot
+        host_parts["checkpoint_gib"] = (whole(max(1, 4 // slots)) - whole(0)) * slots / plan224.GIB
     result = plan224.evaluate(rows, settings, [by_index[i] for i in f.cards], notes, sum(host_parts.values()),
                               quality="gguf-estimate", tradeoff=tradeoff)
     result.update(host_breakdown=host_parts, largest_uncertain_allocation="temporary work buffers and backend allocations",
@@ -473,7 +478,7 @@ def registered_fit(rb, mdir, entry, payload):
     settings.pop("adapter")
     opts = SimpleNamespace(**settings, adapter=None, lora=None, host_gib=None, no_mtp=False,
                            no_vision=no_vision, mmproj=None, one_card=False, split=False)
-    loaded = planner.Loaded(rb.model_path(mdir, entry["file"])).need_chat()
+    loaded = planner.Loaded(rb.model_path(mdir, entry["file"]), lookup=(entry.get("env") or {}).get("G9_PLE")).need_chat()
     auto_head = loaded.head
     mm, expected = preview_companions(opts, rb, loaded, mdir, entry)
     cards = [dict(index=i, vram=int(gib * plan224.GIB)) for i, gib in enumerate(payload["cards"])]
@@ -498,16 +503,18 @@ def run_settings(a, rb):
     if a.json and (a.save or a.write):
         raise KitError("Use --json for preview. Use --save or --write in a separate command.")
     mdir = rb.models_dir(a.models_dir)
+    entry = dict(rb.load_registry(rb.registry_path(mdir, a.registry))["models"].get(a.model, {}))
+    if os.environ.get("G9_PLE") and not (entry.get("env") or {}).get("G9_PLE"):    # the engine reads it too
+        entry["env"] = dict(entry.get("env") or {}, G9_PLE=os.path.abspath(os.environ["G9_PLE"]))
+    env = entry.get("env") or {}
     try:
         path = find(a.model, a, rb)
-        loaded = planner.Loaded(path).need_chat()
+        loaded = planner.Loaded(path, lookup=env.get("G9_PLE")).need_chat()
     except (KitError, gguf.GGUFError, OSError):
         if a.json:
             raise KitError("The selected GGUF is missing, incomplete or unsupported. Run ruby library for file details.") from None
         raise
     auto_head = loaded.head
-    entry = rb.load_registry(rb.registry_path(mdir, a.registry))["models"].get(a.model, {})
-    env = entry.get("env") or {}
     mm, expected = preview_companions(a, rb, loaded, mdir, entry)
     cards = rb.detect_cards(a.vram)
     if not cards:
@@ -554,6 +561,8 @@ def run_settings(a, rb):
         cli_env["G9_RSPLIT"] = "0,1"
     elif s["layout"] == "tensor":
         cli_env["G9_TSPLIT"] = "0,1"
+        if loaded.c.family == "glimmer" and fit.glimmer_lm_split(loaded.m, loaded.c):
+            cli_env["G9_GL_TS_LM"] = "1"
     if a.adapter:
         cli_env["G9_ADAPTER"] = os.path.abspath(a.adapter)
     if mm:
@@ -571,7 +580,7 @@ def run_settings(a, rb):
             e["mtp_head"] = loaded.head.path
             if not docker:
                 e["mtp_file"] = loaded.head.path
-        if s["layout"] == "tensor":
+        if s["layout"] == "tensor" and loaded.c.family == "qwen":
             e["args"] = ["--mtp-file", "none"]
         if docker:
             for key in ("G9_PLE", "G9_ADAPTER"):

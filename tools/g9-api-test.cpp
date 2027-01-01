@@ -533,6 +533,8 @@ int main() {
         CHECK(f.find(history, 15, drafts) == 7 && drafts[0] == 4 && drafts[6] == 9, "Flint longest match");
         CHECK(f.find(history+1, 14, drafts) == 5 && drafts[0] == 9 && drafts[4] == 3, "Flint latest matching suffix");
         CHECK(f.find(history, 3, drafts) == 0, "Flint short input");
+        const int32_t picture[] = {1,2,3,4,-9,-8,5,1,2,3};   // negative: a picture's rows, which are no tokens
+        CHECK(f.find(picture, 10, drafts) == 1 && drafts[0] == 4, "Flint drafts end before a picture");
         f.mn = INT32_MAX;
         CHECK(f.find(history, 15, drafts) == 0, "Flint unreachable match threshold");
         f.mn = 3;

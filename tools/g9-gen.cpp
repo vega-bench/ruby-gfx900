@@ -9,6 +9,7 @@
 #include "config.h"
 #include "qwen35.h"
 #include "inkling.h"
+#include "gemma4.h"
 #include "glimmer.h"
 #include "glimmer_chat.h"
 #include "../src/models/muse-glimmer/dflash2.h"
@@ -539,6 +540,72 @@ int main(int argc, char ** argv) {
             const double sec = std::chrono::duration<double>(clk::now() - t1).count();
             fprintf(stderr, "\nCascade prompt %zu TTFT %.3f ms decode %d %.3f tok/s\n", toks.size(),
                     std::chrono::duration<double, std::milli>(t1 - t0).count(), n, sec > 0 ? n / sec : 0.0);
+            return 0;
+        } catch (const std::exception & e) { fprintf(stderr, "g9-gen: %s\n", e.what()); return 1; }
+    }
+    if (mc.arch == Arch::GEMMA4) {
+        try {
+            if (check_n || check_pf_ || batch || depth || pp || !image.empty() || kv_q8 || kv_host || !dflash.empty())
+                throw std::runtime_error("Gemma 4: one text sequence, f16 KV, optional --mtp-file PATH and --mtp N");
+            if (n_gen < 1 || n_ctx < 1 || toks.empty() || toks.size() + n_gen + Gemma4::few > size_t(n_ctx))
+                throw std::runtime_error("Gemma 4: the prompt and the reply do not fit the context");
+            const std::string head = mtp_d == 0 ? "" : Gemma4::find_draft(argv[1], mc.gemma, mtp_file);
+            GGUFFile df;
+            if (!head.empty()) df.open(head);
+            Gemma4 m(f, mc.gemma, n_ctx, head.empty() ? nullptr : &df);
+            print_vram_use("g9-gen");
+            const int most = head.empty() ? 0 : std::min(mtp_d > 0 ? mtp_d : Gemma4::draft_depth, Gemma4::few - 1);
+            const float gap = mtp_gap >= 0 ? mtp_gap : Gemma4::draft_gap;
+            Sampler smp(sp, m.n_vocab());
+            const int K = smp.topk_needed();
+            std::vector<float> lg(K ? 0 : m.n_vocab()), tv(size_t(Gemma4::few) * std::max(K, 1));
+            std::vector<int32_t> ti(tv.size());
+            auto rows = [&](int n) { if (K) m.topk(n, K, ti.data(), tv.data()); };
+            auto pick = [&](int row) {
+                if (K) return smp.sample_topk(&ti[size_t(row) * K], &tv[size_t(row) * K], K);
+                m.logits_to_host(lg.data(), row);
+                return smp.sample(lg.data());
+            };
+            const auto t0 = clk::now();
+            m.prefill(toks);
+            for (auto id : toks) smp.accept(id);
+            smp.begin_reply();
+            rows(1);
+            int32_t y = pick(0);
+            const auto t1 = clk::now();
+            int n = 0, cycles = 0, drafted = 0, kept = 0, copied = 0;
+            Gemma4Drafts drafts;
+            std::vector<int32_t> seen(toks.begin(), toks.end());
+            double t_draft = 0;
+            if (!chat && !pfile) printf("%s", prompt.c_str());
+            auto emit = [&](int32_t id) {   // false: the reply ends here
+                smp.accept(id);
+                if (tx.is_eog(id)) return false;
+                printf("%s", tx.piece(id).c_str());
+                return ++n < n_gen;
+            };
+            for (bool more = emit(y); more;) {
+                int32_t col[Gemma4::few] = {y};
+                const auto a = clk::now();
+                const int k = drafts.propose(m, seen, y, n_gen - n, most, gap, col + 1);
+                t_draft += std::chrono::duration<double>(clk::now() - a).count();
+                m.check(col, k + 1);
+                rows(k + 1);
+                int i = 0;
+                for (;; ++i) {   // row i is what follows col[i]
+                    y = pick(i);
+                    more = emit(y);
+                    if (!more || i == k || y != col[i + 1]) break;
+                }
+                m.keep(i + 1);
+                seen.insert(seen.end(), col, col + i + 1);
+                drafts.result(k, i);
+                ++cycles; drafted += k; kept += i; copied += drafts.from_text ? i : 0;
+            }
+            const double s = std::chrono::duration<double>(clk::now() - t1).count();
+            fprintf(stderr, "\nGemma 4 prompt %zu: %.3f s, %.1f tok/s; reply %d: %.2f tok/s; %d cycles, drafts %d, kept %d (%.0f %%), %d of them copied from the text, %.2f ms drafting a cycle\n", toks.size(),
+                    std::chrono::duration<double>(t1 - t0).count(), toks.size() / std::chrono::duration<double>(t1 - t0).count(), n, n / s, cycles, drafted, kept,
+                    drafted ? 100.0 * kept / drafted : 0.0, copied, cycles ? 1e3 * t_draft / cycles : 0.0);
             return 0;
         } catch (const std::exception & e) { fprintf(stderr, "g9-gen: %s\n", e.what()); return 1; }
     }

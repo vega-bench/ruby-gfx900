@@ -713,7 +713,7 @@ public:
                 for (auto & e : *v) G9_CK(hipEventCreateWithFlags(&e, hipEventDisableTiming | hipEventReleaseToSystem));   // another card reads what it stands behind
             }
         }
-        link_.p2p = reach(dev0, dev1);
+        link_.p2p = cards_reach(dev0, dev1);
         if (!link_.p2p) G9_CK(hipHostMalloc((void **) &link_.host, (size_t) 2 * d_.max_patches * d_.D * 4, hipHostMallocPortable));
     }
     ~GlvGpu() override {
@@ -740,23 +740,6 @@ private:
         t.join();
         if (ea) std::rethrow_exception(ea);
         if (eb) std::rethrow_exception(eb);
-    }
-    // each card reaches the other's memory. If not, or with G9_RS_P2P=0 (as the text engine's exchanges): host memory, and no peer
-    // copy at all, as those fault on a machine where only one card has a large BAR
-    static bool reach(int a, int b) {
-        if (env_int("G9_RS_P2P", 2) <= 0) return false;
-        const int dev[2] = {a, b};
-        for (int r = 0; r < 2; ++r) {
-            int can = 0;
-            if (hipDeviceCanAccessPeer(&can, dev[r], dev[r ^ 1]) != hipSuccess || !can) { (void) hipGetLastError(); return false; }
-        }
-        for (int r = 0; r < 2; ++r) {
-            GlvDev dv(dev[r]);
-            const hipError_t e = hipDeviceEnablePeerAccess(dev[r ^ 1], 0);
-            (void) hipGetLastError();
-            if (e != hipSuccess && e != hipErrorPeerAccessAlreadyEnabled) return false;
-        }
-        return true;
     }
 
     template <bool R> void go(const GlimmerVisionGpuJob & j) {

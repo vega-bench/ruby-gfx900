@@ -1241,7 +1241,10 @@ common_peg_parser common_peg_parser_builder::json_number() {
         // At EOF in partial mode, chars returns NEED_MORE → negate propagates NEED_MORE → number not committed.
         // This prevents premature commits of partial numbers (e.g. "3" when "3.14" is incoming).
         auto not_number_continuation = negate(chars("[0-9.eE+-]", 1, 1));
-        return sequence({ optional(literal("-")), int_part, optional(frac), optional(exp), not_number_continuation });
+        // The grammar bounds the digits, as json-schema-to-grammar does: a model that keeps writing digits would never end. The parser
+        // takes any number.
+        return gbnf(sequence({ optional(literal("-")), int_part, optional(frac), optional(exp), not_number_continuation }),
+                    "\"-\"? (\"0\" | [1-9] [0-9]{0,19}) (\".\" [0-9]{1,32})? ([eE] [+-]? [0-9]{1,3})?");
     });
 }
 

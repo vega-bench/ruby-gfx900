@@ -608,6 +608,56 @@ bool mv_q8_items(const DevMat & W, const int * items, int n, const void * y, int
         default: return false;
     }
 }
+template <ggml_type T>
+static bool launch_items_w(const DevMat & W, const int2 * it, int n, const block_q8_1 * y, int64_t ys, float * out, int64_t os, hipStream_t s, int w) {
+    if constexpr (Fast<T>::ok) {
+        if (g_generic) return false;
+        const V4Layout & L = W.L;
+        const int S = waves_for(L);
+        const dim3 grid((unsigned) L.n_rg, 1, (unsigned) n);
+#define G9_IA W.d, L.mat_bytes, it, y, ys, out, os, (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes
+        if (w == 1) mvk_fastn_items<T, 1>(grid, 64 * S, 1 * S * 64 * sizeof(float), s, G9_IA);
+        else if (w == 2) mvk_fastn_items<T, 2>(grid, 64 * S, 2 * S * 64 * sizeof(float), s, G9_IA);
+        else if (w == 4) mvk_fastn_items<T, 4>(grid, 64 * S, 4 * S * 64 * sizeof(float), s, G9_IA);
+        else return false;
+#undef G9_IA
+        return true;
+    }
+    {
+        const V4Layout & L = W.L;
+        const int S = waves_for(L);
+        const dim3 grid((unsigned) L.n_rg, 1, (unsigned) n);
+#define G9_IA W.d, L.mat_bytes, it, y, ys, out, os, (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes
+        if (w == 1) mvk_q8_items<T, 1>(grid, 64 * S, 1 * S * 64 * sizeof(float), s, G9_IA);
+        else if (w == 2) mvk_q8_items<T, 2>(grid, 64 * S, 2 * S * 64 * sizeof(float), s, G9_IA);
+        else if (w == 4) mvk_q8_items<T, 4>(grid, 64 * S, 4 * S * 64 * sizeof(float), s, G9_IA);
+        else return false;
+#undef G9_IA
+        return true;
+    }
+}
+
+bool mv_q8_items_w_ok(const DevMat & W) {
+    if (W.L.row || !W.quant()) return false;
+    switch (W.L.type) {
+#define C(T) case T: return true;
+        G9_ITEM_TYPES(C)
+#undef C
+        default: return false;
+    }
+}
+
+bool mv_q8_items_w(const DevMat & W, const int * items, int n, const void * y, int64_t ys, float * out, int64_t os, hipStream_t s, int w) {
+    mv_units_load();
+    if (W.L.row || !W.quant() || n < 1) return false;
+    switch (W.L.type) {
+#define C(T) case T: return launch_items_w<T>(W, (const int2 *) items, n, (const block_q8_1 *) y, ys, out, os, s, w);
+        G9_ITEM_TYPES(C)
+#undef C
+        default: return false;
+    }
+}
+
 #undef G9_ITEM_TYPES
 
 int mv_mmq_cols(const DevMat & W) {

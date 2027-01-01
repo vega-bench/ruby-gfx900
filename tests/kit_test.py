@@ -17,6 +17,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import unittest.mock
 from pathlib import Path
 from unittest import mock
 
@@ -38,6 +39,21 @@ GOLD = {
                  ("q8_0", True): ("22.48", "2.46", "15.2", 0, 589824), ("q8_0", False): ("21.94", "2.46", "13.9", 0, 686080)},
     "moe-iq2.gguf": {("f16", True): ("15.78", "2.47", "25.6", 0, 607232), ("f16", False): ("15.40", "2.47", "23.2", 0, 684032),
                      ("q8_0", True): ("15.78", "2.46", "15.2", 0, 1018880), ("q8_0", False): ("15.40", "2.46", "13.9", 0, 1146880)},
+}
+
+
+# g9-info --fit 16.98 on glimmer.gguf (CPU only): (KV, G9_GL_TS_LM, rank of G9_TSPLIT or -1) -> weights GB, buffers GB, KiB a token, most context
+GOLD_GLIMMER = {
+    ("f16", "0", -1): ("17.80", "2.70", "13.0", 0),
+    ("f16", "0", 0): ("9.62", "1.90", "6.5", 820224),
+    ("f16", "0", 1): ("8.19", "1.88", "6.5", 1037312),
+    ("f16", "1", 0): ("8.91", "1.89", "6.5", 928768),
+    ("f16", "1", 1): ("8.91", "1.89", "6.5", 928768),
+    ("q8_0", "0", -1): ("17.80", "2.65", "6.9", 0),
+    ("q8_0", "0", 0): ("9.62", "1.88", "3.5", 1048576),
+    ("q8_0", "0", 1): ("8.19", "1.86", "3.5", 1048576),
+    ("q8_0", "1", 0): ("8.91", "1.87", "3.5", 1048576),
+    ("q8_0", "1", 1): ("8.91", "1.87", "3.5", 1048576),
 }
 
 
@@ -156,6 +172,23 @@ def moe(exps="Q4_K", n=40, table=True):
     return meta, T
 
 
+def glimmer(n=52):
+    """Muse Glimmer 1.5 30B's shapes."""
+    E, F, V, p = 6656, 19968, 202048, "muse-glimmer."
+    meta = {"general.architecture": "muse-glimmer", "general.name": "Made-up Glimmer", p + "block_count": n, p + "context_length": 1048576, p + "embedding_length": E,
+            p + "feed_forward_length": F, p + "attention.head_count": 32, p + "attention.head_count_kv": 2, p + "rope.freq_base": 5e5,
+            p + "attention.layer_norm_rms_epsilon": 1e-5, p + "attention.key_length": 128, p + "attention.value_length": 128, p + "final_logit_softcapping": 20.0,
+            p + "logit_scale": 0.196, p + "attention.sliding_window": 2048, p + "attention.sliding_window_pattern": [i % 4 < 3 for i in range(n)]}
+    T = [("output.weight", "Q8_0", (E, V)), ("output_norm.weight", "F32", (E,)), ("token_embd.weight", "Q8_0", (E, V))]
+    for i in range(n):
+        b = "blk.%d." % i
+        T += [(b + "attn_gate.weight", "Q8_0", (E, 4096)), (b + "attn_k.weight", "Q8_0", (E, 256)), (b + "attn_output.weight", "Q8_0", (4096, E)),
+              (b + "attn_q.weight", "Q8_0", (E, 4096)), (b + "attn_v.weight", "Q8_0", (E, 256)), (b + "ffn_down.weight", "Q4_K", (F, E)),
+              (b + "ffn_gate.weight", "Q4_K", (E, F)), (b + "ffn_up.weight", "Q4_K", (E, F)), (b + "attn_k_norm.weight", "F32", (128,)), (b + "attn_q_norm.weight", "F32", (128,))]
+        T += [(b + x + ".weight", "F32", (E,)) for x in ("attn_norm", "ffn_norm", "post_attention_norm", "post_ffw_norm")]
+    return meta, T
+
+
 def head_file(path, E=2048, n=40):
     """a separate MTP head: the tensors of block n of moe()."""
     meta, T = moe()
@@ -168,6 +201,7 @@ def write_all(d):
     write_gguf(os.path.join(d, "dense-q4.gguf"), *dense(mtp=False, ffn=("Q4_K", "Q4_K"), gdn="Q4_K"))
     write_gguf(os.path.join(d, "moe.gguf"), *moe())
     write_gguf(os.path.join(d, "moe-iq2.gguf"), *moe("IQ2_XXS"))
+    write_gguf(os.path.join(d, "glimmer.gguf"), *glimmer())
 
 
 # ----------------------------------------------------------------------------------------------------------- a stub server
@@ -365,6 +399,67 @@ class Fit(Case):
                 p = fit.plan(m, c, kv, 1, mtp)
                 got = ("%.2f" % (p.weights / 1e9), "%.2f" % (p.buffers() / 1e9), "%.1f" % p.kib(), p.max_ctx(int(16.98e9)), p.max_ctx(int(34.16e9)))
                 self.assertEqual(got, want, (name, kv, mtp))
+
+    def test_glimmer_figures(self):
+        """one card and both cards of G9_TSPLIT, as g9-info gives them: (KV, G9_GL_TS_LM, rank, -1 one card)."""
+        m = gguf.Model(self.path("glimmer.gguf"))
+        c = fit.config(m)
+        for (kv, lm, rank), want in GOLD_GLIMMER.items():
+            with mock.patch.dict(os.environ, {"G9_GL_TS_LM": lm}):
+                p = fit.plan(m, c, kv) if rank < 0 else fit.tensor_plans(m, c, kv)[rank]
+            got = ("%.2f" % (p.weights / 1e9), "%.2f" % (p.buffers() / 1e9), "%.1f" % p.kib(), min(p.max_ctx(int(16.98e9)), 1048576))
+            self.assertEqual(got, want, (kv, lm, rank))
+        one, four = fit.tensor_plans(m, c, "f16", 1)[0], fit.tensor_plans(m, c, "f16", 4)[0]    # the server's wide pass
+        self.assertEqual(four.fixed - one.fixed, 40 * (202048 * 4 + 16 * 256 * 130 * 4))
+
+    def test_split_checkpoints_are_in_system_memory(self):
+        m = gguf.Model(self.path("dense.gguf"))
+        c = fit.config(m)
+        whole = fit.qwen_part(m, c, "f16", 0, True, None, 0, c.n_layer, True)
+        for p in fit.tensor_plans(m, c):
+            self.assertLessEqual(p.per_slot, whole.per_slot)    # one state, not one and four checkpoints
+        m = gguf.Model(self.path("moe.gguf"))
+        c = fit.config(m)
+        whole = fit.qwen_part(m, c, "f16", 0, True, None, 0, c.n_layer, True)
+        self.assertLessEqual(fit.row_plan(m, c, "f16", 1, True, None).per_slot, whole.per_slot)
+
+    def test_row_split_halves_what_the_loader_halves(self):
+        m = gguf.Model(self.path("moe.gguf"))
+        c = fit.config(m)
+        whole = fit.plan(m, c)
+        cut = [t for t in m.tensors if t.name == "output.weight" or t.name.endswith((".attn_q.weight", ".attn_k.weight", ".attn_v.weight")) or
+               fit.block(t.name) < c.n_layer and t.name.endswith(("_exps.weight", ".attn_qkv_gate.weight", ".ssm_beta_alpha.weight", ".ssm_conv1d.weight", ".ssm_a", ".ssm_dt.bias"))]
+        half = sum(fit.mat_bytes(t) for t in cut) / 2
+        self.assertAlmostEqual(whole.weights - fit.row_plan(m, c, "f16", 1, True, None).weights, half, delta=256 * len(cut))
+
+    def test_lookup_table_in_its_own_file(self):
+        """the engine takes a Qwen4 split without the part that holds only the n-gram table when G9_PLE names another copy."""
+        d = os.path.join(self.dir, "ple")
+        os.mkdir(d)
+        meta, T = moe(table=False)
+        first = write_gguf(os.path.join(d, "m-00001-of-00002.gguf"), dict(meta, **{"split.count": 2, "split.no": 0, "split.tensors.count": len(T) + 1}), T)
+        table = write_gguf(os.path.join(d, "table.gguf"), meta, [(fit.PLE, "IQ4_NL", (128, 16 * 1000003))])
+        self.assertTrue(planner.Loaded(first).problems)
+        self.assertFalse(planner.Loaded(first, lookup=table).problems)
+        args = ("configure", first, "--layout", "single", "--ctx", "8192", "--json", "--vram", "32", "--registry", os.path.join(d, "none.json"))
+        self.assertNotEqual(call(*args)[0], 0)
+        rc, out = call(*args, env={"G9_PLE": table})
+        self.assertEqual(rc, 0, out)
+        self.assertGreater(json.loads(out)["host_breakdown"]["lookup_gib"], 1)
+        write_gguf(first, dict(meta, **{"split.count": 2, "split.no": 0, "split.tensors.count": len(T) + 2}), T)    # more than the table is missing
+        self.assertTrue(planner.Loaded(first, lookup=table).problems)
+
+    def test_glimmer_on_two_cards(self):
+        args = ("configure", self.path("glimmer.gguf"), "--layout", "tensor", "--kv", "q8_0", "--slots", "2", "--ctx", "32768", "--vram", "16,16", "--registry",
+                os.path.join(self.dir, "none.json"))
+        rc, out = call(*args)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("G9_TSPLIT=0,1", out)
+        self.assertNotIn("G9_GL_TS_LM", out)
+        self.assertNotIn("--mtp-file", out)
+        rc, out = call(*args, env={"G9_GL_TS_LM": "1"})
+        self.assertEqual(rc, 0, out)
+        self.assertIn("G9_GL_TS_LM=1", out)
 
     def test_need_and_max_agree(self):
         for name in ("dense.gguf", "moe.gguf"):

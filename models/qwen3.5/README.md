@@ -23,7 +23,7 @@ docker run --rm -it --name ruby \
   --group-add "$(getent group render | cut -d: -f3)" --security-opt seccomp=unconfined \
   -p 127.0.0.1:8080:8080 -v "$HOME/models/qwen35-9b:/models:ro" \
   -e MODEL=Qwen3.5-9B-IQ4_XS.gguf -e CTX=8192 -e SLOTS=8 -e MTP=0 \
-  ghcr.io/g0ldd1/ruby-gfx906:2.2.4
+  ghcr.io/g0ldd1/ruby-gfx906:2.2.5
 ```
 
 For 4B change the folder and set `MODEL=Qwen3.5-4B-IQ4_XS.gguf`. Neither size needs a separate server per agent.

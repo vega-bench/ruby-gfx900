@@ -25,7 +25,13 @@ From a clone of this repo, `python3 scripts/ruby.py` does the same with `~/model
 - **[Flint 40B](../models/flint/README.md)** runs one chat on one card. Thanks to @aberthondeleo for the forward pass and server in [#45](https://github.com/G0ldd1/ruby-gfx906/pull/45). The experimental port missed the accuracy targets and can repeat tool calls.
 - **[Clef-2](../models/clef-2/README.md)** scores a list of choices through `/v1/systemone` on one card. Thanks to @tolylee for the [prototype and reference adapter](https://github.com/G0ldd1/ruby-gfx906/discussions/46). This is a decision service, separate from chat.
 
-Use the linked commands (or the [README Quickstart](../README.md#quickstart-prebuilt-docker--rocm-634)) with local GGUFs. Flint and Clef-2 have no `ruby pull` alias yet. For a Glimmer or NemoChonk file of your own, use [`ruby add`](#see-what-you-have).
+- **[NemoChonk Nano 95B-A7B](../models/nemochonk/README.md)** runs on 1–2× 16 GB MI25 cards (with host expert offload & HBM2 cache) or one 32 GB card, with its MTP head. Thanks to @akashskypatel for the engine in [#112](https://github.com/G0ldd1/ruby-gfx906/pull/112).
+- **[Nemotron-Labs-Cascade-3 30B-A3B](../models/nemotron-cascade3/README.md)** runs on 2× 16 GB MI25 cards (pipeline split) or one 32 GB card. Thanks to @akashskypatel for the engine in [#111](https://github.com/G0ldd1/ruby-gfx906/pull/111).
+- **[Gemma 4 26B-A4B](../models/gemma4/README.md)** runs one chat, text and pictures, with its MTP head (needs ~17–25 GB VRAM for UD-Q4_K_XL, or smaller quants on 16 GB cards). Thanks to @slvragon for the engine in [#144](https://github.com/G0ldd1/ruby-gfx906/pull/144).
+- **[Flint 40B](../models/flint/README.md)** (experimental) runs one chat on one card. Thanks to @aberthondeleo for the forward pass and server in [#45](https://github.com/G0ldd1/ruby-gfx906/pull/45). The experimental port missed the accuracy targets and can repeat tool calls.
+- **[Clef-2](../models/clef-2/README.md)** (experimental) scores a list of choices through `/v1/systemone` on one card. Thanks to @tolylee for the [prototype and reference adapter](https://github.com/G0ldd1/ruby-gfx906/discussions/46). This is a decision service, separate from chat.
+
+Use the linked commands (or the [README Quickstart](../README.md#quickstart-prebuilt-docker--rocm-634)) with local GGUFs. For a Glimmer, NemoChonk, Cascade-3 or Gemma 4 file of your own, use [`ruby add`](#see-what-you-have).
 
 ## Pull a model
 

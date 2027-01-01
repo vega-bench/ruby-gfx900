@@ -36,6 +36,8 @@ MemPlan plan_memory(const ModelConfig & mc, size_t weight_bytes, size_t free_byt
         ctx_train = mc.qwen.n_ctx_train;
     } else if (mc.arch == Arch::NEMOTRON) {
         throw std::runtime_error("planner: unrecognized Nemotron geometry");
+    } else if (mc.arch == Arch::GEMMA4) {
+        throw std::runtime_error("planner: Gemma 4 plans its own memory (Gemma4::fit)");
     } else if (mc.arch == Arch::QWEN35) {
         const auto & c = mc.qwen;
         p.kv_per_token = (size_t) (c.n_attn_layers() * 2.0 * c.n_head_kv * c.head_dim * eb);

@@ -72,12 +72,12 @@ def companion_paths(path, entry, catalog, rb, mdir):
 
 def audit(path, expected):
     """Inspect files without launching a backend, following the model's numbered shards."""
-    model = planner.Loaded(path)
+    model = planner.Loaded(path, lookup=expected.get("lookup table"))
     report = {"kind": model.kind, "architecture": model.m.arch, "files": [], "problems": list(model.problems)}
     for file in model.m.files:
         report["files"].append({"file": os.path.basename(file.path), "role": "weights",
                                 "status": "partial" if file.short else "present", "bytes": file.size})
-    for missing in model.m.missing:
+    for missing in model.m.missing if not ("lookup table" in expected and model.table_elsewhere()) else []:
         report["files"].append({"file": os.path.basename(missing), "role": "weights", "status": "missing", "bytes": 0})
     if model.c and (model.c.family == "qwen" and model.c.qwen4 and model.c.ple_layer >= 0
                     or "lookup table" in expected):

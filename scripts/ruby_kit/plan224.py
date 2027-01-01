@@ -20,7 +20,7 @@ BASELINES = {
     "inkling": ("inkling2", 4.1, 32, 8),
 }
 QWEN = ("qwen35", "qwen35moe", "qwen4exp")
-ARCHES = (*QWEN, "inkling2", "inkling2_loop", "muse-glimmer", "flint", "nemotron_h_moe", "nemochonk")
+ARCHES = (*QWEN, "inkling2", "inkling2_loop", "muse-glimmer", "flint", "nemotron_h_moe", "nemochonk", "gemma4")
 RESERVE = 200_000_000 / GIB
 STARTUP = 300_000_000 / GIB
 
@@ -77,8 +77,8 @@ def incompatible(settings, arch, slots_max=None, ctx_max=None, draft="unknown"):
         return "Choose layer for Qwen4 or one card for a model without tensor split support."
     if arch and kv == "tq4" and arch not in QWEN:
         return "This architecture does not support TQ4. Choose f16."
-    if arch in ("flint", "nemotron_h_moe", "nemochonk") and kv != "f16":
-        return "%s uses f16 KV. Choose f16." % {"flint": "Flint", "nemochonk": "NemoChonk"}.get(arch, "Cascade-3")
+    if arch in ("flint", "nemotron_h_moe", "nemochonk", "gemma4") and kv != "f16":
+        return "%s uses f16 KV. Choose f16." % {"flint": "Flint", "nemochonk": "NemoChonk", "gemma4": "Gemma 4"}.get(arch, "Cascade-3")
     if settings["kv_host"] and (arch and arch != "qwen4exp" or layout not in ("single", "auto")):
         return "Host KV planning requires Qwen4 on one card. Choose single or turn host KV off."
     if adapter != "none" and arch and arch not in QWEN:

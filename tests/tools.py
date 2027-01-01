@@ -83,8 +83,9 @@ def post(body, stream):
         for t in d.get("tool_calls") or []:
             c = calls.setdefault(t["index"], ["", ""]); f = t.get("function", {}); c[0] += f.get("name") or ""; c[1] += f.get("arguments") or ""
     return [calls[k] for k in sorted(calls)], content, fin, reason
+MAXTOK = int(sys.argv[sys.argv.index("--max-tokens") + 1]) if "--max-tokens" in sys.argv else 3000
 def body(msgs, temp, seed, think, parallel=False, choice=None):
-    b = {"model": "m", "messages": msgs, "tools": TOOLS, "max_tokens": 3000, "temperature": temp, "seed": seed, "chat_template_kwargs": {"enable_thinking": think}}
+    b = {"model": "m", "messages": msgs, "tools": TOOLS, "max_tokens": MAXTOK, "temperature": temp, "seed": seed, "chat_template_kwargs": {"enable_thinking": think}}
     if parallel: b["parallel_tool_calls"] = True
     if choice: b["tool_choice"] = choice
     return b

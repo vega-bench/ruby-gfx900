@@ -79,6 +79,10 @@ bool mv_q8_quad(const DevMat * const W[4], const void * const y[4], float * cons
 // arithmetic as mv_q8). v4 quant layouts only: nt 0 / false (nothing run) for ROW or float matrices.
 int mv_q8_items_nt(const DevMat & W);
 bool mv_q8_items(const DevMat & W, const int * items, int n, const void * y, int64_t ys, float * out, int64_t os, hipStream_t s);
+// The same with w = 1, 2 or 4 columns an item, for a few rows that share experts (a draft check): mv_q8_items' arithmetic a column.
+// mv_q8_items_w_ok: this matrix has such kernels.
+bool mv_q8_items_w_ok(const DevMat & W);
+bool mv_q8_items_w(const DevMat & W, const int * items, int n, const void * y, int64_t ys, float * out, int64_t os, hipStream_t s, int w);
 // MoE prefill MMQ (mv_mmq.inc): n items (e | rows << 16, r0) on the device (int pairs), one launch: out rows
 // r0 .. r0 + rows - 1 (os floats apart) = W[e] . y rows r0 .. (ys q8_1 blocks apart); rows a multiple of 8 and <=
 // mv_mmq_cols(W). A wave a 64-row group: each superblock's weights loaded and decoded once an item, the activations

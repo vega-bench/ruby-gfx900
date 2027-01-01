@@ -1,5 +1,16 @@
 # Changelog
 
+## Upstream `v2.2.5` Sync (`G0ldd1/ruby-gfx906@899f5b7` merged into `gfx900-mi25`)
+
+- **Gemma 4 26B-A4B engine (`src/models/gemma4/*`, `tools/g9-{server,gen,kld,info,gemma4-test}.cpp`):**
+  - Ported upstream Gemma 4 26B-A4B forward pass, vision `--mmproj` support, MTP head + adaptive `Gemma4Drafts`, and `<|channel>` / `<channel|>` thinking tags, replacing the single `gfx906` `__builtin_amdgcn_sdot4` call with `g9_sdot4` (`src/kernels/g9_dot.h`) for native `gfx900` compatibility.
+- **Server `--base-cache` (`src/core/{base_cache.{h,cpp},ckpt.{h,cpp}}`, `tools/g9-server.cpp`, `tools/g9-base-test.cpp`):**
+  - Integrated RAM/VRAM/disk base-prompt caching (`--base-cache`, `--base-dir`, `--base-disk`, `--base-card`, `--base-card-idle`, `--base-ram-idle`, `G9_BASE_*`) and background host checkpoint copies (`CheckpointStore::background()`, `keep` flag).
+- **Inkling-2-Mini Speculation & Prefill (`src/models/inkling-2-mini/inkling.{h,hip}`, `src/models/flint/flint_spec.h`, `tools/g9-server.cpp`):**
+  - Integrated `G9_INK_SPEC` context-copied draft verification (`Inkling::verify_seq` / `verify_keep`, stopping before image spans `#159`) and smaller short-chunk prefill blocks (`#161`).
+- **Python CLI, Web Console, Router, Text & Grammar (`scripts/*`, `src/text/*`, `third_party/llama.cpp/*`):**
+  - Merged `RUBY_BACKEND_KEY`, admission queue read fix, 8-card console fit (`#157`), CLI fixes, JSON schema number digit limits (`#124`), `#117` O6/O7 streaming parser & repack optimizations, and `#141` non-parser UTF-8 handling while preserving `gfx900`/MI25 GPU detection, `SingleResidentRouter`, `rotor4` KV, and all Wave 19–25 `gfx900` kernels.
+
 ## v0.24 (`gfx900` / Vega 10 — High-Quant VRAM Ceiling Wave: Qwen4 `UD-Q6_K_XL` 28.36 GiB 100% Resident in VRAM @ 1M Ctx & 128K In-VRAM (`120.1 tok/s`), Muse Glimmer 30B `UD-Q4_K_XL` 100% in VRAM on 1× 16 GiB MI25 (`0/52` Host Layers, `371K` Max Ctx) + Native `Q5_K`/`Q6_K`/`Q8_0` `gl_w4`, Qwen3.8-27B Sharded LM-Head (`-644 MiB` Card 0, `+12.8%` MTP Decode), Cascade-3 Host `token_embd` + `rotor4` KV (`-880 MiB`), and NemoChonk-95B `59.2%` HBM2 Experts @ 1M Ctx + Mixed-Quant HQ Tier)
 
 - **Qwen4-35B-A3B Zero-Waste `G9_RSPLIT` & Zero-Spill High-Quant `k_ffm` (`src/models/qwen4-35b-a3b/{qwen4_vram_plan.h,qwen4_rsplit.inc,qwen4_qsa.inc,qwen4_host.inc,qwen4_graph.inc}`, `src/models/qwen3.8-27b/{qwen35.{h,hip},tsplit.inc}`, `tests/test_qwen4_vram_tight.cpp`):**

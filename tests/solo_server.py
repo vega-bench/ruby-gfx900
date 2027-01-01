@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Checks for the models with a single chat (Nemotron-Labs-Cascade-3, NemoChonk) through a running, idle g9-server.
 
-  python3 tests/solo_server.py PORT [--expect-drafts] [--ctx N]
+  python3 tests/solo_server.py PORT [--expect-drafts] [--ctx N] [--prefill-only]
 
 One "PASS|FAIL solo.NAME DETAIL" line a check. The server needs a context of 16384 or more."""
 import argparse
@@ -18,6 +18,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument("port", type=int)
 ap.add_argument("--ctx", type=int, default=32768, help="the server's context")
 ap.add_argument("--expect-drafts", action="store_true", help="the MTP head is loaded: replies must have used it")
+ap.add_argument("--prefill-only", action="store_true", help="only that a long prompt is read in batches (for a server at its longest context)")
 a = ap.parse_args()
 BASE = "http://127.0.0.1:%d" % a.port
 DOC = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "longprompt.txt")).read()
@@ -62,7 +63,19 @@ def cached(r):
     return (r.get("timings") or {}).get("cache_n", 0)
 
 
+def prefill():
+    # a card with little room left must still read prompts in batches: NemoChonk with MTP at its longest context read a token
+    # at a time up to 2.2.4 (38 tok/s)
+    r = chat([user(DOC[9000:21000] + "\n\nWhat is this about?")], 1)
+    t = r.get("timings") or {}
+    n, ms = t.get("prompt_n", 0), t.get("prompt_ms", 0)
+    res(n > 1000 and ms and n / ms * 1000 > 100, "prompt-in-batches", "%d tokens in %.1f s" % (n, ms / 1000))
+
+
 def main():
+    prefill()
+    if a.prefill_only:
+        return
     r = chat([user("What is the capital of Norway? Answer in one word.")], 600)
     res("oslo" in (msg(r).get("content") or "").lower(), "answers", said(r))
     q = [user("What's the weather in Bergen right now?")]
