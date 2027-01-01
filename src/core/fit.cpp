@@ -568,12 +568,6 @@ FitCards fit_qwen_cards(const GGUFFile & f, const QwenConfig & c, bool load_mtp,
         if (rt.max_ctx(n_slots) > r.max_ctx(n_slots) || vcap.vram_tight_auto) {
             r = std::move(rt);
             r.auto_tight = true;
-            vram_cap_export_tight_env(tcfg);
-            const FitCard & tc = r.c[r.tight(n_slots)];
-            fprintf(stderr, "fit: auto-tight VRAM mode active (weights %.2f GiB / %.2f GiB free, chunk=%d, 1slot=%d, transient=%d, ws=%d MiB -> max --ctx %d)\n",
-                    tc.p.weights / 1073741824.0, tc.p.free / 1073741824.0,
-                    tcfg.prefill_chunk_override > 0 ? tcfg.prefill_chunk_override : 256,
-                    tcfg.gemm_1slot ? 1 : 0, tcfg.gemm_transient ? 1 : 0, tcfg.rocblas_ws_mb, r.max_ctx(n_slots));
         }
     } else if (has_room && vcap.vram_tight_explicit_off && !(vcap.explicit_mask & VRAM_CAP_SET_PCHUNK) && r.max_ctx(n_slots) < 4096) {
         // Even with G9_VRAM_TIGHT=0, allow adaptive CHUNK shrink (1024 -> 512 -> 256) when G9_PCHUNK is unset.
@@ -591,6 +585,16 @@ int fit_qwen_ctx(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool k
     int nd = 0;
     G9_CK(hipGetDeviceCount(&nd));
     const FitCards fc = fit_qwen_cards(f, c, load_mtp, kv_q8, ckpt_per_slot, mtp_path, n_slots, nd, fit_room_gpu);
+    if (fc.auto_tight) {
+        VramCapCfg tcfg = vram_cap_cfg();
+        vram_cap_apply_tight(tcfg);
+        vram_cap_export_tight_env(tcfg);
+        const FitCard & tc = fc.c[fc.tight(n_slots)];
+        fprintf(stderr, "fit: auto-tight VRAM mode active (weights %.2f GiB / %.2f GiB free, chunk=%d, 1slot=%d, transient=%d, ws=%d MiB -> max --ctx %d)\n",
+                tc.p.weights / 1073741824.0, tc.p.free / 1073741824.0,
+                tcfg.prefill_chunk_override > 0 ? tcfg.prefill_chunk_override : 256,
+                tcfg.gemm_1slot ? 1 : 0, tcfg.gemm_transient ? 1 : 0, tcfg.rocblas_ws_mb, fc.max_ctx(n_slots));
+    }
     if (!fc.split_k) {
         if (fc.c.size() > 1)   // row or tensor split: the card with the least room decides
             for (const FitCard & x : fc.c)
@@ -872,13 +876,6 @@ FitCards fit_glimmer_cards(const GGUFFile & f, const GlimmerConfig & c, int chun
         if (rt.max_ctx(1) > r.max_ctx(1) || vcap.vram_tight_auto) {
             r = std::move(rt);
             r.auto_tight = true;
-            vram_cap_export_tight_env(tcfg);
-            const FitCard & tc = r.c[r.tight(1)];
-            fprintf(stderr, "fit: auto-tight VRAM mode active (glimmer weights %.2f GiB / %.2f GiB free, chunk=%d, 1slot=%d, nofuse=%d, swa_q8=%d, ws=%d MiB -> max --ctx %d)\n",
-                    tc.p.weights / 1073741824.0, tc.p.free / 1073741824.0,
-                    tcfg.prefill_chunk_override > 0 ? tcfg.prefill_chunk_override : 256,
-                    tcfg.gemm_1slot ? 1 : 0, tcfg.gemm_nofuse_ffn ? 1 : 0, tcfg.gl_swa_q8 ? 1 : 0,
-                    tcfg.rocblas_ws_mb, r.max_ctx(1));
         }
     } else if (has_room && vcap.vram_tight_explicit_off && !(vcap.explicit_mask & VRAM_CAP_SET_PCHUNK) && r.max_ctx(1) < 4096) {
         for (int ctry : {512, 256}) {
@@ -899,6 +896,17 @@ int fit_glimmer_ctx(const GGUFFile & f, const GlimmerConfig & c, int chunk, int 
     int nd = 0;
     G9_CK(hipGetDeviceCount(&nd));
     FitCards fc = fit_glimmer_cards(f, c, chunk, n_taps, nd, fit_room_gpu, kv_type);
+    if (fc.auto_tight) {
+        VramCapCfg tcfg = vram_cap_cfg();
+        vram_cap_apply_tight(tcfg);
+        vram_cap_export_tight_env(tcfg);
+        const FitCard & tc = fc.c[fc.tight(n_slots)];
+        fprintf(stderr, "fit: auto-tight VRAM mode active (glimmer weights %.2f GiB / %.2f GiB free, chunk=%d, 1slot=%d, nofuse=%d, swa_q8=%d, ws=%d MiB -> max --ctx %d)\n",
+                tc.p.weights / 1073741824.0, tc.p.free / 1073741824.0,
+                tcfg.prefill_chunk_override > 0 ? tcfg.prefill_chunk_override : 256,
+                tcfg.gemm_1slot ? 1 : 0, tcfg.gemm_nofuse_ffn ? 1 : 0, tcfg.gl_swa_q8 ? 1 : 0,
+                tcfg.rocblas_ws_mb, fc.max_ctx(n_slots));
+    }
     // Multi-slot auto-tight check when 1-slot fit >= 4096 but n_slots > 1 pushed max_ctx < 4096
     if (n_slots > 1 && !fc.auto_tight && fc.max_ctx(n_slots) < 4096) {
         const VramCapCfg vcap = vram_cap_cfg();

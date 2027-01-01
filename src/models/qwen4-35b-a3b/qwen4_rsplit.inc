@@ -1209,7 +1209,8 @@ __global__ void __launch_bounds__(BT) k_ffm(FfnArgs A, FfmBuf B, int C, QInt<&Q4
     constexpr int WS = FF / 128 * 17;
     constexpr int WG = TG == GGML_TYPE_Q6_K ? 53 : TG == GGML_TYPE_Q8_0 ? 17 : Q4K<TG>::W;
     constexpr int WD = TD == GGML_TYPE_Q6_K ? 53 : TD == GGML_TYPE_Q8_0 ? WS : Q4K<TD>::W;
-    constexpr int WM = WD > WS ? WD : WS;
+    constexpr bool q8_stream = (TD == GGML_TYPE_Q8_0);
+    constexpr int WM = q8_stream ? 1 : (WD > WS ? WD : WS);
     constexpr bool tl = FM > 2, two = G9_FFM_TWO && WG <= 36;   // tl: an expert may be in several chunks (plain loads); two: gate and up words held together
     const int nz = C * KX, NS_MAX = (C + FM - 1) / FM, NS = A.ovl ? 0 : NS_MAX, r0 = A.card * 4;   // NS: shared chunks before routed (0 when overlapped)
     const unsigned tok = gen;
@@ -1386,6 +1387,7 @@ __global__ void __launch_bounds__(BT) k_ffm(FfnArgs A, FfmBuf B, int C, QInt<&Q4
     // chunk ci, this block's output row group; this card's 256 hidden channels. ldr: not a shared one (those are a wave's first
     // only; with their branch in the down loop LLVM keeps their 34 address registers through it, and spills)
     auto ldr = [&](int ci) {
+        if constexpr (q8_stream) { (void) ci; return; }
         const int e = __builtin_amdgcn_readfirstlane(ce[ci - NS]);
         const uint8_t * base = (A.Wd_p ? A.Wd_p[e] : A.Wd + (size_t) e * A.dm) + (size_t) rd * A.dr;
         if constexpr (TD == GGML_TYPE_Q6_K) {   // v4's tail layout
@@ -1393,14 +1395,6 @@ __global__ void __launch_bounds__(BT) k_ffm(FfnArgs A, FfmBuf B, int C, QInt<&Q4
             for (int q = 0; q < 53; ++q) {
                 const Q4G uint32_t * p = (const Q4G uint32_t *) (base + q * 256) + lane;
                 wd[q] = tl ? *p : g9_nt_load(p);
-            }
-        } else if constexpr (TD == GGML_TYPE_Q8_0) {   // fcol: 4 Q8_0 superblocks of 17 words (68 == WS == WM, 0 extra VGPRs)
-#pragma unroll
-            for (int sb = 0; sb < FF / 128; ++sb) {
-                uint32_t w[17];
-                v4_words_tl<17>(base + (size_t) sb * 17 * 256, lane, w, tl);
-#pragma unroll
-                for (int k = 0; k < 17; ++k) wd[sb * 17 + k] = w[k];
             }
         } else {
             uint32_t w[WD];
@@ -1411,6 +1405,7 @@ __global__ void __launch_bounds__(BT) k_ffm(FfnArgs A, FfmBuf B, int C, QInt<&Q4
         dead(WD);
     };
     auto ldd = [&](int ci) {
+        if constexpr (q8_stream) { (void) ci; return; }
         if (ci >= NS) { ldr(ci); return; }
         const uint8_t * base = A.Sd + (size_t) rd * A.sdr + (size_t) (A.card * (FF / 128)) * 17 * 256;
 #pragma unroll
@@ -1526,25 +1521,42 @@ __global__ void __launch_bounds__(BT) k_ffm(FfnArgs A, FfmBuf B, int C, QInt<&Q4
 #pragma unroll
         for (int q = 0; q < FM; ++q) { yr[q] = (shx ? B.sp : B.hp) + (size_t) (z[q] * 8 * YR); a[q] = 0.0f; }
         if (shx) {   // the 4 superblocks' values added in their order
+            if constexpr (q8_stream) {
+                const uint8_t * base = A.Sd + (size_t) rd * A.sdr + (size_t) (A.card * (FF / 128)) * 17 * 256;
 #pragma unroll 1
-            for (int sb = 0; sb < FF / 128; ++sb) {
-                float p[FM];
+                for (int sb = 0; sb < FF / 128; ++sb) {
+                    uint32_t w17[17];
+                    v4_words_tl<17>(base + (size_t) sb * 17 * 256, lane, w17, tl);
+                    float p[FM];
 #pragma unroll
-                for (int q = 0; q < FM; ++q) p[q] = 0.0f;
-                fm_q8<FM>((const uint32_t (&)[17]) wd, bias, yr, n, p);
+                    for (int q = 0; q < FM; ++q) p[q] = 0.0f;
+                    fm_q8<FM>(w17, bias, yr, n, p);
 #pragma unroll
-                for (int k = 0; k + 17 < WS; ++k) wd[k] = wd[k + 17];
+                    for (int q = 0; q < FM; ++q) { a[q] = sb ? a[q] + p[q] : p[q]; yr[q] += 2 * YR; }
+                }
+            } else {
+#pragma unroll 1
+                for (int sb = 0; sb < FF / 128; ++sb) {
+                    float p[FM];
 #pragma unroll
-                for (int q = 0; q < FM; ++q) { a[q] = sb ? a[q] + p[q] : p[q]; yr[q] += 2 * YR; }
+                    for (int q = 0; q < FM; ++q) p[q] = 0.0f;
+                    fm_q8<FM>((const uint32_t (&)[17]) wd, bias, yr, n, p);
+#pragma unroll
+                    for (int k = 0; k + 17 < WS; ++k) wd[k] = wd[k + 17];
+#pragma unroll
+                    for (int q = 0; q < FM; ++q) { a[q] = sb ? a[q] + p[q] : p[q]; yr[q] += 2 * YR; }
+                }
             }
         } else {
             if constexpr (TD == GGML_TYPE_Q6_K) fm_q6<FM>((uint32_t (&)[53]) wd, yr, n, a);
             else if constexpr (TD == GGML_TYPE_Q8_0) {
+                const int e = __builtin_amdgcn_readfirstlane(ce[ci - NS]);
+                const uint8_t * base = (A.Wd_p ? A.Wd_p[e] : A.Wd + (size_t) e * A.dm) + (size_t) rd * A.dr;
 #pragma unroll 1
                 for (int sb = 0; sb < FF / 128; ++sb) {
-                    fm_q8<FM>((const uint32_t (&)[17]) wd, bias, yr, n, a);
-#pragma unroll
-                    for (int k = 0; k + 17 < WS; ++k) wd[k] = wd[k + 17];
+                    uint32_t w17[17];
+                    v4_words_tl<17>(base + (size_t) sb * 17 * 256, lane, w17, tl);
+                    fm_q8<FM>(w17, bias, yr, n, a);
 #pragma unroll
                     for (int q = 0; q < FM; ++q) yr[q] += 2 * YR;
                 }

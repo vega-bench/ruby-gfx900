@@ -2702,7 +2702,7 @@ k_gl_w8_f16(GlHqA A, const uint32_t * __restrict__ ylg, int * __restrict__ flag,
 template <int NT, int S, int CF, bool ODD, bool NT_LOAD>
 __global__ void __launch_bounds__(S * 64)
 #ifdef __HIP_DEVICE_COMPILE__
-__attribute__((amdgpu_waves_per_eu(((NT - (ODD ? 1 : 0)) > 8 && ((NT - (ODD ? 1 : 0)) * (S + 1) * 64 * 4 > 32768)) ? 2 : 4)))
+__attribute__((amdgpu_waves_per_eu(((NT - (ODD ? 1 : 0)) <= 12) ? 4 : ((((NT - (ODD ? 1 : 0)) * (S + 1) * 64 * 4 > 32768)) ? 2 : 3))))
 #endif
 k_gl_w8_f16_glu(GlHqGluA A, const uint32_t * __restrict__ ylg_in, uint32_t * __restrict__ ylg_out) {
     static_assert(NT % CF == 0, "whole groups of columns");

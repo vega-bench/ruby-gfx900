@@ -144,7 +144,7 @@ bool Qwen35::q4g_begin(int mode, int n, int row) {
     mix((uint64_t) mode | (uint64_t) n << 4 | (uint64_t) var << 12);
     // the buffers: another slot's state, or one that was made again, is another graph
     mix((uintptr_t) st_); mix(ts_dev_ < 16 ? q4_rb_gen[ts_dev_] : 0);
-    for (const DevBuf * b : {&xn_, &q8_, &t_, &qkv_, &z_, &gn_, &qg_, &kk_, &vv_, &q_, &gate_, &ao_, &rsj_, &q8b_, &attn_part_, &gpf_, &gsv_, &qkvs_, &mlog_, &msel_, &mhq_,
+    for (const DevBuf * b : std::initializer_list<const DevBuf *>{&xn_, &q8_, &t_, &qkv_, &z_, &gn_, &qg_, &kk_, &vv_, &q_, &gate_, &ao_, &rsj_, &q8b_, &attn_part_, &gpf_, &gsv_, &qkvs_, &mlog_, &msel_, &mhq_,
                              &hres_, &hxn_, &hli_, &hgate_, &hinj_, &kidx_, &qir_, &qiq_, &qsc_, &qsel_, &qpart_, &kneed_, &kst_, &kmiss_, &logits_, &hbuf_,
                              &pemb_, &pkey_, &pval_, &pg_, &pn_, &pconv_, &rs_bar_}) mix((uintptr_t) b->p);
     for (const std::vector<DevBuf> * b : {&kv_k_, &kv_v_, &ssm_, &conv_, &ik_, &kmap_, &krev_, &kstamp_})
@@ -236,7 +236,7 @@ bool Qwen35::q4g_begin_batch(const int * slots, int B) {
     auto mix = [&](uint64_t x) { h = (h ^ x) * 1099511628211ull; h ^= h >> 29; };
     mix((uint64_t) 2 | ((uint64_t) B << 4) | ((uint64_t) var << 12));
     mix((uintptr_t) st_); mix(ts_dev_ < 16 ? q4_rb_gen[ts_dev_] : 0);
-    for (const DevBuf * b : {&xn_, &q8_, &t_, &qkv_, &z_, &gn_, &qg_, &kk_, &vv_, &q_, &gate_, &ao_, &rsj_, &q8b_, &attn_part_, &gpf_, &gsv_, &qkvs_, &mlog_, &msel_, &mhq_,
+    for (const DevBuf * b : std::initializer_list<const DevBuf *>{&xn_, &q8_, &t_, &qkv_, &z_, &gn_, &qg_, &kk_, &vv_, &q_, &gate_, &ao_, &rsj_, &q8b_, &attn_part_, &gpf_, &gsv_, &qkvs_, &mlog_, &msel_, &mhq_,
                              &hres_, &hxn_, &hli_, &hgate_, &hinj_, &kidx_, &qir_, &qiq_, &qsc_, &qsel_, &qpart_, &kneed_, &kst_, &kmiss_, &logits_, &hbuf_,
                              &pemb_, &pkey_, &pval_, &pg_, &pn_, &rs_bar_}) mix((uintptr_t) b->p);
     for (int b = 0; b < B; ++b) {

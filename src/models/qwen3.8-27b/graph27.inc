@@ -86,7 +86,7 @@ bool Qwen35::g27_begin(int mode, int n, int row) {
     mix((uint64_t) 27 | (uint64_t) (CH / 32) << 8 | (uint64_t) cur_ << 40 | (uint64_t) n << 44 | (uint64_t) mode << 52 | (uint64_t) ts_lm_ << 56);
     mix((uint64_t) nch);
     mix((uintptr_t) st_); mix((uint64_t) slot_);
-    for (const DevBuf * b : {&xres_[0], &xres_[1], &xn_, &q8_, &q8b_, &t_, &qkv_, &z_, &beta_, &alpha_, &co_, &g_, &b_, &go_, &gn_, &qg_, &kk_, &vv_, &q_,
+    for (const DevBuf * b : std::initializer_list<const DevBuf *>{&xres_[0], &xres_[1], &xn_, &q8_, &q8b_, &t_, &qkv_, &z_, &beta_, &alpha_, &co_, &g_, &b_, &go_, &gn_, &qg_, &kk_, &vv_, &q_,
                              &gate_, &ao_, &fg_, &fu_, &fh_, &logits_, &attn_part_, &hbuf_, &qkvs_, &gsv_, &gpf_})
         mix((uintptr_t) b->p);
     for (const std::vector<DevBuf> * b : {&kv_k_, &kv_v_, &ssm_, &conv_})

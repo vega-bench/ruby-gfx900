@@ -964,7 +964,7 @@ void Qwen35::clef_rows(const clef::Record & record, float * device_rows) {
         if (clef_left_) throw std::runtime_error("incomplete Clef hidden rows");
     } catch (...) {
         clef_dst_ = nullptr;
-        hipStreamSynchronize(st_);
+        (void) hipStreamSynchronize(st_);
         throw;
     }
     clef_dst_ = nullptr;
