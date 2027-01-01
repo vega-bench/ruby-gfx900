@@ -24,6 +24,7 @@ if(BUILD_TESTING)
     target_link_libraries(reference PRIVATE image_core ZLIB::ZLIB)
     add_test(NAME image-placement COMMAND "${Python3_EXECUTABLE}" -EB "${TESTS}/test_placement.py")
     add_test(NAME image-trace COMMAND "${Python3_EXECUTABLE}" -EB "${TESTS}/test_trace.py")
+    add_test(NAME image-block-budget COMMAND "${Python3_EXECUTABLE}" -EB "${TESTS}/test_block_budget.py")
     add_test(NAME image-reference COMMAND "${Python3_EXECUTABLE}" -EB "${TESTS}/reference.py"
              "$<TARGET_FILE_DIR:reference>")
 endif()
