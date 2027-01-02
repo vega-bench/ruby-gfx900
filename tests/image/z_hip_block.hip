@@ -131,6 +131,13 @@ struct Arena {
 // A and C are row-major with arbitrary strides. B holds checkpoint rows
 // or K rows for A B^T, and interleaved V rows for the plain A B product.
 #ifndef G9_Z_HOST_TEST
+#ifdef G9_Z_PANEL_SUM
+__global__ void modulation_product(int count,const float *x,const float *w,int stride,
+                                   const float *bias,float *out) {
+    Z_EACH(count) out[i]=modulation256(x,w+i*stride)+bias[i];
+}
+#endif
+
 __global__ void tiled(int m,int n,int k,const float *a,int sa,const float *b,int sb,
                       float *c,int sc,bool transpose,float alpha,const float *bias) {
     __shared__ float left[16][16], right[16][17];
@@ -169,6 +176,12 @@ static void product(int m,int n,int k,const float *a,int sa,const float *b,int s
         c[row*sc+col]=dot*alpha+(bias ? bias[col] : 0);
     }
 #else
+#ifdef G9_Z_PANEL_SUM
+    if (m==1 && k==256 && transpose && alpha==1.f && bias && (n==1024 || n==15360)) {
+        Z_RUN(modulation_product,n,a,b,sb,bias,c);
+        return;
+    }
+#endif
     static const bool wide=flag("G9_Z_WIDE_GEMM");
     static const bool large=flag("G9_Z_GEMM128");
     if (large && transpose && m>=128 && n>=3840 && k>=3840 && k%8==0 &&
@@ -261,7 +274,7 @@ static void batched(int n,int d,int row,int count,const float *q,const float *k,
 // Grid Z selects a head. Grid Y selects one of the five query tiles.
 // Q/K/V and outputs have interleaved heads, scores have contiguous rows.
 template<bool score>
-__global__ void attention_product(int n,int d,int row,int count,const float *a,
+__global__ G9_Z_PRODUCT_BOUNDS void attention_product(int n,int d,int row,int count,const float *a,
                                   const float *b,float *out,float scale) {
     const int head=blockIdx.z, x=threadIdx.x, y=threadIdx.y;
     const int r=blockIdx.y*64, c=blockIdx.x*64;
@@ -271,14 +284,14 @@ __global__ void attention_product(int n,int d,int row,int count,const float *a,
     b+=head*128;
     out+=score ? panel : offset;
     __shared__ Tile64 tile;
-    float dots[4][4]={};
+    TileProduct product;
     for (int t=0; t<inner; t+=16) {
         tile.load(x,y,r,c,t,count,width,inner,a,score ? d : n,b,d,score);
         __syncthreads();
-        tile.accumulate(x,y,dots);
+        product.step(tile,x,y,t,inner);
         __syncthreads();
     }
-    Tile64::store(x,y,r,c,count,width,out,score ? n : d,scale,nullptr,dots);
+    Tile64::store(x,y,r,c,count,width,out,score ? n : d,scale,nullptr,product.dots);
 }
 
 // One group per row. Keep the baseline left-to-right FP64 denominator

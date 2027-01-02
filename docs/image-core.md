@@ -31,7 +31,8 @@ Use an absolute output directory for each separate build. The following build ex
 ```sh
 sh tests/image/build_z.sh "${COMPONENT_OUT:?}"
 Z_ENCODER_PRECISION=pinned sh tests/image/build_render.sh "${CPU_OUT:?}" "${TORCH_DIR:?}"
-Z_ENCODER_PRECISION=pinned sh tests/image/build_z_hip.sh "${HIP_OUT:?}" "${TORCH_DIR:?}"
+# Optional panel accumulation for numerical comparisons. Omit Z_PRODUCT_PRECISION for the default.
+Z_PRODUCT_PRECISION=panel Z_ENCODER_PRECISION=pinned sh tests/image/build_z_hip.sh "${HIP_OUT:?}" "${TORCH_DIR:?}"
 ```
 
 The component script runs synthetic CPU checks. The other scripts build separate CPU and HIP trace executables. The HIP build selects gfx900 explicitly. It requires no GPU during compilation. No launcher or service is installed. The server has no image route in this series.

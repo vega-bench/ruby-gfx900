@@ -16,6 +16,11 @@ if [ -n "${ZLIB_INCLUDE:-}" ]; then set -- "$@" -isystem "$ZLIB_INCLUDE"; fi
 "$cxx" "$@" -mavx2 -mfma -ffp-contract=fast -DCPU_CAPABILITY_AVX2 -isystem "$torch/include" \
     -c src/image/z_noise.cpp -o "$out/z_noise.o"
 set -- "$@" -DG9_IMAGE_DIRECT_F32 -DG9_Z_BLAS
+case "${Z_PRODUCT_PRECISION:-default}" in
+    default) ;;
+    panel) set -- "$@" -DG9_Z_PANEL_SUM ;;
+    *) echo "Z_PRODUCT_PRECISION must be default or panel" >&2; exit 2 ;;
+esac
 case "${Z_ROTARY_PRECISION:-default}" in
     default) ;;
     separate) set -- "$@" -DG9_Z_SEPARATE_ROTARY ;;
